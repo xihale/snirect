@@ -1,0 +1,518 @@
+import Foundation
+import NetworkExtension
+import SnirectCore
+import UIKit
+
+@MainActor
+final class VPNManager: ObservableObject {
+    @Published private(set) var vpnStatus: NEVPNStatus = .disconnected
+    @Published private(set) var proxyStatus: ProxyStatus = ProxyStatus()
+    @Published private(set) var logsText: String = ""
+    @Published private(set) var logEntries: [LogEntry] = []
+    @Published private(set) var certServerURL: String?
+    @Published var errorMessage: String?
+    @Published private(set) var isBusy: Bool = false
+    @Published private(set) var isRefreshing: Bool = false
+    @Published private(set) var settings: SnirectSettings = SnirectSettings.load()
+    @Published private(set) var hasPendingConfigChanges: Bool = false
+
+    private var appliedSettings: SnirectSettings?
+    private var manager: NETunnelProviderManager?
+    private var statusObserver: NSObjectProtocol?
+    private var pollTask: Task<Void, Never>?
+    private var certBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var isSceneActive: Bool = true
+    private var isLogsVisible: Bool = false
+
+    static let fallbackShortVersion = "0.1.0"
+    static let betaPrereleaseSuffix = "-beta.1"
+
+    static var currentAppVersion: String {
+        let raw = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let base = trimmed.isEmpty ? fallbackShortVersion : trimmed
+        if base.contains("-") {
+            return base
+        }
+        return "\(base)\(betaPrereleaseSuffix)"
+    }
+
+    static var displayVersion: String {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        return "\(currentAppVersion) (\(build))"
+    }
+
+    init() {
+        statusObserver = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let connection = notification.object as? NEVPNConnection else { return }
+            let newStatus = connection.status
+            Task { @MainActor [weak self] in
+                self?.handleStatusChange(newStatus)
+            }
+        }
+
+        Task {
+            await triggerWirelessDataPermission()
+            await loadManager()
+            if isSceneActive {
+                await refreshStatus(includeLogs: isLogsVisible)
+            }
+        }
+    }
+
+    deinit {
+        if let statusObserver {
+            NotificationCenter.default.removeObserver(statusObserver)
+        }
+        pollTask?.cancel()
+    }
+
+    // MARK: - Derived State
+
+    var statusLabel: String {
+        switch vpnStatus {
+        case .connected:
+            return "已连接"
+        case .connecting, .reasserting:
+            return "连接中"
+        case .disconnecting:
+            return "断开中"
+        case .disconnected, .invalid:
+            return "未连接"
+        @unknown default:
+            return "未连接"
+        }
+    }
+
+    var isConnected: Bool {
+        vpnStatus == .connected
+    }
+
+    var isTransitioning: Bool {
+        vpnStatus == .connecting || vpnStatus == .reasserting || vpnStatus == .disconnecting
+    }
+
+    var isConnectedOrTransitioning: Bool {
+        vpnStatus == .connected || vpnStatus == .connecting || vpnStatus == .reasserting
+    }
+
+    var localProxyAddress: String {
+        if !proxyStatus.addr.isEmpty {
+            return proxyStatus.addr
+        }
+        if proxyStatus.port > 0 {
+            return "127.0.0.1:\(proxyStatus.port)"
+        }
+        return "127.0.0.1"
+    }
+
+    var uptimeText: String {
+        let clamped = max(0, proxyStatus.uptimeSec)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let secs = clamped % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%02d:%02d", minutes, secs)
+    }
+
+    // MARK: - Settings
+
+    func updateSettings(_ mutate: (inout SnirectSettings) -> Void) {
+        var next = settings
+        mutate(&next)
+        guard next != settings else { return }
+        settings = next
+        settings.save()
+        if isConnected {
+            hasPendingConfigChanges = (appliedSettings != nil && appliedSettings != settings)
+        } else {
+            hasPendingConfigChanges = false
+        }
+    }
+
+    // MARK: - User Actions
+
+    func toggleVPN() {
+        setVPNEnabled(!isConnectedOrTransitioning)
+    }
+
+    func setVPNEnabled(_ enabled: Bool) {
+        guard !isBusy else { return }
+
+        Task {
+            errorMessage = nil
+            isBusy = true
+            defer { isBusy = false }
+
+            do {
+                let activeManager = try await ensureManager()
+                if enabled {
+                    switch activeManager.connection.status {
+                    case .connected, .connecting, .reasserting:
+                        return
+                    default:
+                        await triggerWirelessDataPermission()
+                        settings.save()
+                        let options: [String: NSObject] = [
+                            "configJSON": settings.toConfigJSON() as NSString,
+                        ]
+                        try activeManager.connection.startVPNTunnel(options: options)
+                        appliedSettings = settings
+                        hasPendingConfigChanges = false
+                    }
+                } else {
+                    switch activeManager.connection.status {
+                    case .connected, .connecting, .reasserting:
+                        activeManager.connection.stopVPNTunnel()
+                    default:
+                        return
+                    }
+                }
+            } catch {
+                errorMessage = "VPN 启动失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func reconnect() {
+        guard !isBusy else { return }
+
+        Task {
+            errorMessage = nil
+            isBusy = true
+            defer { isBusy = false }
+
+            do {
+                let activeManager = try await ensureManager()
+                if activeManager.connection.status != .disconnected && activeManager.connection.status != .invalid {
+                    activeManager.connection.stopVPNTunnel()
+                    for _ in 0..<30 {
+                        if activeManager.connection.status == .disconnected || activeManager.connection.status == .invalid {
+                            break
+                        }
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                }
+
+                await triggerWirelessDataPermission()
+                settings.save()
+                let options: [String: NSObject] = [
+                    "configJSON": settings.toConfigJSON() as NSString,
+                ]
+                try activeManager.connection.startVPNTunnel(options: options)
+                appliedSettings = settings
+                hasPendingConfigChanges = false
+            } catch {
+                errorMessage = "重新连接失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func clearLogs() async {
+        if let session = manager?.connection as? NETunnelProviderSession,
+           vpnStatus == .connected
+        {
+            _ = await sendProviderMessage("clearLogs", session: session)
+        }
+        await Task.detached(priority: .utility) {
+            SnirectCoreBridge.configureSharedDataDir()
+            SnirectCoreBridge.clearLogs()
+        }.value
+        logsText = ""
+        logEntries = []
+    }
+
+    func checkForUpdates() async -> UpdateCheckResult {
+        let currentVersion = Self.currentAppVersion
+        return await Task.detached(priority: .userInitiated) {
+            SnirectCoreBridge.checkUpdate(currentVersion: currentVersion)
+        }.value
+    }
+
+    func installRootCA() {
+        errorMessage = nil
+
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> CertServerResult in
+                SnirectCoreBridge.configureSharedDataDir()
+                return SnirectCoreBridge.startCertServer()
+            }.value
+
+            guard let self else { return }
+            guard result.ok, let urlString = result.url, let url = URL(string: urlString) else {
+                self.errorMessage = result.error ?? "无法启动本地 CA 证书安装服务"
+                return
+            }
+
+            self.certServerURL = urlString
+            self.beginCertBackgroundTask()
+
+            UIApplication.shared.open(url) { [weak self] success in
+                if !success {
+                    Task { @MainActor [weak self] in
+                        self?.errorMessage = "无法打开 Safari 访问 \(urlString)"
+                    }
+                }
+            }
+        }
+    }
+
+    func stopCertServer() {
+        Task.detached(priority: .utility) {
+            _ = SnirectCoreBridge.stopCertServer()
+        }
+        certServerURL = nil
+        endCertBackgroundTask()
+    }
+
+    func copyRootCAPEM() async -> Bool {
+        let pem = await Task.detached(priority: .userInitiated) { () -> String in
+            SnirectCoreBridge.configureSharedDataDir()
+            return SnirectCoreBridge.getCACertPEM()
+        }.value
+
+        let trimmed = pem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "尚未生成 Root CA 证书"
+            return false
+        }
+
+        UIPasteboard.general.string = trimmed
+        return true
+    }
+
+    func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    func clearError() {
+        errorMessage = nil
+    }
+
+    func setSceneActive(_ active: Bool) {
+        guard isSceneActive != active else { return }
+        isSceneActive = active
+        if active {
+            if vpnStatus == .connected {
+                startPolling()
+            } else {
+                Task { await refreshStatus(includeLogs: isLogsVisible) }
+            }
+        } else {
+            stopPolling()
+        }
+    }
+
+    func setLogsVisible(_ visible: Bool) {
+        guard isLogsVisible != visible else { return }
+        isLogsVisible = visible
+        if visible && isSceneActive {
+            Task { await refreshLogs() }
+        }
+    }
+
+    func refreshStatusAndLogs() async {
+        await refreshStatus(includeLogs: true)
+    }
+
+    func refreshStatus(includeLogs: Bool) async {
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        guard let session = manager?.connection as? NETunnelProviderSession,
+              vpnStatus == .connected
+        else {
+            if vpnStatus != .connected {
+                proxyStatus = ProxyStatus()
+            }
+            if includeLogs {
+                await fetchFallbackLogs()
+            }
+            return
+        }
+
+        if let statusData = await sendProviderMessage("status", session: session),
+           let decoded = try? JSONDecoder().decode(ProxyStatus.self, from: statusData)
+        {
+            proxyStatus = decoded
+        }
+
+        if includeLogs {
+            await fetchLogs(session: session)
+        }
+    }
+
+    private func refreshLogs() async {
+        guard let session = manager?.connection as? NETunnelProviderSession,
+              vpnStatus == .connected
+        else {
+            await fetchFallbackLogs()
+            return
+        }
+        await fetchLogs(session: session)
+    }
+
+    private func fetchLogs(session: NETunnelProviderSession) async {
+        if let logsData = await sendProviderMessage("logs", session: session),
+           let text = String(data: logsData, encoding: .utf8),
+           !text.isEmpty
+        {
+            updateLogs(text)
+        } else {
+            await fetchFallbackLogs()
+        }
+    }
+
+    private func fetchFallbackLogs() async {
+        let fallback = await Task.detached(priority: .utility) {
+            SnirectCoreBridge.readFallbackTunnelLog(maxLines: 250)
+        }.value
+        updateLogs(fallback)
+    }
+
+    // MARK: - Private
+
+    /// Triggers iOS's native "Allow Wireless Data" prompt on CH/A devices.
+    /// PacketTunnelProvider extensions cannot show this prompt themselves and
+    /// otherwise fail all outbound dials with EHOSTUNREACH ("no route to host").
+    private func triggerWirelessDataPermission() async {
+        guard let url = URL(string: "https://captive.apple.com/hotspot-detect.html") else { return }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
+        req.httpMethod = "HEAD"
+        _ = try? await URLSession.shared.data(for: req)
+    }
+
+    private func updateLogs(_ raw: String) {
+        guard raw != logsText else { return }
+        logsText = raw
+        logEntries = LogParser.parse(raw)
+    }
+
+    private func loadManager() async {
+        do {
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            if let existing = managers.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == SnirectConstants.tunnelBundleID
+            }) {
+                manager = existing
+                if existing.connection.status == .connected && appliedSettings == nil {
+                    appliedSettings = settings
+                }
+                handleStatusChange(existing.connection.status)
+            } else {
+                vpnStatus = .disconnected
+            }
+        } catch {
+            errorMessage = "读取 VPN 配置失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func ensureManager() async throws -> NETunnelProviderManager {
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        let target: NETunnelProviderManager
+        if let existing = managers.first(where: {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == SnirectConstants.tunnelBundleID
+        }) {
+            target = existing
+        } else {
+            target = NETunnelProviderManager()
+        }
+
+        let proto = NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = SnirectConstants.tunnelBundleID
+        proto.serverAddress = "198.18.0.2"
+
+        target.protocolConfiguration = proto
+        target.localizedDescription = "Snirect"
+        target.isEnabled = true
+
+        try await target.saveToPreferences()
+        try await target.loadFromPreferences()
+
+        manager = target
+        handleStatusChange(target.connection.status)
+        return target
+    }
+
+    private func handleStatusChange(_ newStatus: NEVPNStatus) {
+        vpnStatus = newStatus
+
+        if newStatus == .connected {
+            if appliedSettings == nil {
+                appliedSettings = settings
+            }
+            startPolling()
+        } else {
+            if newStatus == .disconnected || newStatus == .invalid {
+                hasPendingConfigChanges = false
+                appliedSettings = nil
+            }
+            stopPolling()
+            if isSceneActive {
+                Task { await refreshStatus(includeLogs: isLogsVisible) }
+            }
+        }
+    }
+
+    private func startPolling() {
+        guard isSceneActive, vpnStatus == .connected else {
+            stopPolling()
+            return
+        }
+        guard pollTask == nil else { return }
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refreshStatus(includeLogs: self.isLogsVisible)
+                do {
+                    try await Task.sleep(for: .seconds(2.5))
+                } catch {
+                    break
+                }
+            }
+        }
+    }
+
+    private func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private func sendProviderMessage(
+        _ command: String,
+        session: NETunnelProviderSession
+    ) async -> Data? {
+        await withCheckedContinuation { continuation in
+            do {
+                try session.sendProviderMessage(Data(command.utf8)) { data in
+                    continuation.resume(returning: data)
+                }
+            } catch {
+                continuation.resume(returning: nil)
+            }
+        }
+    }
+
+    private func beginCertBackgroundTask() {
+        endCertBackgroundTask()
+        certBackgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "SnirectCertServer") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.stopCertServer()
+            }
+        }
+    }
+
+    private func endCertBackgroundTask() {
+        if certBackgroundTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(certBackgroundTaskID)
+            certBackgroundTaskID = .invalid
+        }
+    }
+}

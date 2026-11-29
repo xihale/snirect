@@ -1,0 +1,589 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/xihale/snirect/internal/cert"
+	"github.com/xihale/snirect/internal/config"
+	coredns "github.com/xihale/snirect/internal/dns"
+	"github.com/xihale/snirect/internal/logger"
+	"github.com/xihale/snirect/internal/proxy"
+	"github.com/xihale/snirect/internal/rules"
+	"github.com/xihale/snirect/internal/update"
+)
+
+const (
+	iosMemoryLimitBytes = 24 << 20 // 24 MiB soft cap under iOS 50 MiB NEPacketTunnelProvider jetsam limit
+	iosGCPercent        = 50
+	iosDNSCacheSize     = 512
+	iosMaxConns         = 64
+	iosBufferSize       = 16384
+	iosCertCacheSize    = 128
+	iosSessionCacheSize = 128
+	iosIdleTimeout      = 60 * time.Second
+	iosDialTimeoutSec   = 15
+	iosDNSTimeoutSec    = 5
+	certServerTTL       = 5 * time.Minute
+)
+
+var memoryTuneOnce sync.Once
+
+func applyMemoryTuning() {
+	memoryTuneOnce.Do(func() {
+		debug.SetMemoryLimit(iosMemoryLimitBytes)
+		debug.SetGCPercent(iosGCPercent)
+	})
+}
+
+// iosConfig is the optional JSON payload passed to SnirectStartProxy.
+type iosConfig struct {
+	Nameservers   []string `json:"nameservers"`
+	BootstrapDNS  []string `json:"bootstrap_dns"`
+	CheckHostname string   `json:"check_hostname"`
+	IPv6          bool     `json:"ipv6"`
+	LogLevel      string   `json:"log_level"`
+	Port          int      `json:"port"`
+	MaxConns      int      `json:"max_connections"`
+	DNSCacheSize  int      `json:"dns_cache_size"`
+	BufferSize    int      `json:"buffer_size"`
+}
+
+type startProxyResponse struct {
+	OK    bool   `json:"ok"`
+	Port  int    `json:"port,omitempty"`
+	Addr  string `json:"addr,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+type simpleResponse struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+type statusResponse struct {
+	Running   bool   `json:"running"`
+	Port      int    `json:"port"`
+	Addr      string `json:"addr"`
+	UptimeSec int64  `json:"uptime_sec"`
+	LastError string `json:"last_error"`
+}
+
+type certServerResponse struct {
+	OK    bool   `json:"ok"`
+	URL   string `json:"url,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+type checkUpdateResponse struct {
+	HasUpdate     bool   `json:"has_update"`
+	LatestVersion string `json:"latest_version"`
+	ReleaseURL    string `json:"release_url"`
+	Error         string `json:"error"`
+}
+
+type coreEngine struct {
+	mu        sync.Mutex
+	dataDir   string
+	running   bool
+	port      int
+	addr      string
+	startedAt time.Time
+	lastError string
+
+	proxyServer *proxy.ProxyServer
+	resolver    *coredns.Resolver
+	ca          *cert.CertificateManager
+	serveDone   chan struct{}
+
+	certServer      *http.Server
+	certServerTimer *time.Timer
+	certServerURL   string
+
+	newUpdateClient func() *update.Client // optional override for tests
+}
+
+var defaultEngine = &coreEngine{}
+
+func (e *coreEngine) setDataDir(dir string) {
+	dir = strings.TrimSpace(dir)
+	e.mu.Lock()
+	e.dataDir = dir
+	e.mu.Unlock()
+	globalLogSink.setDataDir(dir)
+}
+
+func (e *coreEngine) resolvedDataDirLocked() string {
+	if e.dataDir != "" {
+		return e.dataDir
+	}
+	return filepath.Join(os.TempDir(), "snirect-ios")
+}
+
+func (e *coreEngine) buildCoreConfig(rawJSON string) (*config.Config, error) {
+	var ic iosConfig
+	if trimmed := strings.TrimSpace(rawJSON); trimmed != "" {
+		if err := json.Unmarshal([]byte(trimmed), &ic); err != nil {
+			return nil, fmt.Errorf("invalid config JSON: %w", err)
+		}
+	}
+
+	if ic.LogLevel != "" {
+		logger.SetLevel(ic.LogLevel)
+	}
+
+	nameservers := ic.Nameservers
+	if len(nameservers) == 0 {
+		nameservers = append([]string(nil), config.PreparsedDefaultConfig.DNS.Nameserver...)
+	}
+	bootstrap := ic.BootstrapDNS
+	if len(bootstrap) == 0 {
+		bootstrap = append([]string(nil), config.PreparsedDefaultConfig.DNS.BootstrapDNS...)
+	}
+
+	checkHostname := strings.ToLower(strings.TrimSpace(ic.CheckHostname))
+	switch checkHostname {
+	case "", "loose":
+		checkHostname = "loose"
+	case "off", "strict":
+	default:
+		return nil, fmt.Errorf("invalid check_hostname %q: must be off, loose, or strict", ic.CheckHostname)
+	}
+
+	maxConns := ic.MaxConns
+	if maxConns <= 0 {
+		maxConns = iosMaxConns
+	}
+	dnsCacheSize := ic.DNSCacheSize
+	if dnsCacheSize <= 0 {
+		dnsCacheSize = iosDNSCacheSize
+	}
+	bufSize := ic.BufferSize
+	if bufSize <= 0 {
+		bufSize = iosBufferSize
+	}
+
+	port := ic.Port
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid port %d", port)
+	}
+
+	return &config.Config{
+		CheckHostname: checkHostname,
+		IPv6:          ic.IPv6,
+		DNS: config.DNSConfig{
+			Nameserver:   nameservers,
+			BootstrapDNS: bootstrap,
+		},
+		Timeout: config.TimeoutConfig{
+			Dial: iosDialTimeoutSec,
+			DNS:  iosDNSTimeoutSec,
+		},
+		Limit: config.LimitConfig{
+			MaxConns:     maxConns,
+			DNSCacheSize: dnsCacheSize,
+		},
+		Preference: config.PreferenceConfig{
+			Mode: config.IPPreferenceStandard,
+		},
+		Server: config.ServerConfig{
+			Address:    "127.0.0.1",
+			Port:       port,
+			PACHost:    "127.0.0.1",
+			BufferSize: bufSize,
+		},
+	}, nil
+}
+
+func (e *coreEngine) startProxy(configJSON string) string {
+	installLogSink()
+	applyMemoryTuning()
+
+	e.mu.Lock()
+	if e.running {
+		port := e.port
+		addr := e.addr
+		e.mu.Unlock()
+		return mustMarshalJSON(startProxyResponse{
+			OK:   true,
+			Port: port,
+			Addr: addr,
+		})
+	}
+	dataDir := e.resolvedDataDirLocked()
+	e.mu.Unlock()
+
+	fail := func(err error) string {
+		msg := err.Error()
+		e.mu.Lock()
+		e.lastError = msg
+		e.mu.Unlock()
+		logger.Control().Error("iOS proxy start failed", "error", msg)
+		return mustMarshalJSON(startProxyResponse{OK: false, Error: msg})
+	}
+
+	coreCfg, err := e.buildCoreConfig(configJSON)
+	if err != nil {
+		return fail(err)
+	}
+
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return fail(fmt.Errorf("create data dir: %w", err))
+	}
+
+	loadedRules, err := rules.LoadRules()
+	if err != nil {
+		return fail(fmt.Errorf("load built-in rules: %w", err))
+	}
+
+	resolver := coredns.NewResolver(coreCfg, loadedRules)
+	if resolver.Backend() == nil {
+		_ = resolver.Close()
+		return fail(fmt.Errorf("no usable DNS upstreams configured"))
+	}
+
+	caCertPath := filepath.Join(dataDir, "ca.crt")
+	caKeyPath := filepath.Join(dataDir, "ca.key")
+	ca, err := cert.NewCertificateManager(caCertPath, caKeyPath)
+	if err != nil {
+		_ = resolver.Close()
+		return fail(fmt.Errorf("initialize CA: %w", err))
+	}
+	ca.SetMaxCacheSize(iosCertCacheSize)
+
+	ps := proxy.NewProxyServer(coreCfg, loadedRules, ca, resolver)
+	ps.SetSessionCacheSize(iosSessionCacheSize)
+	ps.SetIdleTimeout(iosIdleTimeout)
+	if err := ps.Listen(); err != nil {
+		_ = ca.Close()
+		_ = resolver.Close()
+		return fail(fmt.Errorf("proxy listen: %w", err))
+	}
+
+	port := coreCfg.Server.Port
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	done := make(chan struct{})
+
+	e.mu.Lock()
+	if e.running {
+		// Another concurrent caller won the race; tear down our newly bound instance.
+		existingPort := e.port
+		existingAddr := e.addr
+		e.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = ps.Shutdown(ctx)
+		cancel()
+		_ = ca.Close()
+		_ = resolver.Close()
+		return mustMarshalJSON(startProxyResponse{OK: true, Port: existingPort, Addr: existingAddr})
+	}
+	e.proxyServer = ps
+	e.resolver = resolver
+	e.ca = ca
+	e.serveDone = done
+	e.running = true
+	e.port = port
+	e.addr = addr
+	e.startedAt = time.Now()
+	e.lastError = ""
+	e.mu.Unlock()
+
+	logger.Control().Info("iOS proxy started", "addr", addr)
+
+	go func() {
+		defer close(done)
+		err := ps.Serve()
+		if err != nil {
+			logger.Control().Error("iOS proxy serve exited with error", "error", err)
+			e.mu.Lock()
+			if e.proxyServer == ps {
+				e.lastError = err.Error()
+				e.running = false
+			}
+			e.mu.Unlock()
+		}
+	}()
+
+	return mustMarshalJSON(startProxyResponse{
+		OK:   true,
+		Port: port,
+		Addr: addr,
+	})
+}
+
+func (e *coreEngine) stopProxy() string {
+	e.mu.Lock()
+	ps := e.proxyServer
+	resolver := e.resolver
+	ca := e.ca
+	done := e.serveDone
+	if !e.running && ps == nil {
+		e.mu.Unlock()
+		return mustMarshalJSON(simpleResponse{OK: true})
+	}
+	e.proxyServer = nil
+	e.resolver = nil
+	e.ca = nil
+	e.serveDone = nil
+	e.running = false
+	e.port = 0
+	e.addr = ""
+	e.startedAt = time.Time{}
+	e.mu.Unlock()
+
+	var errs []string
+	if ps != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := ps.Shutdown(ctx); err != nil {
+			errs = append(errs, err.Error())
+		}
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	if resolver != nil {
+		if err := resolver.Close(); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	if ca != nil {
+		if err := ca.Close(); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+
+	if len(errs) > 0 {
+		msg := strings.Join(errs, "; ")
+		e.mu.Lock()
+		e.lastError = msg
+		e.mu.Unlock()
+		logger.Control().Error("iOS proxy stop error", "error", msg)
+		globalLogSink.close()
+		return mustMarshalJSON(simpleResponse{OK: false, Error: msg})
+	}
+
+	logger.Control().Info("iOS proxy stopped")
+	globalLogSink.close()
+	return mustMarshalJSON(simpleResponse{OK: true})
+}
+
+func (e *coreEngine) loadCACertPEM() ([]byte, error) {
+	e.mu.Lock()
+	if e.ca != nil {
+		pemBytes := e.ca.GetRootCACertPEM()
+		e.mu.Unlock()
+		return pemBytes, nil
+	}
+	dataDir := e.resolvedDataDirLocked()
+	e.mu.Unlock()
+
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	ca, err := cert.NewCertificateManager(
+		filepath.Join(dataDir, "ca.crt"),
+		filepath.Join(dataDir, "ca.key"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = ca.Close() }()
+	return ca.GetRootCACertPEM(), nil
+}
+
+func (e *coreEngine) getCACertPEM() string {
+	pemBytes, err := e.loadCACertPEM()
+	if err != nil {
+		e.mu.Lock()
+		e.lastError = err.Error()
+		e.mu.Unlock()
+		logger.System().Error("get CA cert PEM failed", "error", err)
+		return ""
+	}
+	return string(pemBytes)
+}
+
+func (e *coreEngine) getMobileConfig() string {
+	pemBytes, err := e.loadCACertPEM()
+	if err != nil {
+		e.mu.Lock()
+		e.lastError = err.Error()
+		e.mu.Unlock()
+		logger.System().Error("load CA for mobileconfig failed", "error", err)
+		return ""
+	}
+	xmlStr, err := buildMobileConfig(pemBytes)
+	if err != nil {
+		e.mu.Lock()
+		e.lastError = err.Error()
+		e.mu.Unlock()
+		logger.System().Error("build mobileconfig failed", "error", err)
+		return ""
+	}
+	return xmlStr
+}
+
+func (e *coreEngine) getStatus() string {
+	e.mu.Lock()
+	resp := statusResponse{
+		Running:   e.running,
+		Port:      e.port,
+		Addr:      e.addr,
+		LastError: e.lastError,
+	}
+	if e.running && !e.startedAt.IsZero() {
+		resp.UptimeSec = int64(time.Since(e.startedAt).Seconds())
+	}
+	e.mu.Unlock()
+	return mustMarshalJSON(resp)
+}
+
+func (e *coreEngine) getLogs(maxLines int) string {
+	return globalLogSink.getLogs(maxLines)
+}
+
+func (e *coreEngine) clearLogs() {
+	globalLogSink.clear()
+}
+
+func (e *coreEngine) checkUpdate(currentVersion string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	clientFactory := e.newUpdateClient
+	if clientFactory == nil {
+		clientFactory = update.New
+	}
+	info, err := clientFactory().Check(ctx, strings.TrimSpace(currentVersion), "ios", runtime.GOARCH)
+	if err != nil {
+		return mustMarshalJSON(checkUpdateResponse{
+			HasUpdate: false,
+			Error:     err.Error(),
+		})
+	}
+	return mustMarshalJSON(checkUpdateResponse{
+		HasUpdate:     info.Newer,
+		LatestVersion: info.Latest,
+		ReleaseURL:    info.URL,
+		Error:         "",
+	})
+}
+
+func (e *coreEngine) startCertServer() string {
+	installLogSink()
+
+	pemBytes, err := e.loadCACertPEM()
+	if err != nil {
+		return mustMarshalJSON(certServerResponse{OK: false, Error: err.Error()})
+	}
+	mobileConfig, err := buildMobileConfig(pemBytes)
+	if err != nil {
+		return mustMarshalJSON(certServerResponse{OK: false, Error: err.Error()})
+	}
+
+	// Stop any existing cert server first.
+	e.stopCertServerInternal(nil)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return mustMarshalJSON(certServerResponse{OK: false, Error: fmt.Errorf("listen cert server: %w", err).Error()})
+	}
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	url := fmt.Sprintf("http://127.0.0.1:%d/snirect.mobileconfig", port)
+	payload := []byte(mobileConfig)
+
+	mux := http.NewServeMux()
+	serveProfile := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-apple-aspen-config")
+		w.Header().Set("Content-Disposition", `attachment; filename="SnirectRootCA.mobileconfig"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(payload)
+		}
+	}
+	mux.HandleFunc("/snirect.mobileconfig", serveProfile)
+	mux.HandleFunc("/snirect-ca.mobileconfig", serveProfile)
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	timer := time.AfterFunc(certServerTTL, func() {
+		e.stopCertServerInternal(srv)
+	})
+
+	e.mu.Lock()
+	e.certServer = srv
+	e.certServerTimer = timer
+	e.certServerURL = url
+	e.mu.Unlock()
+
+	logger.System().Info("iOS cert server started", "url", url)
+
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.System().Error("iOS cert server exited", "error", err)
+		}
+	}()
+
+	return mustMarshalJSON(certServerResponse{OK: true, URL: url})
+}
+
+func (e *coreEngine) stopCertServerInternal(onlyIf *http.Server) {
+	e.mu.Lock()
+	if onlyIf != nil && e.certServer != onlyIf {
+		e.mu.Unlock()
+		return
+	}
+	srv := e.certServer
+	timer := e.certServerTimer
+	e.certServer = nil
+	e.certServerTimer = nil
+	e.certServerURL = ""
+	e.mu.Unlock()
+
+	if timer != nil {
+		timer.Stop()
+	}
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+		logger.System().Info("iOS cert server stopped")
+	}
+}
+
+func (e *coreEngine) stopCertServer() string {
+	e.stopCertServerInternal(nil)
+	return mustMarshalJSON(simpleResponse{OK: true})
+}
+
+func mustMarshalJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return `{"ok":false,"error":"json marshal failed"}`
+	}
+	return string(b)
+}

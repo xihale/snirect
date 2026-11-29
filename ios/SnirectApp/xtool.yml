@@ -1,0 +1,10 @@
+version: 1
+bundleID: com.xihale.snirect
+product: Snirect
+iconPath: Resources/AppIcon.png
+infoPath: Config/App-Info.plist
+entitlementsPath: Config/App.entitlements
+extensions:
+  - product: SnirectTunnel
+    infoPath: Config/Tunnel-Info.plist
+    entitlementsPath: Config/Tunnel.entitlements
