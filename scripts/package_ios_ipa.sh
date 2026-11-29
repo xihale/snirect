@@ -7,7 +7,8 @@ APP_DIR="$REPO_ROOT/ios/SnirectApp"
 BUNDLE_PATH="$APP_DIR/xtool/Snirect.app"
 DIST_DIR="$REPO_ROOT/dist"
 
-TAG="${TAG:-ios-v0.1.0-beta.1}"
+HOST_OS="$(uname -s)"
+TAG="${TAG:-${GITHUB_REF_NAME:-ios-v0.1.0-beta.1}}"
 SKIP_CORE="${SKIP_CORE:-0}"
 
 usage() {
@@ -15,12 +16,12 @@ usage() {
 Usage: $(basename "$0") [--skip-core] [tag]
 
 Builds SnirectCoreGo.xcframework, compiles Snirect.app in release configuration
-with xtool, strips Mach-O binaries with llvm-strip -x, verifies single embedded
-SnirectCoreGo.framework + @rpath load commands, and creates a zip-9 .ipa + .sha256
-in dist/.
+with xtool, stamps CFBundleShortVersionString from tag, strips Mach-O binaries,
+verifies single embedded SnirectCoreGo.framework + @rpath load commands, and
+creates a zip-9 .ipa + .sha256 in dist/.
 
 Defaults:
-  tag: ios-v0.1.0-beta.1 (env: TAG; leading 'ios-' is stripped for the asset filename)
+  tag: ios-v0.1.0-beta.1 (env: TAG or GITHUB_REF_NAME; leading 'ios-' is stripped for the asset filename)
 EOF
 }
 
@@ -46,15 +47,87 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for cmd in xtool llvm-strip zip sha256sum; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "error: required tool '$cmd' not found in PATH" >&2
-    exit 1
+if [[ "$HOST_OS" == "Darwin" ]]; then
+  for cmd in xtool xcrun zip; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "error: required tool '$cmd' not found in PATH" >&2
+      exit 1
+    fi
+  done
+  STRIP="${STRIP:-$(xcrun -f strip)}"
+else
+  STRIP="${STRIP:-llvm-strip}"
+  for cmd in xtool "$STRIP" zip; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "error: required tool '$cmd' not found in PATH" >&2
+      exit 1
+    fi
+  done
+fi
+
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  echo "error: neither 'sha256sum' nor 'shasum' found in PATH" >&2
+  exit 1
+fi
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1"
+  else
+    shasum -a 256 "$1"
   fi
-done
+}
+
+file_size() {
+  if [[ "$HOST_OS" == "Darwin" ]]; then
+    stat -f%z "$1"
+  else
+    stat -c%s "$1"
+  fi
+}
+
+dir_size() {
+  if [[ "$HOST_OS" == "Darwin" ]]; then
+    du -sk "$1" | awk '{print $1 * 1024}'
+  else
+    du -sb "$1" | awk '{print $1}'
+  fi
+}
+
+stamp_plist_version() {
+  local plist="$1"
+  local ver="$2"
+  if [[ ! -f "$plist" ]]; then
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$plist" "$ver" <<'PY'
+import plistlib, sys
+path, ver = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    raw = f.read()
+fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
+data = plistlib.loads(raw)
+data["CFBundleShortVersionString"] = ver
+with open(path, "wb") as f:
+    plistlib.dump(data, f, fmt=fmt)
+PY
+  elif [[ -x /usr/libexec/PlistBuddy ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${ver}" "$plist"
+  else
+    echo "warning: cannot stamp CFBundleShortVersionString in $plist (python3/PlistBuddy unavailable)" >&2
+  fi
+}
+
+VERSION_TAG="${TAG#ios-}"
+SHORT_VERSION="${VERSION_TAG#v}"
+SHORT_VERSION="${SHORT_VERSION%%-*}"
+if [[ ! "$SHORT_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+  SHORT_VERSION="0.1.0"
+fi
 
 if [[ "$SKIP_CORE" != "1" ]]; then
-  "$SCRIPT_DIR/build_ios_core.sh"
+  SHORT_VERSION="$SHORT_VERSION" "$SCRIPT_DIR/build_ios_core.sh"
 elif [[ ! -d "$APP_DIR/Frameworks/SnirectCoreGo.xcframework" ]]; then
   echo "error: SnirectCoreGo.xcframework missing; run without --skip-core" >&2
   exit 1
@@ -89,16 +162,29 @@ if [[ -e "$DUP_FW" ]]; then
   exit 1
 fi
 
-echo "==> Stripping Mach-O binaries (llvm-strip -x)..."
-llvm-strip -x "$APP_BIN"
-llvm-strip -x "$TUNNEL_BIN"
-llvm-strip -x "$FW_BIN"
+echo "==> Stamping CFBundleShortVersionString=${SHORT_VERSION} into staged Info.plists..."
+stamp_plist_version "$PAYLOAD_APP/Info.plist" "$SHORT_VERSION"
+stamp_plist_version "$PAYLOAD_APP/PlugIns/SnirectTunnel.appex/Info.plist" "$SHORT_VERSION"
+stamp_plist_version "$PAYLOAD_APP/Frameworks/SnirectCoreGo.framework/Info.plist" "$SHORT_VERSION"
 
-if command -v llvm-objdump >/dev/null 2>&1; then
-  echo "==> Verifying @rpath and LC_LOAD_DYLIB..."
+echo "==> Stripping Mach-O binaries (${STRIP} -x)..."
+"$STRIP" -x "$APP_BIN"
+"$STRIP" -x "$TUNNEL_BIN"
+"$STRIP" -x "$FW_BIN"
+
+app_hdr=""
+tun_hdr=""
+if [[ "$HOST_OS" == "Darwin" ]] && command -v otool >/dev/null 2>&1; then
+  echo "==> Verifying @rpath and LC_LOAD_DYLIB (otool)..."
+  app_hdr="$(otool -l "$APP_BIN")"
+  tun_hdr="$(otool -l "$TUNNEL_BIN")"
+elif command -v llvm-objdump >/dev/null 2>&1; then
+  echo "==> Verifying @rpath and LC_LOAD_DYLIB (llvm-objdump)..."
   app_hdr="$(llvm-objdump --macho --private-headers "$APP_BIN")"
   tun_hdr="$(llvm-objdump --macho --private-headers "$TUNNEL_BIN")"
+fi
 
+if [[ -n "$app_hdr" ]]; then
   grep -Fq "@executable_path/Frameworks" <<<"$app_hdr" || {
     echo "error: Snirect missing LC_RPATH @executable_path/Frameworks" >&2
     exit 1
@@ -117,7 +203,6 @@ if command -v llvm-objdump >/dev/null 2>&1; then
   }
 fi
 
-VERSION_TAG="${TAG#ios-}"
 IPA_NAME="snirect-ios-arm64-${VERSION_TAG}.ipa"
 IPA_PATH="$DIST_DIR/$IPA_NAME"
 SHA_PATH="${IPA_PATH}.sha256"
@@ -127,15 +212,15 @@ rm -f "$IPA_PATH" "$SHA_PATH"
 
 echo "==> Packaging zip-9 IPA: $IPA_PATH"
 (cd "$STAGE_DIR" && zip -9qr "$IPA_PATH" Payload)
-(cd "$DIST_DIR" && sha256sum "$IPA_NAME" > "${IPA_NAME}.sha256")
+(cd "$DIST_DIR" && sha256_file "$IPA_NAME" > "${IPA_NAME}.sha256")
 
-APP_BYTES="$(stat -c%s "$APP_BIN")"
-TUNNEL_BYTES="$(stat -c%s "$TUNNEL_BIN")"
-FW_BYTES="$(stat -c%s "$FW_BIN")"
-BUNDLE_BYTES="$(du -sb "$PAYLOAD_APP" | awk '{print $1}')"
-IPA_BYTES="$(stat -c%s "$IPA_PATH")"
+APP_BYTES="$(file_size "$APP_BIN")"
+TUNNEL_BYTES="$(file_size "$TUNNEL_BIN")"
+FW_BYTES="$(file_size "$FW_BIN")"
+BUNDLE_BYTES="$(dir_size "$PAYLOAD_APP")"
+IPA_BYTES="$(file_size "$IPA_PATH")"
 
-echo "==> Packaged successfully (tag=${TAG}, asset=${IPA_NAME}):"
+echo "==> Packaged successfully (tag=${TAG}, short_version=${SHORT_VERSION}, asset=${IPA_NAME}):"
 echo "  Snirect:       ${APP_BYTES} bytes"
 echo "  SnirectTunnel: ${TUNNEL_BYTES} bytes"
 echo "  SnirectCoreGo: ${FW_BYTES} bytes"

@@ -1,0 +1,80 @@
+name: Release iOS
+
+on:
+  push:
+    tags:
+      - "ios-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to stamp into the IPA (e.g. ios-v0.1.0-beta.1)"
+        type: string
+        required: false
+        default: "ios-v0.1.0-beta.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build and Release
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Test and zero-gVisor check
+        run: |
+          go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
+          if go list -deps ./ios/core | grep -qi gvisor; then
+            echo "::error::gVisor dependency leaked into ./ios/core"
+            exit 1
+          fi
+
+      - name: Install xtool
+        run: |
+          brew install xtool-org/tap/xtool
+          xtool --version
+
+      - name: Build and package iOS IPA
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'ios-v0.1.0-beta.1' }}
+        run: |
+          rm -rf dist
+          ./scripts/package_ios_ipa.sh "$TAG"
+          ls -lh dist/
+
+      - name: Upload IPA artifact (manual dispatch)
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: snirect-ios-ipa
+          path: dist/*
+          retention-days: 7
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref, '-alpha') || contains(github.ref, '-beta') || contains(github.ref, '-rc') }}
+          body: |
+            ### iOS Installation Notes
+
+            This release provides an **unsigned** `arm64` IPA (`snirect-ios-arm64-*.ipa`) for iOS 17+:
+
+            - **TrollStore**: Install the IPA directly with TrollStore (no re-signing required).
+            - **Self-sign (Paid Apple Developer Certificate)**: Re-sign the IPA — including `PlugIns/SnirectTunnel.appex` with the Network Extension (`packet-tunnel-provider`) entitlement and shared App Group — using your own paid Apple Developer certificate and provisioning profiles (e.g. AltStore, SideStore, Feather, ESign, or `ios-app-signer`). Free Apple IDs do not support the `packet-tunnel-provider` Network Extension entitlement.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
