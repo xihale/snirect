@@ -76,6 +76,7 @@ type Resolver struct {
 	autoECSNetMu sync.RWMutex
 
 	negativeCacheTTL time.Duration // Optional override for testing; defaults to 60s
+	systemLookup     func(ctx context.Context, host string) ([]string, error)
 
 	dialer   *net.Dialer // Optional custom dialer for upstream connections
 	stopChan chan struct{}
@@ -234,19 +235,19 @@ func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (stri
 		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.queryTimeout())
 		defer cancel()
 
-		ips, err := net.DefaultResolver.LookupHost(flightCtx, target)
+		lookup := r.systemLookup
+		if lookup == nil {
+			lookup = net.DefaultResolver.LookupHost
+		}
+		ips, err := lookup(flightCtx, target)
 		if err != nil {
 			return nil, fmt.Errorf("dns: could not resolve %s: %w", host, err)
 		}
 
-		selectedIP := ips[0]
-		if r.Config != nil && r.Config.IPv6 {
-			for _, ip := range ips {
-				if net.ParseIP(ip).To4() == nil {
-					selectedIP = ip
-					break
-				}
-			}
+		ipv6 := r.Config != nil && r.Config.IPv6
+		selectedIP, err := selectSystemIP(ips, ipv6)
+		if err != nil {
+			return nil, fmt.Errorf("dns: could not resolve %s: %w", host, err)
 		}
 		logger.DNS().Debug("dns system resolved", "host", host, "ip", selectedIP)
 		// System resolver doesn't expose TTL, use a conservative default (5m)
@@ -263,6 +264,26 @@ func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (stri
 		}
 		return res.Val.(string), nil
 	}
+}
+
+func selectSystemIP(ips []string, ipv6 bool) (string, error) {
+	if len(ips) == 0 {
+		return "", fmt.Errorf("no addresses returned")
+	}
+	if ipv6 {
+		for _, ip := range ips {
+			if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
+				return ip, nil
+			}
+		}
+		return ips[0], nil
+	}
+	for _, ip := range ips {
+		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {
+			return ip, nil
+		}
+	}
+	return "", fmt.Errorf("no IPv4 address available")
 }
 
 // resolveUpstream resolves via the configured DNS upstreams, honoring the IP

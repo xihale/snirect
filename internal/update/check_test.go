@@ -35,6 +35,18 @@ func TestNewer(t *testing.T) {
 		{"android-v1.5.0", "v1.5.0", false},
 		{"android-v1.5.0", "android-v1.5.0-4-gabc", false},
 		{"android-v1.4.9", "v1.5.0", false},
+		// ios-v* line and prerelease ordering: 0.1.0-beta.1 < 0.1.0-beta.2 < 0.1.0.
+		{"ios-v0.1.0-beta.2", "0.1.0-beta.1", true},
+		{"ios-v0.1.0-beta.2", "ios-v0.1.0-beta.1", true},
+		{"ios-v0.1.0-beta.1", "0.1.0-beta.2", false},
+		{"ios-v0.1.0-beta.1", "0.1.0-beta.1", false},
+		{"ios-v0.1.0", "0.1.0-beta.2", true},
+		{"ios-v0.1.0", "ios-v0.1.0-beta.1", true},
+		{"ios-v0.1.0-beta.2", "0.1.0", false},
+		{"ios-v0.1.0-rc.1", "0.1.0-beta.2", true},
+		{"ios-v0.1.0-beta.1", "0.1.0-alpha.2", true},
+		{"ios-v0.1.0-beta.1", "ios-v0.1.0-beta.1-3-gabc", false},
+		{"ios-v0.2.0", "v0.1.0", true},
 	}
 	for _, tc := range cases {
 		got := Newer(tc.latest, tc.current)
@@ -60,6 +72,11 @@ func TestAssetName(t *testing.T) {
 		// android line tags carry the android- prefix; asset names drop it.
 		{"android", "arm64", "android-v1.6.0", "snirect-android-arm64-v1.6.0.apk"},
 		{"android", "amd64", "android-v1.6.0", "snirect-android-x86_64-v1.6.0.apk"},
+		// ios line tags carry the ios- prefix; asset names drop it.
+		{"ios", "arm64", "v0.1.0-beta.1", "snirect-ios-arm64-v0.1.0-beta.1.ipa"},
+		{"ios", "arm64", "ios-v0.1.0-beta.1", "snirect-ios-arm64-v0.1.0-beta.1.ipa"},
+		{"ios", "arm64", "ios-v0.1.0", "snirect-ios-arm64-v0.1.0.ipa"},
+		{"ios", "amd64", "ios-v0.1.0", ""},
 	}
 	for _, tc := range cases {
 		got := AssetName(tc.goos, tc.goarch, tc.tag)
@@ -225,5 +242,56 @@ func TestCheckPagesUntilLineMatch(t *testing.T) {
 	}
 	if strings.Join(pages, ",") != "1,2" {
 		t.Fatalf("requested pages = [%s], want 1,2 — must stop once the line is found", strings.Join(pages, ","))
+	}
+}
+
+func TestCheckIOSLineAndPrerelease(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/xihale/snirect/releases", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `[
+			{"tag_name": "v2.0.0", "html_url": "http://example/releases/v2.0.0"},
+			{"tag_name": "android-v1.8.0", "html_url": "http://example/releases/android-v1.8.0"},
+			{"tag_name": "ios-v0.2.0-beta.2", "prerelease": true, "html_url": "http://example/releases/ios-v0.2.0-beta.2",
+			 "assets": [
+				{"name": "snirect-ios-arm64-v0.2.0-beta.2.ipa", "browser_download_url": "http://%s/beta2.ipa"},
+				{"name": "checksums.txt", "browser_download_url": "http://%s/checksums.txt"}
+			 ]},
+			{"tag_name": "ios-v0.1.0", "html_url": "http://example/releases/ios-v0.1.0",
+			 "assets": [
+				{"name": "snirect-ios-arm64-v0.1.0.ipa", "browser_download_url": "http://%s/stable.ipa"},
+				{"name": "checksums.txt", "browser_download_url": "http://%s/checksums.txt"}
+			 ]}
+		]`, r.Host, r.Host, r.Host, r.Host)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &Client{APIBase: srv.URL, Do: srv.Client().Do}
+
+	// Stable current version skips ios-v0.2.0-beta.2 and picks ios-v0.1.0.
+	stable, err := c.Check(context.Background(), "v0.0.9", "ios", "arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stable.Newer || stable.Latest != "v0.1.0" || stable.AssetName != "snirect-ios-arm64-v0.1.0.ipa" || stable.AssetURL == "" {
+		t.Fatalf("stable iOS check mismatch: %+v", stable)
+	}
+
+	// Beta current version includes prereleases and upgrades beta.1 -> beta.2.
+	beta, err := c.Check(context.Background(), "0.2.0-beta.1", "ios", "arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !beta.Newer || beta.Latest != "v0.2.0-beta.2" || beta.AssetName != "snirect-ios-arm64-v0.2.0-beta.2.ipa" || beta.AssetURL == "" {
+		t.Fatalf("beta iOS check mismatch: %+v", beta)
+	}
+
+	// Same beta version is not newer.
+	sameBeta, err := c.Check(context.Background(), "v0.2.0-beta.2", "ios", "arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameBeta.Newer || sameBeta.Latest != "v0.2.0-beta.2" {
+		t.Fatalf("same beta should not report newer: %+v", sameBeta)
 	}
 }

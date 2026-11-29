@@ -374,6 +374,56 @@ func TestResolver_resolveSystem_LookupHostFailure(t *testing.T) {
 	}
 }
 
+func TestResolver_resolveSystem_IPv6Filter(t *testing.T) {
+	t.Run("IPv6Disabled_PicksIPv4FromMixed", func(t *testing.T) {
+		r := &Resolver{
+			Config: &config.Config{IPv6: false},
+			cache:  make(map[dnsCacheKey]*cacheEntry),
+			systemLookup: func(ctx context.Context, host string) ([]string, error) {
+				return []string{"2606:4700::6812:1192", "104.18.17.146"}, nil
+			},
+		}
+		got, err := r.resolveSystem(context.Background(), "mixed.example", "mixed.example")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "104.18.17.146" {
+			t.Fatalf("got %q, want 104.18.17.146", got)
+		}
+	})
+
+	t.Run("IPv6Disabled_RejectsIPv6Only", func(t *testing.T) {
+		r := &Resolver{
+			Config: &config.Config{IPv6: false},
+			cache:  make(map[dnsCacheKey]*cacheEntry),
+			systemLookup: func(ctx context.Context, host string) ([]string, error) {
+				return []string{"2606:4700::6812:1192", "2604:9cc0:1c0e::a"}, nil
+			},
+		}
+		got, err := r.resolveSystem(context.Background(), "ipv6only.example", "ipv6only.example")
+		if err == nil {
+			t.Fatalf("expected error for IPv6-only host when IPv6=false, got %q", got)
+		}
+	})
+
+	t.Run("IPv6Enabled_PrefersIPv6", func(t *testing.T) {
+		r := &Resolver{
+			Config: &config.Config{IPv6: true},
+			cache:  make(map[dnsCacheKey]*cacheEntry),
+			systemLookup: func(ctx context.Context, host string) ([]string, error) {
+				return []string{"104.18.17.146", "2606:4700::6812:1192"}, nil
+			},
+		}
+		got, err := r.resolveSystem(context.Background(), "dual.example", "dual.example")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "2606:4700::6812:1192" {
+			t.Fatalf("got %q, want 2606:4700::6812:1192", got)
+		}
+	})
+}
+
 // TestResolver_lookupType_BackendError tests that lookupType propagates backend Exchange errors.
 func TestResolver_lookupType_BackendError(t *testing.T) {
 	backend := &mockBackend{err: fmt.Errorf("backend exchange failed")}

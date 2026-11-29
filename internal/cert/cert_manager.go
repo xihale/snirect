@@ -262,6 +262,32 @@ func (cm *CertificateManager) SignLeafCert(hosts []string) ([]byte, interface{},
 	return derBytes, priv, nil
 }
 
+// SetMaxCacheSize configures the maximum number of cached leaf certificates.
+// A non-positive value restores the default (2048). If more entries are
+// currently cached than the new limit, the oldest entries are evicted.
+func (cm *CertificateManager) SetMaxCacheSize(n int) {
+	cm.cacheMu.Lock()
+	defer cm.cacheMu.Unlock()
+	if n <= 0 {
+		cm.maxCacheSize = 0
+	} else {
+		cm.maxCacheSize = n
+	}
+	limit := cm.cacheLimit()
+	if cm.cacheOrder != nil {
+		for cm.cacheOrder.Len() > limit {
+			front := cm.cacheOrder.Front()
+			if front == nil {
+				break
+			}
+			oldest := front.Value.(string)
+			cm.cacheOrder.Remove(front)
+			delete(cm.cacheIndex, oldest)
+			cm.certCache.Delete(oldest)
+		}
+	}
+}
+
 func (cm *CertificateManager) cacheLimit() int {
 	if cm.maxCacheSize > 0 {
 		return cm.maxCacheSize

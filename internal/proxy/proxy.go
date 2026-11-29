@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/xihale/snirect/internal/config"
@@ -67,8 +68,14 @@ type ProxyServer struct {
 
 	upstreamCacheOnce sync.Once
 	upstreamCache     tls.ClientSessionCache
+	sessionCacheSize  int // 0 uses defaultSessionCacheSize (1024)
+	idleTimeout       time.Duration
 	ticketKeyOnce     sync.Once
 	ticketKeys        [][32]byte
+
+	bufPoolOnce sync.Once
+	bufPoolSize int
+	bufPool     sync.Pool
 
 	shutdownOnce   sync.Once
 	shutdownCtx    context.Context
@@ -79,6 +86,8 @@ type ProxyServer struct {
 	hijackedConns map[net.Conn]struct{}
 	hijackedWG    sync.WaitGroup
 }
+
+const defaultSessionCacheSize = 1024
 
 // prefixedSessionCache isolates upstream TLS sessions per (host, remoteAddr)
 // so distinct origins sharing an altered/stripped targetSNI never collide.
@@ -95,9 +104,28 @@ func (c *prefixedSessionCache) Put(sessionKey string, cs *tls.ClientSessionState
 	c.inner.Put(c.prefix+sessionKey, cs)
 }
 
+// SetSessionCacheSize sets the LRU capacity for the upstream TLS client
+// session cache. A non-positive value uses the desktop default (1024).
+// Must be called before Listen/Serve.
+func (s *ProxyServer) SetSessionCacheSize(n int) {
+	s.sessionCacheSize = n
+}
+
+// SetIdleTimeout configures the idle timeout for both HTTP keep-alive
+// connections and active CONNECT tunnels. A non-positive value keeps the
+// desktop defaults (no HTTP server idle timeout, 5m tunnel idle).
+// Must be called before Listen/Serve.
+func (s *ProxyServer) SetIdleTimeout(d time.Duration) {
+	s.idleTimeout = d
+}
+
 func (s *ProxyServer) clientSessionCache() tls.ClientSessionCache {
 	s.upstreamCacheOnce.Do(func() {
-		s.upstreamCache = tls.NewLRUClientSessionCache(1024)
+		size := s.sessionCacheSize
+		if size <= 0 {
+			size = defaultSessionCacheSize
+		}
+		s.upstreamCache = tls.NewLRUClientSessionCache(size)
 	})
 	return s.upstreamCache
 }
@@ -164,7 +192,6 @@ func NewProxyServer(cfg *config.Config, rules *rules.Rules, ca CertificateManage
 		Resolver:  resolver,
 		semaphore: sem,
 	}
-	ps.clientSessionCache()
 	ps.sessionTicketKeys()
 	ps.serverContext()
 	return ps
@@ -213,6 +240,7 @@ func (s *ProxyServer) Listen() error {
 	s.server = &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       s.idleTimeout,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	logger.System().Info("proxy server listening", "addr", ln.Addr().String())
@@ -491,10 +519,14 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 	err = tlsClientConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
-		// A pinned client rejects our leaf cert and hangs up (EOF), or the
-		// handshake fails for some other reason (timeout, network noise).
-		// This connection is mid-handshake and cannot be salvaged, so close it.
-		logger.Client().Warn("client TLS handshake failed", "host", host, "error", err)
+		// A pinned client rejects our leaf cert and hangs up (EOF/ECONNRESET/EPIPE),
+		// or the upstream resolved to a sinkholed unspecified IP (0.0.0.0 / ::).
+		// Downgrade these expected aborts to Debug; keep genuine TLS/config errors at Warn.
+		if errors.Is(err, errSinkholeIP) || isExpectedClientHandshakeAbort(err) {
+			logger.Client().Debug("client TLS handshake aborted", "host", host, "error", err)
+		} else {
+			logger.Client().Warn("client TLS handshake failed", "host", host, "error", err)
+		}
 		if servedCert && s.OnClientCertReject != nil && (uid > 0 || src != "") {
 			// The upstream was ready and our cert was served: report the
 			// rejection so the mobile host can attribute and auto-exclude the
@@ -604,6 +636,28 @@ func (s *ProxyServer) determineSNI(host, clientHelloHost string) string {
 	return targetSNI
 }
 
+var errSinkholeIP = errors.New("upstream blocked by sinkhole IP")
+
+func isExpectedClientHandshakeAbort(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "broken pipe")
+}
+
+func isSinkholeIP(rawIP string) bool {
+	ip := net.ParseIP(rawIP)
+	return ip != nil && ip.IsUnspecified()
+}
+
 func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAddr, clientSNI, targetSNI string, alpnOffer []string) (*tls.Conn, error) {
 	// Resolve IP
 	clientIP, _, _ := net.SplitHostPort(clientAddr)
@@ -611,6 +665,10 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 	if err != nil {
 		logger.DNS().Warn("DNS resolution failed", "host", host, "error", err)
 		return nil, fmt.Errorf("DNS resolution failed: %w", err)
+	}
+	if isSinkholeIP(remoteIP) {
+		logger.Upstream().Debug("upstream blocked by sinkhole IP", "host", host, "ip", remoteIP)
+		return nil, fmt.Errorf("%w: %s (%s)", errSinkholeIP, host, remoteIP)
 	}
 	remoteAddr := net.JoinHostPort(remoteIP, port)
 
@@ -670,6 +728,11 @@ func (s *ProxyServer) directTunnel(ctx context.Context, clientConn net.Conn, hos
 		clientConn.Close()
 		return
 	}
+	if isSinkholeIP(remoteIP) {
+		logger.Upstream().Debug("upstream blocked by sinkhole IP", "host", host, "ip", remoteIP)
+		clientConn.Close()
+		return
+	}
 
 	remoteAddr := net.JoinHostPort(remoteIP, port)
 	timeout := s.dialTimeout()
@@ -693,22 +756,7 @@ const (
 	defaultTunnelBufSize = 65536
 )
 
-var tunnelBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, defaultTunnelBufSize)
-		return &b
-	},
-}
-
-// tunnel pipes data between c1 and c2. It closes both connections when done.
-func (s *ProxyServer) tunnel(c1, c2 net.Conn) {
-	s.tunnelWithIdle(c1, c2, tunnelIdle)
-}
-
-func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-
+func (s *ProxyServer) tunnelBufferSize() int {
 	bufSize := defaultTunnelBufSize
 	if s.Config != nil && s.Config.Server.BufferSize > 0 {
 		bufSize = s.Config.Server.BufferSize
@@ -719,6 +767,40 @@ func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
 	if bufSize > 1048576 {
 		bufSize = 1048576
 	}
+	return bufSize
+}
+
+func (s *ProxyServer) getTunnelBufPool() (*sync.Pool, int) {
+	s.bufPoolOnce.Do(func() {
+		sz := s.tunnelBufferSize()
+		s.bufPoolSize = sz
+		if sz <= defaultTunnelBufSize {
+			s.bufPool = sync.Pool{
+				New: func() any {
+					b := make([]byte, sz)
+					return &b
+				},
+			}
+		}
+	})
+	return &s.bufPool, s.bufPoolSize
+}
+
+// tunnel pipes data between c1 and c2. It closes both connections when done.
+func (s *ProxyServer) tunnel(c1, c2 net.Conn) {
+	idle := tunnelIdle
+	if s.idleTimeout > 0 {
+		idle = s.idleTimeout
+	}
+	s.tunnelWithIdle(c1, c2, idle)
+}
+
+func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	bufSize := s.tunnelBufferSize()
+	pool, poolSize := s.getTunnelBufPool()
 
 	refreshInterval := 15 * time.Second
 	if quarter := idle / 4; quarter < refreshInterval {
@@ -739,9 +821,9 @@ func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
 		}()
 
 		var buf []byte
-		if bufSize <= defaultTunnelBufSize {
-			bp := tunnelBufPool.Get().(*[]byte)
-			defer tunnelBufPool.Put(bp)
+		if bufSize <= defaultTunnelBufSize && bufSize == poolSize {
+			bp := pool.Get().(*[]byte)
+			defer pool.Put(bp)
 			buf = (*bp)[:bufSize]
 		} else {
 			buf = make([]byte, bufSize)

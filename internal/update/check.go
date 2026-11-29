@@ -44,42 +44,54 @@ type ghRelease struct {
 	} `json:"assets"`
 }
 
-// releaseTagPrefix is the tag line goos releases from. CLI and Android ship
-// independently from the same repo: v* for desktop, android-v* for the app,
-// so the two lines never force a joint release.
+// releaseTagPrefix is the tag line goos releases from. CLI, Android, and iOS
+// ship independently from the same repo: v* for desktop, android-v* for
+// Android, and ios-v* for iOS, so the lines never force a joint release.
 func releaseTagPrefix(goos string) string {
-	if goos == "android" {
+	switch goos {
+	case "android":
 		return "android-v"
+	case "ios":
+		return "ios-v"
+	default:
+		return "v"
 	}
-	return "v"
 }
 
 // Check fetches the newest GitHub release of the caller's line (v* for CLI,
-// android-v* for the app — /releases/latest would return whichever line
-// published most recently) and compares it to current. goos/goarch select
-// the desktop asset name (ignored for a missing asset: Check still succeeds
-// so Android can report "newer" without a matching APK field). Draft and
-// prerelease tags are skipped. The listing is paged in releasesPerPage-sized
-// chunks so the common case stays a small single request.
+// android-v* for Android, ios-v* for iOS — /releases/latest would return
+// whichever line published most recently) and compares it to current.
+// goos/goarch select the release asset name (ignored for a missing asset:
+// Check still succeeds so mobile apps can report "newer" without a matching
+// asset). Draft releases are always skipped; prereleases are skipped unless
+// current itself is a prerelease (alpha/beta/rc). The listing is paged in
+// releasesPerPage-sized chunks so the common case stays a small single request.
 func (c *Client) Check(ctx context.Context, current, goos, goarch string) (*Info, error) {
 	if c.APIBase == "" {
 		c.APIBase = defaultAPIBase
 	}
 	ua := "snirect/" + current + " (+https://github.com/" + repoOwner + "/" + repoName + ")"
 	prefix := releaseTagPrefix(goos)
-	rel, err := c.findRelease(ctx, ua, prefix)
+	includePrerelease := isPrereleaseVersion(current)
+	rel, err := c.findRelease(ctx, ua, prefix, includePrerelease)
 	if err != nil {
 		return nil, err
 	}
 	if rel == nil {
+		if includePrerelease {
+			return nil, fmt.Errorf("no release published for this line (%s*)", prefix)
+		}
 		return nil, fmt.Errorf("no stable release published for this line (%s*)", prefix)
 	}
 
-	// Report the app line as v1.5.0 (drop the android- discriminator) so the
-	// version shown to the user matches the installed versionName.
+	// Report mobile lines as v1.5.0 (drop the android-/ios- discriminator) so
+	// the version shown to the user matches the installed app version.
 	tag := rel.TagName
-	if goos == "android" {
+	switch goos {
+	case "android":
 		tag = strings.TrimPrefix(tag, "android-")
+	case "ios":
+		tag = strings.TrimPrefix(tag, "ios-")
 	}
 
 	assetName := AssetName(goos, goarch, tag)
@@ -102,11 +114,11 @@ func (c *Client) Check(ctx context.Context, current, goos, goarch string) (*Info
 	return info, nil
 }
 
-// findRelease returns the newest stable release whose tag carries prefix.
-// The two release lines interleave in one /releases listing, so the page
-// head may hold none of the caller's line: fetch pages of releasesPerPage
-// until a match, the end of the list, or the maxReleaseScans window.
-func (c *Client) findRelease(ctx context.Context, ua, prefix string) (*ghRelease, error) {
+// findRelease returns the newest matching release whose tag carries prefix.
+// The release lines interleave in one /releases listing, so the page head may
+// hold none of the caller's line: fetch pages of releasesPerPage until a match,
+// the end of the list, or the maxReleaseScans window.
+func (c *Client) findRelease(ctx context.Context, ua, prefix string, includePrerelease bool) (*ghRelease, error) {
 	apiBase := strings.TrimRight(c.APIBase, "/")
 	for page := 1; page*releasesPerPage <= maxReleaseScans; page++ {
 		url := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=%d&page=%d",
@@ -133,7 +145,10 @@ func (c *Client) findRelease(ctx context.Context, ua, prefix string) (*ghRelease
 		}
 		for i := range rels {
 			r := &rels[i]
-			if r.Draft || r.Prerelease || r.TagName == "" {
+			if r.Draft || r.TagName == "" {
+				continue
+			}
+			if r.Prerelease && !includePrerelease {
 				continue
 			}
 			if strings.HasPrefix(r.TagName, prefix) {
@@ -161,14 +176,21 @@ var androidABI = map[string]string{
 }
 
 // AssetName is the release filename for a GOOS/GOARCH pair, matching
-// Makefile crossAll / release-android.yml. Android tags carry an android-
-// prefix that the asset name drops. Unknown Android arches get "" — Check
-// then reports Newer without a downloadable asset.
+// Makefile crossAll / release-android.yml / iOS IPA packaging. Android and iOS
+// tags carry an android-/ios- prefix that the asset name drops. Unknown mobile
+// arches get "" — Check then reports Newer without a downloadable asset.
 func AssetName(goos, goarch, tag string) string {
-	if goos == "android" {
+	switch goos {
+	case "android":
 		if abi := androidABI[goarch]; abi != "" {
 			tag = strings.TrimPrefix(tag, "android-")
 			return "snirect-android-" + abi + "-" + tag + ".apk"
+		}
+		return ""
+	case "ios":
+		if goarch == "arm64" {
+			tag = strings.TrimPrefix(tag, "ios-")
+			return "snirect-ios-arm64-" + tag + ".ipa"
 		}
 		return ""
 	}
