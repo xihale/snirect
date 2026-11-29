@@ -7,7 +7,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>SnirectTunnel</string>
 	<key>CFBundleExecutable</key>
-	<string>$(EXECUTABLE_NAME)</string>
+	<string>SnirectTunnel</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.xihale.snirect.tunnel</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -27,7 +27,7 @@
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.networkextension.packet-tunnel</string>
 		<key>NSExtensionPrincipalClass</key>
-		<string>$(PRODUCT_MODULE_NAME).PacketTunnelProvider</string>
+		<string>SnirectTunnel.PacketTunnelProvider</string>
 	</dict>
 </dict>
 </plist>
