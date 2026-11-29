@@ -158,8 +158,20 @@ if [[ ! -f "$FW_BIN" ]]; then
   exit 1
 fi
 if [[ -e "$DUP_FW" ]]; then
+  echo "==> Deduplicating SnirectCoreGo.framework from SnirectTunnel.appex/Frameworks/..."
+  rm -rf "$DUP_FW"
+  rmdir "$PAYLOAD_APP/PlugIns/SnirectTunnel.appex/Frameworks" 2>/dev/null || true
+fi
+if [[ -e "$DUP_FW" ]]; then
   echo "error: duplicate SnirectCoreGo.framework found in SnirectTunnel.appex/Frameworks/" >&2
   exit 1
+fi
+
+if [[ "$HOST_OS" == "Darwin" ]] && command -v otool >/dev/null 2>&1 && command -v install_name_tool >/dev/null 2>&1; then
+  if ! otool -l "$TUNNEL_BIN" | grep -Fq "@executable_path/../../Frameworks"; then
+    echo "==> Adding LC_RPATH @executable_path/../../Frameworks to SnirectTunnel..."
+    install_name_tool -add_rpath "@executable_path/../../Frameworks" "$TUNNEL_BIN"
+  fi
 fi
 
 echo "==> Stamping CFBundleShortVersionString=${SHORT_VERSION} into staged Info.plists..."
