@@ -36,6 +36,7 @@ import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.service.SnirectVpnService
 import com.xihale.snirect.service.VpnStatusManager
+import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ui.screens.AppWhitelistScreen
 import com.xihale.snirect.ui.screens.AutoExcludeScreen
@@ -198,8 +199,8 @@ class MainViewModel(
     private val repository: ConfigRepository,
     private var permissionGateway: PermissionGateway,
 ) : ViewModel() {
-    var isRunning by mutableStateOf(false)
-    var statusText by mutableStateOf("DISCONNECTED")
+    var vpnUiState by mutableStateOf(VpnStatusManager.uiState.value)
+        private set
 
     // Process-lifetime cache: scanning AndroidCAStore walks every trusted
     // alias and is too expensive to repeat on every Home recomposition.
@@ -213,10 +214,7 @@ class MainViewModel(
         // of truth; the ViewModel only republishes it for Compose.
         VpnStatusManager.attach(SnirectClient.from(appContext))
         viewModelScope.launch {
-            VpnStatusManager.isRunning.collect { isRunning = it }
-        }
-        viewModelScope.launch {
-            VpnStatusManager.statusText.collect { statusText = it }
+            VpnStatusManager.uiState.collect { vpnUiState = it }
         }
         refreshCertStatus()
     }
@@ -252,32 +250,40 @@ class MainViewModel(
         permissionGateway = gateway
     }
 
+    fun dismissVpnError() {
+        VpnStatusManager.dismissFailure()
+    }
+
     fun toggleVpn(context: Context) {
-        if (isRunning || statusText == "STARTING") {
-            stopVpn(context)
-        } else if (statusText == "STOPPING") {
-            // Teardown is still closing the TUN; a start here used to race
-            // the previous session and crash. The button is disabled, but
-            // keep the ViewModel itself idempotent.
-            return
-        } else {
-            // Publish before the suspend cert scan so a tile launch and the
-            // Home auto-start cannot both decide to connect.
-            VpnStatusManager.updateStatus(false, "STARTING")
-            viewModelScope.launch {
-                val skipCheck = repository.skipCertCheck.first()
-                // Reuse the Home cache when it already says installed; only
-                // rescan when unknown or previously missing (user may have
-                // just imported the CA).
-                if (!skipCheck) {
-                    val installed = if (isCertInstalled == true) true else scanCertStatus()
-                    if (!installed) {
-                        VpnStatusManager.updateStatus(false, "DISCONNECTED")
-                        Toast.makeText(context, context.getString(R.string.toast_cert_install_required), Toast.LENGTH_LONG).show()
-                        return@launch
+        when (VpnStatusManager.uiState.value) {
+            VpnUiState.Starting,
+            VpnUiState.Running -> stopVpn(context)
+            VpnUiState.Stopping -> {
+                // Teardown is still closing the TUN; a start here used to race
+                // the previous session and crash. The button is disabled, but
+                // keep the ViewModel itself idempotent.
+                return
+            }
+            VpnUiState.Disconnected,
+            is VpnUiState.Failed -> {
+                // Publish before the suspend cert scan so a tile launch and the
+                // Home auto-start cannot both decide to connect.
+                VpnStatusManager.onStarting()
+                viewModelScope.launch {
+                    val skipCheck = repository.skipCertCheck.first()
+                    // Reuse the Home cache when it already says installed; only
+                    // rescan when unknown or previously missing (user may have
+                    // just imported the CA).
+                    if (!skipCheck) {
+                        val installed = if (isCertInstalled == true) true else scanCertStatus()
+                        if (!installed) {
+                            VpnStatusManager.onDisconnected()
+                            Toast.makeText(context, context.getString(R.string.toast_cert_install_required), Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
                     }
+                    prepareVpn(context)
                 }
-                prepareVpn(context)
             }
         }
     }
@@ -295,7 +301,7 @@ class MainViewModel(
     fun onVpnConsentResult(granted: Boolean) {
         if (!granted) {
             AppLogger.w("VPN consent denied by user")
-            VpnStatusManager.updateStatus(false, "DISCONNECTED")
+            VpnStatusManager.onDisconnected()
             Toast.makeText(appContext, appContext.getString(R.string.toast_vpn_permission_denied), Toast.LENGTH_SHORT).show()
             return
         }
@@ -305,7 +311,7 @@ class MainViewModel(
                 val installed = if (isCertInstalled == true) true else scanCertStatus()
                 if (!installed) {
                     AppLogger.w("VPN Launcher: Blocked - CA certificate not installed")
-                    VpnStatusManager.updateStatus(false, "DISCONNECTED")
+                    VpnStatusManager.onDisconnected()
                     Toast.makeText(appContext, appContext.getString(R.string.toast_cert_install_required), Toast.LENGTH_LONG).show()
                     return@launch
                 }
@@ -321,7 +327,7 @@ class MainViewModel(
         // Plain started service: the app is in the foreground here, and no
         // notification/status-bar presence is wanted for the VPN session.
         context.startService(intent)
-        VpnStatusManager.updateStatus(false, "STARTING")
+        VpnStatusManager.onStarting()
     }
 
     private fun stopVpn(context: Context) {
@@ -329,7 +335,7 @@ class MainViewModel(
             action = SnirectVpnService.ACTION_STOP
         }
         context.startService(intent)
-        VpnStatusManager.updateStatus(false, "STOPPING")
+        VpnStatusManager.onStopping()
     }
 }
 

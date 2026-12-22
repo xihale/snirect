@@ -6,6 +6,10 @@
     <string name="vpn_status_starting">连接中...</string>
     <string name="vpn_status_stopping">停止中...</string>
     <string name="vpn_status_running">正在运行</string>
+    <string name="vpn_error_title">VPN 连接失败</string>
+    <string name="action_retry">重试</string>
+    <string name="action_view_logs">查看日志</string>
+    <string name="action_dismiss_error">关闭错误提示</string>
 
     <!-- Main Screen -->
     <string name="action_connect">连接</string>

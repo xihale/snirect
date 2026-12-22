@@ -1,6 +1,7 @@
 package com.xihale.snirect.ui.screens
 
 import android.provider.Settings
+import com.xihale.snirect.service.VpnUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -15,8 +16,7 @@ class OnboardingFlowLogicTest {
                 activateOnStartup = true,
                 isCertInstalled = null,
                 skipCertCheck = false,
-                isRunning = false,
-                statusText = "DISCONNECTED"
+                vpnUiState = VpnUiState.Disconnected
             )
         )
         assertFalse(
@@ -24,8 +24,7 @@ class OnboardingFlowLogicTest {
                 activateOnStartup = true,
                 isCertInstalled = null,
                 skipCertCheck = true,
-                isRunning = false,
-                statusText = "DISCONNECTED"
+                vpnUiState = VpnUiState.Disconnected
             )
         )
     }
@@ -37,8 +36,7 @@ class OnboardingFlowLogicTest {
                 activateOnStartup = true,
                 isCertInstalled = false,
                 skipCertCheck = false,
-                isRunning = false,
-                statusText = "DISCONNECTED"
+                vpnUiState = VpnUiState.Disconnected
             )
         )
     }
@@ -50,8 +48,7 @@ class OnboardingFlowLogicTest {
                 activateOnStartup = true,
                 isCertInstalled = true,
                 skipCertCheck = false,
-                isRunning = false,
-                statusText = "DISCONNECTED"
+                vpnUiState = VpnUiState.Disconnected
             )
         )
     }
@@ -63,8 +60,7 @@ class OnboardingFlowLogicTest {
                 activateOnStartup = true,
                 isCertInstalled = false,
                 skipCertCheck = true,
-                isRunning = false,
-                statusText = "DISCONNECTED"
+                vpnUiState = VpnUiState.Disconnected
             )
         )
     }
@@ -76,8 +72,7 @@ class OnboardingFlowLogicTest {
                 activateOnStartup = false,
                 isCertInstalled = true,
                 skipCertCheck = false,
-                isRunning = false,
-                statusText = "DISCONNECTED"
+                vpnUiState = VpnUiState.Disconnected
             )
         )
         assertFalse(
@@ -85,8 +80,7 @@ class OnboardingFlowLogicTest {
                 activateOnStartup = true,
                 isCertInstalled = true,
                 skipCertCheck = false,
-                isRunning = true,
-                statusText = "RUNNING"
+                vpnUiState = VpnUiState.Running
             )
         )
         assertFalse(
@@ -94,8 +88,7 @@ class OnboardingFlowLogicTest {
                 activateOnStartup = true,
                 isCertInstalled = true,
                 skipCertCheck = false,
-                isRunning = false,
-                statusText = "STARTING"
+                vpnUiState = VpnUiState.Starting
             )
         )
         assertFalse(
@@ -103,8 +96,15 @@ class OnboardingFlowLogicTest {
                 activateOnStartup = true,
                 isCertInstalled = true,
                 skipCertCheck = false,
-                isRunning = false,
-                statusText = "STOPPING"
+                vpnUiState = VpnUiState.Stopping
+            )
+        )
+        assertFalse(
+            shouldAutoStartVpn(
+                activateOnStartup = true,
+                isCertInstalled = true,
+                skipCertCheck = false,
+                vpnUiState = VpnUiState.Failed("startup failed")
             )
         )
     }

@@ -53,6 +53,7 @@ import androidx.navigation.NavController
 import com.xihale.snirect.MainViewModel
 import com.xihale.snirect.R
 import com.xihale.snirect.ktlib.SnirectClient
+import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ui.components.AppScreenScaffold
 import com.xihale.snirect.ui.components.SettingsGroup
 import com.xihale.snirect.ui.theme.SnirectMotion
@@ -399,7 +400,8 @@ fun HelpScreen(
                                 }
 
                                 if (isVerified) {
-                                    val isVpnActive = viewModel?.isRunning == true || viewModel?.statusText == "STARTING"
+                                    val isVpnActive = viewModel?.vpnUiState == VpnUiState.Running ||
+                                        viewModel?.vpnUiState == VpnUiState.Starting
                                     val primaryInteraction = remember { MutableInteractionSource() }
                                     Column(
                                         modifier = Modifier.fillMaxWidth(),

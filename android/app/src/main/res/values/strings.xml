@@ -6,6 +6,10 @@
     <string name="vpn_status_starting">Connecting...</string>
     <string name="vpn_status_stopping">Stopping...</string>
     <string name="vpn_status_running">Running</string>
+    <string name="vpn_error_title">VPN connection failed</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_view_logs">View Logs</string>
+    <string name="action_dismiss_error">Dismiss error</string>
 
     <!-- Main Screen -->
     <string name="action_connect">Connect</string>
