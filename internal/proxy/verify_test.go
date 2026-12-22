@@ -230,13 +230,186 @@ func TestVerifyCert_AllowedList(t *testing.T) {
 	now := time.Now()
 	policyWildcard := rules.CertPolicy{Enabled: true, Allowed: []string{"*.example.com"}}
 	policyExact := rules.CertPolicy{Enabled: true, Allowed: []string{"test.example.com"}}
-	cert := generateTestCertHelper(now, "test.example.com")
-	conn := &mockConn{state: buildConnState(cert)}
-	if !VerifyCert(conn, "test.example.com", "", policyWildcard, false) {
-		t.Error("wildcard allowed match should pass")
+	leaf, caCert, pool, err := generateChain(now.Add(24*time.Hour), true, "test.example.com")
+	if err != nil {
+		t.Fatalf("gen allowed chain: %v", err)
 	}
-	if !VerifyCert(conn, "test.example.com", "", policyExact, false) {
-		t.Error("exact allowed match should pass")
+	conn := &mockConn{state: buildConnState(leaf, caCert)}
+	if !verifyConnCert(conn, "other.example.org", "", policyWildcard, false, pool) {
+		t.Error("wildcard allowed match with trusted CA chain should pass")
+	}
+	if !verifyConnCert(conn, "other.example.org", "", policyExact, false, pool) {
+		t.Error("exact allowed match with trusted CA chain should pass")
+	}
+}
+
+func TestVerifyCert_AllowedList_RejectsUntrusted(t *testing.T) {
+	now := time.Now()
+	policy := rules.CertPolicy{Enabled: true, Allowed: []string{"g.cn"}}
+
+	// 1. Bare self-signed certificate matching policy.Allowed must be rejected.
+	selfSigned := generateTestCertHelper(now, "g.cn")
+	selfSignedConn := &mockConn{state: buildConnState(selfSigned)}
+	if verifyConnCert(selfSignedConn, "www.google.com", "", policy, false, nil) {
+		t.Error("bare self-signed cert matching policy.Allowed must be rejected")
+	}
+
+	// 2. Certificate signed by an untrusted CA (not in roots) matching policy.Allowed must be rejected.
+	leaf, untrustedCA, _, err := generateChain(now.Add(24*time.Hour), true, "g.cn")
+	if err != nil {
+		t.Fatalf("gen untrusted chain: %v", err)
+	}
+	_, _, trustedPool, err := generateChain(now.Add(24*time.Hour), true, "other.example.com")
+	if err != nil {
+		t.Fatalf("gen trusted pool: %v", err)
+	}
+	untrustedConn := &mockConn{state: buildConnState(leaf, untrustedCA)}
+	if verifyConnCert(untrustedConn, "www.google.com", "", policy, false, trustedPool) {
+		t.Error("cert signed by untrusted CA matching policy.Allowed must be rejected")
+	}
+
+	// 3. Built-in rule loopback TLS proof against www.google.com (Allowed: ["g.cn"]).
+	r, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+	googlePolicy, ok := r.GetCertVerify("www.google.com")
+	if !ok || !googlePolicy.Enabled || len(googlePolicy.Allowed) == 0 {
+		t.Fatalf("expected enabled allowlist policy for www.google.com, got %+v (ok=%v)", googlePolicy, ok)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	serial, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
+	tmpl := x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "g.cn"},
+		NotBefore:    now.Add(-24 * time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"g.cn"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create self-signed cert: %v", err)
+	}
+	serverTLS := &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  priv,
+		}},
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srvConn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer srvConn.Close()
+		_ = srvConn.(*tls.Conn).Handshake()
+	}()
+
+	clientConn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "www.google.com",
+	})
+	if err != nil {
+		t.Fatalf("tls.Dial: %v", err)
+	}
+	defer clientConn.Close()
+	<-done
+
+	if VerifyCert(clientConn, "www.google.com", "g.cn", googlePolicy, false) {
+		t.Fatal("VerifyCert accepted untrusted self-signed cert for allowlisted host www.google.com")
+	}
+}
+
+func TestVerifyCert_IgnoreExpiry(t *testing.T) {
+	now := time.Now()
+
+	// Create a CA valid from now-72h to now+365d, and an expired leaf valid from now-48h to now-24h.
+	caPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen CA key: %v", err)
+	}
+	caSerial, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
+	caTmpl := x509.Certificate{
+		SerialNumber:          caSerial,
+		Subject:               pkix.Name{CommonName: "Test Root CA"},
+		NotBefore:             now.Add(-72 * time.Hour),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, &caTmpl, &caTmpl, &caPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+
+	leafPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen leaf key: %v", err)
+	}
+	leafSerial, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
+	leafTmpl := x509.Certificate{
+		SerialNumber: leafSerial,
+		Subject:      pkix.Name{CommonName: "expired.example.com"},
+		NotBefore:    now.Add(-48 * time.Hour),
+		NotAfter:     now.Add(-24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"expired.example.com"},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, &leafTmpl, caCert, &leafPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+	expiredLeaf, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatalf("parse leaf cert: %v", err)
+	}
+
+	trustedPool := x509.NewCertPool()
+	trustedPool.AddCert(caCert)
+
+	_, _, untrustedPool, err := generateChain(now.Add(24*time.Hour), true, "other.example.com")
+	if err != nil {
+		t.Fatalf("gen untrusted pool: %v", err)
+	}
+
+	conn := &mockConn{state: buildConnState(expiredLeaf, caCert)}
+	standardPolicy := rules.CertPolicy{Enabled: true}
+	allowedPolicy := rules.CertPolicy{Enabled: true, Allowed: []string{"expired.example.com"}}
+
+	if !verifyConnCert(conn, "expired.example.com", "", standardPolicy, true, trustedPool) {
+		t.Error("expired cert signed by trusted CA should pass standard verification when ignoreExpiry=true")
+	}
+	if !verifyConnCert(conn, "other.example.org", "", allowedPolicy, true, trustedPool) {
+		t.Error("expired cert signed by trusted CA should pass allowlist verification when ignoreExpiry=true")
+	}
+	if verifyConnCert(conn, "expired.example.com", "", standardPolicy, false, trustedPool) {
+		t.Error("expired cert should fail when ignoreExpiry=false")
+	}
+	if verifyConnCert(conn, "expired.example.com", "", standardPolicy, true, untrustedPool) {
+		t.Error("expired cert signed by untrusted CA must fail standard verification even when ignoreExpiry=true")
+	}
+	if verifyConnCert(conn, "other.example.org", "", allowedPolicy, true, untrustedPool) {
+		t.Error("expired cert signed by untrusted CA must fail allowlist verification even when ignoreExpiry=true")
 	}
 }
 
@@ -269,11 +442,11 @@ func TestVerifyCertificateChain(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(caCert)
 	state1 := buildConnState(leafCert)
-	if err := verifyCertificateChain(leafCert, state1, roots); err == nil {
+	if err := verifyCertificateChain(leafCert, state1, roots, false); err == nil {
 		t.Error("chain length 1 should fail min length check")
 	}
 	state2 := buildConnState(leafCert, caCert)
-	if err := verifyCertificateChain(leafCert, state2, roots); err != nil {
+	if err := verifyCertificateChain(leafCert, state2, roots, false); err != nil {
 		t.Errorf("valid chain failed: %v", err)
 	}
 }

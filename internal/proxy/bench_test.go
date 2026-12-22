@@ -114,7 +114,7 @@ func BenchmarkVerifyCert(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			// Exercises the nil-roots (production VerifyCert) chain verification path without WARN log spam.
-			_ = verifyCertificateChain(leaf, state, nil)
+			_ = verifyCertificateChain(leaf, state, nil, false)
 		}
 	})
 }
