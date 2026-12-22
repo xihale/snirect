@@ -243,7 +243,7 @@ func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr st
 		defer stop()
 	}
 
-	idle := s.activeIdleTimeout()
+	idle := s.effectiveIdleTimeout()
 	idleClient := newIdleDeadlineConn(client, idle)
 	idleRemote := newIdleDeadlineConn(remote, idle)
 
@@ -253,6 +253,7 @@ func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr st
 	defer s.putGitHubReader(rbr)
 
 	for {
+		_ = client.SetReadDeadline(time.Now().Add(idle))
 		req, err := http.ReadRequest(cbr)
 		if err != nil {
 			return
@@ -274,7 +275,7 @@ func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr st
 	}
 }
 
-func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, remote net.Conn, rbr *bufio.Reader, host, clientAddr string) (*http.Response, error) {
+func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, remote io.Writer, rbr *bufio.Reader, host, clientAddr string) (*http.Response, error) {
 	if internHost, path, ok := internableRequest(host, req.URL.RequestURI()); ok {
 		return s.fetchIntern(ctx, clientAddr, req.Method, internHost, path, req.Header, 0)
 	}
@@ -349,7 +350,7 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host,
 		return nil, errUpstreamCert
 	}
 
-	idleRC := newIdleDeadlineConn(rc, s.activeIdleTimeout())
+	idleRC := newIdleDeadlineConn(rc, s.effectiveIdleTimeout())
 
 	u, err := url.ParseRequestURI(path)
 	if err != nil {
