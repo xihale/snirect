@@ -88,6 +88,11 @@ type ProxyServer struct {
 	bufPoolSize int
 	bufPool     sync.Pool
 
+	githubReaderPoolOnce sync.Once
+	githubReaderPoolSize int
+	githubReaderPool     sync.Pool
+	internPort           string // optional override for tests; empty defaults to "443"
+
 	shutdownOnce   sync.Once
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelFunc
@@ -856,6 +861,8 @@ func (s *ProxyServer) getTunnelBufPool() (*sync.Pool, int) {
 	return &s.bufPool, s.bufPoolSize
 }
 
+// effectiveIdleTimeout returns the configured idle timeout when positive,
+// falling back to tunnelIdle (5m desktop default).
 func (s *ProxyServer) effectiveIdleTimeout() time.Duration {
 	if s.idleTimeout > 0 {
 		return s.idleTimeout

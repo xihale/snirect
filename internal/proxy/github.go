@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xihale/snirect/internal/logger"
@@ -94,46 +96,175 @@ func (githubHook) serveH1(s *ProxyServer, client, remote net.Conn, host, clientA
 
 const githubReaderBufSize = 32 * 1024
 
-// idleRW wraps a net.Conn as an io.ReadWriter that refreshes read/write
-// deadlines before each operation. Stalled peers time out after idle, while
-// active streaming transfers longer than idle continue undisturbed.
-type idleRW struct {
-	conn net.Conn
-	idle time.Duration
+// idleDeadlineConn wraps a net.Conn with activity-based read and write
+// deadlines refreshed at most once per refreshInterval (matching
+// tunnelWithIdle). Active streams refresh deadlines on progress so long
+// transfers never hit a fixed total-connection cap, while idle or stalled
+// peers time out after idle.
+type idleDeadlineConn struct {
+	net.Conn
+	idle            time.Duration
+	refreshInterval time.Duration
+	lastActivity    atomic.Int64
+	lastReadSet     atomic.Int64
+	lastWriteSet    atomic.Int64
 }
 
-func (w idleRW) Read(p []byte) (int, error) {
-	_ = w.conn.SetReadDeadline(time.Now().Add(w.idle))
-	return w.conn.Read(p)
+func newIdleDeadlineConn(c net.Conn, idle time.Duration) net.Conn {
+	if idle <= 0 {
+		return c
+	}
+	refreshInterval := 15 * time.Second
+	if quarter := idle / 4; quarter < refreshInterval {
+		refreshInterval = quarter
+	}
+	if refreshInterval <= 0 {
+		refreshInterval = time.Millisecond
+	}
+	ic := &idleDeadlineConn{
+		Conn:            c,
+		idle:            idle,
+		refreshInterval: refreshInterval,
+	}
+	ic.lastActivity.Store(time.Now().UnixNano())
+	return ic
 }
 
-func (w idleRW) Write(p []byte) (int, error) {
-	_ = w.conn.SetWriteDeadline(time.Now().Add(w.idle))
-	return w.conn.Write(p)
+func (c *idleDeadlineConn) refreshReadDeadline() {
+	now := time.Now()
+	nowNano := now.UnixNano()
+	last := c.lastReadSet.Load()
+	if last == 0 || nowNano-last >= int64(c.refreshInterval) {
+		_ = c.Conn.SetReadDeadline(now.Add(c.idle))
+		c.lastReadSet.Store(nowNano)
+	}
+}
+
+func (c *idleDeadlineConn) refreshWriteDeadline() {
+	now := time.Now()
+	nowNano := now.UnixNano()
+	last := c.lastWriteSet.Load()
+	if last == 0 || nowNano-last >= int64(c.refreshInterval) {
+		_ = c.Conn.SetWriteDeadline(now.Add(c.idle))
+		c.lastWriteSet.Store(nowNano)
+	}
+}
+
+func (c *idleDeadlineConn) Read(p []byte) (int, error) {
+	for {
+		c.refreshReadDeadline()
+		n, err := c.Conn.Read(p)
+		if n > 0 {
+			c.lastActivity.Store(time.Now().UnixNano())
+			return n, err
+		}
+		if err != nil && isTimeout(err) {
+			last := time.Unix(0, c.lastActivity.Load())
+			if time.Since(last) < c.idle {
+				now := time.Now()
+				_ = c.Conn.SetReadDeadline(last.Add(c.idle))
+				c.lastReadSet.Store(now.UnixNano())
+				continue
+			}
+		}
+		return n, err
+	}
+}
+
+func (c *idleDeadlineConn) Write(p []byte) (int, error) {
+	total := 0
+	for {
+		c.refreshWriteDeadline()
+		n, err := c.Conn.Write(p[total:])
+		if n > 0 {
+			total += n
+			c.lastActivity.Store(time.Now().UnixNano())
+		}
+		if err == nil || total == len(p) {
+			return total, err
+		}
+		if isTimeout(err) {
+			last := time.Unix(0, c.lastActivity.Load())
+			if time.Since(last) < c.idle {
+				now := time.Now()
+				_ = c.Conn.SetWriteDeadline(last.Add(c.idle))
+				c.lastWriteSet.Store(now.UnixNano())
+				continue
+			}
+		}
+		return total, err
+	}
+}
+
+func (s *ProxyServer) githubReaderSize() int {
+	return min(s.tunnelBufferSize(), githubReaderBufSize)
+}
+
+func (s *ProxyServer) getGitHubReader(r io.Reader) *bufio.Reader {
+	s.githubReaderPoolOnce.Do(func() {
+		sz := s.githubReaderSize()
+		s.githubReaderPoolSize = sz
+		s.githubReaderPool = sync.Pool{
+			New: func() any {
+				return bufio.NewReaderSize(nil, sz)
+			},
+		}
+	})
+	br := s.githubReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func (s *ProxyServer) putGitHubReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	if br.Size() == s.githubReaderPoolSize {
+		s.githubReaderPool.Put(br)
+	}
 }
 
 func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr string, ctx context.Context) {
 	defer client.Close()
 	defer remote.Close()
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			_ = client.Close()
+			_ = remote.Close()
+		})
+		defer stop()
+	}
+
 	idle := s.effectiveIdleTimeout()
-	clientRW := idleRW{conn: client, idle: idle}
-	remoteRW := idleRW{conn: remote, idle: idle}
-	cbr := bufio.NewReaderSize(clientRW, githubReaderBufSize)
-	rbr := bufio.NewReaderSize(remoteRW, githubReaderBufSize)
+	idleClient := newIdleDeadlineConn(client, idle)
+	idleRemote := newIdleDeadlineConn(remote, idle)
+
+	cbr := s.getGitHubReader(idleClient)
+	defer s.putGitHubReader(cbr)
+	rbr := s.getGitHubReader(idleRemote)
+	defer s.putGitHubReader(rbr)
+
 	for {
 		_ = client.SetReadDeadline(time.Now().Add(idle))
 		req, err := http.ReadRequest(cbr)
 		if err != nil {
 			return
 		}
-		resp, err := s.githubRoundTrip(ctx, req, remoteRW, rbr, host, clientAddr)
+		resp, err := s.githubRoundTrip(ctx, req, idleRemote, rbr, host, clientAddr)
 		_ = req.Body.Close()
 		if err != nil {
 			logger.Upstream().Debug("github intern round-trip failed", "host", host, "path", req.URL.Path, "error", err)
 			return
 		}
-		err = resp.Write(clientRW)
+		err = resp.Write(idleClient)
 		_ = resp.Body.Close()
 		if err != nil {
 			return
@@ -211,13 +342,17 @@ const maxInternRedirects = 4
 // its certificate. Overridden in tests to route hostnames to in-memory servers
 // without binding port 443.
 var dialInternUpstream = func(s *ProxyServer, ctx context.Context, host, clientAddr string) (net.Conn, error) {
+	port := s.internPort
+	if port == "" {
+		port = "443"
+	}
 	targetSNI := s.determineSNI(host, host)
-	rc, err := s.connectToRemote(ctx, host, "443", clientAddr, host, targetSNI, []string{"http/1.1"})
+	rc, err := s.connectToRemote(ctx, host, port, clientAddr, host, targetSNI, []string{"http/1.1"})
 	if err != nil {
 		return nil, err
 	}
 	if !s.verifyServerCert(rc, host, targetSNI) {
-		rc.Close()
+		_ = rc.Close()
 		return nil, errUpstreamCert
 	}
 	return rc, nil
@@ -227,13 +362,32 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, origi
 	if depth > maxInternRedirects {
 		return nil, errTooManyInternRedirects
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rc, err := dialInternUpstream(s, ctx, host, clientAddr)
 	if err != nil {
 		return nil, err
 	}
+	var stopCancel func() bool
+	if ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			_ = rc.Close()
+		})
+	}
+	stop := func() {
+		if stopCancel != nil {
+			stopCancel()
+		}
+	}
 
 	allowAuth = allowAuth && isSameOriginOrSubdomain(originHost, host)
 	reqHdr := internRequestHeader(hdr, allowAuth)
+
+	idleRC := newIdleDeadlineConn(rc, s.effectiveIdleTimeout())
 
 	u, err := url.ParseRequestURI(path)
 	if err != nil {
@@ -250,29 +404,48 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, origi
 		ProtoMinor: 1,
 	}
 
-	rcRW := idleRW{conn: rc, idle: s.effectiveIdleTimeout()}
-	if err := out.Write(rcRW); err != nil {
-		rc.Close()
+	if err := out.Write(idleRC); err != nil {
+		stop()
+		_ = idleRC.Close()
 		return nil, err
 	}
-	resp, err := http.ReadResponse(bufio.NewReaderSize(rcRW, githubReaderBufSize), out)
+	br := s.getGitHubReader(idleRC)
+	resp, err := http.ReadResponse(br, out)
 	if err != nil {
-		rc.Close()
+		stop()
+		_ = idleRC.Close()
+		s.putGitHubReader(br)
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = resp.Body.Close()
+		stop()
+		_ = idleRC.Close()
+		s.putGitHubReader(br)
 		return nil, err
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		if internHost, next, ok := internableRedirect(resp.Header.Get("Location")); ok {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			rc.Close()
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			stop()
+			_ = idleRC.Close()
+			s.putGitHubReader(br)
 			nextAllowAuth := allowAuth && isSameOriginOrSubdomain(originHost, internHost)
 			return s.fetchIntern(ctx, clientAddr, method, originHost, internHost, next, reqHdr, nextAllowAuth, depth+1)
 		}
 	}
 	// Body is tied to rc; the caller Close()s the body which closes the conn
-	// via the response's underlying reader once drained. Pin rc to the body
-	// so a short-read still releases the socket.
-	resp.Body = &connBody{ReadCloser: resp.Body, c: rc}
+	// via the response's underlying reader once drained. Pin rc and the pooled
+	// reader to the body so a short-read still releases both the socket and
+	// the reader without returning the reader while reads are still active.
+	resp.Body = &connBody{
+		ReadCloser: resp.Body,
+		c:          idleRC,
+		br:         br,
+		putReader:  s.putGitHubReader,
+		stopCancel: stopCancel,
+	}
 	logger.Upstream().Debug("github intern fetch", "host", host, "path", path, "status", resp.StatusCode)
 	return resp, nil
 }
@@ -297,13 +470,27 @@ func internRequestHeader(src http.Header, allowAuth bool) http.Header {
 
 type connBody struct {
 	io.ReadCloser
-	c net.Conn
+	c          net.Conn
+	br         *bufio.Reader
+	putReader  func(*bufio.Reader)
+	stopCancel func() bool
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func (b *connBody) Close() error {
-	err := b.ReadCloser.Close()
-	_ = b.c.Close()
-	return err
+	b.closeOnce.Do(func() {
+		if b.stopCancel != nil {
+			b.stopCancel()
+		}
+		b.closeErr = b.ReadCloser.Close()
+		_ = b.c.Close()
+		if b.br != nil && b.putReader != nil {
+			b.putReader(b.br)
+			b.br = nil
+		}
+	})
+	return b.closeErr
 }
 
 var (
