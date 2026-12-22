@@ -121,9 +121,32 @@ func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr st
 	}
 }
 
+func normalizeGitHubHost(host string) string {
+	host = strings.TrimSpace(host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+// isSameOriginOrSubdomain reports whether Authorization may be forwarded from
+// originHost to targetHost. Modeled on Go net/http redirect credential rules:
+// credentials are only kept when the initial host is a GitHub HTTP host
+// (github.com, www.github.com, codeload.github.com) and the target host is
+// github.com or a subdomain of github.com (such as codeload.github.com).
+func isSameOriginOrSubdomain(originHost, targetHost string) bool {
+	origin := normalizeGitHubHost(originHost)
+	target := normalizeGitHubHost(targetHost)
+	if !isGitHubHTTPHost(origin) {
+		return false
+	}
+	return target == "github.com" || (len(target) > len(".github.com") && strings.HasSuffix(target, ".github.com"))
+}
+
 func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, remote net.Conn, rbr *bufio.Reader, host, clientAddr string) (*http.Response, error) {
 	if internHost, path, ok := internableRequest(host, req.URL.RequestURI()); ok {
-		return s.fetchIntern(ctx, clientAddr, req.Method, internHost, path, req.Header, 0)
+		allowAuth := isSameOriginOrSubdomain(host, internHost)
+		return s.fetchIntern(ctx, clientAddr, req.Method, host, internHost, path, req.Header, allowAuth, 0)
 	}
 
 	if err := req.Write(remote); err != nil {
@@ -137,7 +160,8 @@ func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, re
 		if internHost, path, ok := internableRedirect(resp.Header.Get("Location")); ok {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			return s.fetchIntern(ctx, clientAddr, req.Method, internHost, path, req.Header, 0)
+			allowAuth := isSameOriginOrSubdomain(host, internHost)
+			return s.fetchIntern(ctx, clientAddr, req.Method, host, internHost, path, req.Header, allowAuth, 0)
 		}
 	}
 	return resp, nil
@@ -160,10 +184,10 @@ func internableRequest(host, reqURI string) (internHost, path string, ok bool) {
 
 const maxInternRedirects = 4
 
-func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host, path string, hdr http.Header, depth int) (*http.Response, error) {
-	if depth > maxInternRedirects {
-		return nil, errTooManyInternRedirects
-	}
+// dialInternUpstream dials an interned redirect target over TLS and verifies
+// its certificate. Overridden in tests to route hostnames to in-memory servers
+// without binding port 443.
+var dialInternUpstream = func(s *ProxyServer, ctx context.Context, host, clientAddr string) (net.Conn, error) {
 	targetSNI := s.determineSNI(host, host)
 	rc, err := s.connectToRemote(ctx, host, "443", clientAddr, host, targetSNI, []string{"http/1.1"})
 	if err != nil {
@@ -173,6 +197,20 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host,
 		rc.Close()
 		return nil, errUpstreamCert
 	}
+	return rc, nil
+}
+
+func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, originHost, host, path string, hdr http.Header, allowAuth bool, depth int) (*http.Response, error) {
+	if depth > maxInternRedirects {
+		return nil, errTooManyInternRedirects
+	}
+	rc, err := dialInternUpstream(s, ctx, host, clientAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	allowAuth = allowAuth && isSameOriginOrSubdomain(originHost, host)
+	reqHdr := internRequestHeader(hdr, allowAuth)
 
 	u, err := url.ParseRequestURI(path)
 	if err != nil {
@@ -182,7 +220,7 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host,
 		Method:     method,
 		URL:        &url.URL{Scheme: "https", Host: host, Path: u.Path, RawQuery: u.RawQuery},
 		Host:       host,
-		Header:     internRequestHeader(hdr),
+		Header:     reqHdr,
 		Close:      true,
 		Proto:      "HTTP/1.1",
 		ProtoMajor: 1,
@@ -203,7 +241,8 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host,
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			rc.Close()
-			return s.fetchIntern(ctx, clientAddr, method, internHost, next, hdr, depth+1)
+			nextAllowAuth := allowAuth && isSameOriginOrSubdomain(originHost, internHost)
+			return s.fetchIntern(ctx, clientAddr, method, originHost, internHost, next, reqHdr, nextAllowAuth, depth+1)
 		}
 	}
 	// Body is tied to rc; the caller Close()s the body which closes the conn
@@ -214,14 +253,19 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host,
 	return resp, nil
 }
 
-func internRequestHeader(src http.Header) http.Header {
+func internRequestHeader(src http.Header, allowAuth bool) http.Header {
 	h := make(http.Header)
 	if src == nil {
 		return h
 	}
-	for _, k := range []string{"User-Agent", "Range", "Authorization", "If-None-Match", "If-Modified-Since", "Accept"} {
+	for _, k := range []string{"User-Agent", "Range", "If-None-Match", "If-Modified-Since", "Accept"} {
 		if v := src.Values(k); len(v) > 0 {
 			h[k] = append([]string(nil), v...)
+		}
+	}
+	if allowAuth {
+		if v := src.Values("Authorization"); len(v) > 0 {
+			h["Authorization"] = append([]string(nil), v...)
 		}
 	}
 	return h

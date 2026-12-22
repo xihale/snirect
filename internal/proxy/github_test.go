@@ -1,6 +1,16 @@
 package proxy
 
-import "testing"
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+)
 
 func TestIsGitHubHTTPHost(t *testing.T) {
 	for _, h := range []string{"github.com", "www.github.com", "codeload.github.com", "GITHUB.COM"} {
@@ -89,5 +99,305 @@ func TestInternableRequest(t *testing.T) {
 	}
 	if _, _, ok := internableRequest("github.com", "/owner/repo"); ok {
 		t.Error("repo HTML should not intern")
+	}
+}
+
+func TestIsSameOriginOrSubdomain(t *testing.T) {
+	allowed := [][2]string{
+		{"github.com", "github.com"},
+		{"github.com", "codeload.github.com"},
+		{"www.github.com", "codeload.github.com"},
+		{"codeload.github.com", "github.com"},
+		{"codeload.github.com", "codeload.github.com"},
+		{"GITHUB.COM.", "CODELOAD.github.com."},
+		{"GitHub.com:443", "codeload.github.com:443"},
+	}
+	for _, tc := range allowed {
+		if !isSameOriginOrSubdomain(tc[0], tc[1]) {
+			t.Errorf("isSameOriginOrSubdomain(%q, %q) = false, want true", tc[0], tc[1])
+		}
+	}
+
+	denied := [][2]string{
+		{"github.com", "objects.githubusercontent.com"},
+		{"github.com", "raw.githubusercontent.com"},
+		{"github.com", "githubusercontent.com"},
+		{"codeload.github.com", "objects.githubusercontent.com"},
+		{"github.com", "evilgithub.com"},
+		{"github.com", "github.com.evil.com"},
+		{"github.com", ".github.com"},
+		{"objects.githubusercontent.com", "github.com"},
+		{"objects.githubusercontent.com", "codeload.github.com"},
+		{"example.com", "github.com"},
+		{"", "github.com"},
+		{"github.com", ""},
+	}
+	for _, tc := range denied {
+		if isSameOriginOrSubdomain(tc[0], tc[1]) {
+			t.Errorf("isSameOriginOrSubdomain(%q, %q) = true, want false", tc[0], tc[1])
+		}
+	}
+}
+
+func TestInternRequestHeader(t *testing.T) {
+	src := http.Header{
+		"User-Agent":          {"test-agent"},
+		"Range":               {"bytes=0-99"},
+		"Authorization":       {"Bearer secret-token"},
+		"If-None-Match":       {`"etag1"`},
+		"If-Modified-Since":   {"Wed, 21 Oct 2015 07:28:00 GMT"},
+		"Accept":              {"application/octet-stream"},
+		"Cookie":              {"session=abc"},
+		"Proxy-Authorization": {"Basic Zm9vOmJhcg=="},
+	}
+
+	withAuth := internRequestHeader(src, true)
+	if got := withAuth.Get("Authorization"); got != "Bearer secret-token" {
+		t.Errorf("allowAuth=true: Authorization = %q, want %q", got, "Bearer secret-token")
+	}
+	for _, k := range []string{"User-Agent", "Range", "If-None-Match", "If-Modified-Since", "Accept"} {
+		if withAuth.Get(k) != src.Get(k) {
+			t.Errorf("allowAuth=true: %s = %q, want %q", k, withAuth.Get(k), src.Get(k))
+		}
+	}
+	if withAuth.Get("Cookie") != "" || withAuth.Get("Proxy-Authorization") != "" {
+		t.Errorf("unexpected sensitive header copied: %v", withAuth)
+	}
+
+	withoutAuth := internRequestHeader(src, false)
+	if got := withoutAuth.Get("Authorization"); got != "" {
+		t.Errorf("allowAuth=false: Authorization = %q, want empty", got)
+	}
+	for _, k := range []string{"User-Agent", "Range", "If-None-Match", "If-Modified-Since", "Accept"} {
+		if withoutAuth.Get(k) != src.Get(k) {
+			t.Errorf("allowAuth=false: %s = %q, want %q", k, withoutAuth.Get(k), src.Get(k))
+		}
+	}
+
+	if h := internRequestHeader(nil, true); len(h) != 0 {
+		t.Errorf("internRequestHeader(nil, true) = %v, want empty", h)
+	}
+}
+
+type recordedInternReq struct {
+	host string
+	path string
+	auth string
+	ua   string
+}
+
+// serveOneH1 handles a single HTTP/1.1 request on a net.Pipe connection and
+// writes the given status, headers, and body.
+func serveOneH1(c net.Conn, handler func(*http.Request) (int, http.Header, string)) {
+	defer c.Close()
+	req, err := http.ReadRequest(bufio.NewReader(c))
+	if err != nil {
+		return
+	}
+	_ = req.Body.Close()
+	status, hdr, body := handler(req)
+	resp := &http.Response{
+		StatusCode:    status,
+		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        hdr,
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Close:         true,
+	}
+	if resp.Header == nil {
+		resp.Header = make(http.Header)
+	}
+	_ = resp.Write(c)
+}
+
+func TestGitHubRoundTrip_AuthorizationRedirectPolicy(t *testing.T) {
+	const token = "Bearer DUMMY_TOKEN_TEST"
+
+	cases := []struct {
+		name       string
+		originHost string
+		reqPath    string
+		// originHandler handles the initial connection to originHost (nil if internableRequest skips it).
+		originHandler func(*http.Request) (int, http.Header, string)
+		// hostHandlers maps interned host -> handler invoked on each dial.
+		hostHandlers map[string]func(*http.Request) (int, http.Header, string)
+		wantBody     string
+		wantHops     []recordedInternReq
+	}{
+		{
+			name:       "cross-origin github.com to objects.githubusercontent.com strips auth",
+			originHost: "github.com",
+			reqPath:    "/owner/repo/releases/download/v1.0/asset.bin",
+			originHandler: func(r *http.Request) (int, http.Header, string) {
+				return http.StatusFound, http.Header{
+					"Location": {"https://objects.githubusercontent.com/blob/test-asset?sig=inert"},
+				}, ""
+			},
+			hostHandlers: map[string]func(*http.Request) (int, http.Header, string){
+				"objects.githubusercontent.com": func(r *http.Request) (int, http.Header, string) {
+					return http.StatusOK, nil, "asset-bytes"
+				},
+			},
+			wantBody: "asset-bytes",
+			wantHops: []recordedInternReq{
+				{host: "objects.githubusercontent.com", path: "/blob/test-asset?sig=inert", auth: "", ua: "snirect-test"},
+			},
+		},
+		{
+			name:       "multi-hop github.com to codeload.github.com to objects.githubusercontent.com",
+			originHost: "github.com",
+			reqPath:    "/owner/repo/archive/v1.0/repo.tar.gz",
+			originHandler: func(r *http.Request) (int, http.Header, string) {
+				return http.StatusFound, http.Header{
+					"Location": {"https://codeload.github.com/owner/repo/tar.gz/refs/tags/v1.0"},
+				}, ""
+			},
+			hostHandlers: map[string]func(*http.Request) (int, http.Header, string){
+				"codeload.github.com": func(r *http.Request) (int, http.Header, string) {
+					return http.StatusFound, http.Header{
+						"Location": {"https://objects.githubusercontent.com/archive/v1.0.tar.gz?sig=ok"},
+					}, ""
+				},
+				"objects.githubusercontent.com": func(r *http.Request) (int, http.Header, string) {
+					return http.StatusOK, nil, "tarball-bytes"
+				},
+			},
+			wantBody: "tarball-bytes",
+			wantHops: []recordedInternReq{
+				{host: "codeload.github.com", path: "/owner/repo/tar.gz/refs/tags/v1.0", auth: token, ua: "snirect-test"},
+				{host: "objects.githubusercontent.com", path: "/archive/v1.0.tar.gz?sig=ok", auth: "", ua: "snirect-test"},
+			},
+		},
+		{
+			name:       "same-site github.com to codeload.github.com preserves auth",
+			originHost: "github.com",
+			reqPath:    "/owner/repo/archive/v1.0/repo.zip",
+			originHandler: func(r *http.Request) (int, http.Header, string) {
+				return http.StatusFound, http.Header{
+					"Location": {"https://codeload.github.com/owner/repo/zip/refs/tags/v1.0"},
+				}, ""
+			},
+			hostHandlers: map[string]func(*http.Request) (int, http.Header, string){
+				"codeload.github.com": func(r *http.Request) (int, http.Header, string) {
+					return http.StatusOK, nil, "zip-bytes"
+				},
+			},
+			wantBody: "zip-bytes",
+			wantHops: []recordedInternReq{
+				{host: "codeload.github.com", path: "/owner/repo/zip/refs/tags/v1.0", auth: token, ua: "snirect-test"},
+			},
+		},
+		{
+			name:       "direct internableRequest github.com to codeload.github.com preserves auth",
+			originHost: "GITHUB.COM.",
+			reqPath:    "/owner/repo/tar.gz/refs/tags/v1.0",
+			hostHandlers: map[string]func(*http.Request) (int, http.Header, string){
+				"codeload.github.com": func(r *http.Request) (int, http.Header, string) {
+					return http.StatusOK, nil, "direct-tar-bytes"
+				},
+			},
+			wantBody: "direct-tar-bytes",
+			wantHops: []recordedInternReq{
+				{host: "codeload.github.com", path: "/owner/repo/tar.gz/refs/tags/v1.0", auth: token, ua: "snirect-test"},
+			},
+		},
+		{
+			name:       "bounce-back from objects.githubusercontent.com to codeload.github.com never re-adds auth",
+			originHost: "github.com",
+			reqPath:    "/owner/repo/releases/download/v1.0/bounce.bin",
+			originHandler: func(r *http.Request) (int, http.Header, string) {
+				return http.StatusFound, http.Header{
+					"Location": {"https://objects.githubusercontent.com/bounce?sig=1"},
+				}, ""
+			},
+			hostHandlers: map[string]func(*http.Request) (int, http.Header, string){
+				"objects.githubusercontent.com": func(r *http.Request) (int, http.Header, string) {
+					return http.StatusFound, http.Header{
+						"Location": {"https://codeload.github.com/owner/repo/tar.gz/refs/tags/v1.0"},
+					}, ""
+				},
+				"codeload.github.com": func(r *http.Request) (int, http.Header, string) {
+					return http.StatusOK, nil, "bounced-bytes"
+				},
+			},
+			wantBody: "bounced-bytes",
+			wantHops: []recordedInternReq{
+				{host: "objects.githubusercontent.com", path: "/bounce?sig=1", auth: "", ua: "snirect-test"},
+				{host: "codeload.github.com", path: "/owner/repo/tar.gz/refs/tags/v1.0", auth: "", ua: "snirect-test"},
+			},
+		},
+	}
+
+	origDial := dialInternUpstream
+	t.Cleanup(func() { dialInternUpstream = origDial })
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var gotHops []recordedInternReq
+
+			dialInternUpstream = func(_ *ProxyServer, _ context.Context, host, _ string) (net.Conn, error) {
+				handler, ok := tc.hostHandlers[host]
+				if !ok {
+					return nil, fmt.Errorf("unexpected intern dial to %q", host)
+				}
+				clientSide, serverSide := net.Pipe()
+				go serveOneH1(serverSide, func(r *http.Request) (int, http.Header, string) {
+					mu.Lock()
+					gotHops = append(gotHops, recordedInternReq{
+						host: host,
+						path: r.URL.RequestURI(),
+						auth: r.Header.Get("Authorization"),
+						ua:   r.Header.Get("User-Agent"),
+					})
+					mu.Unlock()
+					return handler(r)
+				})
+				return clientSide, nil
+			}
+
+			remoteClient, remoteServer := net.Pipe()
+			defer remoteClient.Close()
+			if tc.originHandler != nil {
+				go serveOneH1(remoteServer, tc.originHandler)
+			} else {
+				defer remoteServer.Close()
+			}
+
+			req, err := http.NewRequest(http.MethodGet, "https://"+tc.originHost+tc.reqPath, nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set("Authorization", token)
+			req.Header.Set("User-Agent", "snirect-test")
+
+			ps := &ProxyServer{}
+			resp, err := ps.githubRoundTrip(context.Background(), req, remoteClient, bufio.NewReader(remoteClient), tc.originHost, "127.0.0.1:12345")
+			if err != nil {
+				t.Fatalf("githubRoundTrip: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			if string(body) != tc.wantBody {
+				t.Errorf("body = %q, want %q", string(body), tc.wantBody)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(gotHops) != len(tc.wantHops) {
+				t.Fatalf("got %d intern hops (%+v), want %d (%+v)", len(gotHops), gotHops, len(tc.wantHops), tc.wantHops)
+			}
+			for i, want := range tc.wantHops {
+				if gotHops[i] != want {
+					t.Errorf("hop[%d] = %+v, want %+v", i, gotHops[i], want)
+				}
+			}
+		})
 	}
 }
