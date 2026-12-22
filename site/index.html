@@ -61,23 +61,37 @@
       <p class="term-bar">snirect rules list</p>
       <pre><span class="c-dim">=== Built-in Rules ===</span>
 <span class="c-hi">[alter_hostname]</span>
+  <span class="c-dim">...</span>
   *wikipedia.org <span class="c-dim">-&gt;</span> None
+  <span class="c-dim">...</span>
 
 <span class="c-hi">[hosts]</span>
-  *wikipedia.org <span class="c-dim">-&gt;</span> 185.15.59.224</pre>
+  <span class="c-dim">...</span>
+  *wikipedia.org <span class="c-dim">-&gt;</span> 185.15.59.224
+  <span class="c-dim">...</span>
+
+<span class="c-hi">[cert_verify]</span>
+  <span class="c-dim">...</span></pre>
     </div>
 
     <div class="term">
       <p class="term-bar">snirect status</p>
       <pre><span class="c-dim">Config</span>
+  <span class="c-dim">...</span>
   <span class="c-dim">Status:    </span><span class="c-ok">loaded</span>
   <span class="c-dim">Port:      </span>7654
+
 <span class="c-dim">Daemon</span>
-  <span class="c-dim">Port:      </span><span class="c-ok">7654 in use by snirect</span>
+  <span class="c-dim">Port:      </span><span class="c-ok">7654 in use by snirect</span>  (proxy running)
+
 <span class="c-dim">Certificate</span>
+  <span class="c-dim">File:      </span><span class="c-ok">exists</span>
   <span class="c-dim">Trust:     </span><span class="c-ok">installed</span>
+
 <span class="c-dim">Proxy</span>
-  <span class="c-dim">System:    </span><span class="c-ok">enabled</span></pre>
+  <span class="c-dim">System:    </span><span class="c-ok">enabled</span>
+
+<span class="c-dim">...</span></pre>
     </div>
   </section>
 
@@ -92,7 +106,7 @@
         </div>
         <span class="arrow" aria-hidden="true"></span>
         <div class="node">
-          <span class="k">前置</span>
+          <span class="k">目标 IP</span>
           <b>185.15.59.224</b>
         </div>
         <span class="arrow" aria-hidden="true"></span>
@@ -110,9 +124,9 @@
         </div>
         <span class="arrow" aria-hidden="true"></span>
         <div class="node">
-          <span class="k">前置</span>
+          <span class="k">直连目标 IP</span>
           <b>185.15.59.224</b>
-          <em>境内纯净 IP</em>
+          <em>Wikimedia 直连 · 无中转</em>
         </div>
         <span class="arrow" aria-hidden="true"></span>
         <div class="node is-ok-node">
@@ -121,7 +135,7 @@
         </div>
       </div>
     </div>
-    <p class="block-foot">同一个境内前置，两条路只差一个 SNI：流量不出境，差的只是握手能不能被认出来。</p>
+    <p class="block-foot">直连目标 IP 185.15.59.224，不经第三方中转服务器；两条路只差一个 SNI——剥离明文域名后，TLS 握手不再被识别重置。</p>
   </section>
 
   <section class="block">
