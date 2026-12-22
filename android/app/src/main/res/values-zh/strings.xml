@@ -217,4 +217,33 @@
     <string name="label_bytes">字节</string>
     <string name="filter_system_apps">系统</string>
     <string name="label_system_short">系统</string>
+
+    <!-- 待生效重启提示横幅 -->
+    <string name="vpn_pending_restart_banner">VPN 设置已更改，重新连接后生效。</string>
+    <string name="action_reconnect">重新连接</string>
+
+    <!-- 输入校验与过滤提示 -->
+    <string name="mtu_helper_text">有效范围：1280–9000 字节</string>
+    <string name="mtu_validation_error">请输入 1280 到 9000 之间的数值</string>
+    <string name="dns_upstream_invalid">请输入有效的 https://、tls://、udp:// 或 IP 地址</string>
+    <string name="dns_upstream_duplicate">该服务器已在列表中</string>
+    <string name="dns_bootstrap_invalid">无效的 IP 字面量：%1$s</string>
+    <string name="dns_bootstrap_discard_title">放弃无效的引导 DNS？</string>
+    <string name="dns_bootstrap_discard_msg">您修改的引导 DNS 不是有效的 IP 字面量，无法保存。是否放弃这些更改？</string>
+    <string name="action_discard">放弃</string>
+    <string name="action_keep_editing">继续编辑</string>
+    <string name="empty_dns_hint">点击 + 添加自定义 DoH、DoT 或 UDP 上游服务器</string>
+    <string name="setting_whitelist_apps_global">全局模式下不生效（已选 %1$d 个）</string>
+    <string name="filter_mode_active_badge">当前模式：%1$s</string>
+    <string name="filter_mode_global_hint">切换到白名单或黑名单模式后生效</string>
+    <string name="filter_allow_empty_warning">白名单模式下没有生效的应用，将回退为全局模式</string>
+
+    <!-- 上下文空状态提示 -->
+    <string name="empty_apps_search_hint">没有匹配的应用，请尝试其他名称或包名。</string>
+    <string name="empty_apps_selected_hint">尚未选择任何应用，请切换到「全部」进行选择。</string>
+    <string name="empty_apps_browsers_hint">未检测到浏览器应用，可尝试显示系统应用或切换到「全部」。</string>
+    <string name="empty_apps_hint">没有可显示的已安装应用，可尝试开启显示系统应用。</string>
+    <string name="empty_logs_search_hint">没有匹配的日志，请尝试其他关键词。</string>
+    <string name="empty_logs_filter_hint">当前级别暂无日志，请切换到「全部」查看其他日志。</string>
+    <string name="empty_logs_hint">启动 VPN 服务后，日志将显示在这里。</string>
 </resources>

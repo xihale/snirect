@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
@@ -35,6 +36,8 @@ import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ktlib.AppUpdate
 import com.xihale.snirect.ui.components.AppScreenScaffold
+import com.xihale.snirect.ui.components.InlineWarningBanner
+import com.xihale.snirect.ui.components.PendingVpnRestartBanner
 import com.xihale.snirect.ui.components.SOURCE_URL
 import com.xihale.snirect.ui.components.SettingsGroup
 import com.xihale.snirect.ui.components.SettingsOptionRow
@@ -44,6 +47,7 @@ import com.xihale.snirect.ui.components.checkForUpdate
 import com.xihale.snirect.ui.components.openInBrowser
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.AppLogger
+import com.xihale.snirect.util.SettingsValidator
 import kotlinx.coroutines.launch
 
 @Composable
@@ -62,6 +66,7 @@ fun SettingsScreen(
     var language by remember { mutableStateOf(ConfigRepository.LANGUAGE_SYSTEM) }
     var filterMode by remember { mutableIntStateOf(ConfigRepository.FILTER_MODE_NONE) }
     var whitelistPackages by remember { mutableStateOf(setOf<String>()) }
+    var autoExcludedPackages by remember { mutableStateOf(setOf<String>()) }
     var bypassLan by remember { mutableStateOf(true) }
     var nameservers by remember { mutableStateOf<List<String>>(emptyList()) }
     var autoUpdateCheck by remember { mutableStateOf(true) }
@@ -78,6 +83,7 @@ fun SettingsScreen(
     LaunchedEffect(Unit) { repository.language.collect { language = it } }
     LaunchedEffect(Unit) { repository.filterMode.collect { filterMode = it } }
     LaunchedEffect(Unit) { repository.whitelistPackages.collect { whitelistPackages = it } }
+    LaunchedEffect(Unit) { repository.autoExcludedPackages.collect { autoExcludedPackages = it } }
     LaunchedEffect(Unit) { repository.bypassLan.collect { bypassLan = it } }
     LaunchedEffect(Unit) { repository.nameservers.collect { nameservers = it } }
     LaunchedEffect(Unit) { repository.autoUpdateCheck.collect { autoUpdateCheck = it } }
@@ -98,6 +104,8 @@ fun SettingsScreen(
                 .padding(horizontal = SnirectSpacing.marginMobile, vertical = SnirectSpacing.medium),
             verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large)
         ) {
+            PendingVpnRestartBanner()
+
             // 1. GENERAL GROUP
             SettingsGroup(title = stringResource(R.string.group_general)) {
                 SettingsOptionRow(
@@ -135,13 +143,29 @@ fun SettingsScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
+                val isGlobalMode = filterMode == ConfigRepository.FILTER_MODE_NONE
+                val effectiveAllowEmpty = filterMode == ConfigRepository.FILTER_MODE_WHITELIST &&
+                    (whitelistPackages - autoExcludedPackages).isEmpty()
+
                 SettingsTile(
                     icon = Icons.Outlined.Apps,
                     title = stringResource(R.string.setting_whitelist_apps),
-                    subtitle = stringResource(R.string.setting_whitelist_apps_count, whitelistPackages.size),
+                    subtitle = if (isGlobalMode) {
+                        stringResource(R.string.setting_whitelist_apps_global, whitelistPackages.size)
+                    } else {
+                        stringResource(R.string.setting_whitelist_apps_count, whitelistPackages.size)
+                    },
+                    modifier = Modifier.alpha(if (isGlobalMode) 0.6f else 1f),
                     showChevron = true,
                     onClick = { navController.navigate("app_whitelist") }
                 )
+
+                if (effectiveAllowEmpty) {
+                    InlineWarningBanner(
+                        message = stringResource(R.string.filter_allow_empty_warning),
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                    )
+                }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
@@ -162,17 +186,19 @@ fun SettingsScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
+                val toggleBypassLan: (Boolean) -> Unit = { enabled ->
+                    bypassLan = enabled
+                    scope.launch { repository.setBypassLan(enabled) }
+                }
                 SettingsTile(
                     icon = Icons.Outlined.Router,
                     title = stringResource(R.string.setting_bypass_lan),
                     subtitle = stringResource(R.string.setting_bypass_lan_desc),
+                    onClick = { toggleBypassLan(!bypassLan) },
                     trailing = {
                         Switch(
                             checked = bypassLan,
-                            onCheckedChange = {
-                                bypassLan = it
-                                scope.launch { repository.setBypassLan(it) }
-                            }
+                            onCheckedChange = toggleBypassLan
                         )
                     }
                 )
@@ -180,37 +206,43 @@ fun SettingsScreen(
 
             // 3. SECURITY & STARTUP GROUP
             SettingsGroup(title = stringResource(R.string.group_security_startup)) {
+                val toggleActivateOnStartup: (Boolean) -> Unit = { enabled ->
+                    activateOnStartup = enabled
+                    scope.launch { repository.setActivateOnStartup(enabled) }
+                }
                 SettingsTile(
                     icon = Icons.Outlined.PowerSettingsNew,
                     title = stringResource(R.string.setting_active_startup),
                     subtitle = stringResource(R.string.setting_active_startup_desc),
+                    onClick = { toggleActivateOnStartup(!activateOnStartup) },
                     trailing = {
                         Switch(
                             checked = activateOnStartup,
-                            onCheckedChange = {
-                                activateOnStartup = it
-                                scope.launch { repository.setActivateOnStartup(it) }
-                            }
+                            onCheckedChange = toggleActivateOnStartup
                         )
                     }
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
+                val toggleActivateOnBoot: (Boolean) -> Unit = { enabled ->
+                    activateOnBoot = enabled
+                    scope.launch { repository.setActivateOnBoot(enabled) }
+                }
                 SettingsTile(
                     icon = Icons.Outlined.Bolt,
                     title = stringResource(R.string.setting_active_boot),
                     subtitle = stringResource(R.string.setting_active_boot_desc),
+                    onClick = { toggleActivateOnBoot(!activateOnBoot) },
                     trailing = {
                         Switch(
                             checked = activateOnBoot,
-                            onCheckedChange = {
-                                activateOnBoot = it
-                                scope.launch { repository.setActivateOnBoot(it) }
-                            }
+                            onCheckedChange = toggleActivateOnBoot
                         )
                     }
                 )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
                 // High-risk settings live on their own screen — they are
                 // rarely touched and visually loud (error colors).
@@ -324,17 +356,19 @@ fun SettingsScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
+                val toggleAutoUpdateCheck: (Boolean) -> Unit = { enabled ->
+                    autoUpdateCheck = enabled
+                    scope.launch { repository.setAutoUpdateCheck(enabled) }
+                }
                 SettingsTile(
                     icon = Icons.Outlined.SystemUpdate,
                     title = stringResource(R.string.about_auto_check),
                     subtitle = stringResource(R.string.about_auto_check_desc),
+                    onClick = { toggleAutoUpdateCheck(!autoUpdateCheck) },
                     trailing = {
                         Switch(
                             checked = autoUpdateCheck,
-                            onCheckedChange = {
-                                autoUpdateCheck = it
-                                scope.launch { repository.setAutoUpdateCheck(it) }
-                            }
+                            onCheckedChange = toggleAutoUpdateCheck
                         )
                     }
                 )
@@ -373,6 +407,9 @@ fun SettingsScreen(
     // MTU Edit Dialog
     if (showMtuDialog) {
         var tempMtu by remember { mutableStateOf(mtu) }
+        val mtuValidation = SettingsValidator.validateMtu(tempMtu)
+        val isMtuValid = mtuValidation is SettingsValidator.MtuValidationResult.Valid
+
         AlertDialog(
             onDismissRequest = { showMtuDialog = false },
             title = { Text(stringResource(R.string.setting_mtu)) },
@@ -385,6 +422,16 @@ fun SettingsScreen(
                         }
                     },
                     label = { Text(stringResource(R.string.label_bytes)) },
+                    isError = !isMtuValid,
+                    supportingText = {
+                        Text(
+                            text = if (isMtuValid) {
+                                stringResource(R.string.mtu_helper_text)
+                            } else {
+                                stringResource(R.string.mtu_validation_error)
+                            }
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
@@ -392,12 +439,13 @@ fun SettingsScreen(
             },
             confirmButton = {
                 Button(
+                    enabled = isMtuValid,
                     onClick = {
-                        tempMtu.toIntOrNull()?.let { value ->
-                            mtu = value.toString()
-                            scope.launch { repository.setMtu(value) }
+                        if (mtuValidation is SettingsValidator.MtuValidationResult.Valid) {
+                            mtu = mtuValidation.value.toString()
+                            scope.launch { repository.setMtu(mtuValidation.value) }
+                            showMtuDialog = false
                         }
-                        showMtuDialog = false
                     }
                 ) {
                     Text(stringResource(R.string.action_save))

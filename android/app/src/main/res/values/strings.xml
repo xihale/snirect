@@ -217,4 +217,33 @@
     <string name="label_bytes">Bytes</string>
     <string name="filter_system_apps">System</string>
     <string name="label_system_short">SYS</string>
+
+    <!-- Pending VPN Restart Banner -->
+    <string name="vpn_pending_restart_banner">VPN settings changed. Reconnect to apply.</string>
+    <string name="action_reconnect">Reconnect</string>
+
+    <!-- Validation & Filter Warnings -->
+    <string name="mtu_helper_text">Valid range: 1280–9000 bytes</string>
+    <string name="mtu_validation_error">Enter a value between 1280 and 9000</string>
+    <string name="dns_upstream_invalid">Enter a valid https://, tls://, udp://, or IP address</string>
+    <string name="dns_upstream_duplicate">This server is already in the list</string>
+    <string name="dns_bootstrap_invalid">Invalid IP literal: %1$s</string>
+    <string name="dns_bootstrap_discard_title">Discard invalid bootstrap DNS?</string>
+    <string name="dns_bootstrap_discard_msg">Your bootstrap DNS edits are not valid IP literals and cannot be saved. Discard these changes?</string>
+    <string name="action_discard">Discard</string>
+    <string name="action_keep_editing">Keep editing</string>
+    <string name="empty_dns_hint">Tap + to add a custom DoH, DoT, or UDP upstream server</string>
+    <string name="setting_whitelist_apps_global">Inactive in Global mode (%1$d selected)</string>
+    <string name="filter_mode_active_badge">Mode: %1$s</string>
+    <string name="filter_mode_global_hint">Selections apply when switching to Allow or Block mode</string>
+    <string name="filter_allow_empty_warning">Allow mode has no active apps and will fall back to Global mode</string>
+
+    <!-- Context-Aware Empty States -->
+    <string name="empty_apps_search_hint">No apps match your search. Try another name or package.</string>
+    <string name="empty_apps_selected_hint">No apps selected yet. Switch to All to pick apps.</string>
+    <string name="empty_apps_browsers_hint">No browser apps detected. Try showing system apps or switch to All.</string>
+    <string name="empty_apps_hint">No installed apps to display. Try enabling system apps.</string>
+    <string name="empty_logs_search_hint">No logs match your search. Try a different keyword.</string>
+    <string name="empty_logs_filter_hint">No logs recorded at this level yet. Switch to All to view other logs.</string>
+    <string name="empty_logs_hint">Logs will appear here once the VPN service starts.</string>
 </resources>

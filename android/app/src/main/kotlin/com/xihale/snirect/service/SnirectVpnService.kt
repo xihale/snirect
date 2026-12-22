@@ -39,6 +39,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     companion object {
         const val ACTION_START = "com.xihale.snirect.START"
         const val ACTION_STOP = "com.xihale.snirect.STOP"
+        const val ACTION_RESTART = "com.xihale.snirect.RESTART"
         private const val ACTION_DEBUG_AUTO_EXCLUDE = "com.xihale.snirect.debug.AUTO_EXCLUDE"
 
         /** Startup watchdog: engine must be Running within this window. */
@@ -161,6 +162,11 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                 AppLogger.i("VPN Service: Received STOP action")
                 stopVpn()
             }
+            ACTION_RESTART -> {
+                AppLogger.i("VPN Service: Received RESTART action")
+                VpnStatusManager.clearPendingChanges()
+                restartVpn()
+            }
             ACTION_START -> {
                 AppLogger.i("VPN Service: Received START action, isRunning=$isRunning")
                 if (isRunning) {
@@ -258,6 +264,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     /** User- or system-initiated stop; the heavy parts run on serviceScope (IO). */
     private fun stopVpn() {
         AppLogger.i("Stopping VPN Service...")
+        VpnStatusManager.clearPendingChanges()
         beginTeardown(callStopEngine = true)
     }
 
@@ -339,6 +346,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     private suspend fun setupVpn() {
         if (vpnInterface != null) return
 
+        VpnStatusManager.clearPendingChanges()
         AppLogger.i("VPN Setup: Loading configuration...")
         val nameservers = repository.nameservers.first()
         val bootstrapDns = repository.bootstrapDns.first()
@@ -706,7 +714,8 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
      * establish-time-only.
      */
     private fun restartVpn() {
-        AppLogger.i("VPN Service: restarting to apply auto-exclusion")
+        AppLogger.i("VPN Service: restarting to apply updated configuration")
+        VpnStatusManager.clearPendingChanges()
         certRejectStrikes.clear()
         stopVpn()
         try {

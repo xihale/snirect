@@ -1,5 +1,6 @@
 package com.xihale.snirect.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -24,9 +25,11 @@ import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ui.components.AppEmptyState
 import com.xihale.snirect.ui.components.AppScreenScaffold
+import com.xihale.snirect.ui.components.PendingVpnRestartBanner
 import com.xihale.snirect.ui.components.SettingsGroup
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.DnsProbe
+import com.xihale.snirect.util.SettingsValidator
 import kotlinx.coroutines.launch
 
 /** Per-server state of the one-shot connectivity test. */
@@ -43,8 +46,10 @@ fun DnsScreen(
 ) {
     var nameservers by remember { mutableStateOf<List<String>>(emptyList()) }
     var bootstrapDnsText by remember { mutableStateOf("") }
-    // Last persisted value — drives the inline save affordance.
+    // Last persisted value — drives the inline save affordance and back-navigation guard.
     var savedBootstrap by remember { mutableStateOf("") }
+    var savedBootstrapList by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showDiscardBootstrapDialog by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var dialogValue by remember { mutableStateOf("") }
     // Null = adding, otherwise the index being edited.
@@ -59,12 +64,42 @@ fun DnsScreen(
             val joined = bootstrapDns.joinToString(",")
             bootstrapDnsText = joined
             savedBootstrap = joined
+            savedBootstrapList = bootstrapDns
         }
+    }
+
+    val bootstrapValidation = SettingsValidator.validateBootstrapDns(bootstrapDnsText)
+    val hasUnsavedBootstrap = when (bootstrapValidation) {
+        is SettingsValidator.BootstrapDnsValidationResult.Valid -> bootstrapValidation.entries != savedBootstrapList
+        is SettingsValidator.BootstrapDnsValidationResult.Invalid -> bootstrapDnsText.trim() != savedBootstrap
+    }
+
+    val handleBackNavigation: () -> Unit = {
+        if (!hasUnsavedBootstrap) {
+            navController.popBackStack()
+        } else {
+            when (bootstrapValidation) {
+                is SettingsValidator.BootstrapDnsValidationResult.Valid -> {
+                    val entries = bootstrapValidation.entries
+                    savedBootstrap = entries.joinToString(",")
+                    savedBootstrapList = entries
+                    scope.launch { repository.setBootstrapDns(entries) }
+                    navController.popBackStack()
+                }
+                is SettingsValidator.BootstrapDnsValidationResult.Invalid -> {
+                    showDiscardBootstrapDialog = true
+                }
+            }
+        }
+    }
+
+    BackHandler(enabled = hasUnsavedBootstrap) {
+        handleBackNavigation()
     }
 
     AppScreenScaffold(
         title = stringResource(R.string.dns_title),
-        onBack = { navController.popBackStack() },
+        onBack = handleBackNavigation,
         backContentDescription = stringResource(R.string.action_back),
         floatingActionButton = {
             FloatingActionButton(
@@ -89,27 +124,48 @@ fun DnsScreen(
                 .padding(horizontal = SnirectSpacing.marginMobile, vertical = SnirectSpacing.medium),
             verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large)
         ) {
+            PendingVpnRestartBanner()
+
             // 1. BOOTSTRAP DNS GROUP — one field, inline save when it differs
             // from the persisted value.
             SettingsGroup(title = stringResource(R.string.group_bootstrap)) {
+                val isBootstrapValid = bootstrapValidation is SettingsValidator.BootstrapDnsValidationResult.Valid
                 OutlinedTextField(
                     value = bootstrapDnsText,
                     onValueChange = { bootstrapDnsText = it },
                     placeholder = { Text(stringResource(R.string.placeholder_bootstrap_dns)) },
-                    supportingText = { Text(stringResource(R.string.bootstrap_hint)) },
+                    isError = !isBootstrapValid,
+                    supportingText = {
+                        Text(
+                            text = when (bootstrapValidation) {
+                                is SettingsValidator.BootstrapDnsValidationResult.Valid ->
+                                    stringResource(R.string.bootstrap_hint)
+                                is SettingsValidator.BootstrapDnsValidationResult.Invalid ->
+                                    stringResource(R.string.dns_bootstrap_invalid, bootstrapValidation.invalidEntry)
+                            }
+                        )
+                    },
                     trailingIcon = {
-                        if (bootstrapDnsText != savedBootstrap) {
-                            IconButton(onClick = {
-                                val list = bootstrapDnsText
-                                    .split(",")
-                                    .map { value -> value.trim() }
-                                    .filter { value -> value.isNotBlank() }
-                                scope.launch { repository.setBootstrapDns(list) }
-                            }) {
+                        if (hasUnsavedBootstrap) {
+                            IconButton(
+                                enabled = isBootstrapValid,
+                                onClick = {
+                                    if (bootstrapValidation is SettingsValidator.BootstrapDnsValidationResult.Valid) {
+                                        val entries = bootstrapValidation.entries
+                                        savedBootstrap = entries.joinToString(",")
+                                        savedBootstrapList = entries
+                                        scope.launch { repository.setBootstrapDns(entries) }
+                                    }
+                                }
+                            ) {
                                 Icon(
                                     Icons.Outlined.Check,
                                     contentDescription = stringResource(R.string.action_save),
-                                    tint = MaterialTheme.colorScheme.primary
+                                    tint = if (isBootstrapValid) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                    }
                                 )
                             }
                         }
@@ -134,7 +190,8 @@ fun DnsScreen(
                     ) {
                         AppEmptyState(
                             icon = Icons.Outlined.Dns,
-                            title = stringResource(R.string.no_custom_nameservers)
+                            title = stringResource(R.string.no_custom_nameservers),
+                            supportingText = stringResource(R.string.empty_dns_hint)
                         )
                     }
                 } else {
@@ -251,9 +308,42 @@ fun DnsScreen(
         }
     }
 
+    // Discard invalid bootstrap DNS confirmation dialog
+    if (showDiscardBootstrapDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardBootstrapDialog = false },
+            title = { Text(stringResource(R.string.dns_bootstrap_discard_title)) },
+            text = { Text(stringResource(R.string.dns_bootstrap_discard_msg)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDiscardBootstrapDialog = false
+                        navController.popBackStack()
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text(stringResource(R.string.action_discard))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardBootstrapDialog = false }) {
+                    Text(stringResource(R.string.action_keep_editing))
+                }
+            }
+        )
+    }
+
     // Add / edit server dialog (text input, so a dialog stays appropriate).
     if (showAddDialog) {
         val isEditing = editingIndex != null
+        val upstreamValidation = SettingsValidator.validateUpstreamDns(
+            input = dialogValue,
+            existing = nameservers,
+            editingIndex = editingIndex
+        )
+        val isUpstreamValid = upstreamValidation is SettingsValidator.UpstreamDnsValidationResult.Valid
+        val showError = dialogValue.isNotBlank() && !isUpstreamValid
+
         AlertDialog(
             onDismissRequest = {
                 showAddDialog = false
@@ -272,6 +362,21 @@ fun DnsScreen(
                     onValueChange = { dialogValue = it },
                     label = { Text(stringResource(R.string.label_endpoint_url)) },
                     placeholder = { Text(stringResource(R.string.placeholder_endpoint_url)) },
+                    isError = showError,
+                    supportingText = if (showError) {
+                        {
+                            Text(
+                                text = when (upstreamValidation) {
+                                    SettingsValidator.UpstreamDnsValidationResult.Duplicate ->
+                                        stringResource(R.string.dns_upstream_duplicate)
+                                    else ->
+                                        stringResource(R.string.dns_upstream_invalid)
+                                }
+                            )
+                        }
+                    } else {
+                        null
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
@@ -280,9 +385,10 @@ fun DnsScreen(
             },
             confirmButton = {
                 Button(
+                    enabled = isUpstreamValid,
                     onClick = {
-                        if (dialogValue.isNotBlank()) {
-                            val trimmed = dialogValue.trim()
+                        if (upstreamValidation is SettingsValidator.UpstreamDnsValidationResult.Valid) {
+                            val trimmed = upstreamValidation.normalized
                             val newList = nameservers.toMutableList()
                             val index = editingIndex
                             if (index != null && index < newList.size) {

@@ -28,6 +28,9 @@ object VpnStatusManager {
     private val _statusText = MutableStateFlow("DISCONNECTED")
     val statusText = _statusText.asStateFlow()
 
+    private val _hasPendingChanges = MutableStateFlow(false)
+    val hasPendingChanges = _hasPendingChanges.asStateFlow()
+
     @Volatile
     private var failure: String? = null
 
@@ -70,10 +73,29 @@ object VpnStatusManager {
         }
     }
 
+    fun markPendingChanges() {
+        if (_isRunning.value) {
+            _hasPendingChanges.value = true
+        }
+    }
+
+    fun clearPendingChanges() {
+        _hasPendingChanges.value = false
+    }
+
     fun updateStatus(running: Boolean, text: String) {
         when {
-            text.startsWith("FAILED:") -> failure = text.removePrefix("FAILED:")
-            text == "STARTING" -> failure = null
+            text.startsWith("FAILED:") -> {
+                failure = text.removePrefix("FAILED:")
+                _hasPendingChanges.value = false
+            }
+            text == "STARTING" -> {
+                failure = null
+                _hasPendingChanges.value = false
+            }
+            text == "STOPPING" || text == "DISCONNECTED" -> {
+                _hasPendingChanges.value = false
+            }
         }
         // A terminal failure is never overwritten (e.g. by the DISCONNECTED
         // emitted during teardown) — only a new start (STARTING) clears it.
