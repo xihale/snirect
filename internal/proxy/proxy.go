@@ -310,14 +310,19 @@ func (s *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // handleHTTP handles standard HTTP requests (PAC, Cert download, or HTTP->HTTPS redirect).
 func (s *ProxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case strings.HasPrefix(r.URL.Path, "/pac/"):
+	case !r.URL.IsAbs() && r.URL.Host == "" && strings.HasPrefix(r.URL.Path, "/pac/"):
 		s.handlePAC(w, r)
-	case strings.HasPrefix(r.URL.Path, "/CERT/root."):
+	case !r.URL.IsAbs() && r.URL.Host == "" && strings.HasPrefix(r.URL.Path, "/CERT/root."):
 		s.handleCertDownload(w, r)
 	default:
+		if !r.URL.IsAbs() || r.URL.Scheme != "http" || r.URL.Host == "" {
+			http.NotFound(w, r)
+			return
+		}
 		// Redirect HTTP to HTTPS
-		targetURL := "https://" + strings.TrimPrefix(r.URL.String(), "http://")
-		http.Redirect(w, r, targetURL, http.StatusMovedPermanently)
+		target := *r.URL
+		target.Scheme = "https"
+		http.Redirect(w, r, target.String(), http.StatusMovedPermanently)
 	}
 }
 
