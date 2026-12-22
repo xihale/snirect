@@ -246,9 +246,12 @@ func TestGetCertificate_ExpiredCacheEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateCertificate failed: %v", err)
 	}
-	cm.certCache.Store("github.com", &tls.Certificate{
-		Certificate: [][]byte{derBytes},
-		PrivateKey:  priv,
+	cm.certCache.Store("github.com", &cachedCert{
+		host: "github.com",
+		cert: &tls.Certificate{
+			Certificate: [][]byte{derBytes},
+			PrivateKey:  priv,
+		},
 	})
 
 	cert, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: "github.com"})
@@ -482,12 +485,15 @@ func TestCertManager_CacheCapAndPrune(t *testing.T) {
 
 	// Verify pruneExpired removes entries past Leaf.NotAfter without re-parsing DER.
 	if v, ok := cm.certCache.Load("c.example"); ok {
-		orig := v.(*tls.Certificate)
+		orig := v.(*cachedCert).cert
 		expiredCopy := *orig
 		leafCopy := *orig.Leaf
 		leafCopy.NotAfter = time.Now().Add(-time.Minute)
 		expiredCopy.Leaf = &leafCopy
-		cm.certCache.Store("c.example", &expiredCopy)
+		cm.certCache.Store("c.example", &cachedCert{
+			host: "c.example",
+			cert: &expiredCopy,
+		})
 	}
 	cm.pruneExpired(time.Now())
 	if _, ok := cm.certCache.Load("c.example"); ok {
@@ -496,4 +502,142 @@ func TestCertManager_CacheCapAndPrune(t *testing.T) {
 	if _, ok := cm.certCache.Load("d.example"); !ok {
 		t.Error("valid entry d.example should not be pruned")
 	}
+}
+
+func TestCertManager_ClockEvictionPreservesHotHost(t *testing.T) {
+	tmpDir := t.TempDir()
+	cm, err := NewCertificateManager(tmpDir+"/root.crt", tmpDir+"/root.key")
+	if err != nil {
+		t.Fatalf("NewCertificateManager failed: %v", err)
+	}
+	defer cm.Close()
+	cm.SetMaxCacheSize(4)
+
+	hotHI := &tls.ClientHelloInfo{ServerName: "hot.example"}
+	hotCert, err := cm.GetCertificate(hotHI)
+	if err != nil {
+		t.Fatalf("GetCertificate(hot.example): %v", err)
+	}
+
+	// Repeatedly hit hot.example while churning through cold hosts well beyond the cache limit.
+	for i := 0; i < 12; i++ {
+		got, err := cm.GetCertificate(hotHI)
+		if err != nil {
+			t.Fatalf("hot hit %d: %v", i, err)
+		}
+		if got != hotCert {
+			t.Fatalf("iteration %d: hot.example was evicted and re-minted (%p != %p)", i, got, hotCert)
+		}
+		coldHI := &tls.ClientHelloInfo{ServerName: fmt.Sprintf("cold-%d.example", i)}
+		if _, err := cm.GetCertificate(coldHI); err != nil {
+			t.Fatalf("GetCertificate(%s): %v", coldHI.ServerName, err)
+		}
+	}
+
+	got, err := cm.GetCertificate(hotHI)
+	if err != nil {
+		t.Fatalf("final hot hit: %v", err)
+	}
+	if got != hotCert {
+		t.Fatalf("hot.example should remain cached without re-minting (%p != %p)", got, hotCert)
+	}
+	if _, ok := cm.certCache.Load("cold-0.example"); ok {
+		t.Error("cold-0.example should have been evicted")
+	}
+}
+
+func TestCertManager_ClockEvictionAllHotAndShrink(t *testing.T) {
+	tmpDir := t.TempDir()
+	cm, err := NewCertificateManager(tmpDir+"/root.crt", tmpDir+"/root.key")
+	if err != nil {
+		t.Fatalf("NewCertificateManager failed: %v", err)
+	}
+	defer cm.Close()
+	cm.SetMaxCacheSize(4)
+
+	hosts := []string{"h1.example", "h2.example", "h3.example", "h4.example"}
+	for _, h := range hosts {
+		hi := &tls.ClientHelloInfo{ServerName: h}
+		if _, err := cm.GetCertificate(hi); err != nil {
+			t.Fatalf("initial GetCertificate(%s): %v", h, err)
+		}
+		// Second call marks used == true on every entry.
+		if _, err := cm.GetCertificate(hi); err != nil {
+			t.Fatalf("warm GetCertificate(%s): %v", h, err)
+		}
+	}
+
+	// Inserting a 5th host when all 4 entries have used == true must terminate
+	// and evict the oldest entry (h1.example).
+	if _, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: "h5.example"}); err != nil {
+		t.Fatalf("GetCertificate(h5.example): %v", err)
+	}
+	if _, ok := cm.certCache.Load("h1.example"); ok {
+		t.Error("h1.example should have been evicted after full CLOCK pass")
+	}
+	for _, h := range []string{"h2.example", "h3.example", "h4.example", "h5.example"} {
+		if _, ok := cm.certCache.Load(h); !ok {
+			t.Errorf("expected %s to remain cached", h)
+		}
+	}
+
+	// Mark h2.example and h3.example hot, then shrink limit to 2: cold entries
+	// (h4.example, h5.example) should be evicted first.
+	for _, h := range []string{"h2.example", "h3.example"} {
+		if _, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: h}); err != nil {
+			t.Fatalf("warm GetCertificate(%s): %v", h, err)
+		}
+	}
+	cm.SetMaxCacheSize(2)
+	for _, h := range []string{"h2.example", "h3.example"} {
+		if _, ok := cm.certCache.Load(h); !ok {
+			t.Errorf("hot entry %s should survive SetMaxCacheSize(2)", h)
+		}
+	}
+	for _, h := range []string{"h4.example", "h5.example"} {
+		if _, ok := cm.certCache.Load(h); ok {
+			t.Errorf("cold entry %s should have been evicted by SetMaxCacheSize(2)", h)
+		}
+	}
+}
+
+func TestCertManager_ClockConcurrentAccessAndEviction(t *testing.T) {
+	tmpDir := t.TempDir()
+	cm, err := NewCertificateManager(tmpDir+"/root.crt", tmpDir+"/root.key")
+	if err != nil {
+		t.Fatalf("NewCertificateManager failed: %v", err)
+	}
+	defer cm.Close()
+	cm.SetMaxCacheSize(4)
+
+	var wg sync.WaitGroup
+	// Concurrent hot readers.
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			hi := &tls.ClientHelloInfo{ServerName: fmt.Sprintf("hot-%d.example", id%2)}
+			for i := 0; i < 200; i++ {
+				if _, err := cm.GetCertificate(hi); err != nil {
+					t.Errorf("hot reader %d: %v", id, err)
+					return
+				}
+			}
+		}(r)
+	}
+	// Concurrent cold inserters driving evictions.
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 16; i++ {
+				hi := &tls.ClientHelloInfo{ServerName: fmt.Sprintf("cold-%d-%d.example", id, i)}
+				if _, err := cm.GetCertificate(hi); err != nil {
+					t.Errorf("cold writer %d: %v", id, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
 }

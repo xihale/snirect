@@ -61,3 +61,46 @@ func BenchmarkCertManager_GetCertificate_Warm(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkCertManager_GetCertificate_MixedHotCold(b *testing.B) {
+	tmpDir := b.TempDir()
+	cm, err := NewCertificateManager(tmpDir+"/root.crt", tmpDir+"/root.key")
+	if err != nil {
+		b.Fatalf("NewCertificateManager: %v", err)
+	}
+	defer cm.Close()
+	cm.SetMaxCacheSize(128)
+
+	const (
+		hotCount  = 96
+		coldCount = 512
+	)
+	hotHosts := make([]*tls.ClientHelloInfo, hotCount)
+	for i := 0; i < hotCount; i++ {
+		hotHosts[i] = &tls.ClientHelloInfo{ServerName: fmt.Sprintf("hot-%d.example.com", i)}
+		if _, err := cm.GetCertificate(hotHosts[i]); err != nil {
+			b.Fatalf("hot setup %d: %v", i, err)
+		}
+	}
+	coldHosts := make([]*tls.ClientHelloInfo, coldCount)
+	for i := 0; i < coldCount; i++ {
+		coldHosts[i] = &tls.ClientHelloInfo{ServerName: fmt.Sprintf("cold-%d.example.com", i)}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	coldIdx := 0
+	for i := 0; i < b.N; i++ {
+		var hi *tls.ClientHelloInfo
+		if i%32 == 0 {
+			hi = coldHosts[coldIdx%coldCount]
+			coldIdx++
+		} else {
+			hi = hotHosts[i%hotCount]
+		}
+		if _, err := cm.GetCertificate(hi); err != nil {
+			b.Fatalf("GetCertificate(%s): %v", hi.ServerName, err)
+		}
+	}
+}
+
