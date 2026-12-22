@@ -271,11 +271,9 @@ func parseUpstream(addr string, timeout time.Duration, dialer *net.Dialer, resol
 		// DialContext also resolves hostname DoH via bootstrap so the system
 		// resolver (127.0.0.1:53 on Android VPN) is never consulted. TLS SNI
 		// still uses the original URL host.
-		transport := &http.Transport{
-			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-				return dialResolved(ctx, network, address, dialer, resolve, timeout)
-			},
-		}
+		transport := newDoHTransport(func(ctx context.Context, network, address string) (net.Conn, error) {
+			return dialResolved(ctx, network, address, dialer, resolve, timeout)
+		}, timeout)
 		return &dohUpstream{addr: addr, client: &http.Client{Timeout: timeout, Transport: transport}, dialer: dialer}, nil
 	}
 	if strings.HasPrefix(addr, "tls://") {
@@ -564,6 +562,29 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 	return nil, err
 }
 
+const (
+	dohMaxIdleConns        = 32
+	dohMaxIdleConnsPerHost = 16
+	dohIdleConnTimeout     = 90 * time.Second
+	dohDefaultTLSTimeout   = 5 * time.Second
+	dohMaxErrorBodyDrain   = 4096
+)
+
+func newDoHTransport(dialContext func(ctx context.Context, network, address string) (net.Conn, error), timeout time.Duration) *http.Transport {
+	tlsTimeout := timeout
+	if tlsTimeout <= 0 {
+		tlsTimeout = dohDefaultTLSTimeout
+	}
+	return &http.Transport{
+		DialContext:         dialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        dohMaxIdleConns,
+		MaxIdleConnsPerHost: dohMaxIdleConnsPerHost,
+		IdleConnTimeout:     dohIdleConnTimeout,
+		TLSHandshakeTimeout: tlsTimeout,
+	}
+}
+
 type dohUpstream struct {
 	addr          string
 	client        *http.Client
@@ -572,6 +593,13 @@ type dohUpstream struct {
 }
 
 func (u *dohUpstream) Address() string { return u.addr }
+
+func (u *dohUpstream) Close() error {
+	if u.client != nil {
+		u.client.CloseIdleConnections()
+	}
+	return nil
+}
 
 func (u *dohUpstream) Exchange(m *dns.Msg) (*dns.Msg, error) {
 	ctx := context.Background()
@@ -586,10 +614,8 @@ func (u *dohUpstream) Exchange(m *dns.Msg) (*dns.Msg, error) {
 func (u *dohUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
 	if u.dialer != nil {
 		u.transportOnce.Do(func() {
-			if u.client.Transport == nil {
-				u.client.Transport = &http.Transport{
-					DialContext: u.dialer.DialContext,
-				}
+			if u.client != nil && u.client.Transport == nil {
+				u.client.Transport = newDoHTransport(u.dialer.DialContext, u.client.Timeout)
 			}
 		})
 	}
@@ -612,6 +638,7 @@ func (u *dohUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, dohMaxErrorBodyDrain))
 		return nil, fmt.Errorf("doh status code: %d", resp.StatusCode)
 	}
 
