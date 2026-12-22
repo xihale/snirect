@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/xihale/snirect/internal/logger"
@@ -24,19 +23,6 @@ type TLSConnection interface {
 
 // MatchHostname verifies that the certificate matches the given hostname.
 func MatchHostname(cert *x509.Certificate, hostname string, policy rules.CertPolicy) bool {
-	if strings.ContainsAny(hostname, "*?$") {
-		for _, dnsName := range cert.DNSNames {
-			if rules.MatchHost(hostname, dnsName) {
-				return true
-			}
-		}
-		if len(cert.DNSNames) == 0 && cert.Subject.CommonName != "" {
-			if rules.MatchHost(hostname, cert.Subject.CommonName) {
-				return true
-			}
-		}
-	}
-
 	// 1. Strict Check (Standard Library)
 	err := cert.VerifyHostname(hostname)
 	if err == nil {

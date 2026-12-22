@@ -39,6 +39,25 @@ func TestMatchHostname(t *testing.T) {
 			}
 		})
 	}
+
+	unrelatedCert := &x509.Certificate{
+		DNSNames: []string{"unrelated.example.com"},
+	}
+	wildcardHostnames := []string{"*", "*.com", "*example.com", "?", "$"}
+	for _, strict := range []bool{true, false} {
+		policy := rules.CertPolicy{Enabled: true, Strict: strict}
+		for _, host := range wildcardHostnames {
+			mode := "Loose"
+			if strict {
+				mode = "Strict"
+			}
+			t.Run(mode+" - Rejects "+host, func(t *testing.T) {
+				if MatchHostname(unrelatedCert, host, policy) {
+					t.Fatalf("wildcard hostname %q must not match cert for unrelated.example.com (strict=%v)", host, strict)
+				}
+			})
+		}
+	}
 }
 
 func generateTestCert(hasEKU bool, isCA bool, expiry time.Time) (*x509.Certificate, *ecdsa.PrivateKey, error) {
@@ -462,5 +481,23 @@ func TestVerifyCert_DisabledPolicySkipsAll(t *testing.T) {
 	}
 	if !VerifyCert(&mockConn{state: buildConnState(expiredCert)}, "wrong.example.com", "", policy, false) {
 		t.Error("disabled policy should accept any cert")
+	}
+}
+
+func TestVerifyCert_RejectsWildcardSNI(t *testing.T) {
+	leafCert, caCert, roots, err := generateChain(time.Now().Add(24*time.Hour), true, "unrelated.example.com")
+	if err != nil {
+		t.Fatalf("gen chain: %v", err)
+	}
+	tlsConn := &mockConn{state: buildConnState(leafCert, caCert)}
+
+	wildcardHostnames := []string{"*", "*.com", "*example.com", "?", "$"}
+	for _, strict := range []bool{true, false} {
+		policy := rules.CertPolicy{Enabled: true, Strict: strict}
+		for _, host := range wildcardHostnames {
+			if verifyConnCert(tlsConn, host, host, policy, false, roots) {
+				t.Fatalf("verifyConnCert must reject wildcard SNI %q (strict=%v)", host, strict)
+			}
+		}
 	}
 }
