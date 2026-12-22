@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -320,9 +322,18 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	parts.resolver = resolver
 
 	// 3. Local proxy server. Outbound dials use the protect() bypass dialer so
-	//    the proxy's upstream traffic escapes the TUN.
+	//    the proxy's upstream traffic escapes the TUN. A fresh per-session
+	//    token authenticates the loopback hop from netstackBridge so local apps
+	//    cannot spoof X-Snirect-Uid / X-Snirect-Src attribution headers.
+	authToken, err := generateInternalAuthToken()
+	if err != nil {
+		LogError("CORE: Auth Token Init Failed: %v", err)
+		fail(fmt.Sprintf("auth token init failed: %v", err))
+		return
+	}
 	srv := proxy.NewProxyServer(coreCfg, ruleSet, cm, resolver)
 	srv.SetOutboundDialer(bypassDialer)
+	srv.SetInternalAuthToken(authToken)
 	// Cert-pinning telemetry: forward rejected clients to the host app, which
 	// owns the policy (strike counting, auto-exclusion, VPN restart).
 	srv.OnClientCertReject = func(uid int, src, host, reason string) {
@@ -346,7 +357,7 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 		fail(fmt.Sprintf("tun fd: %v", err))
 		return
 	}
-	bridge, err := newNetstackBridge(tun, port, config.MTU, coreCfg, resolver, ruleSet, loopback)
+	bridge, err := newNetstackBridge(tun, port, config.MTU, coreCfg, resolver, ruleSet, loopback, authToken)
 	if err != nil {
 		LogError("CORE: Netstack Init Failed: %v", err)
 		fail(fmt.Sprintf("netstack init failed: %v", err))
@@ -418,6 +429,17 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 
 	LogError("CORE: Engine died: %v", fatal)
 	fireEngineError(gen, cb, fatal.Error())
+}
+
+// generateInternalAuthToken returns a 32-byte cryptographically random hex
+// token used to authenticate loopback CONNECT requests between netstackBridge
+// and ProxyServer for a single engine session.
+func generateInternalAuthToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 // isCurrentEpoch reports whether gen is still the live engine generation.
