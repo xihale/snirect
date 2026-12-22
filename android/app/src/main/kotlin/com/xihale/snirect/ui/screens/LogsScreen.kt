@@ -74,15 +74,17 @@ import java.util.Locale
 fun LogsScreen(navController: NavController) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val logs = MainActivity.logBuffer
+    val logSnapshot = MainActivity.logSnapshot
+    val logs = logSnapshot.entries
+    val countsByLevel = logSnapshot.countsByLevel
+    val revision = logSnapshot.revision
     val listState = rememberLazyListState()
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedLevel by remember { mutableStateOf<LogLevel?>(null) }
     var showClearDialog by remember { mutableStateOf(false) }
 
-    val logCount = logs.size
-    val filteredLogs: List<LogEntry> = remember(logCount, searchQuery, selectedLevel) {
+    val filteredLogs: List<LogEntry> = remember(revision, searchQuery, selectedLevel) {
         if (selectedLevel == null && searchQuery.isEmpty()) {
             logs
         } else {
@@ -93,15 +95,10 @@ fun LogsScreen(navController: NavController) {
         }
     }
 
-    // Counts for filter chips
-    val countsByLevel = remember(logCount) {
-        logs.groupingBy { it.level }.eachCount()
-    }
-
     val dateFormat = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()) }
 
     // Follow incoming logs when user is at the bottom
-    LaunchedEffect(filteredLogs.size) {
+    LaunchedEffect(revision, filteredLogs.size) {
         if (filteredLogs.isEmpty()) return@LaunchedEffect
         val info = listState.layoutInfo
         val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -299,7 +296,7 @@ fun LogsScreen(navController: NavController) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        logs.clear()
+                        MainActivity.clearLogs()
                         showClearDialog = false
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
@@ -500,8 +497,14 @@ private fun LogItemCard(
             }
 
             // Body: Syntax-highlighted log message
+            val keyColor = MaterialTheme.colorScheme.secondary
+            val valueColor = if (isDark) Color(0xFF80CBC4) else Color(0xFF00796B)
+            val errorColor = MaterialTheme.colorScheme.error
+            val formattedBody = remember(parsed.body, keyColor, valueColor, errorColor) {
+                formatLogMessage(parsed.body, keyColor, valueColor, errorColor)
+            }
             Text(
-                text = formatLogMessage(parsed.body, isDark),
+                text = formattedBody,
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.5.sp,
@@ -513,15 +516,17 @@ private fun LogItemCard(
     }
 }
 
-private data class ParsedLog(val module: String?, val body: String)
+private val MODULE_TAG_REGEX = Regex("^\\[([a-zA-Z0-9_-]+)\\]\\s*(.*)$")
+private val KV_TOKEN_REGEX = Regex("([a-zA-Z_]+)=([^\\s]+)")
+
+internal data class ParsedLog(val module: String?, val body: String)
 
 /**
  * Extracts optional module tags like "[dns] query..." or "[upstream] connected..."
  */
-private fun parseLogMessage(raw: String): ParsedLog {
+internal fun parseLogMessage(raw: String): ParsedLog {
     val trimmed = raw.trim()
-    val moduleRegex = Regex("^\\[([a-zA-Z0-9_-]+)\\]\\s*(.*)$")
-    val match = moduleRegex.find(trimmed)
+    val match = MODULE_TAG_REGEX.find(trimmed)
     return if (match != null) {
         ParsedLog(module = match.groupValues[1], body = match.groupValues[2])
     } else {
@@ -532,17 +537,16 @@ private fun parseLogMessage(raw: String): ParsedLog {
 /**
  * Formats key=value tokens (e.g. error="...", addr="127.0.0.1:9") with subtle MD3 syntax tinting.
  */
-@Composable
-private fun formatLogMessage(text: String, isDark: Boolean): androidx.compose.ui.text.AnnotatedString {
-    val keyColor = MaterialTheme.colorScheme.secondary
-    val valueColor = if (isDark) Color(0xFF80CBC4) else Color(0xFF00796B)
-    val errorColor = MaterialTheme.colorScheme.error
-
+internal fun formatLogMessage(
+    text: String,
+    keyColor: Color,
+    valueColor: Color,
+    errorColor: Color,
+): androidx.compose.ui.text.AnnotatedString {
     return buildAnnotatedString {
-        val kvRegex = Regex("([a-zA-Z_]+)=([^\\s]+)")
         var lastIndex = 0
 
-        for (match in kvRegex.findAll(text)) {
+        for (match in KV_TOKEN_REGEX.findAll(text)) {
             val range = match.range
             if (range.first > lastIndex) {
                 append(text.substring(lastIndex, range.first))
@@ -550,11 +554,12 @@ private fun formatLogMessage(text: String, isDark: Boolean): androidx.compose.ui
 
             val key = match.groupValues[1]
             val value = match.groupValues[2]
+            val isErrorKey = key.contains("err", ignoreCase = true)
 
-            withStyle(SpanStyle(color = if (key.contains("err", ignoreCase = true)) errorColor else keyColor, fontWeight = FontWeight.SemiBold)) {
+            withStyle(SpanStyle(color = if (isErrorKey) errorColor else keyColor, fontWeight = FontWeight.SemiBold)) {
                 append(key + "=")
             }
-            withStyle(SpanStyle(color = if (key.contains("err", ignoreCase = true)) errorColor else valueColor)) {
+            withStyle(SpanStyle(color = if (isErrorKey) errorColor else valueColor)) {
                 append(value)
             }
 
