@@ -55,8 +55,7 @@ import kotlinx.coroutines.launch
 data class AppItem(
     val packageName: String,
     val label: String,
-    val isSystem: Boolean,
-    val icon: ImageBitmap? = null
+    val isSystem: Boolean
 )
 
 /** Quick category filters for the app list. */
@@ -377,6 +376,16 @@ private fun AppSelectionItem(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val icon by produceState<ImageBitmap?>(
+        initialValue = InstalledAppsCache.peekIcon(app.packageName),
+        key1 = app.packageName
+    ) {
+        if (value == null) {
+            value = InstalledAppsCache.loadIcon(context, app.packageName)
+        }
+    }
+
     // Row tint is the only custom bit; the check itself is the platform Checkbox.
     val rowColor by animateColorAsState(
         targetValue = if (isChecked) {
@@ -411,9 +420,10 @@ private fun AppSelectionItem(
                 modifier = Modifier.size(44.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    if (app.icon != null) {
+                    val resolvedIcon = icon
+                    if (resolvedIcon != null) {
                         Image(
-                            bitmap = app.icon,
+                            bitmap = resolvedIcon,
                             contentDescription = app.label,
                             modifier = Modifier.size(32.dp)
                         )
