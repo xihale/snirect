@@ -23,7 +23,7 @@
     <a href="https://github.com/xihale/snirect/blob/main/docs/cli.md">CLI</a>
     <a href="https://github.com/xihale/snirect/blob/main/docs/rules.md">规则</a>
     <a href="https://github.com/xihale/snirect/releases">Releases</a>
-    <a class="btn" href="https://github.com/xihale/snirect/releases">下载</a>
+    <a class="btn" href="#install">下载</a>
   </nav>
 </header>
 
@@ -143,13 +143,98 @@
     <p class="block-foot">根 CA 只装在本机 · 规则编译进二进制 · 运行时不联网拉取</p>
   </section>
 
-  <section class="install">
-    <code id="install-cmd">snirect cert install &amp;&amp; snirect run -s</code>
-    <button class="copy" type="button" data-copy="snirect cert install &amp;&amp; snirect run -s">复制</button>
-  </section>
+  <section id="install" class="install-section" aria-label="安装与下载">
+    <div class="platform-tabs" role="tablist" aria-label="平台选择">
+      <button id="tab-linux" class="platform-tab" role="tab" type="button" aria-selected="true" aria-controls="panel-linux" data-platform="linux" tabindex="0">Linux</button>
+      <button id="tab-macos" class="platform-tab" role="tab" type="button" aria-selected="false" aria-controls="panel-macos" data-platform="macos" tabindex="-1">macOS</button>
+      <button id="tab-windows" class="platform-tab" role="tab" type="button" aria-selected="false" aria-controls="panel-windows" data-platform="windows" tabindex="-1">Windows</button>
+      <button id="tab-android" class="platform-tab" role="tab" type="button" aria-selected="false" aria-controls="panel-android" data-platform="android" tabindex="-1">Android</button>
+      <button id="tab-ios" class="platform-tab" role="tab" type="button" aria-selected="false" aria-controls="panel-ios" data-platform="ios" tabindex="-1">iOS (Beta)</button>
+    </div>
 
-  <section class="platforms">
-    <span>Linux</span><span>macOS</span><span>Windows</span><span>Android</span>
+    <div id="panel-linux" class="install-panel" role="tabpanel" aria-labelledby="tab-linux">
+      <div class="install-term">
+        <p class="install-head">Linux · v* 二进制 / AUR</p>
+        <ol class="install-steps">
+          <li>1. 下载 <code>snirect-linux-amd64</code> / <code>snirect-linux-arm64</code>，或 Arch Linux 通过 AUR 安装 <code>snirect</code> / <code>snirect-bin</code></li>
+          <li>2. 安装本机根 CA（含 certutil 时自动写入 NSS 信任库）并启动系统 PAC 代理</li>
+        </ol>
+        <div class="install-cmd">
+          <code>snirect cert install &amp;&amp; snirect run -s</code>
+          <button class="copy" type="button" data-copy="snirect cert install &amp;&amp; snirect run -s">复制</button>
+        </div>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases">下载 Linux 二进制</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md">查看证书信任指南 (docs/cert.md)</a>
+      </div>
+    </div>
+
+    <div id="panel-macos" class="install-panel" role="tabpanel" aria-labelledby="tab-macos" hidden>
+      <div class="install-term">
+        <p class="install-head">macOS · v* 二进制 (arm64 / amd64)</p>
+        <ol class="install-steps">
+          <li>1. 从 Releases 下载 <code>snirect-darwin-arm64</code>（Apple Silicon）或 <code>snirect-darwin-amd64</code>（Intel）</li>
+          <li>2. 授予执行权限后安装根 CA 至系统钥匙串并启动本地代理</li>
+        </ol>
+        <div class="install-cmd">
+          <code>snirect cert install &amp;&amp; snirect run -s</code>
+          <button class="copy" type="button" data-copy="snirect cert install &amp;&amp; snirect run -s">复制</button>
+        </div>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases">下载 macOS 二进制</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md">查看证书信任指南 (docs/cert.md)</a>
+      </div>
+    </div>
+
+    <div id="panel-windows" class="install-panel" role="tabpanel" aria-labelledby="tab-windows" hidden>
+      <div class="install-term">
+        <p class="install-head">Windows · v* 二进制 (amd64 / arm64)</p>
+        <ol class="install-steps">
+          <li>1. 从 Releases 下载 <code>snirect-windows-amd64.exe</code> 或 <code>snirect-windows-arm64.exe</code></li>
+          <li>2. 安装根 CA 至当前用户受信任根证书颁发机构并启动系统 PAC 代理</li>
+        </ol>
+        <div class="install-cmd">
+          <code>snirect cert install &amp;&amp; snirect run -s</code>
+          <button class="copy" type="button" data-copy="snirect cert install &amp;&amp; snirect run -s">复制</button>
+        </div>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases">下载 Windows 二进制</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md">查看证书信任指南 (docs/cert.md)</a>
+      </div>
+    </div>
+
+    <div id="panel-android" class="install-panel" role="tabpanel" aria-labelledby="tab-android" hidden>
+      <div class="install-term">
+        <p class="install-head">Android · android-v* 独立发版</p>
+        <ol class="install-steps">
+          <li>1. 下载 <code>snirect-android-arm64-*.apk</code>（模拟器用 <code>x86_64</code>）并安装</li>
+          <li>2. 应用内导出根证书并在系统设置中安装为 CA 证书（Android 7+ 用户证书限制见下方文档）</li>
+          <li>3. 开启本地 VPN（<code>VpnService</code>）通道即可生效，证书固定应用将自动排除直连</li>
+        </ol>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases?q=android-v">下载 Android APK</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md#android-%E7%94%A8%E6%88%B7%E8%AF%81%E4%B9%A6%E9%99%90%E5%88%B6">查看 Android 证书限制 (docs/cert.md)</a>
+      </div>
+    </div>
+
+    <div id="panel-ios" class="install-panel" role="tabpanel" aria-labelledby="tab-ios" hidden>
+      <div class="install-term">
+        <p class="install-head">iOS 17+ · ios-v* 独立发版</p>
+        <ol class="install-steps">
+          <li>1. 下载未签名 <code>arm64</code> IPA（<code>snirect-ios-arm64-*.ipa</code>）</li>
+          <li>2. 使用 TrollStore 直接安装，或使用付费 Apple Developer 证书重签（需 <code>packet-tunnel-provider</code> 权限，免费账号不支持）</li>
+          <li>3. 应用内导出并安装 <code>.mobileconfig</code> 根证书，前往 设置 &gt; 通用 &gt; 关于本机 &gt; 证书信任设置（Settings &gt; General &gt; About &gt; Certificate Trust Settings）开启完全信任</li>
+        </ol>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases?q=ios-v">下载 iOS IPA</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md#ios-%E8%AF%81%E4%B9%A6%E5%AE%89%E8%A3%85%E4%B8%8E%E5%AE%8C%E5%85%A8%E4%BF%A1%E4%BB%BB">查看 iOS 证书信任指南 (docs/cert.md)</a>
+      </div>
+    </div>
   </section>
 </main>
 
