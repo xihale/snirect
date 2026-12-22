@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.xihale.snirect.service.VpnStatusManager
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -110,41 +111,144 @@ class ConfigRepository(
         }
     }
 
-    suspend fun setNameservers(servers: List<String>) =
-        context.dataStore.edit {
-            it[KEY_NAMESERVERS] = servers.joinToString(",")
+    suspend fun setNameservers(servers: List<String>) {
+        val serialized = servers.joinToString(",")
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_NAMESERVERS] ?: DEFAULT_NAMESERVERS
+            if (current != serialized) {
+                prefs[KEY_NAMESERVERS] = serialized
+                changed = true
+            }
         }
+        if (changed) VpnStatusManager.markPendingChanges()
+    }
 
-    suspend fun setBootstrapDns(dns: List<String>) =
-        context.dataStore.edit {
-            it[KEY_BOOTSTRAP_DNS] = dns.joinToString(",")
+    suspend fun setBootstrapDns(dns: List<String>) {
+        val serialized = dns.joinToString(",")
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_BOOTSTRAP_DNS] ?: DEFAULT_BOOTSTRAP_DNS
+            if (current != serialized) {
+                prefs[KEY_BOOTSTRAP_DNS] = serialized
+                changed = true
+            }
         }
+        if (changed) VpnStatusManager.markPendingChanges()
+    }
 
-    suspend fun setCheckHostname(check: Boolean) = context.dataStore.edit { it[KEY_CHECK_HOSTNAME] = check }
-    suspend fun setMtu(mtu: Int) = context.dataStore.edit { it[KEY_MTU] = mtu }
-    suspend fun setLogLevel(level: String) = context.dataStore.edit { it[KEY_LOG_LEVEL] = level }
+    suspend fun setCheckHostname(check: Boolean) {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_CHECK_HOSTNAME] ?: true
+            if (current != check) {
+                prefs[KEY_CHECK_HOSTNAME] = check
+                changed = true
+            }
+        }
+        if (changed) VpnStatusManager.markPendingChanges()
+    }
+
+    suspend fun setMtu(mtu: Int) {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_MTU] ?: 1500
+            if (current != mtu) {
+                prefs[KEY_MTU] = mtu
+                changed = true
+            }
+        }
+        if (changed) VpnStatusManager.markPendingChanges()
+    }
+
+    suspend fun setLogLevel(level: String) {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_LOG_LEVEL] ?: "info"
+            if (current != level) {
+                prefs[KEY_LOG_LEVEL] = level
+                changed = true
+            }
+        }
+        if (changed) VpnStatusManager.markPendingChanges()
+    }
+
     suspend fun setActivateOnStartup(enable: Boolean) = context.dataStore.edit { it[KEY_ACTIVATE_ON_STARTUP] = enable }
     suspend fun setActivateOnBoot(enable: Boolean) = context.dataStore.edit { it[KEY_ACTIVATE_ON_BOOT] = enable }
     suspend fun setSkipCertCheck(skip: Boolean) = context.dataStore.edit { it[KEY_SKIP_CERT_CHECK] = skip }
     suspend fun setLanguage(lang: String) = context.dataStore.edit { it[KEY_LANGUAGE] = lang }
-    suspend fun setFilterMode(mode: Int) = context.dataStore.edit { it[KEY_FILTER_MODE] = mode }
-    suspend fun setWhitelistPackages(packages: Set<String>) = context.dataStore.edit {
-        it[KEY_WHITELIST_PACKAGES] = packages.joinToString(",")
+
+    suspend fun setFilterMode(mode: Int) {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_FILTER_MODE] ?: FILTER_MODE_NONE
+            if (current != mode) {
+                prefs[KEY_FILTER_MODE] = mode
+                changed = true
+            }
+        }
+        if (changed) VpnStatusManager.markPendingChanges()
     }
+
+    suspend fun setWhitelistPackages(packages: Set<String>) {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_WHITELIST_PACKAGES]?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
+            if (current != packages) {
+                prefs[KEY_WHITELIST_PACKAGES] = packages.joinToString(",")
+                changed = true
+            }
+        }
+        if (changed) VpnStatusManager.markPendingChanges()
+    }
+
     suspend fun setAutoBlacklistEnabled(enable: Boolean) = context.dataStore.edit {
         it[KEY_AUTO_BLACKLIST_ENABLED] = enable
     }
-    suspend fun setAutoExcludedPackages(packages: Set<String>) = context.dataStore.edit {
-        it[KEY_AUTO_EXCLUDED_PACKAGES] = packages.joinToString(",")
+
+    suspend fun setAutoExcludedPackages(packages: Set<String>) {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_AUTO_EXCLUDED_PACKAGES]?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
+            if (current != packages) {
+                prefs[KEY_AUTO_EXCLUDED_PACKAGES] = packages.joinToString(",")
+                changed = true
+            }
+        }
+        if (changed) VpnStatusManager.markPendingChanges()
     }
-    suspend fun setBypassLan(enable: Boolean) = context.dataStore.edit { it[KEY_BYPASS_LAN] = enable }
+
+    suspend fun setBypassLan(enable: Boolean) {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_BYPASS_LAN] ?: true
+            if (current != enable) {
+                prefs[KEY_BYPASS_LAN] = enable
+                changed = true
+            }
+        }
+        if (changed) VpnStatusManager.markPendingChanges()
+    }
+
     suspend fun setAutoUpdateCheck(enable: Boolean) = context.dataStore.edit { it[KEY_AUTO_UPDATE_CHECK] = enable }
     suspend fun setUpdateCheckInterval(mode: Int) = context.dataStore.edit { it[KEY_UPDATE_CHECK_INTERVAL] = mode }
     suspend fun setLastUpdateCheck(epochMs: Long) = context.dataStore.edit { it[KEY_LAST_UPDATE_CHECK] = epochMs }
 
-    suspend fun setIpv6Mode(mode: Int) = context.dataStore.edit { prefs ->
-        prefs[KEY_IPV6_MODE] = mode
-        prefs.remove(KEY_BLOCK_IPV6)
-        prefs.remove(KEY_ENABLE_IPV6)
+    suspend fun setIpv6Mode(mode: Int) {
+        var changed = false
+        context.dataStore.edit { prefs ->
+            val current = prefs[KEY_IPV6_MODE] ?: when {
+                prefs[KEY_BLOCK_IPV6] == true -> IPV6_MODE_ONLY_V4
+                prefs[KEY_ENABLE_IPV6] == true -> IPV6_MODE_FULL_V6
+                else -> IPV6_MODE_EXCLUDE_V6
+            }
+            if (current != mode || prefs.contains(KEY_BLOCK_IPV6) || prefs.contains(KEY_ENABLE_IPV6)) {
+                prefs[KEY_IPV6_MODE] = mode
+                prefs.remove(KEY_BLOCK_IPV6)
+                prefs.remove(KEY_ENABLE_IPV6)
+                changed = current != mode
+            }
+        }
+        if (changed) VpnStatusManager.markPendingChanges()
     }
 }

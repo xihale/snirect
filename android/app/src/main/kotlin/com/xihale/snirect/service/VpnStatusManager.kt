@@ -40,6 +40,9 @@ object VpnStatusManager {
     private val _uiState = MutableStateFlow<VpnUiState>(VpnUiState.Disconnected)
     val uiState: StateFlow<VpnUiState> = _uiState.asStateFlow()
 
+    private val _hasPendingChanges = MutableStateFlow(false)
+    val hasPendingChanges = _hasPendingChanges.asStateFlow()
+
     private val scope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     private var attached = false
 
@@ -78,11 +81,23 @@ object VpnStatusManager {
                         else -> VpnUiState.Disconnected
                     }
                 }
+                if (_uiState.value == VpnUiState.Disconnected) clearPendingChanges()
             }
         }
     }
 
+    fun markPendingChanges() {
+        if (_uiState.value is VpnUiState.Running) {
+            _hasPendingChanges.value = true
+        }
+    }
+
+    fun clearPendingChanges() {
+        _hasPendingChanges.value = false
+    }
+
     fun onStarting() {
+        clearPendingChanges()
         _uiState.value = VpnUiState.Starting
     }
 
@@ -91,18 +106,21 @@ object VpnStatusManager {
     }
 
     fun onStopping() {
+        clearPendingChanges()
         _uiState.update { current ->
             if (current is VpnUiState.Failed) current else VpnUiState.Stopping
         }
     }
 
     fun onDisconnected() {
+        clearPendingChanges()
         _uiState.update { current ->
             if (current is VpnUiState.Failed) current else VpnUiState.Disconnected
         }
     }
 
     fun onFailed(reason: String) {
+        clearPendingChanges()
         _uiState.value = VpnUiState.Failed(reason)
     }
 
@@ -115,11 +133,23 @@ object VpnStatusManager {
 
     fun updateStatus(running: Boolean, text: String) {
         when {
-            text.startsWith("FAILED:") -> onFailed(text.removePrefix("FAILED:"))
-            text == "STARTING" -> onStarting()
-            text == "STOPPING" -> onStopping()
+            text.startsWith("FAILED:") -> {
+                clearPendingChanges()
+                onFailed(text.removePrefix("FAILED:"))
+            }
+            text == "STARTING" -> {
+                clearPendingChanges()
+                onStarting()
+            }
+            text == "STOPPING" -> {
+                clearPendingChanges()
+                onStopping()
+            }
             running || text == "ACTIVE" -> onRunning()
-            else -> onDisconnected()
+            else -> {
+                clearPendingChanges()
+                onDisconnected()
+            }
         }
     }
 
@@ -128,5 +158,6 @@ object VpnStatusManager {
             attached = false
         }
         _uiState.value = VpnUiState.Disconnected
+        _hasPendingChanges.value = false
     }
 }

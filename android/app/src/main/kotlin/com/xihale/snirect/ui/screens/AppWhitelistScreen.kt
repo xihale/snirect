@@ -47,6 +47,8 @@ import com.xihale.snirect.ui.components.AppEmptyState
 import com.xihale.snirect.ui.components.AppScreenScaffold
 import com.xihale.snirect.ui.components.AppSearchField
 import com.xihale.snirect.ui.components.AppTopBarStyle
+import com.xihale.snirect.ui.components.InlineWarningBanner
+import com.xihale.snirect.ui.components.PendingVpnRestartBanner
 import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import kotlinx.coroutines.launch
@@ -73,14 +75,22 @@ fun AppWhitelistScreen(
     var showSystemApps by remember { mutableStateOf(false) }
     var sortBySelectedFirst by remember { mutableStateOf(false) }
     var categoryFilter by remember { mutableStateOf(AppCategoryFilter.All) }
+    var filterMode by remember { mutableIntStateOf(ConfigRepository.FILTER_MODE_NONE) }
     var whitelistPackages by remember { mutableStateOf(setOf<String>()) }
+    var autoExcludedPackages by remember { mutableStateOf(setOf<String>()) }
     val cached = InstalledAppsCache.peek()
     var allApps by remember { mutableStateOf(cached?.apps ?: emptyList()) }
     var browserPackages by remember { mutableStateOf(cached?.browserPackages ?: emptySet()) }
     var isLoading by remember { mutableStateOf(cached == null) }
 
     LaunchedEffect(Unit) {
+        repository.filterMode.collect { filterMode = it }
+    }
+    LaunchedEffect(Unit) {
         repository.whitelistPackages.collect { whitelistPackages = it }
+    }
+    LaunchedEffect(Unit) {
+        repository.autoExcludedPackages.collect { autoExcludedPackages = it }
     }
 
     // Permission first, list second: QUERY_ALL_PACKAGES is an install-time
@@ -158,6 +168,58 @@ fun AppWhitelistScreen(
         backContentDescription = stringResource(R.string.action_back),
         topBarStyle = AppTopBarStyle.Top,
         header = {
+            PendingVpnRestartBanner()
+
+            val filterModeLabel = when (filterMode) {
+                ConfigRepository.FILTER_MODE_WHITELIST -> stringResource(R.string.option_filter_whitelist)
+                ConfigRepository.FILTER_MODE_BLACKLIST -> stringResource(R.string.option_filter_blacklist)
+                else -> stringResource(R.string.option_filter_none)
+            }
+            val effectiveAllowEmpty = filterMode == ConfigRepository.FILTER_MODE_WHITELIST &&
+                (whitelistPackages - autoExcludedPackages).isEmpty()
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (filterMode == ConfigRepository.FILTER_MODE_NONE) {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    }
+                ) {
+                    Text(
+                        text = stringResource(R.string.filter_mode_active_badge, filterModeLabel),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (filterMode == ConfigRepository.FILTER_MODE_NONE) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                if (filterMode == ConfigRepository.FILTER_MODE_NONE) {
+                    Text(
+                        text = stringResource(R.string.filter_mode_global_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            if (effectiveAllowEmpty) {
+                InlineWarningBanner(
+                    message = stringResource(R.string.filter_allow_empty_warning)
+                )
+            }
+
             // Header Search & Counter
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -354,10 +416,16 @@ fun AppWhitelistScreen(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
+                            val emptySupportingText = when {
+                                searchQuery.isNotBlank() -> stringResource(R.string.empty_apps_search_hint)
+                                categoryFilter == AppCategoryFilter.Selected -> stringResource(R.string.empty_apps_selected_hint)
+                                categoryFilter == AppCategoryFilter.Browsers -> stringResource(R.string.empty_apps_browsers_hint)
+                                else -> stringResource(R.string.empty_apps_hint)
+                            }
                             AppEmptyState(
                                 icon = Icons.Outlined.Apps,
                                 title = stringResource(R.string.no_apps_found),
-                                supportingText = stringResource(R.string.search_apps_placeholder)
+                                supportingText = emptySupportingText
                             )
                         }
                     }

@@ -270,10 +270,15 @@ fun LogsScreen(navController: NavController) {
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
+                    val emptySupportingText = when {
+                        searchQuery.isNotBlank() -> stringResource(R.string.empty_logs_search_hint)
+                        selectedLevel != null -> stringResource(R.string.empty_logs_filter_hint)
+                        else -> stringResource(R.string.empty_logs_hint)
+                    }
                     AppEmptyState(
                         icon = Icons.Outlined.Terminal,
                         title = stringResource(R.string.no_logs_found),
-                        supportingText = stringResource(R.string.search_logs_placeholder)
+                        supportingText = emptySupportingText
                     )
                 }
             }

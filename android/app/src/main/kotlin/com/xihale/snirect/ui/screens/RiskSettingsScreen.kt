@@ -15,6 +15,8 @@ import androidx.navigation.NavController
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ui.components.AppScreenScaffold
+import com.xihale.snirect.ui.components.PendingVpnRestartBanner
+import com.xihale.snirect.ui.components.SettingsGroup
 import com.xihale.snirect.ui.components.SettingsRiskGroup
 import com.xihale.snirect.ui.components.SettingsRiskTile
 import com.xihale.snirect.ui.components.SettingsTile
@@ -54,11 +56,18 @@ fun RiskSettingsScreen(
                 .padding(horizontal = SnirectSpacing.marginMobile, vertical = SnirectSpacing.medium),
             verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large)
         ) {
+            PendingVpnRestartBanner()
+
             SettingsRiskGroup(title = stringResource(R.string.group_high_risk)) {
                 SettingsRiskTile(
                     title = stringResource(R.string.setting_skip_cert_check),
-                    subtitle = stringResource(R.string.setting_skip_cert_check_warning),
+                    subtitle = if (skipCertCheck) {
+                        stringResource(R.string.setting_skip_cert_check_warning)
+                    } else {
+                        stringResource(R.string.setting_skip_cert_check_desc)
+                    },
                     checked = skipCertCheck,
+                    isRisky = skipCertCheck,
                     onCheckedChange = {
                         skipCertCheck = it
                         scope.launch { repository.setSkipCertCheck(it) }
@@ -72,6 +81,7 @@ fun RiskSettingsScreen(
                     subtitle = if (checkHostname) stringResource(R.string.setting_check_hostname_desc)
                     else stringResource(R.string.setting_check_hostname_warning),
                     checked = checkHostname,
+                    isRisky = !checkHostname,
                     onCheckedChange = {
                         if (!it) {
                             showHostnameWarningDialog = true
@@ -83,12 +93,13 @@ fun RiskSettingsScreen(
                 )
             }
 
-            SettingsRiskGroup(title = stringResource(R.string.group_auto_blacklist)) {
+            SettingsGroup(title = stringResource(R.string.group_auto_blacklist)) {
                 SettingsRiskTile(
                     title = stringResource(R.string.setting_auto_blacklist),
                     subtitle = if (autoBlacklistEnabled) stringResource(R.string.setting_auto_blacklist_desc)
                     else stringResource(R.string.setting_auto_blacklist_off),
                     checked = autoBlacklistEnabled,
+                    isRisky = false,
                     onCheckedChange = {
                         if (it) {
                             showAutoBlacklistDialog = true
@@ -99,7 +110,7 @@ fun RiskSettingsScreen(
                     }
                 )
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.error.copy(alpha = 0.15f), thickness = 1.dp)
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
                 SettingsTile(
                     icon = Icons.Outlined.Block,

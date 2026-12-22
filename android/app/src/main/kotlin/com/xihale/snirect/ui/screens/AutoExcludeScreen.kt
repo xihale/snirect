@@ -1,5 +1,6 @@
 package com.xihale.snirect.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -25,6 +26,7 @@ import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ui.components.AppEmptyState
 import com.xihale.snirect.ui.components.AppScreenScaffold
 import com.xihale.snirect.ui.components.AppTopBarStyle
+import com.xihale.snirect.ui.components.PendingVpnRestartBanner
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import kotlinx.coroutines.launch
 
@@ -57,6 +59,7 @@ fun AutoExcludeScreen(
         backContentDescription = stringResource(R.string.action_back),
         topBarStyle = AppTopBarStyle.Top,
         header = {
+            PendingVpnRestartBanner()
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -95,7 +98,9 @@ fun AutoExcludeScreen(
         }
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
             contentPadding = PaddingValues(
                 start = SnirectSpacing.marginMobile,
                 top = SnirectSpacing.gutter,
@@ -106,11 +111,17 @@ fun AutoExcludeScreen(
         ) {
             items(excluded.sorted(), key = { it }) { pkg ->
                 val info = appInfo[pkg]
+                val displayLabel = info?.label ?: pkg
                 AutoExcludeItem(
                     packageName = pkg,
-                    label = info?.label ?: pkg,
+                    label = displayLabel,
                     onRemove = {
                         scope.launch { repository.setAutoExcludedPackages(excluded - pkg) }
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.auto_exclude_removed, displayLabel),
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 )
             }

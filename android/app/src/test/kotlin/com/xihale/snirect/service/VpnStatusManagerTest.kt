@@ -2,6 +2,8 @@ package com.xihale.snirect.service
 
 import com.xihale.snirect.ktlib.EngineState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -125,5 +127,46 @@ class VpnStatusManagerTest {
         VpnStatusManager.onStarting()
         VpnStatusManager.onEngineState(EngineState.Idle)
         assertEquals(VpnUiState.Starting, VpnStatusManager.uiState.value)
+    }
+
+    @Test
+    fun markPendingChanges_onlySetsFlagWhileVpnIsRunning() {
+        VpnStatusManager.markPendingChanges()
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.markPendingChanges()
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+    }
+
+    @Test
+    fun statusTransitions_clearPendingChangesOnStopRestartDisconnectOrFailure() {
+        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.markPendingChanges()
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.updateStatus(false, "STOPPING")
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.markPendingChanges()
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.updateStatus(false, "STARTING")
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.markPendingChanges()
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.updateStatus(false, "FAILED:boom")
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+
+        // Engine-side failure also clears the pending-changes flag.
+        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.markPendingChanges()
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+        VpnStatusManager.onEngineState(EngineState.Failed("runtime error"))
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
     }
 }

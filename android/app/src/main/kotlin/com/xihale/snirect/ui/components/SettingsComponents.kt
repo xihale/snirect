@@ -1,13 +1,24 @@
 package com.xihale.snirect.ui.components
 
+import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -16,10 +27,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.xihale.snirect.R
+import com.xihale.snirect.service.SnirectVpnService
+import com.xihale.snirect.service.VpnStatusManager
+import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ui.theme.SnirectMotion
+import com.xihale.snirect.ui.theme.SnirectOnWarning
+import com.xihale.snirect.ui.theme.SnirectWarning
+import com.xihale.snirect.ui.theme.SnirectWarningContainer
+import com.xihale.snirect.ui.theme.SnirectWarningSoft
 
 @Composable
 fun SettingsGroup(
@@ -151,20 +173,17 @@ fun SettingsRiskGroup(
     content: @Composable ColumnScope.() -> Unit
 ) {
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 8.dp),
-        shape = MaterialTheme.shapes.small,
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(MaterialTheme.shapes.small)
-                .padding(8.dp)
+                .clip(MaterialTheme.shapes.medium)
         ) {
             Row(
-                modifier = Modifier.padding(start = 8.dp, top = 4.dp, bottom = 4.dp),
+                modifier = Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -182,7 +201,9 @@ fun SettingsRiskGroup(
                 )
             }
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(MaterialTheme.shapes.medium),
                 content = content
             )
         }
@@ -195,13 +216,34 @@ fun SettingsRiskTile(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isRisky: Boolean = checked
 ) {
+    val switchColors = when {
+        isRisky && checked -> SwitchDefaults.colors(
+            checkedThumbColor = MaterialTheme.colorScheme.onError,
+            checkedTrackColor = MaterialTheme.colorScheme.error,
+            uncheckedThumbColor = MaterialTheme.colorScheme.outline,
+            uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant
+        )
+        isRisky && !checked -> SwitchDefaults.colors(
+            uncheckedThumbColor = MaterialTheme.colorScheme.error,
+            uncheckedTrackColor = MaterialTheme.colorScheme.errorContainer,
+            uncheckedBorderColor = MaterialTheme.colorScheme.error
+        )
+        else -> SwitchDefaults.colors()
+    }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
             .defaultMinSize(minHeight = 56.dp)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -217,19 +259,129 @@ fun SettingsRiskTile(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error
+                color = if (isRisky) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                checkedTrackColor = MaterialTheme.colorScheme.error,
-                uncheckedThumbColor = MaterialTheme.colorScheme.outline,
-                uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant
-            )
+            onCheckedChange = null,
+            colors = switchColors
         )
+    }
+}
+
+/**
+ * Persistent warm-amber banner shown across settings screens when VPN-scoped
+ * configuration changed while the VPN is running. Tapping Reconnect dispatches
+ * [SnirectVpnService.ACTION_RESTART] so the user can batch edits and apply them
+ * with a single restart.
+ */
+@Composable
+fun PendingVpnRestartBanner(
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val uiState by VpnStatusManager.uiState.collectAsState()
+    val isRunning = uiState is VpnUiState.Running
+    val hasPendingChanges by VpnStatusManager.hasPendingChanges.collectAsState()
+    val isDark = isSystemInDarkTheme()
+
+    val containerColor = if (isDark) SnirectWarning.copy(alpha = 0.22f) else SnirectWarningContainer
+    val contentColor = if (isDark) SnirectWarningSoft else SnirectOnWarning
+    val iconColor = if (isDark) SnirectWarning else SnirectOnWarning
+
+    AnimatedVisibility(
+        visible = isRunning && hasPendingChanges,
+        enter = expandVertically(tween(SnirectMotion.MediumDurationMillis)) + fadeIn(tween(SnirectMotion.MediumDurationMillis)),
+        exit = shrinkVertically(tween(SnirectMotion.ExitDurationMillis)) + fadeOut(tween(SnirectMotion.ExitDurationMillis)),
+        modifier = modifier
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = containerColor
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Refresh,
+                    contentDescription = null,
+                    tint = iconColor,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = stringResource(R.string.vpn_pending_restart_banner),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = contentColor,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        val intent = Intent(context, SnirectVpnService::class.java).apply {
+                            action = SnirectVpnService.ACTION_RESTART
+                        }
+                        context.startService(intent)
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_reconnect),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compact warm-amber inline warning strip used inside settings groups or headers
+ * (e.g., when Allow mode has zero effective apps and falls back to Global mode).
+ */
+@Composable
+fun InlineWarningBanner(
+    message: String,
+    modifier: Modifier = Modifier
+) {
+    val isDark = isSystemInDarkTheme()
+    val containerColor = if (isDark) SnirectWarning.copy(alpha = 0.22f) else SnirectWarningContainer
+    val contentColor = if (isDark) SnirectWarningSoft else SnirectOnWarning
+    val iconColor = if (isDark) SnirectWarning else SnirectOnWarning
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = containerColor
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.WarningAmber,
+                contentDescription = null,
+                tint = iconColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = contentColor
+            )
+        }
     }
 }
 
