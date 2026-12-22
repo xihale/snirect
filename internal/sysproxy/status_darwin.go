@@ -15,11 +15,11 @@ func isSystemProxySet() bool {
 	}
 	for _, line := range strings.Split(string(services), "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "*") {
+		if line == "" || strings.HasPrefix(line, "*") || strings.Contains(line, "An asterisk") {
 			continue
 		}
 		out, err := exec.Command("networksetup", "-getautoproxyurl", line).Output()
-		if err == nil && strings.Contains(string(out), "http://127.0.0.1") {
+		if err == nil && IsMacOSAutoProxyEnabled(string(out)) {
 			return true
 		}
 	}
