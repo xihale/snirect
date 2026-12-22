@@ -135,7 +135,7 @@ func (c *idleDeadlineConn) refreshReadDeadline() {
 	nowNano := now.UnixNano()
 	last := c.lastReadSet.Load()
 	if last == 0 || nowNano-last >= int64(c.refreshInterval) {
-		_ = c.Conn.SetReadDeadline(now.Add(c.idle))
+		_ = c.SetReadDeadline(now.Add(c.idle))
 		c.lastReadSet.Store(nowNano)
 	}
 }
@@ -145,7 +145,7 @@ func (c *idleDeadlineConn) refreshWriteDeadline() {
 	nowNano := now.UnixNano()
 	last := c.lastWriteSet.Load()
 	if last == 0 || nowNano-last >= int64(c.refreshInterval) {
-		_ = c.Conn.SetWriteDeadline(now.Add(c.idle))
+		_ = c.SetWriteDeadline(now.Add(c.idle))
 		c.lastWriteSet.Store(nowNano)
 	}
 }
@@ -162,7 +162,7 @@ func (c *idleDeadlineConn) Read(p []byte) (int, error) {
 			last := time.Unix(0, c.lastActivity.Load())
 			if time.Since(last) < c.idle {
 				now := time.Now()
-				_ = c.Conn.SetReadDeadline(last.Add(c.idle))
+				_ = c.SetReadDeadline(last.Add(c.idle))
 				c.lastReadSet.Store(now.UnixNano())
 				continue
 			}
@@ -187,7 +187,7 @@ func (c *idleDeadlineConn) Write(p []byte) (int, error) {
 			last := time.Unix(0, c.lastActivity.Load())
 			if time.Since(last) < c.idle {
 				now := time.Now()
-				_ = c.Conn.SetWriteDeadline(last.Add(c.idle))
+				_ = c.SetWriteDeadline(last.Add(c.idle))
 				c.lastWriteSet.Store(now.UnixNano())
 				continue
 			}

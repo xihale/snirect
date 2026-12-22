@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -419,7 +418,7 @@ var (
 func installLogSink() {
 	installLogOnce.Do(func() {
 		if !logger.InstallSink(&iosLogHandler{sink: globalLogSink}) {
-			globalLogSink.appendLine(fmt.Sprintf("[WARN] failed to install iOS log sink"))
+			globalLogSink.appendLine("[WARN] failed to install iOS log sink")
 		}
 	})
 }

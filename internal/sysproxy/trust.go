@@ -145,10 +145,10 @@ func inspectFirefoxTrust() StoreTrust {
 		return st
 	}
 	st.Present = true
-	switch {
-	case trusted == total:
+	switch trusted {
+	case total:
 		st.State = TrustInstalled
-	case trusted == 0:
+	case 0:
 		st.State = TrustNotInstalled
 		st.FixHint = "snirect cert install --firefox"
 	default:
