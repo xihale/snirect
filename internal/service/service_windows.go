@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/xihale/snirect/internal/sysproxy"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -94,7 +95,29 @@ func startPlatform() error {
 
 func stopPlatform() error {
 	_ = exec.Command("taskkill", "/F", "/IM", "snirect.exe", "/FI", fmt.Sprintf("PID ne %d", os.Getpid())).Run()
-	return nil
+	return clearSnirectPAC()
+}
+
+func clearSnirectPAC() error {
+	k, err := registry.OpenKey(registry.CURRENT_USER, sysproxy.WindowsInternetSettingsSubkey, registry.QUERY_VALUE)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("opening Internet Settings registry key: %w", err)
+	}
+	val, _, err := k.GetStringValue("AutoConfigURL")
+	k.Close()
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("reading AutoConfigURL: %w", err)
+	}
+	if !sysproxy.IsSnirectPACURL(val) {
+		return nil
+	}
+	return sysproxy.ClearPAC()
 }
 
 func restartPlatform() error {
