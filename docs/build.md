@@ -38,12 +38,35 @@ make run           # 安装并启动
 
 Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 签名配置读取 `android/keystore.properties`（gitignored）；该文件缺失时生成未签名的 Release APK。
 
+## iOS
+
+前置：Go 1.25.5+、[`xtool`](https://xtool.sh)（macOS 可通过 `brew install xtool-org/tap/xtool` 安装）、`zip`、`strip`（macOS 由 `xcrun` 提供，Linux 使用 `llvm-strip`）以及 `python3`（用于写入 `CFBundleShortVersionString`）。
+
+本地测试与 zero-gVisor 依赖检查（确保 `ios/core` 不引入 gVisor）：
+
+```bash
+go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
+if go list -deps ./ios/core | grep -qi gvisor; then
+  echo "gVisor dependency leaked into ./ios/core" >&2
+  exit 1
+fi
+```
+
+本地构建并打包未签名 `arm64` IPA（自动先执行 `scripts/build_ios_core.sh` 编译 `SnirectCoreGo.xcframework`，再用 `xtool dev build -c release` 构建 `Snirect.app`、剥离符号、校验 `@rpath` 并产出 `dist/snirect-ios-arm64-*.ipa` 与 `.sha256`）：
+
+```bash
+./scripts/package_ios_ipa.sh ios-v0.1.0-beta.1
+```
+
+产出的 IPA 为未签名包（仅 `arm64`，iOS 17+）：可通过 **TrollStore** 直接安装，或使用**付费 Apple Developer 证书**重签主程序与 `PlugIns/SnirectTunnel.appex`（需 `packet-tunnel-provider` 权限与共享 App Group，免费 Apple ID 不支持）。
+
 ## CI 与发版流程
 
-发版只走 **git tag + GitHub Actions**，桌面端 CLI 与 Android 各自独立：
+发版只走 **git tag + GitHub Actions**，桌面端 CLI、Android 与 iOS 各自独立：
 
 - **CLI**：推送 `v*`（如 `v0.5.0`）→ [release-cli.yml](../.github/workflows/release-cli.yml)：运行测试、交叉编译 6 平台二进制、生成 `checksums.txt` 发布到 GitHub Releases，并同步更新 AUR（`snirect` / `snirect-bin`）。默认关闭 UPX，手动触发 workflow 时可勾选启用。
 - **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：分别构建 `arm64` 与 `x86_64` Release APK（配置了仓库签名 Secrets 时自动签名）并生成校验和挂到 Releases。
+- **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上运行 Go 核心测试与 zero-gVisor 检查，安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 构建未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256` 发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
 - **CI**：[ci.yml](../.github/workflows/ci.yml) 在非 `v*` tag 推送与 PR 时运行 `golangci-lint`、单元测试、交叉编译及 `android/bindings` 编译检查。
 
-两端各自使用 `scripts/git_version.sh 'v*'` 与 `scripts/git_version.sh 'android-v*'` 推导版本号，互不干扰。
+三端分别通过 `scripts/git_version.sh 'v*'`、`scripts/git_version.sh 'android-v*'` 与 `ios-v*` tag（由 `scripts/package_ios_ipa.sh` 解析）推导版本号，互不干扰。

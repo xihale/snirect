@@ -78,6 +78,24 @@ func VerifyCert(conn TLSConnection, host, targetSNI string, policy rules.CertPol
 // verifyConnCert is VerifyCert with an injectable root pool for tests; nil
 // means the system root store.
 func verifyConnCert(conn TLSConnection, host, targetSNI string, policy rules.CertPolicy, ignoreExpiry bool, roots *x509.CertPool) bool {
+	return verifyConnCertWithCache(conn, host, targetSNI, policy, ignoreExpiry, roots, nil)
+}
+
+// verifyConnCertWithCache verifies the connection's certificate chain and
+// hostname, optionally reusing positive verification results from cache.
+func verifyConnCertWithCache(conn TLSConnection, host, targetSNI string, policy rules.CertPolicy, ignoreExpiry bool, roots *x509.CertPool, cache *certVerifyCache) bool {
+	return verifyConnCertCached(conn, host, targetSNI, policy, ignoreExpiry, roots, cache, verifyCertificateChain)
+}
+
+func verifyConnCertCached(
+	conn TLSConnection,
+	host, targetSNI string,
+	policy rules.CertPolicy,
+	ignoreExpiry bool,
+	roots *x509.CertPool,
+	cache *certVerifyCache,
+	chainVerifier func(*x509.Certificate, tls.ConnectionState, *x509.CertPool, bool) error,
+) bool {
 	state := conn.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
 		logger.Upstream().Warn("upstream sent no certificates", "host", host)
@@ -91,6 +109,18 @@ func verifyConnCert(conn TLSConnection, host, targetSNI string, policy rules.Cer
 	if !policy.Enabled {
 		logger.Upstream().Debug("certificate verification disabled by policy", "host", host)
 		return true
+	}
+
+	// Only cache positive standard verification results using the default root store.
+	// Bypass cache when policy.Enabled is false (above), when policy.Allowed is
+	// non-empty, or when a custom non-nil roots pool is supplied.
+	useCache := cache != nil && roots == nil && len(policy.Allowed) == 0
+	var cacheKey certVerifyCacheKey
+	if useCache {
+		cacheKey = makeCertVerifyCacheKey(state.PeerCertificates, host, targetSNI, policy.Strict, ignoreExpiry)
+		if cache.get(cacheKey) {
+			return true
+		}
 	}
 
 	// 2. Time validity check
@@ -113,7 +143,10 @@ func verifyConnCert(conn TLSConnection, host, targetSNI string, policy rules.Cer
 	}
 
 	// 4. Certificate chain validation
-	if err := verifyCertificateChain(leaf, state, roots, ignoreExpiry); err != nil {
+	if chainVerifier == nil {
+		chainVerifier = verifyCertificateChain
+	}
+	if err := chainVerifier(leaf, state, roots, ignoreExpiry); err != nil {
 		logger.Upstream().Warn("certificate chain validation failed", "host", host, "error", err)
 		return false
 	}
@@ -143,6 +176,9 @@ func verifyConnCert(conn TLSConnection, host, targetSNI string, policy rules.Cer
 
 	// 6. Standard hostname verification (original host)
 	if MatchHostname(leaf, host, policy) {
+		if useCache {
+			cache.put(cacheKey, state.PeerCertificates)
+		}
 		return true
 	}
 
@@ -150,6 +186,9 @@ func verifyConnCert(conn TLSConnection, host, targetSNI string, policy rules.Cer
 	if targetSNI != "" && targetSNI != host {
 		if MatchHostname(leaf, targetSNI, policy) {
 			logger.Upstream().Debug("verified certificate against altered SNI", "host", host, "target_sni", targetSNI)
+			if useCache {
+				cache.put(cacheKey, state.PeerCertificates)
+			}
 			return true
 		}
 	}

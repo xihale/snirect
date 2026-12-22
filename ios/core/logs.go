@@ -13,14 +13,41 @@ import (
 )
 
 const (
-	defaultLogLines = 200
-	maxLogRingSize  = 500
-	maxLogFileBytes = 256 * 1024 // 256 KiB
+	defaultLogLines   = 200
+	maxLogRingSize    = 500
+	maxLogFileBytes   = 256 * 1024 // 256 KiB
+	logWriteQueueSize = 512
 )
 
+type logWriteOp uint8
+
+const (
+	logOpAppend logWriteOp = iota
+	logOpSetDir
+	logOpClear
+	logOpReset
+	logOpClose
+	logOpFlush
+)
+
+type logWriteItem struct {
+	op   logWriteOp
+	line string
+	dir  string
+	done chan struct{}
+}
+
 type logSink struct {
-	mu       sync.Mutex
-	lines    []string
+	mu            sync.Mutex
+	lines         []string
+	head          int
+	count         int
+	mirrorEnabled bool
+	writerStarted bool
+
+	writeCh chan logWriteItem
+
+	// Owned exclusively by the background writer goroutine once started.
 	logPath  string
 	file     *os.File
 	fileSize int64
@@ -28,11 +55,54 @@ type logSink struct {
 
 func newLogSink() *logSink {
 	return &logSink{
-		lines: make([]string, 0, maxLogRingSize),
+		lines:   make([]string, maxLogRingSize),
+		writeCh: make(chan logWriteItem, logWriteQueueSize),
 	}
 }
 
-func (s *logSink) closeFileLocked() {
+func (s *logSink) ensureWriterLocked() {
+	if s.writerStarted {
+		return
+	}
+	s.writerStarted = true
+	go s.writerLoop()
+}
+
+func (s *logSink) writerLoop() {
+	for item := range s.writeCh {
+		switch item.op {
+		case logOpAppend:
+			s.mirrorToFileWriter(item.line)
+		case logOpSetDir:
+			s.closeFileWriter()
+			if item.dir == "" {
+				s.logPath = ""
+			} else {
+				_ = os.MkdirAll(item.dir, 0o700)
+				s.logPath = filepath.Join(item.dir, "tunnel.log")
+			}
+			s.mu.Lock()
+			s.mirrorEnabled = s.logPath != ""
+			s.mu.Unlock()
+			close(item.done)
+		case logOpClear:
+			s.closeFileWriter()
+			if s.logPath != "" {
+				if err := os.Truncate(s.logPath, 0); err != nil && !os.IsNotExist(err) {
+					_ = os.WriteFile(s.logPath, nil, 0o600)
+				}
+			}
+			close(item.done)
+		case logOpReset, logOpClose:
+			s.closeFileWriter()
+			close(item.done)
+		case logOpFlush:
+			close(item.done)
+		}
+	}
+}
+
+func (s *logSink) closeFileWriter() {
 	if s.file != nil {
 		_ = s.file.Close()
 		s.file = nil
@@ -42,33 +112,60 @@ func (s *logSink) closeFileLocked() {
 
 func (s *logSink) setDataDir(dir string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closeFileLocked()
-	if dir == "" {
-		s.logPath = ""
+	if dir == "" && !s.writerStarted {
+		s.mirrorEnabled = false
+		s.mu.Unlock()
 		return
 	}
-	_ = os.MkdirAll(dir, 0o700)
-	s.logPath = filepath.Join(dir, "tunnel.log")
+	s.ensureWriterLocked()
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	s.writeCh <- logWriteItem{op: logOpSetDir, dir: dir, done: done}
+	<-done
 }
 
 func (s *logSink) appendLine(line string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if len(s.lines) >= maxLogRingSize {
-		copy(s.lines, s.lines[1:])
-		s.lines[len(s.lines)-1] = line
+	if s.count < maxLogRingSize {
+		s.lines[(s.head+s.count)%maxLogRingSize] = line
+		s.count++
 	} else {
-		s.lines = append(s.lines, line)
+		s.lines[s.head] = line
+		s.head = (s.head + 1) % maxLogRingSize
 	}
+	mirror := s.mirrorEnabled
+	s.mu.Unlock()
 
-	if s.logPath != "" {
-		s.mirrorToFileLocked(line)
+	if mirror {
+		select {
+		case s.writeCh <- logWriteItem{op: logOpAppend, line: line}:
+		default:
+		}
 	}
 }
 
-func (s *logSink) openFileLocked() error {
+func (s *logSink) snapshotLinesLocked(maxLines int) []string {
+	if s.count == 0 {
+		return nil
+	}
+	n := s.count
+	if maxLines > 0 && n > maxLines {
+		n = maxLines
+	}
+	out := make([]string, n)
+	start := (s.head + s.count - n) % maxLogRingSize
+	first := maxLogRingSize - start
+	if first >= n {
+		copy(out, s.lines[start:start+n])
+	} else {
+		copy(out, s.lines[start:])
+		copy(out[first:], s.lines[:n-first])
+	}
+	return out
+}
+
+func (s *logSink) openFileWriter() error {
 	if s.file != nil {
 		return nil
 	}
@@ -91,9 +188,15 @@ func (s *logSink) openFileLocked() error {
 	return nil
 }
 
-func (s *logSink) rotateFileLocked() {
-	s.closeFileLocked()
-	content := strings.Join(s.lines, "\n") + "\n"
+func (s *logSink) rotateFileWriter() {
+	s.closeFileWriter()
+	s.mu.Lock()
+	lines := s.snapshotLinesLocked(maxLogRingSize)
+	s.mu.Unlock()
+	if len(lines) == 0 {
+		return
+	}
+	content := strings.Join(lines, "\n") + "\n"
 	if len(content) > maxLogFileBytes {
 		trim := content[len(content)-maxLogFileBytes:]
 		if idx := strings.IndexByte(trim, '\n'); idx >= 0 && idx+1 < len(trim) {
@@ -114,18 +217,21 @@ func (s *logSink) rotateFileLocked() {
 	s.fileSize = int64(n)
 }
 
-func (s *logSink) mirrorToFileLocked(line string) {
-	if err := s.openFileLocked(); err != nil {
+func (s *logSink) mirrorToFileWriter(line string) {
+	if s.logPath == "" {
+		return
+	}
+	if err := s.openFileWriter(); err != nil {
 		return
 	}
 	lineLen := int64(len(line) + 1)
 	if s.fileSize+lineLen > maxLogFileBytes {
-		s.rotateFileLocked()
+		s.rotateFileWriter()
 		return
 	}
 	n, err := s.file.WriteString(line + "\n")
 	if err != nil {
-		s.closeFileLocked()
+		s.closeFileWriter()
 		return
 	}
 	s.fileSize += int64(n)
@@ -140,42 +246,71 @@ func (s *logSink) getLogs(maxLines int) string {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	lines := s.snapshotLinesLocked(maxLines)
+	s.mu.Unlock()
 
-	n := len(s.lines)
-	if n == 0 {
+	if len(lines) == 0 {
 		return ""
 	}
-	start := 0
-	if n > maxLines {
-		start = n - maxLines
-	}
-	return strings.Join(s.lines[start:], "\n")
+	return strings.Join(lines, "\n")
 }
 
 func (s *logSink) reset() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lines = s.lines[:0]
-	s.closeFileLocked()
+	clear(s.lines)
+	s.head = 0
+	s.count = 0
+	started := s.writerStarted
+	s.mu.Unlock()
+
+	if !started {
+		return
+	}
+	done := make(chan struct{})
+	s.writeCh <- logWriteItem{op: logOpReset, done: done}
+	<-done
 }
 
 func (s *logSink) close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closeFileLocked()
+	started := s.writerStarted
+	s.mu.Unlock()
+
+	if !started {
+		return
+	}
+	done := make(chan struct{})
+	s.writeCh <- logWriteItem{op: logOpClose, done: done}
+	<-done
+}
+
+func (s *logSink) flush() {
+	s.mu.Lock()
+	started := s.writerStarted
+	s.mu.Unlock()
+
+	if !started {
+		return
+	}
+	done := make(chan struct{})
+	s.writeCh <- logWriteItem{op: logOpFlush, done: done}
+	<-done
 }
 
 func (s *logSink) clear() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lines = s.lines[:0]
-	s.closeFileLocked()
-	if s.logPath != "" {
-		if err := os.Truncate(s.logPath, 0); err != nil && !os.IsNotExist(err) {
-			_ = os.WriteFile(s.logPath, nil, 0o600)
-		}
+	clear(s.lines)
+	s.head = 0
+	s.count = 0
+	started := s.writerStarted
+	s.mu.Unlock()
+
+	if !started {
+		return
 	}
+	done := make(chan struct{})
+	s.writeCh <- logWriteItem{op: logOpClear, done: done}
+	<-done
 }
 
 type iosLogHandler struct {

@@ -33,7 +33,7 @@ import kotlinx.coroutines.launch
 private sealed interface DnsTestResult {
     data object Running : DnsTestResult
     data class Ok(val latencyMs: Long) : DnsTestResult
-    data class Failed(val reason: String) : DnsTestResult
+    data class Failed(val reason: String?) : DnsTestResult
 }
 
 @Composable
@@ -173,9 +173,9 @@ fun DnsScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 val typeLabel = when {
-                                    server.startsWith("https://") -> "DoH (DNS over HTTPS)"
-                                    server.startsWith("tls://") -> "DoT (DNS over TLS)"
-                                    else -> "UDP"
+                                    server.startsWith("https://") -> stringResource(R.string.dns_type_doh)
+                                    server.startsWith("tls://") -> stringResource(R.string.dns_type_dot)
+                                    else -> stringResource(R.string.dns_type_udp)
                                 }
                                 Text(
                                     text = typeLabel,
@@ -194,7 +194,10 @@ fun DnsScreen(
                                         color = MaterialTheme.colorScheme.tertiary
                                     )
                                     is DnsTestResult.Failed -> Text(
-                                        text = stringResource(R.string.dns_test_failed, test.reason),
+                                        text = stringResource(
+                                            R.string.dns_test_failed,
+                                            test.reason ?: stringResource(R.string.dns_test_error_unknown)
+                                        ),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.error
                                     )
@@ -211,7 +214,7 @@ fun DnsScreen(
                                         testStates[server] = DnsTestResult.Running
                                         testStates[server] = DnsProbe.test(server).fold(
                                             onSuccess = { DnsTestResult.Ok(it) },
-                                            onFailure = { DnsTestResult.Failed(it.message ?: "error") }
+                                            onFailure = { DnsTestResult.Failed(it.message?.takeIf { msg -> msg.isNotBlank() }) }
                                         )
                                     }
                                 }

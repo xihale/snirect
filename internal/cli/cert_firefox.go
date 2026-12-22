@@ -55,10 +55,10 @@ var firefoxStatusCmd = &cobra.Command{
 			return fmt.Errorf("check failed: %w", err)
 		}
 		if installed {
-			fmt.Println("Firefox: installed")
+			fmt.Fprintln(cmd.OutOrStdout(), "Firefox: installed")
 		} else {
-			fmt.Println("Firefox: not installed")
-			fmt.Println("Run: snirect cert firefox install")
+			fmt.Fprintln(cmd.OutOrStdout(), "Firefox: not installed")
+			fmt.Fprintln(cmd.OutOrStdout(), "Run: snirect cert install --firefox")
 		}
 		return nil
 	},

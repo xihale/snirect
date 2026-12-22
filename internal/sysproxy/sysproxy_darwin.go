@@ -3,6 +3,7 @@
 package sysproxy
 
 import (
+	"errors"
 	"fmt"
 	"github.com/xihale/snirect/internal/logger"
 	"os"
@@ -93,43 +94,76 @@ func checkCertStatusPlatform(certPath string) (bool, error) {
 	return installed, nil
 }
 
-func setPACPlatform(pacURL string) {
+func setPACPlatform(pacURL string) error {
 	interfaces, err := getNetworkInterfaces()
 	if err != nil {
 		logger.System().Warn("failed to get network interfaces, cannot set proxy", "error", err)
-		return
+		return fmt.Errorf("failed to list network interfaces via networksetup: %w", err)
 	}
 
 	if len(interfaces) == 0 {
 		logger.System().Warn("no active network interfaces found, cannot set proxy")
-		return
+		return errors.New("no active network interfaces found")
 	}
 
+	var errs []error
+	succeeded := 0
 	for _, iface := range interfaces {
 		logger.System().Info("setting PAC proxy for interface", "interface", iface)
 		cmd := exec.Command("networksetup", "-setautoproxyurl", iface, pacURL)
 		if output, err := cmd.CombinedOutput(); err != nil {
-			logger.System().Debug("failed to set proxy for interface", "interface", iface, "error", err, "output", string(output))
+			outStr := strings.TrimSpace(string(output))
+			logger.System().Warn("failed to set proxy for interface", "interface", iface, "error", err, "output", outStr)
+			if outStr != "" {
+				errs = append(errs, fmt.Errorf("%s: %w (%s)", iface, err, outStr))
+			} else {
+				errs = append(errs, fmt.Errorf("%s: %w", iface, err))
+			}
 		} else {
 			logger.System().Info("proxy set for interface", "interface", iface)
+			succeeded++
 		}
 	}
+
+	if succeeded == 0 {
+		return fmt.Errorf("failed to set PAC proxy on network interfaces: %w", errors.Join(errs...))
+	}
+	return nil
 }
 
-func clearPACPlatform() {
+func clearPACPlatform() error {
 	interfaces, err := getNetworkInterfaces()
 	if err != nil {
-		logger.System().Debug("failed to get network interfaces", "error", err)
-		return
+		logger.System().Warn("failed to get network interfaces", "error", err)
+		return fmt.Errorf("failed to list network interfaces via networksetup: %w", err)
 	}
 
+	if len(interfaces) == 0 {
+		return nil
+	}
+
+	var errs []error
+	succeeded := 0
 	for _, iface := range interfaces {
 		logger.System().Info("clearing PAC proxy for interface", "interface", iface)
 		cmd := exec.Command("networksetup", "-setautoproxystate", iface, "off")
 		if output, err := cmd.CombinedOutput(); err != nil {
-			logger.System().Debug("failed to clear proxy for interface", "interface", iface, "error", err, "output", string(output))
+			outStr := strings.TrimSpace(string(output))
+			logger.System().Warn("failed to clear proxy for interface", "interface", iface, "error", err, "output", outStr)
+			if outStr != "" {
+				errs = append(errs, fmt.Errorf("%s: %w (%s)", iface, err, outStr))
+			} else {
+				errs = append(errs, fmt.Errorf("%s: %w", iface, err))
+			}
+		} else {
+			succeeded++
 		}
 	}
+
+	if succeeded == 0 && len(errs) > 0 {
+		return fmt.Errorf("failed to clear PAC proxy on network interfaces: %w", errors.Join(errs...))
+	}
+	return nil
 }
 
 func getNetworkInterfaces() ([]string, error) {

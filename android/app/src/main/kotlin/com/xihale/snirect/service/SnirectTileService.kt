@@ -39,7 +39,7 @@ class SnirectTileService : TileService() {
 
         VpnStatusManager.attach(SnirectClient.from(applicationContext))
         statusCollectorJob?.cancel()
-        statusCollectorJob = VpnStatusManager.statusText
+        statusCollectorJob = VpnStatusManager.uiState
             .onEach { refreshTile() }
             .launchIn(serviceScope)
         refreshTile()
@@ -64,22 +64,22 @@ class SnirectTileService : TileService() {
     }
 
     private fun handleClick() {
-        val status = VpnStatusManager.statusText.value
-        val running = VpnStatusManager.isRunning.value
-        AppLogger.i("Tile: onClick status=$status running=$running")
+        val state = VpnStatusManager.uiState.value
+        AppLogger.i("Tile: onClick state=$state")
 
-        // A toggle: connecting or connected stops; only a settled idle
-        // state starts. Treating STOPPING as "start" used to bounce the
-        // VPN back up and made the tile feel stuck on.
-        if (running || status == "STARTING" || status == "STOPPING") {
-            stopFromTile()
-        } else {
-            startFromTile()
+        // A toggle: connecting or connected stops; Stopping is ignored while
+        // teardown closes the TUN; Disconnected and Failed start a fresh session.
+        when (state) {
+            VpnUiState.Starting,
+            VpnUiState.Running -> stopFromTile()
+            VpnUiState.Stopping -> Unit
+            VpnUiState.Disconnected,
+            is VpnUiState.Failed -> startFromTile()
         }
     }
 
     private fun stopFromTile() {
-        VpnStatusManager.updateStatus(false, "STOPPING")
+        VpnStatusManager.onStopping()
         refreshTile()
         sendServiceAction(SnirectVpnService.ACTION_STOP)
     }
@@ -99,13 +99,13 @@ class SnirectTileService : TileService() {
             return
         }
 
-        VpnStatusManager.updateStatus(false, "STARTING")
+        VpnStatusManager.onStarting()
         refreshTile()
         // Must stay inside onClick/unlockAndRun. startService after a
         // suspend (cert scan, DataStore) is already in the cached state
         // and Android rejects it — the tile then "does nothing".
         if (!sendServiceAction(SnirectVpnService.ACTION_START)) {
-            VpnStatusManager.updateStatus(false, "DISCONNECTED")
+            VpnStatusManager.onDisconnected()
             refreshTile()
             return
         }
@@ -163,19 +163,22 @@ class SnirectTileService : TileService() {
 
     private fun refreshTile() {
         val tile = qsTile ?: return
-        val status = VpnStatusManager.statusText.value
-        val running = VpnStatusManager.isRunning.value
-        tile.state = when {
-            running || status == "STARTING" -> Tile.STATE_ACTIVE
-            else -> Tile.STATE_INACTIVE
+        val state = VpnStatusManager.uiState.value
+        tile.state = when (state) {
+            VpnUiState.Starting,
+            VpnUiState.Running -> Tile.STATE_ACTIVE
+            VpnUiState.Disconnected,
+            VpnUiState.Stopping,
+            is VpnUiState.Failed -> Tile.STATE_INACTIVE
         }
         tile.label = getString(R.string.app_name)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = when {
-                status == "STARTING" -> getString(R.string.vpn_status_starting)
-                status == "STOPPING" -> getString(R.string.vpn_status_stopping)
-                running -> getString(R.string.vpn_status_running)
-                else -> ""
+            tile.subtitle = when (state) {
+                VpnUiState.Starting -> getString(R.string.vpn_status_starting)
+                VpnUiState.Stopping -> getString(R.string.vpn_status_stopping)
+                VpnUiState.Running -> getString(R.string.vpn_status_running)
+                VpnUiState.Disconnected,
+                is VpnUiState.Failed -> ""
             }
         }
         tile.icon = Icon.createWithResource(this, R.drawable.ic_qs_snirect)

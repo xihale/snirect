@@ -2,14 +2,16 @@ package cli
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/service"
 	"github.com/xihale/snirect/internal/sysproxy"
 )
 
-var svcSetProxy bool
+var (
+	svcSetProxy      bool
+	svcSkipCertCheck bool
+)
 
 var serviceCmd = &cobra.Command{
 	Use:   "service",
@@ -21,18 +23,65 @@ var serviceInstallCmd = &cobra.Command{
 	Aliases: []string{"enable"},
 	Short:   "Install and start background service",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := service.Install(service.Options{SetProxy: svcSetProxy}); err != nil {
+		out := cmd.OutOrStdout()
+		errOut := cmd.ErrOrStderr()
+
+		var report sysproxy.TrustReport
+		var haveReport bool
+
+		if svcSetProxy && !svcSkipCertCheck {
+			_, appDir, err := loadAppConfigFn()
+			if err != nil {
+				return err
+			}
+			cp := certPath(appDir)
+			report = inspectTrustFn(cp)
+			haveReport = true
+
+			if !report.CertExists {
+				return fmt.Errorf(
+					"root CA certificate not found (%s); refusing to enable system proxy before CA is trusted.\n"+
+						"A non-root user background service cannot prompt for sudo to install the CA automatically.\n"+
+						"Run 'snirect cert install' first, or pass --skip-cert-check to bypass this check",
+					cp,
+				)
+			}
+			if report.System.State != sysproxy.TrustInstalled {
+				return fmt.Errorf(
+					"root CA is not trusted in the system trust store (%s); refusing to enable system proxy.\n"+
+						"A non-root user background service cannot prompt for sudo to install the CA automatically.\n"+
+						"Run 'snirect cert install' first, or pass --skip-cert-check to bypass this check",
+					cp,
+				)
+			}
+		}
+
+		if err := serviceInstallFn(service.Options{SetProxy: svcSetProxy}); err != nil {
 			return err
 		}
-		fmt.Println("Service installed and started")
+		fmt.Fprintln(out, "Service installed and started")
 
-		_, appDir, err := loadAppConfig()
-		if err == nil {
-			cp := certPath(appDir)
-			if _, err := os.Stat(cp); err != nil {
-				fmt.Println("Next: snirect cert install")
-			} else if ok, _ := sysproxy.CheckCertStatus(cp); !ok {
-				fmt.Println("Next: snirect cert install")
+		if !haveReport {
+			if _, appDir, err := loadAppConfigFn(); err == nil {
+				report = inspectTrustFn(certPath(appDir))
+				haveReport = true
+			}
+		}
+
+		if haveReport {
+			if !report.CertExists || report.System.State != sysproxy.TrustInstalled {
+				fmt.Fprintln(out, "Next: snirect cert install")
+			}
+			for _, store := range report.UntrustedBrowserStores() {
+				detail := ""
+				if store.Detail != "" {
+					detail = fmt.Sprintf(" (%s)", store.Detail)
+				}
+				if store.FixHint != "" {
+					fmt.Fprintf(errOut, "Warning: %s CA trust is %s%s — run: %s\n", store.Name, store.State, detail, store.FixHint)
+				} else {
+					fmt.Fprintf(errOut, "Warning: %s CA trust is %s%s\n", store.Name, store.State, detail)
+				}
 			}
 		}
 		return nil
@@ -114,6 +163,7 @@ var serviceStatusCmd = &cobra.Command{
 
 func init() {
 	serviceInstallCmd.Flags().BoolVarP(&svcSetProxy, "set-proxy", "s", false, "Set system proxy on start")
+	serviceInstallCmd.Flags().BoolVar(&svcSkipCertCheck, "skip-cert-check", false, "Skip CA trust check before enabling system proxy")
 
 	serviceCmd.AddCommand(
 		serviceInstallCmd,

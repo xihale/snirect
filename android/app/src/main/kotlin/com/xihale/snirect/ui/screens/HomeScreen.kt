@@ -1,11 +1,14 @@
 package com.xihale.snirect.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -16,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
@@ -36,6 +40,7 @@ import com.xihale.snirect.MainViewModel
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ktlib.AppUpdate
+import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ui.components.UpdateCheckDialogs
 import com.xihale.snirect.ui.components.checkForUpdate
 import com.xihale.snirect.ui.theme.SnirectMotion
@@ -129,18 +134,20 @@ fun HomeScreen(
         onClearError = {}
     )
 
-    LaunchedEffect(Unit) {
-        if (!didAttemptAutoStart) {
-            didAttemptAutoStart = true
-            val shouldActivate = repository.activateOnStartup.first()
-            if (shouldActivate &&
-                !viewModel.isRunning &&
-                viewModel.statusText != "STARTING" &&
-                viewModel.statusText != "STOPPING"
-            ) {
-                AppLogger.i("Auto-activation: Triggering VPN flow...")
-                viewModel.toggleVpn(context)
-            }
+    LaunchedEffect(isCertInstalled) {
+        if (didAttemptAutoStart || isCertInstalled == null) return@LaunchedEffect
+        didAttemptAutoStart = true
+        val shouldActivate = repository.activateOnStartup.first()
+        val skipCheck = repository.skipCertCheck.first()
+        if (shouldAutoStartVpn(
+                activateOnStartup = shouldActivate,
+                isCertInstalled = isCertInstalled,
+                skipCertCheck = skipCheck,
+                vpnUiState = viewModel.vpnUiState
+            )
+        ) {
+            AppLogger.i("Auto-activation: Triggering VPN flow...")
+            viewModel.toggleVpn(context)
         }
     }
 
@@ -195,11 +202,40 @@ fun HomeScreen(
                 .padding(horizontal = SnirectSpacing.marginMobile, vertical = SnirectSpacing.medium),
             verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large)
         ) {
+            val vpnUiState = viewModel.vpnUiState
+            val failedReason = (vpnUiState as? VpnUiState.Failed)?.reason
+            var lastFailedReason by remember { mutableStateOf("") }
+            if (failedReason != null) {
+                lastFailedReason = failedReason
+            }
+
             // 1. Hero: the entire block is one big connect button
             DashboardHeroCard(
-                isRunning = viewModel.isRunning,
+                vpnUiState = vpnUiState,
                 onToggle = { viewModel.toggleVpn(context) }
             )
+
+            // 1b. Inline failure banner directly below the hero button
+            AnimatedVisibility(
+                visible = failedReason != null,
+                enter = fadeIn(
+                    tween(SnirectMotion.MediumDurationMillis, easing = SnirectMotion.EnterEasing)
+                ) + expandVertically(
+                    tween(SnirectMotion.MediumDurationMillis, easing = SnirectMotion.EnterEasing)
+                ),
+                exit = fadeOut(
+                    tween(SnirectMotion.ExitDurationMillis)
+                ) + shrinkVertically(
+                    tween(SnirectMotion.ExitDurationMillis)
+                )
+            ) {
+                VpnErrorBannerCard(
+                    reason = lastFailedReason,
+                    onRetry = { viewModel.toggleVpn(context) },
+                    onViewLogs = { navController.navigate("logs") },
+                    onDismiss = { viewModel.dismissVpnError() }
+                )
+            }
 
             // 2. Secondary Card: CA Certificate Status
             CaCertificateCard(
@@ -225,42 +261,51 @@ fun HomeScreen(
 }
 
 /** Distinct visual states of the hero toggle button. */
-private enum class HeroButtonState { Connect, Disconnect }
+private enum class HeroButtonState { Connect, Starting, Disconnect, Stopping }
 
 @Composable
 private fun DashboardHeroCard(
-    isRunning: Boolean,
+    vpnUiState: VpnUiState,
     onToggle: () -> Unit
 ) {
-    // No STARTING/STOPPING interstitials: the button flips straight between
-    // the two terminal states; the status machine (and the toggleVpn STOPPING
-    // guard) still runs underneath, it just never shows a loading state.
-    val buttonState = if (isRunning) HeroButtonState.Disconnect else HeroButtonState.Connect
+    val buttonState = when (vpnUiState) {
+        VpnUiState.Disconnected,
+        is VpnUiState.Failed -> HeroButtonState.Connect
+        VpnUiState.Starting -> HeroButtonState.Starting
+        VpnUiState.Running -> HeroButtonState.Disconnect
+        VpnUiState.Stopping -> HeroButtonState.Stopping
+    }
+    val enabled = buttonState != HeroButtonState.Stopping
 
-    val buttonContentColor = if (isRunning) {
-        MaterialTheme.colorScheme.onError
-    } else {
-        MaterialTheme.colorScheme.onPrimary
+    val buttonContentColor = when (buttonState) {
+        HeroButtonState.Disconnect -> MaterialTheme.colorScheme.onError
+        HeroButtonState.Connect,
+        HeroButtonState.Starting -> MaterialTheme.colorScheme.onPrimary
+        HeroButtonState.Stopping -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val buttonContainer by animateColorAsState(
-        targetValue = if (isRunning) {
-            MaterialTheme.colorScheme.error
-        } else {
-            MaterialTheme.colorScheme.primary
+        targetValue = when (buttonState) {
+            HeroButtonState.Disconnect -> MaterialTheme.colorScheme.error
+            HeroButtonState.Connect,
+            HeroButtonState.Starting -> MaterialTheme.colorScheme.primary
+            HeroButtonState.Stopping -> MaterialTheme.colorScheme.surfaceContainer
         },
         animationSpec = tween(SnirectMotion.MediumDurationMillis),
         label = "heroButtonContainer"
     )
     val buttonInteraction = remember { MutableInteractionSource() }
 
-    // The hero block IS the button — no logo, no status caption, just action.
+    // The hero block IS the button — fixed 80.dp height prevents layout jumps across states.
     Button(
         onClick = onToggle,
+        enabled = enabled,
         shape = RoundedCornerShape(24.dp),
         interactionSource = buttonInteraction,
         colors = ButtonDefaults.buttonColors(
             containerColor = buttonContainer,
-            contentColor = buttonContentColor
+            contentColor = buttonContentColor,
+            disabledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -288,19 +333,132 @@ private fun DashboardHeroCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally)
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.PowerSettingsNew,
-                    contentDescription = null,
-                    modifier = Modifier.size(28.dp)
-                )
+                when (state) {
+                    HeroButtonState.Starting,
+                    HeroButtonState.Stopping -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.5.dp,
+                            color = LocalContentColor.current
+                        )
+                    }
+                    HeroButtonState.Connect,
+                    HeroButtonState.Disconnect -> {
+                        Icon(
+                            imageVector = Icons.Outlined.PowerSettingsNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                }
                 Text(
                     text = when (state) {
                         HeroButtonState.Disconnect -> stringResource(R.string.action_disconnect)
                         HeroButtonState.Connect -> stringResource(R.string.action_connect)
+                        HeroButtonState.Starting -> stringResource(R.string.vpn_status_starting)
+                        HeroButtonState.Stopping -> stringResource(R.string.vpn_status_stopping)
                     },
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Medium
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VpnErrorBannerCard(
+    reason: String,
+    onRetry: () -> Unit,
+    onViewLogs: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .size(24.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.vpn_error_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    if (reason.isNotBlank()) {
+                        Text(
+                            text = reason,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = stringResource(R.string.action_dismiss_error),
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = onViewLogs,
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_view_logs),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+                Button(
+                    onClick = onRetry,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_retry),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
             }
         }
     }
@@ -397,4 +555,16 @@ private fun CaCertificateCard(
             }
         }
     }
+}
+
+internal fun shouldAutoStartVpn(
+    activateOnStartup: Boolean,
+    isCertInstalled: Boolean?,
+    skipCertCheck: Boolean,
+    vpnUiState: VpnUiState
+): Boolean {
+    if (!activateOnStartup) return false
+    if (isCertInstalled == null) return false
+    if (!isCertInstalled && !skipCertCheck) return false
+    return vpnUiState is VpnUiState.Disconnected
 }

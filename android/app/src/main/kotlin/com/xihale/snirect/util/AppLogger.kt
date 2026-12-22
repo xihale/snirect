@@ -3,16 +3,20 @@ package com.xihale.snirect.util
 import android.content.Context
 import android.util.Log
 import com.xihale.snirect.MainActivity
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 object AppLogger {
     private const val TAG = "Snirect"
-    private const val LOG_FILE_NAME = "snirect.log"
-    private const val LOG_FILE_MAX_BYTES = 256 * 1024L
+    internal const val LOG_FILE_NAME = "snirect.log"
+    internal const val LOG_FILE_MAX_BYTES = 256 * 1024L
 
     // Privacy boundary: destinations stay visible wherever the log remains on
     // the device (in-app Logs screen, filesDir/snirect.log — the traffic itself
@@ -57,6 +61,8 @@ object AppLogger {
 
     // Only touched from the single logWriter thread.
     private val fileDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+    private var fileWriter: RotatingLogFileWriter? = null
+    private val pendingWrites = AtomicInteger(0)
 
     /**
      * Enables best-effort persistence to `<filesDir>/snirect.log` (ring file,
@@ -112,7 +118,9 @@ object AppLogger {
 
     private fun persist(level: String, message: String, throwable: Throwable? = null) {
         val context = appContext ?: return
+        pendingWrites.incrementAndGet()
         logWriter.execute {
+            val remaining = pendingWrites.decrementAndGet()
             try {
                 // Line building (and fileDateFormat) stays on this single
                 // writer thread — SimpleDateFormat is not thread-safe.
@@ -124,17 +132,116 @@ object AppLogger {
                     }
                     append('\n')
                 }
-                val file = File(context.filesDir, LOG_FILE_NAME)
-                if (file.length() > LOG_FILE_MAX_BYTES) {
-                    // Rotate by suffix: keep one previous generation (~512KB total).
-                    val previous = File(context.filesDir, "$LOG_FILE_NAME.1")
-                    if (previous.exists()) previous.delete()
-                    if (!file.renameTo(previous)) file.delete()
-                }
-                file.appendText(line)
+                val writer = fileWriter ?: RotatingLogFileWriter(
+                    dir = context.filesDir,
+                    fileName = LOG_FILE_NAME,
+                    maxBytes = LOG_FILE_MAX_BYTES,
+                ).also { fileWriter = it }
+                writer.write(line, flush = (remaining == 0 || level == "ERROR"))
             } catch (_: Exception) {
                 // Logging must never take the app down.
+                fileWriter?.closeQuietly()
             }
         }
+    }
+}
+
+internal class RotatingLogFileWriter(
+    private val dir: File,
+    private val fileName: String = AppLogger.LOG_FILE_NAME,
+    private val maxBytes: Long = AppLogger.LOG_FILE_MAX_BYTES,
+) {
+    private var writer: BufferedWriter? = null
+    private var currentFileBytes: Long = 0L
+    private var checkExistsOnNextWrite: Boolean = false
+
+    var openCount: Int = 0
+        private set
+
+    var flushCount: Int = 0
+        private set
+
+    fun write(line: String, flush: Boolean) {
+        val file = File(dir, fileName)
+        try {
+            if (writer != null && checkExistsOnNextWrite) {
+                checkExistsOnNextWrite = false
+                if (!file.exists()) {
+                    closeQuietly()
+                }
+            }
+
+            if (writer == null) {
+                currentFileBytes = if (file.exists()) file.length() else 0L
+                if (currentFileBytes > maxBytes) {
+                    rotate(file)
+                }
+                openWriter(file)
+            } else if (currentFileBytes > maxBytes) {
+                rotate(file)
+                openWriter(file)
+            }
+
+            val activeWriter = writer ?: return
+            activeWriter.write(line)
+            currentFileBytes += utf8ByteLength(line)
+
+            if (flush) {
+                activeWriter.flush()
+                flushCount++
+                checkExistsOnNextWrite = true
+            }
+        } catch (_: Exception) {
+            closeQuietly()
+        }
+    }
+
+    fun closeQuietly() {
+        try {
+            writer?.close()
+        } catch (_: Exception) {
+        } finally {
+            writer = null
+            currentFileBytes = 0L
+            checkExistsOnNextWrite = false
+        }
+    }
+
+    private fun openWriter(file: File) {
+        dir.mkdirs()
+        currentFileBytes = if (file.exists()) file.length() else 0L
+        writer = BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), Charsets.UTF_8))
+        openCount++
+        checkExistsOnNextWrite = false
+    }
+
+    private fun rotate(file: File) {
+        closeQuietly()
+        // Rotate by suffix: keep one previous generation (~512KB total).
+        val previous = File(dir, "$fileName.1")
+        if (previous.exists()) previous.delete()
+        if (file.exists() && !file.renameTo(previous)) {
+            file.delete()
+        }
+    }
+
+    private fun utf8ByteLength(s: String): Int {
+        var count = 0
+        var i = 0
+        val len = s.length
+        while (i < len) {
+            val c = s[i]
+            when {
+                c.code < 0x80 -> count += 1
+                c.code < 0x800 -> count += 2
+                Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s[i + 1]) -> {
+                    count += 4
+                    i++
+                }
+                else -> count += 3
+            }
+            i++
+        }
+        return count
     }
 }

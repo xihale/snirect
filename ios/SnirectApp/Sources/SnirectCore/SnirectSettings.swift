@@ -139,13 +139,16 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
 
     public var dnsSummary: String {
         guard !nameservers.isEmpty else { return "默认" }
-        let hasDoH = nameservers.contains { $0.hasPrefix("https://") }
-        let hasDoT = nameservers.contains { $0.hasPrefix("tls://") }
+        let hasDoH = nameservers.contains { $0.lowercased().hasPrefix("https://") }
+        let hasDoT = nameservers.contains { $0.lowercased().hasPrefix("tls://") }
+        let hasDoQ = nameservers.contains { $0.lowercased().hasPrefix("quic://") }
         let proto: String
         if hasDoH {
             proto = "DoH"
         } else if hasDoT {
             proto = "DoT"
+        } else if hasDoQ {
+            proto = "DoQ"
         } else {
             proto = "UDP"
         }
