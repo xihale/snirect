@@ -1,0 +1,160 @@
+package sysproxy
+
+import (
+	"fmt"
+	"os"
+)
+
+// TrustState describes the CA trust status of a single certificate store.
+type TrustState string
+
+const (
+	TrustInstalled     TrustState = "installed"
+	TrustNotInstalled  TrustState = "not installed"
+	TrustUnknown       TrustState = "unknown"
+	TrustNotApplicable TrustState = "not applicable"
+)
+
+// StoreTrust captures trust status for one certificate store (OS, Chrome NSS, or Firefox).
+type StoreTrust struct {
+	Name    string
+	Present bool
+	State   TrustState
+	Detail  string
+	FixHint string
+}
+
+// TrustReport aggregates CA file existence and per-store trust inspection results.
+type TrustReport struct {
+	CertPath   string
+	CertExists bool
+	System     StoreTrust
+	Chrome     StoreTrust
+	Firefox    StoreTrust
+}
+
+// PresentStores returns all stores that exist on this host in display order.
+func (r TrustReport) PresentStores() []StoreTrust {
+	stores := []StoreTrust{r.System}
+	if r.Chrome.Present {
+		stores = append(stores, r.Chrome)
+	}
+	if r.Firefox.Present {
+		stores = append(stores, r.Firefox)
+	}
+	return stores
+}
+
+// UntrustedBrowserStores returns present browser NSS stores whose trust state is not installed.
+func (r TrustReport) UntrustedBrowserStores() []StoreTrust {
+	var untrusted []StoreTrust
+	if r.Chrome.Present && r.Chrome.State != TrustInstalled {
+		untrusted = append(untrusted, r.Chrome)
+	}
+	if r.Firefox.Present && r.Firefox.State != TrustInstalled {
+		untrusted = append(untrusted, r.Firefox)
+	}
+	return untrusted
+}
+
+// checkCertStatusFn is an internal seam so tests can override OS trust checks.
+var checkCertStatusFn = CheckCertStatus
+
+// InspectTrust inspects CA file existence and trust across the OS trust store,
+// Linux Chrome NSS database (~/.pki/nssdb), and Firefox-family profiles.
+func InspectTrust(certPath string) TrustReport {
+	report := TrustReport{
+		CertPath: certPath,
+		System: StoreTrust{
+			Name:    "System",
+			Present: true,
+			State:   TrustNotInstalled,
+			FixHint: "snirect cert install",
+		},
+		Chrome: StoreTrust{
+			Name:  "Chrome NSS",
+			State: TrustNotApplicable,
+		},
+		Firefox: StoreTrust{
+			Name:  "Firefox",
+			State: TrustNotApplicable,
+		},
+	}
+
+	if _, err := os.Stat(certPath); err == nil {
+		report.CertExists = true
+		installed, err := checkCertStatusFn(certPath)
+		switch {
+		case err != nil:
+			report.System.State = TrustUnknown
+			report.System.Detail = err.Error()
+		case installed:
+			report.System.State = TrustInstalled
+			report.System.FixHint = ""
+		default:
+			report.System.State = TrustNotInstalled
+		}
+	}
+
+	report.Chrome = inspectChromeTrust()
+	report.Firefox = inspectFirefoxTrust()
+
+	return report
+}
+
+func inspectChromeTrust() StoreTrust {
+	st := StoreTrust{
+		Name:  "Chrome NSS",
+		State: TrustNotApplicable,
+	}
+	if !HasChromeNSSDB() {
+		return st
+	}
+	st.Present = true
+	installed, err := CheckChromeCert()
+	switch {
+	case err != nil:
+		st.State = TrustUnknown
+		st.Detail = err.Error()
+		st.FixHint = "snirect cert install"
+	case installed:
+		st.State = TrustInstalled
+	default:
+		st.State = TrustNotInstalled
+		st.FixHint = "snirect cert install"
+	}
+	return st
+}
+
+func inspectFirefoxTrust() StoreTrust {
+	st := StoreTrust{
+		Name:  "Firefox",
+		State: TrustNotApplicable,
+	}
+	trusted, total, err := countTrustedFirefoxProfiles()
+	if err != nil {
+		if total > 0 {
+			st.Present = true
+			st.State = TrustUnknown
+			st.Detail = err.Error()
+			st.FixHint = "snirect cert install --firefox"
+		}
+		return st
+	}
+	if total == 0 {
+		return st
+	}
+	st.Present = true
+	switch {
+	case trusted == total:
+		st.State = TrustInstalled
+	case trusted == 0:
+		st.State = TrustNotInstalled
+		st.FixHint = "snirect cert install --firefox"
+	default:
+		st.State = TrustNotInstalled
+		st.Detail = fmt.Sprintf("%d/%d profiles trusted", trusted, total)
+		st.FixHint = "snirect cert install --firefox"
+	}
+	return st
+}

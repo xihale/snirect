@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,7 +34,7 @@ func init() {
 	_ = statusCmd.Flags().MarkHidden("show-config")
 }
 
-// statusView is the normalized shape gatherStatusFromFile produces and
+// statusView is the normalized shape gatherStatus produces and
 // renderStatus consumes. There is exactly one renderer for one data source.
 type statusView struct {
 	appDir       string
@@ -42,9 +43,7 @@ type statusView struct {
 	portOccupied bool   // a process is listening on configPort
 	portOwner    string // process name owning configPort (best-effort)
 	portErr      string // non-empty when the port probe itself failed
-	certExists   bool
-	certTrust    string // "installed" | "not installed" | "unknown"
-	certErr      string
+	trustReport  sysproxy.TrustReport
 	systemProxy  bool
 	svcRunning   bool
 	svcInstalled bool
@@ -80,18 +79,8 @@ func gatherStatus() statusView {
 		v.logFile = cfg.Log.File
 	}
 
-	certPath := filepath.Join(appDir, "certs", "root.crt")
-	if _, err := os.Stat(certPath); err == nil {
-		v.certExists = true
-		installed, err := sysproxy.CheckCertStatus(certPath)
-		switch {
-		case err != nil:
-			v.certErr = err.Error()
-			v.certTrust = "unknown"
-		default:
-			v.certTrust = trustLabel(installed)
-		}
-	}
+	cp := filepath.Join(appDir, "certs", "root.crt")
+	v.trustReport = inspectTrustFn(cp)
 
 	v.systemProxy = sysproxy.IsSystemProxySet()
 	v.svcInstalled, v.svcRunning, v.svcDetail = service.Status()
@@ -106,86 +95,102 @@ func gatherStatus() statusView {
 	return v
 }
 
-func trustLabel(installed bool) string {
-	if installed {
-		return "installed"
-	}
-	return "not installed"
-}
-
 // renderStatus is the single printer for a statusView.
 func renderStatus(v statusView) {
+	renderStatusTo(os.Stdout, v)
+}
+
+func renderStatusTo(w io.Writer, v statusView) {
 	c := color.If
-	header := func(title string) { fmt.Printf("\n%s%s%s\n", c(color.Bold), title, c(color.Reset)) }
+	header := func(title string) { fmt.Fprintf(w, "\n%s%s%s\n", c(color.Bold), title, c(color.Reset)) }
 
 	header("Config")
-	fmt.Printf("  Directory: %s\n", v.appDir)
+	fmt.Fprintf(w, "  Directory: %s\n", v.appDir)
 	switch {
 	case v.configErr != "":
-		fmt.Printf("  Status:    %sload error%s (%s)\n", c(color.Yellow), c(color.Reset), v.configErr)
+		fmt.Fprintf(w, "  Status:    %sload error%s (%s)\n", c(color.Yellow), c(color.Reset), v.configErr)
 	default:
-		fmt.Printf("  Status:    %sloaded%s\n", c(color.Green), c(color.Reset))
+		fmt.Fprintf(w, "  Status:    %sloaded%s\n", c(color.Green), c(color.Reset))
 	}
 	if v.configPort != 0 {
-		fmt.Printf("  Port:      %d\n", v.configPort)
+		fmt.Fprintf(w, "  Port:      %d\n", v.configPort)
 	}
 
 	header("Daemon")
 	switch {
 	case v.portErr != "":
 		// Probe failed (no port configured, or lsof/netstat unavailable).
-		fmt.Printf("  Port:      %s%s%s\n", c(color.Gray), v.portErr, c(color.Reset))
+		fmt.Fprintf(w, "  Port:      %s%s%s\n", c(color.Gray), v.portErr, c(color.Reset))
 	case !v.portOccupied:
-		fmt.Printf("  Port:      %s%d not listening%s  (start with: snirect run)\n", c(color.Gray), v.configPort, c(color.Reset))
+		fmt.Fprintf(w, "  Port:      %s%d not listening%s  (start with: snirect run)\n", c(color.Gray), v.configPort, c(color.Reset))
 	case looksLikeSnirect(v.portOwner):
-		fmt.Printf("  Port:      %s%d in use by snirect%s  (proxy running)\n", c(color.Green), v.configPort, c(color.Reset))
+		fmt.Fprintf(w, "  Port:      %s%d in use by snirect%s  (proxy running)\n", c(color.Green), v.configPort, c(color.Reset))
 	default:
 		// Someone else is squatting the configured port — almost certainly a
 		// misconfiguration, surface it loudly.
-		fmt.Printf("  Port:      %s%d in use by `%s`%s  — expected snirect!\n", c(color.Yellow), v.configPort, v.portOwner, c(color.Reset))
+		fmt.Fprintf(w, "  Port:      %s%d in use by `%s`%s  — expected snirect!\n", c(color.Yellow), v.configPort, v.portOwner, c(color.Reset))
 	}
 
 	header("Certificate")
-	if !v.certExists {
-		fmt.Printf("  File:      %snot found%s  → run snirect to generate\n", c(color.Red), c(color.Reset))
+	if !v.trustReport.CertExists {
+		fmt.Fprintf(w, "  File:       %snot found%s  → snirect cert install\n", c(color.Red), c(color.Reset))
 	} else {
-		fmt.Printf("  File:      %sexists%s\n", c(color.Green), c(color.Reset))
-		switch {
-		case v.certErr != "":
-			fmt.Printf("  Trust:     %sunknown%s (%s)\n", c(color.Yellow), c(color.Reset), v.certErr)
-		case v.certTrust == "installed":
-			fmt.Printf("  Trust:     %sinstalled%s\n", c(color.Green), c(color.Reset))
-		default:
-			fmt.Printf("  Trust:     %snot installed%s  → snirect cert install\n", c(color.Red), c(color.Reset))
+		fmt.Fprintf(w, "  File:       %sexists%s\n", c(color.Green), c(color.Reset))
+		for _, store := range v.trustReport.PresentStores() {
+			label := fmt.Sprintf("%-11s", store.Name+":")
+			switch store.State {
+			case sysproxy.TrustInstalled:
+				fmt.Fprintf(w, "  %s %sinstalled%s\n", label, c(color.Green), c(color.Reset))
+			case sysproxy.TrustUnknown:
+				detail := ""
+				if store.Detail != "" {
+					detail = fmt.Sprintf(" (%s)", store.Detail)
+				}
+				hint := ""
+				if store.FixHint != "" {
+					hint = fmt.Sprintf("  → %s", store.FixHint)
+				}
+				fmt.Fprintf(w, "  %s %sunknown%s%s%s\n", label, c(color.Yellow), c(color.Reset), detail, hint)
+			default:
+				detail := ""
+				if store.Detail != "" {
+					detail = fmt.Sprintf(" (%s)", store.Detail)
+				}
+				hint := ""
+				if store.FixHint != "" {
+					hint = fmt.Sprintf("  → %s", store.FixHint)
+				}
+				fmt.Fprintf(w, "  %s %snot installed%s%s%s\n", label, c(color.Red), c(color.Reset), detail, hint)
+			}
 		}
 	}
 
 	header("Proxy")
 	if v.systemProxy {
-		fmt.Printf("  System:    %senabled%s\n", c(color.Green), c(color.Reset))
+		fmt.Fprintf(w, "  System:    %senabled%s\n", c(color.Green), c(color.Reset))
 	} else {
-		fmt.Printf("  System:    %snot set%s  → snirect proxy on\n", c(color.Red), c(color.Reset))
+		fmt.Fprintf(w, "  System:    %snot set%s  → snirect proxy on\n", c(color.Red), c(color.Reset))
 	}
 
 	header("Service")
 	switch {
 	case v.svcRunning:
-		fmt.Printf("  Status:    %srunning%s\n", c(color.Green), c(color.Reset))
+		fmt.Fprintf(w, "  Status:    %srunning%s\n", c(color.Green), c(color.Reset))
 	case v.svcInstalled:
-		fmt.Printf("  Status:    %sinstalled%s (%s)\n", c(color.Yellow), c(color.Reset), v.svcDetail)
+		fmt.Fprintf(w, "  Status:    %sinstalled%s (%s)\n", c(color.Yellow), c(color.Reset), v.svcDetail)
 	case v.svcDetail != "":
-		fmt.Printf("  Status:    %s%s%s\n", c(color.Yellow), v.svcDetail, c(color.Reset))
+		fmt.Fprintf(w, "  Status:    %s%s%s\n", c(color.Yellow), v.svcDetail, c(color.Reset))
 	default:
-		fmt.Printf("  Status:    %snot installed%s\n", c(color.Red), c(color.Reset))
+		fmt.Fprintf(w, "  Status:    %snot installed%s\n", c(color.Red), c(color.Reset))
 	}
 
 	header("Quick Commands")
-	fmt.Println("  Run:             snirect run -s")
-	fmt.Println("  Install service: snirect service install -s")
-	fmt.Println("  Install CA:      snirect cert install")
-	fmt.Println("  Enable proxy:    snirect proxy on")
-	fmt.Printf("  Logs:            %s\n", logHint(v.logFile))
-	fmt.Println("────────────────────────────────────────────")
+	fmt.Fprintln(w, "  Run:             snirect run -s")
+	fmt.Fprintln(w, "  Install service: snirect service install -s")
+	fmt.Fprintln(w, "  Install CA:      snirect cert install")
+	fmt.Fprintln(w, "  Enable proxy:    snirect proxy on")
+	fmt.Fprintf(w, "  Logs:            %s\n", logHint(v.logFile))
+	fmt.Fprintln(w, "────────────────────────────────────────────")
 }
 
 func logHint(logFile string) string {
