@@ -194,7 +194,8 @@ func TestHandleHTTP_CertDownload(t *testing.T) {
 	}
 }
 
-// TestHandleHTTP_Redirect tests that non-PAC/CERT requests redirect to HTTPS.
+// TestHandleHTTP_Redirect tests that valid absolute HTTP proxy requests redirect
+// to HTTPS while origin-form paths and non-HTTP schemes are rejected without redirect.
 func TestHandleHTTP_Redirect(t *testing.T) {
 	ps := &ProxyServer{
 		Config: &config.Config{
@@ -205,18 +206,88 @@ func TestHandleHTTP_Redirect(t *testing.T) {
 		CA: &mockCertificateManager{},
 	}
 
-	req := httptest.NewRequest("GET", "http://example.com/foo", nil)
-	rr := httptest.NewRecorder()
-	ps.ServeHTTP(rr, req)
-
-	// Expect 301 Moved Permanently to https://example.com/foo
-	if rr.Code != http.StatusMovedPermanently {
-		t.Fatalf("expected status 301, got %d", rr.Code)
+	tests := []struct {
+		name     string
+		target   string
+		wantCode int
+		wantLoc  string
+	}{
+		{
+			name:     "absolute http proxy request",
+			target:   "http://example.com/foo",
+			wantCode: http.StatusMovedPermanently,
+			wantLoc:  "https://example.com/foo",
+		},
+		{
+			name:     "absolute http proxy request with query",
+			target:   "http://example.com/foo?bar=1&baz=2",
+			wantCode: http.StatusMovedPermanently,
+			wantLoc:  "https://example.com/foo?bar=1&baz=2",
+		},
+		{
+			name:     "absolute http proxy request with pac path upgrades instead of serving local pac",
+			target:   "http://example.com/pac/",
+			wantCode: http.StatusMovedPermanently,
+			wantLoc:  "https://example.com/pac/",
+		},
+		{
+			name:     "absolute http proxy request with cert path upgrades instead of serving local cert",
+			target:   "http://example.com/CERT/root.crt",
+			wantCode: http.StatusMovedPermanently,
+			wantLoc:  "https://example.com/CERT/root.crt",
+		},
+		{
+			name:     "origin-form open redirect attempt",
+			target:   "/example.com/open-redirect-marker",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "scheme-relative double-slash path",
+			target:   "//example.com/path",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "scheme-relative double-slash pac path",
+			target:   "//example.com/pac/",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "origin-form unknown path",
+			target:   "/favicon.ico",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "non-http absolute scheme",
+			target:   "ftp://example.com/file",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "absolute http url without host",
+			target:   "http:///example.com/foo",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
 	}
-	loc := rr.Header().Get("Location")
-	expected := "https://example.com/foo"
-	if loc != expected {
-		t.Fatalf("Location: got %q, want %q", loc, expected)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", tt.target, nil)
+			rr := httptest.NewRecorder()
+			ps.ServeHTTP(rr, req)
+
+			if rr.Code != tt.wantCode {
+				t.Fatalf("status: got %d, want %d", rr.Code, tt.wantCode)
+			}
+			loc := rr.Header().Get("Location")
+			if loc != tt.wantLoc {
+				t.Fatalf("Location: got %q, want %q", loc, tt.wantLoc)
+			}
+		})
 	}
 }
 

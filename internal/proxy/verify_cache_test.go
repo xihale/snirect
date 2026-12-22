@@ -262,9 +262,9 @@ func TestVerifyConnCertCached_RegressionSkipsRepeatChainValidation(t *testing.T)
 	cache := newCertVerifyCache(16, 10*time.Minute)
 
 	var chainCalls atomic.Int32
-	verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool) error {
+	verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool, ignoreExpiry bool) error {
 		chainCalls.Add(1)
-		return verifyCertificateChain(l, st, pool)
+		return verifyCertificateChain(l, st, pool, ignoreExpiry)
 	}
 
 	policy := rules.CertPolicy{Enabled: true, Strict: true}
@@ -301,12 +301,12 @@ func TestVerifyConnCertCached_BypassAndNoNegativeCaching(t *testing.T) {
 	cache := newCertVerifyCache(16, 10*time.Minute)
 
 	var chainCalls atomic.Int32
-	verifier := func(l *x509.Certificate, st tls.ConnectionState, r *x509.CertPool) error {
+	verifier := func(l *x509.Certificate, st tls.ConnectionState, r *x509.CertPool, ignoreExpiry bool) error {
 		chainCalls.Add(1)
 		if r == nil {
 			r = pool
 		}
-		return verifyCertificateChain(l, st, r)
+		return verifyCertificateChain(l, st, r, ignoreExpiry)
 	}
 
 	// 1. policy.Enabled == false bypasses cache.
@@ -327,6 +327,7 @@ func TestVerifyConnCertCached_BypassAndNoNegativeCaching(t *testing.T) {
 	}
 
 	// 3. Non-nil custom roots bypasses cache.
+	chainCalls.Store(0)
 	strictPolicy := rules.CertPolicy{Enabled: true, Strict: true}
 	if !verifyConnCertCached(conn, "cache.example.com", "", strictPolicy, false, pool, cache, verifier) {
 		t.Fatal("custom roots verification should pass")

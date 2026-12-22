@@ -115,15 +115,15 @@ func BenchmarkVerifyCert(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			// Exercises the nil-roots (production VerifyCert) chain verification path without WARN log spam.
-			_ = verifyCertificateChain(leaf, state, nil)
+			_ = verifyCertificateChain(leaf, state, nil, false)
 		}
 	})
 
 	b.Run("WarmCacheHit", func(b *testing.B) {
 		conn := &mockConn{state: buildConnState(leaf, inter, root)}
 		cache := newCertVerifyCache(defaultCertVerifyCacheSize, defaultCertVerifyCacheTTL)
-		verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool) error {
-			return verifyCertificateChain(l, st, pool)
+		verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool, ignoreExpiry bool) error {
+			return verifyCertificateChain(l, st, pool, ignoreExpiry)
 		}
 		if !verifyConnCertCached(conn, "bench.example.com", "", policy, false, nil, cache, verifier) {
 			b.Fatal("expected initial verifyConnCertCached to pass")
@@ -141,8 +141,8 @@ func BenchmarkVerifyCert(b *testing.B) {
 		conn := &mockConn{state: buildConnState(leaf, inter, root)}
 		loosePolicy := rules.CertPolicy{Enabled: true, Strict: false}
 		cache := newCertVerifyCache(defaultCertVerifyCacheSize, defaultCertVerifyCacheTTL)
-		verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool) error {
-			return verifyCertificateChain(l, st, pool)
+		verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool, ignoreExpiry bool) error {
+			return verifyCertificateChain(l, st, pool, ignoreExpiry)
 		}
 		// sub.bench.example.com triggers looselyMatch on cold miss, then skips it on warm hits.
 		if !verifyConnCertCached(conn, "sub.bench.example.com", "", loosePolicy, false, nil, cache, verifier) {
