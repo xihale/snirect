@@ -9,8 +9,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -292,4 +295,98 @@ func BenchmarkDNSUpstream_DoT_Pooled(b *testing.B) {
 	})
 	b.StopTimer()
 	b.ReportMetric(float64(cl.accepts.Load())/float64(b.N), "conns/op")
+}
+
+func startBenchDoHServer(b *testing.B) (url string, cl *countingListener, h2Reqs *atomic.Int64, rootCAs *x509.CertPool, stop func()) {
+	b.Helper()
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatalf("listen: %v", err)
+	}
+	cl = &countingListener{Listener: rawLn}
+	h2Reqs = &atomic.Int64{}
+	respIP := net.ParseIP("192.0.2.55").To4()
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 {
+			h2Reqs.Add(1)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read body", http.StatusBadRequest)
+			return
+		}
+		q := new(miekgdns.Msg)
+		if err := q.Unpack(body); err != nil {
+			http.Error(w, "unpack dns", http.StatusBadRequest)
+			return
+		}
+		m := new(miekgdns.Msg)
+		m.SetReply(q)
+		if len(q.Question) > 0 {
+			m.Answer = append(m.Answer, &miekgdns.A{
+				Hdr: miekgdns.RR_Header{
+					Name:   q.Question[0].Name,
+					Rrtype: miekgdns.TypeA,
+					Class:  miekgdns.ClassINET,
+					Ttl:    300,
+				},
+				A: respIP,
+			})
+		}
+		packed, err := m.Pack()
+		if err != nil {
+			http.Error(w, "pack dns", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(packed)
+	}))
+	srv.Listener = cl
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	return srv.URL + "/dns-query", cl, h2Reqs, pool, srv.Close
+}
+
+func BenchmarkDNSUpstream_DoH(b *testing.B) {
+	url, cl, h2Reqs, rootCAs, stop := startBenchDoHServer(b)
+	defer stop()
+
+	up, err := parseUpstream(url, 5*time.Second, nil, nil)
+	if err != nil {
+		b.Fatalf("parseUpstream: %v", err)
+	}
+	doh, ok := up.(*dohUpstream)
+	if !ok {
+		b.Fatalf("expected *dohUpstream, got %T", up)
+	}
+	defer doh.Close()
+
+	tr, ok := doh.client.Transport.(*http.Transport)
+	if !ok {
+		b.Fatalf("expected *http.Transport, got %T", doh.client.Transport)
+	}
+	tr.TLSClientConfig = &tls.Config{RootCAs: rootCAs}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		q := new(miekgdns.Msg)
+		q.SetQuestion("example.com.", miekgdns.TypeA)
+		q.RecursionDesired = true
+		for pb.Next() {
+			q.Id = miekgdns.Id()
+			reply, err := doh.Exchange(q)
+			if err != nil || reply == nil || len(reply.Answer) == 0 {
+				b.Fatalf("DoH Exchange failed: reply=%v err=%v", reply, err)
+			}
+		}
+	})
+	b.StopTimer()
+	b.ReportMetric(float64(cl.accepts.Load())/float64(b.N), "conns/op")
+	b.ReportMetric(float64(h2Reqs.Load())/float64(b.N), "h2/op")
 }
