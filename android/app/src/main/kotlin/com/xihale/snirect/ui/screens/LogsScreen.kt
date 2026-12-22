@@ -179,7 +179,7 @@ fun LogsScreen(navController: NavController) {
                     selected = selectedLevel == LogLevel.INFO,
                     onClick = { selectedLevel = LogLevel.INFO },
                     icon = Icons.Outlined.Info,
-                    label = "Info",
+                    label = stringResource(R.string.tab_info),
                     count = countsByLevel[LogLevel.INFO] ?: 0,
                     accentColor = MaterialTheme.colorScheme.primary
                 )
@@ -187,7 +187,7 @@ fun LogsScreen(navController: NavController) {
                     selected = selectedLevel == LogLevel.WARN,
                     onClick = { selectedLevel = LogLevel.WARN },
                     icon = Icons.Outlined.WarningAmber,
-                    label = "Warn",
+                    label = stringResource(R.string.tab_warn),
                     count = countsByLevel[LogLevel.WARN] ?: 0,
                     accentColor = SnirectWarning
                 )
@@ -195,7 +195,7 @@ fun LogsScreen(navController: NavController) {
                     selected = selectedLevel == LogLevel.ERROR,
                     onClick = { selectedLevel = LogLevel.ERROR },
                     icon = Icons.Outlined.ErrorOutline,
-                    label = "Error",
+                    label = stringResource(R.string.tab_error),
                     count = countsByLevel[LogLevel.ERROR] ?: 0,
                     accentColor = MaterialTheme.colorScheme.error
                 )
@@ -203,7 +203,7 @@ fun LogsScreen(navController: NavController) {
                     selected = selectedLevel == LogLevel.DEBUG,
                     onClick = { selectedLevel = LogLevel.DEBUG },
                     icon = Icons.Outlined.BugReport,
-                    label = "Debug",
+                    label = stringResource(R.string.tab_debug),
                     count = countsByLevel[LogLevel.DEBUG] ?: 0,
                     accentColor = MaterialTheme.colorScheme.tertiary
                 )
@@ -492,7 +492,7 @@ private fun LogItemCard(
                     )
                     Icon(
                         imageVector = Icons.Outlined.ContentCopy,
-                        contentDescription = stringResource(R.string.toast_log_copied),
+                        contentDescription = stringResource(R.string.action_copy_log),
                         tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
                         modifier = Modifier.size(13.dp)
                     )

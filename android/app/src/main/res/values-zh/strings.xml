@@ -35,6 +35,7 @@
     <string name="cert_required_msg">CA 根证书未安装或未信任。HTTPS 解密将无法正常工作。是否查看安装向导？</string>
     <string name="action_view_guide">查看向导</string>
     <string name="action_later">稍后</string>
+    <string name="action_ok">确定</string>
 
     <!-- Toasts -->
     <string name="toast_cert_install_required">请先安装 CA 证书！</string>
@@ -174,7 +175,12 @@
     <string name="search_apps_placeholder">搜索应用...</string>
     <string name="share_logs_chooser">分享日志</string>
     <string name="tab_all">全部</string>
+    <string name="tab_info">信息</string>
+    <string name="tab_warn">警告</string>
+    <string name="tab_error">错误</string>
+    <string name="tab_debug">调试</string>
     <string name="no_logs_found">暂无日志可显示</string>
+    <string name="action_copy_log">复制日志</string>
     <string name="toast_log_copied">日志已复制到剪贴板</string>
     <string name="dialog_clear_logs_title">清空日志？</string>
     <string name="dialog_clear_logs_msg">这将清除当前所有已缓冲记录的日志。</string>
@@ -209,6 +215,10 @@
     <string name="dns_test_running">测试中…</string>
     <string name="dns_test_ok">可达 · %1$d ms</string>
     <string name="dns_test_failed">失败: %1$s</string>
+    <string name="dns_test_error_unknown">未知错误</string>
+    <string name="dns_type_doh">DoH (基于 HTTPS)</string>
+    <string name="dns_type_dot">DoT (基于 TLS)</string>
+    <string name="dns_type_udp">UDP (标准 DNS)</string>
     <string name="label_endpoint_url">服务器地址 (URL)</string>
     <string name="placeholder_endpoint_url">https://dns.google/dns-query</string>
     <string name="action_add">添加</string>

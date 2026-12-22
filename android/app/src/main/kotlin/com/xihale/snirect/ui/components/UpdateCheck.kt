@@ -76,7 +76,7 @@ fun UpdateCheckDialogs(
                     }
                 } else {
                     TextButton(onClick = onClearResult) {
-                        Text(stringResource(R.string.action_later))
+                        Text(stringResource(R.string.action_ok))
                     }
                 }
             },
