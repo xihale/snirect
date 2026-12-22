@@ -4,7 +4,7 @@
 
 ## 1. Architecture & Directory Index
 
-Snirect is a local TLS SNI-rewriting MITM proxy (built-in static rules synced from Cealing-Host, passthrough on miss) across **Desktop Go CLI** and **Android VPN (`gomobile` + gVisor netstack)**, plus a static landing site (`site/`).
+Snirect is a local TLS SNI-rewriting MITM proxy (built-in static rules synced from Cealing-Host, passthrough on miss) across **Desktop Go CLI**, **Android VPN (`gomobile` + gVisor netstack)**, and **iOS VPN (`NEPacketTunnelProvider` + Go `ios/core`)**, plus a static landing site (`site/`).
 
 | Module | Key Paths | Responsibility |
 |---|---|---|
@@ -20,6 +20,8 @@ Snirect is a local TLS SNI-rewriting MITM proxy (built-in static rules synced fr
 | `internal/update` | `internal/update/{check,client,download,version}.go` | Self-update check & release download |
 | `android/bindings` | `android/bindings/{lib,netstack,engine,update,log,log_bridge,platform_*,sockdiag_*}.go` | `gomobile bind` Go `core` pkg -> `core.aar` (gVisor TUN + synthetic `CONNECT`) |
 | `android/app` | `android/app/src/main/kotlin/com/xihale/snirect/{MainActivity.kt,ktlib/*.kt,service/*.kt,ui/*/*.kt,data/*/*.kt,util/*.kt}` | Jetpack Compose app + `SnirectVpnService` + `SnirectCoreClient` |
+| `ios/core` | `ios/core/{engine,exports,logs,mobileconfig,engine_test}.go` | Zero-gVisor Go core (`SnirectCoreGo.xcframework`) C-ABI bridge & `.mobileconfig` generator |
+| `ios/SnirectApp` | `ios/SnirectApp/{Package.swift,xtool.yml,Sources/{Snirect,SnirectCore,SnirectTunnel},Config,Resources}` | SwiftUI app + `SnirectTunnel` (`NEPacketTunnelProvider`) packaged via `xtool` |
 | `site` | `site/{index.html,styles.css,script.js,DESIGN.md}` | Static website / landing page (branch site/v2) |
 
 ## 2. Key Entry Points & Platform Differences
@@ -28,6 +30,7 @@ Snirect is a local TLS SNI-rewriting MITM proxy (built-in static rules synced fr
 - **Android VPN**: `MainActivity.kt` (`NavHost` routes: `home`, `help`, `settings`, `risk_settings`, `dns`, `app_whitelist`, `auto_excluded`, `logs`) + `service/SnirectVpnService.kt` -> `ktlib/SnirectCoreClient.kt` -> `android/bindings/lib.go` (`SetDataDir`, `StartEngine`, `StopEngine`, `GetCACertificate`, `CheckUpdate`).
   - **Android-only bridge**: `bindings/netstack.go` terminates TUN IP packets in gVisor and synthesizes `CONNECT <dst-ip>:<port>` with `X-Snirect-Src` / `X-Snirect-Uid` (`sockdiag_netlink.go` + `LookupUID`) to loopback `proxy.ProxyServer`. Outbound sockets use `bypassDialer` -> `EngineCallbacks.Protect(fd)`. Cert-pinning rejections trigger `OnCertRejected` for auto-exclusion (`AutoExcludeScreen.kt`).
   - **Desktop-only**: OS PAC/system proxy (`internal/sysproxy`), Firefox NSS integration (`cert_firefox.go`), background user daemon (`internal/service`), rule export (`rules export`).
+- **iOS VPN**: `ios/SnirectApp/Sources/Snirect` (SwiftUI app) + `ios/SnirectApp/Sources/SnirectTunnel` (`NEPacketTunnelProvider` extension) -> `ios/SnirectApp/Sources/SnirectCore` -> `ios/core/exports.go` (`engine.go`, `mobileconfig.go`). Built without gVisor (`SnirectCoreGo.xcframework`) and packaged as unsigned `arm64` IPA via `scripts/package_ios_ipa.sh`.
 - **Large files (>25KB — read in slices)**: `internal/rules/builtin_rules.go`, `android/app/.../ui/screens/HelpScreen.kt`, `android/app/.../service/SnirectVpnService.kt`.
 
 ## 3. Build, Lint & Test Commands (1-Line Cheatsheet)
@@ -35,3 +38,4 @@ Snirect is a local TLS SNI-rewriting MITM proxy (built-in static rules synced fr
 - **Go CLI & tests**: `make build` (`dist/snirect`) · `make test` (`go test -v -race ./...`) · `make lint` (`GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m`).
 - **Android AAR & APK**: `make core` (`gomobile bind` -> `android/app/libs/core.aar`) · `make debug` (`core` + Debug APK) · `make release` (`arm64` Release APK).
 - **Android Gradle directly**: `cd android && ./gradlew assembleDebug` (or `lintDebug` / `testDebugUnitTest`).
+- **iOS core & IPA**: `go test -race ./ios/core` · `./scripts/package_ios_ipa.sh ios-v0.1.0-beta.1` (builds `SnirectCoreGo.xcframework` + `xtool dev build -c release` -> `dist/snirect-ios-arm64-*.ipa`).

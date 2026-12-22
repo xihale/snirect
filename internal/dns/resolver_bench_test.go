@@ -158,15 +158,15 @@ func ensureBenchDoTCert() (tls.Certificate, string, error) {
 			return
 		}
 		tmpl := &x509.Certificate{
-			SerialNumber: big.NewInt(1),
-			Subject:      pkix.Name{CommonName: "127.0.0.1"},
-			NotBefore:    time.Now().Add(-time.Hour),
-			NotAfter:     time.Now().Add(24 * time.Hour),
-			KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-			DNSNames:     []string{"localhost"},
-			IsCA:         true,
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "127.0.0.1"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+			DNSNames:              []string{"localhost"},
+			IsCA:                  true,
 			BasicConstraintsValid: true,
 		}
 		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
@@ -389,4 +389,168 @@ func BenchmarkDNSUpstream_DoH(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(cl.accepts.Load())/float64(b.N), "conns/op")
 	b.ReportMetric(float64(h2Reqs.Load())/float64(b.N), "h2/op")
+}
+
+type delayedStandardMockBackend struct {
+	aaaaDelay time.Duration
+	aDelay    time.Duration
+	aaaaIP    net.IP // nil simulates NODATA
+	aIP       net.IP
+	wg        sync.WaitGroup
+}
+
+func (m *delayedStandardMockBackend) Exchange(q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+	return m.ExchangeContext(context.Background(), q)
+}
+
+func (m *delayedStandardMockBackend) ExchangeContext(ctx context.Context, q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+	m.wg.Add(1)
+	defer m.wg.Done()
+
+	qt := q.Question[0].Qtype
+	var delay time.Duration
+	if qt == miekgdns.TypeAAAA {
+		delay = m.aaaaDelay
+	} else {
+		delay = m.aDelay
+	}
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	msg := new(miekgdns.Msg)
+	msg.SetReply(q)
+	msg.Rcode = miekgdns.RcodeSuccess
+	switch qt {
+	case miekgdns.TypeAAAA:
+		if m.aaaaIP != nil {
+			msg.Answer = append(msg.Answer, &miekgdns.AAAA{
+				Hdr: miekgdns.RR_Header{
+					Name:   q.Question[0].Name,
+					Rrtype: miekgdns.TypeAAAA,
+					Class:  miekgdns.ClassINET,
+					Ttl:    300,
+				},
+				AAAA: m.aaaaIP,
+			})
+		}
+	case miekgdns.TypeA:
+		if m.aIP != nil {
+			msg.Answer = append(msg.Answer, &miekgdns.A{
+				Hdr: miekgdns.RR_Header{
+					Name:   q.Question[0].Name,
+					Rrtype: miekgdns.TypeA,
+					Class:  miekgdns.ClassINET,
+					Ttl:    300,
+				},
+				A: m.aIP,
+			})
+		}
+	}
+	return msg, "mock-upstream", nil
+}
+
+func BenchmarkResolver_Standard_IPv4OnlyMiss(b *testing.B) {
+	backend := &delayedStandardMockBackend{
+		aaaaDelay: 20 * time.Millisecond,
+		aDelay:    20 * time.Millisecond,
+		aaaaIP:    nil, // NODATA
+		aIP:       net.ParseIP("192.0.2.1").To4(),
+	}
+	r := NewResolver(&config.Config{
+		IPv6:    true,
+		Limit:   config.LimitConfig{DNSCacheSize: 10000},
+		Timeout: config.TimeoutConfig{DNS: 5},
+	}, nil)
+	defer r.Close()
+	r.backend = backend
+
+	hosts := make([]string, b.N)
+	for i := 0; i < b.N; i++ {
+		hosts[i] = "ipv4only-" + strconv.Itoa(i) + ".example.com"
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ip, _, err := r.resolveStandard(ctx, hosts[i], nil)
+		if err != nil || ip != "192.0.2.1" {
+			b.Fatalf("resolveStandard failed: ip=%q err=%v", ip, err)
+		}
+	}
+	b.StopTimer()
+	backend.wg.Wait()
+}
+
+func BenchmarkResolver_Standard_DualStack(b *testing.B) {
+	backend := &delayedStandardMockBackend{
+		aaaaDelay: 20 * time.Millisecond,
+		aDelay:    10 * time.Millisecond,
+		aaaaIP:    net.ParseIP("2001:db8::1"),
+		aIP:       net.ParseIP("192.0.2.1").To4(),
+	}
+	r := NewResolver(&config.Config{
+		IPv6:    true,
+		Limit:   config.LimitConfig{DNSCacheSize: 10000},
+		Timeout: config.TimeoutConfig{DNS: 5},
+	}, nil)
+	defer r.Close()
+	r.backend = backend
+
+	hosts := make([]string, b.N)
+	for i := 0; i < b.N; i++ {
+		hosts[i] = "dualstack-" + strconv.Itoa(i) + ".example.com"
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ip, _, err := r.resolveStandard(ctx, hosts[i], nil)
+		if err != nil || ip != "2001:db8::1" {
+			b.Fatalf("resolveStandard failed: ip=%q err=%v", ip, err)
+		}
+	}
+	b.StopTimer()
+	backend.wg.Wait()
+}
+
+func BenchmarkResolver_Standard_StalledAAAA(b *testing.B) {
+	backend := &delayedStandardMockBackend{
+		aaaaDelay: 500 * time.Millisecond,
+		aDelay:    10 * time.Millisecond,
+		aaaaIP:    nil, // stalled NODATA
+		aIP:       net.ParseIP("192.0.2.1").To4(),
+	}
+	r := NewResolver(&config.Config{
+		IPv6:    true,
+		Limit:   config.LimitConfig{DNSCacheSize: 10000},
+		Timeout: config.TimeoutConfig{DNS: 5},
+	}, nil)
+	defer r.Close()
+	r.backend = backend
+
+	hosts := make([]string, b.N)
+	for i := 0; i < b.N; i++ {
+		hosts[i] = "stalled-" + strconv.Itoa(i) + ".example.com"
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ip, _, err := r.resolveStandard(ctx, hosts[i], nil)
+		if err != nil || ip != "192.0.2.1" {
+			b.Fatalf("resolveStandard failed: ip=%q err=%v", ip, err)
+		}
+	}
+	b.StopTimer()
+	backend.wg.Wait()
 }

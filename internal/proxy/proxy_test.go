@@ -194,7 +194,8 @@ func TestHandleHTTP_CertDownload(t *testing.T) {
 	}
 }
 
-// TestHandleHTTP_Redirect tests that non-PAC/CERT requests redirect to HTTPS.
+// TestHandleHTTP_Redirect tests that valid absolute HTTP proxy requests redirect
+// to HTTPS while origin-form paths and non-HTTP schemes are rejected without redirect.
 func TestHandleHTTP_Redirect(t *testing.T) {
 	ps := &ProxyServer{
 		Config: &config.Config{
@@ -205,18 +206,88 @@ func TestHandleHTTP_Redirect(t *testing.T) {
 		CA: &mockCertificateManager{},
 	}
 
-	req := httptest.NewRequest("GET", "http://example.com/foo", nil)
-	rr := httptest.NewRecorder()
-	ps.ServeHTTP(rr, req)
-
-	// Expect 301 Moved Permanently to https://example.com/foo
-	if rr.Code != http.StatusMovedPermanently {
-		t.Fatalf("expected status 301, got %d", rr.Code)
+	tests := []struct {
+		name     string
+		target   string
+		wantCode int
+		wantLoc  string
+	}{
+		{
+			name:     "absolute http proxy request",
+			target:   "http://example.com/foo",
+			wantCode: http.StatusMovedPermanently,
+			wantLoc:  "https://example.com/foo",
+		},
+		{
+			name:     "absolute http proxy request with query",
+			target:   "http://example.com/foo?bar=1&baz=2",
+			wantCode: http.StatusMovedPermanently,
+			wantLoc:  "https://example.com/foo?bar=1&baz=2",
+		},
+		{
+			name:     "absolute http proxy request with pac path upgrades instead of serving local pac",
+			target:   "http://example.com/pac/",
+			wantCode: http.StatusMovedPermanently,
+			wantLoc:  "https://example.com/pac/",
+		},
+		{
+			name:     "absolute http proxy request with cert path upgrades instead of serving local cert",
+			target:   "http://example.com/CERT/root.crt",
+			wantCode: http.StatusMovedPermanently,
+			wantLoc:  "https://example.com/CERT/root.crt",
+		},
+		{
+			name:     "origin-form open redirect attempt",
+			target:   "/example.com/open-redirect-marker",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "scheme-relative double-slash path",
+			target:   "//example.com/path",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "scheme-relative double-slash pac path",
+			target:   "//example.com/pac/",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "origin-form unknown path",
+			target:   "/favicon.ico",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "non-http absolute scheme",
+			target:   "ftp://example.com/file",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
+		{
+			name:     "absolute http url without host",
+			target:   "http:///example.com/foo",
+			wantCode: http.StatusNotFound,
+			wantLoc:  "",
+		},
 	}
-	loc := rr.Header().Get("Location")
-	expected := "https://example.com/foo"
-	if loc != expected {
-		t.Fatalf("Location: got %q, want %q", loc, expected)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", tt.target, nil)
+			rr := httptest.NewRecorder()
+			ps.ServeHTTP(rr, req)
+
+			if rr.Code != tt.wantCode {
+				t.Fatalf("status: got %d, want %d", rr.Code, tt.wantCode)
+			}
+			loc := rr.Header().Get("Location")
+			if loc != tt.wantLoc {
+				t.Fatalf("Location: got %q, want %q", loc, tt.wantLoc)
+			}
+		})
 	}
 }
 
@@ -556,8 +627,11 @@ func TestProxy_HTTPS_CONNECT(t *testing.T) {
 
 // TestConnect_CertRejectEvent drives a full MITM CONNECT with a "pinning"
 // client — one that aborts the handshake after receiving our leaf cert — and
-// asserts the OnClientCertReject callback fires with the uid from the
-// X-Snirect-Uid header. A second CONNECT without the header must stay silent.
+// asserts the OnClientCertReject callback fires with the uid and src from
+// X-Snirect-Uid / X-Snirect-Src only when a valid X-Snirect-Token is supplied.
+// Requests with a missing or wrong token must be rejected without firing the
+// callback, and an authenticated flow without attribution headers must stay
+// silent.
 func TestConnect_CertRejectEvent(t *testing.T) {
 	tmpDir := t.TempDir()
 	certMgr, err := cert.NewCertificateManager(filepath.Join(tmpDir, "root.crt"), filepath.Join(tmpDir, "root.key"))
@@ -580,6 +654,8 @@ func TestConnect_CertRejectEvent(t *testing.T) {
 	}
 	resolver := dns.NewResolver(cfg, sharedRules)
 	srv := NewProxyServer(cfg, sharedRules, certMgr, resolver)
+	const sessionToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	srv.SetInternalAuthToken(sessionToken)
 
 	events := make(chan struct {
 		uid  int
@@ -618,18 +694,25 @@ func TestConnect_CertRejectEvent(t *testing.T) {
 	ts.StartTLS()
 	defer ts.Close()
 
-	// pinnedClient performs a CONNECT through the proxy and then runs the
-	// client side of the TLS handshake with a VerifyPeerCertificate that
-	// always fails — the signature of a certificate-pinning app.
-	pinnedClient := func(uid string) error {
+	// pinnedClient performs a CONNECT through the proxy and, if accepted with
+	// 200, runs the client side of the TLS handshake with a
+	// VerifyPeerCertificate that always fails — the signature of a
+	// certificate-pinning app. Returns the CONNECT response head and TLS error.
+	pinnedClient := func(token, uid, src string) (string, error) {
 		conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Server.Port))
 		if err != nil {
 			t.Fatalf("dial proxy: %v", err)
 		}
 		defer conn.Close()
 		req := "CONNECT target.example:443 HTTP/1.1\r\nHost: target.example:443\r\n"
+		if token != "" {
+			req += "X-Snirect-Token: " + token + "\r\n"
+		}
 		if uid != "" {
 			req += "X-Snirect-Uid: " + uid + "\r\n"
+		}
+		if src != "" {
+			req += "X-Snirect-Src: " + src + "\r\n"
 		}
 		req += "\r\n"
 		if _, err := conn.Write([]byte(req)); err != nil {
@@ -645,8 +728,9 @@ func TestConnect_CertRejectEvent(t *testing.T) {
 			}
 			head = append(head, one[0])
 		}
-		if !strings.Contains(string(head), "200") {
-			t.Fatalf("CONNECT refused: %q", string(head))
+		headStr := string(head)
+		if !strings.Contains(headStr, "200") {
+			return headStr, nil
 		}
 		tlsConn := tls.Client(conn, &tls.Config{
 			ServerName: "target.example",
@@ -654,10 +738,41 @@ func TestConnect_CertRejectEvent(t *testing.T) {
 				return errors.New("pinning: leaf cert not trusted by app")
 			},
 		})
-		return tlsConn.Handshake()
+		return headStr, tlsConn.Handshake()
 	}
 
-	if err := pinnedClient("10123"); err == nil {
+	// 1. Missing token with spoofed attribution headers: must be rejected (403)
+	//    and must not fire OnClientCertReject.
+	head, _ := pinnedClient("", "10123", "10.0.0.2:54321")
+	if !strings.Contains(head, "403") {
+		t.Fatalf("missing token: expected 403 response, got %q", head)
+	}
+	select {
+	case ev := <-events:
+		t.Fatalf("unexpected cert-reject event for unauthenticated flow: %+v", ev)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// 2. Wrong token with spoofed attribution headers: must be rejected (403)
+	//    and must not fire OnClientCertReject.
+	wrongToken := "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	head, _ = pinnedClient(wrongToken, "10123", "10.0.0.2:54321")
+	if !strings.Contains(head, "403") {
+		t.Fatalf("wrong token: expected 403 response, got %q", head)
+	}
+	select {
+	case ev := <-events:
+		t.Fatalf("unexpected cert-reject event for wrong-token flow: %+v", ev)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// 3. Valid token with attribution headers: CONNECT succeeds, pinned client
+	//    aborts TLS, and OnClientCertReject fires with uid and src.
+	head, hsErr := pinnedClient(sessionToken, "10123", "10.0.0.2:54321")
+	if !strings.Contains(head, "200") {
+		t.Fatalf("valid token: expected 200 response, got %q", head)
+	}
+	if hsErr == nil {
 		t.Fatal("expected pinned client handshake to fail")
 	}
 
@@ -669,21 +784,83 @@ func TestConnect_CertRejectEvent(t *testing.T) {
 		if ev.host != "target.example" {
 			t.Errorf("event host: got %q", ev.host)
 		}
-		if ev.src != "" {
-			t.Errorf("desktop flow should carry no src, got %q", ev.src)
+		if ev.src != "10.0.0.2:54321" {
+			t.Errorf("event src: got %q, want 10.0.0.2:54321", ev.src)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("OnClientCertReject did not fire for a pinned client with uid")
+		t.Fatal("OnClientCertReject did not fire for an authenticated pinned client with uid")
 	}
 
-	// Anonymous flow (no header): handshake fails the same way but no event.
-	if err := pinnedClient(""); err == nil {
+	// 4. Authenticated anonymous flow (no uid/src): handshake fails the same
+	//    way but no event fires.
+	head, hsErr = pinnedClient(sessionToken, "", "")
+	if !strings.Contains(head, "200") {
+		t.Fatalf("authenticated anonymous flow: expected 200 response, got %q", head)
+	}
+	if hsErr == nil {
 		t.Fatal("expected pinned client handshake to fail")
 	}
 	select {
 	case ev := <-events:
 		t.Fatalf("unexpected cert-reject event for header-less flow: %+v", ev)
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestHandleConnect_InternalAuthToken(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	ps := &ProxyServer{}
+	ps.SetInternalAuthToken(token)
+
+	cases := []struct {
+		name      string
+		hdrToken  string
+		wantValid bool
+	}{
+		{name: "missing", hdrToken: "", wantValid: false},
+		{name: "wrong_same_len", hdrToken: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", wantValid: false},
+		{name: "wrong_short", hdrToken: "012345", wantValid: false},
+		{name: "valid", hdrToken: token, wantValid: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodConnect, "https://target.example:443", nil)
+			req.Host = "target.example:443"
+			req.Header.Set("X-Snirect-Uid", "10123")
+			req.Header.Set("X-Snirect-Src", "10.0.0.2:54321")
+			if tc.hdrToken != "" {
+				req.Header.Set("X-Snirect-Token", tc.hdrToken)
+			}
+
+			if got := ps.hasValidInternalAuth(req); got != tc.wantValid {
+				t.Fatalf("hasValidInternalAuth() = %v, want %v", got, tc.wantValid)
+			}
+
+			rr := httptest.NewRecorder()
+			ps.ServeHTTP(rr, req)
+			if !tc.wantValid {
+				if rr.Code != http.StatusForbidden {
+					t.Fatalf("status = %d, want %d", rr.Code, http.StatusForbidden)
+				}
+			} else if rr.Code == http.StatusForbidden {
+				t.Fatalf("valid token unexpectedly rejected with 403")
+			}
+		})
+	}
+
+	// Desktop mode (unset token) must allow CONNECT without X-Snirect-Token.
+	desktopPS := &ProxyServer{}
+	req := httptest.NewRequest(http.MethodConnect, "https://target.example:443", nil)
+	req.Host = "target.example:443"
+	if !desktopPS.hasValidInternalAuth(req) {
+		t.Fatal("desktop mode (empty token) should allow CONNECT")
+	}
+	rr := httptest.NewRecorder()
+	desktopPS.ServeHTTP(rr, req)
+	if rr.Code == http.StatusForbidden {
+		t.Fatal("desktop mode unexpectedly returned 403")
 	}
 }
 func (n *nonHijacker) Write([]byte) (int, error) { return 0, nil }

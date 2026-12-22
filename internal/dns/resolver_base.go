@@ -305,14 +305,96 @@ func (r *Resolver) resolveUpstream(ctx context.Context, target string, clientIP 
 	}
 }
 
-// resolveStandard performs the standard resolution: if IPv6 is enabled, try AAAA first then fallback to A.
+const resolutionDelay = 50 * time.Millisecond
+
+type typeLookupResult struct {
+	ip  string
+	ttl uint32
+	err error
+}
+
+// resolveStandard performs the standard resolution: if IPv6 is enabled, it
+// checks the AAAA cache first and, on a cache miss, queries AAAA and A in
+// parallel using an RFC 8305 Section 3 50ms resolution delay to prefer IPv6
+// without stalling IPv4 fallback.
 func (r *Resolver) resolveStandard(ctx context.Context, target string, clientIP net.IP) (string, uint32, error) {
-	if r.Config.IPv6 {
-		if ip, ttl, err := r.lookupType(ctx, target, dns.TypeAAAA, clientIP); err == nil {
-			return ip, ttl, err
+	if r.Config == nil || !r.Config.IPv6 {
+		return r.lookupType(ctx, target, dns.TypeA, clientIP)
+	}
+
+	if ip, neg, ok := r.getCacheEntry(target, dns.TypeAAAA); ok {
+		if !neg {
+			return ip, 0, nil
+		}
+		return r.lookupType(ctx, target, dns.TypeA, clientIP)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+
+	aaaaCh := make(chan typeLookupResult, 1)
+	aCh := make(chan typeLookupResult, 1)
+
+	go func() {
+		ip, ttl, err := r.lookupType(ctx, target, dns.TypeAAAA, clientIP)
+		aaaaCh <- typeLookupResult{ip: ip, ttl: ttl, err: err}
+	}()
+	go func() {
+		ip, ttl, err := r.lookupType(ctx, target, dns.TypeA, clientIP)
+		aCh <- typeLookupResult{ip: ip, ttl: ttl, err: err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", 0, ctx.Err()
+
+	case aaaaRes := <-aaaaCh:
+		if aaaaRes.err == nil {
+			return aaaaRes.ip, aaaaRes.ttl, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", 0, ctx.Err()
+		case aRes := <-aCh:
+			return aRes.ip, aRes.ttl, aRes.err
+		}
+
+	case aRes := <-aCh:
+		if aRes.err != nil {
+			select {
+			case <-ctx.Done():
+				return "", 0, ctx.Err()
+			case aaaaRes := <-aaaaCh:
+				if aaaaRes.err == nil {
+					return aaaaRes.ip, aaaaRes.ttl, nil
+				}
+				return "", 0, aRes.err
+			}
+		}
+
+		timer := time.NewTimer(resolutionDelay)
+		defer func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}()
+
+		select {
+		case <-ctx.Done():
+			return "", 0, ctx.Err()
+		case aaaaRes := <-aaaaCh:
+			if aaaaRes.err == nil {
+				return aaaaRes.ip, aaaaRes.ttl, nil
+			}
+			return aRes.ip, aRes.ttl, nil
+		case <-timer.C:
+			return aRes.ip, aRes.ttl, nil
 		}
 	}
-	return r.lookupType(ctx, target, dns.TypeA, clientIP)
 }
 
 func (r *Resolver) queryTimeout() time.Duration {
