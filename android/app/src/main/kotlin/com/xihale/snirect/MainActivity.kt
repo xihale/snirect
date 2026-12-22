@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -51,6 +50,124 @@ import com.xihale.snirect.ui.theme.SnirectTheme
 import com.xihale.snirect.util.AppLogger
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.util.Collections
+import java.util.EnumMap
+
+data class LogSnapshot(
+    val entries: List<LogEntry> = emptyList(),
+    val countsByLevel: Map<LogLevel, Int> = emptyMap(),
+    val revision: Long = 0L,
+)
+
+internal class BatchedLogBuffer(
+    private val maxEntries: Int = MAX_LOG_ENTRIES,
+    private val scheduleFlush: (() -> Unit) -> Unit,
+    private val cancelScheduledFlush: () -> Unit = {},
+    private val publishSnapshot: (LogSnapshot) -> Unit,
+) {
+    private val lock = Any()
+    private val ring = ArrayDeque<LogEntry>(maxEntries.coerceAtMost(256))
+    private val levelCounts = EnumMap<LogLevel, Int>(LogLevel::class.java)
+    private var revision: Long = 0L
+    private var flushPending: Boolean = false
+
+    fun append(rawMessage: String, timestamp: Long = System.currentTimeMillis()) {
+        val (level, cleanMessage) = parseRawLog(rawMessage)
+        appendEntry(LogEntry(level = level, message = cleanMessage, timestamp = timestamp))
+    }
+
+    fun appendEntry(entry: LogEntry) {
+        val shouldSchedule: Boolean
+        synchronized(lock) {
+            if (ring.size >= maxEntries) {
+                val evicted = ring.removeFirst()
+                decrementCount(evicted.level)
+            }
+            ring.addLast(entry)
+            incrementCount(entry.level)
+            revision++
+            shouldSchedule = !flushPending
+            if (shouldSchedule) {
+                flushPending = true
+            }
+        }
+        if (shouldSchedule) {
+            scheduleFlush(::flushNow)
+        }
+    }
+
+    fun flushNow() {
+        val snapshot = synchronized(lock) {
+            if (!flushPending) return
+            flushPending = false
+            buildSnapshotLocked()
+        }
+        publishSnapshot(snapshot)
+    }
+
+    fun clear() {
+        val snapshot = synchronized(lock) {
+            ring.clear()
+            levelCounts.clear()
+            revision++
+            flushPending = false
+            cancelScheduledFlush()
+            buildSnapshotLocked()
+        }
+        publishSnapshot(snapshot)
+    }
+
+    private fun incrementCount(level: LogLevel) {
+        levelCounts[level] = (levelCounts[level] ?: 0) + 1
+    }
+
+    private fun decrementCount(level: LogLevel) {
+        val updated = (levelCounts[level] ?: 0) - 1
+        if (updated > 0) {
+            levelCounts[level] = updated
+        } else {
+            levelCounts.remove(level)
+        }
+    }
+
+    private fun buildSnapshotLocked(): LogSnapshot {
+        val entriesCopy = if (ring.isEmpty()) {
+            emptyList()
+        } else {
+            Collections.unmodifiableList(ArrayList(ring))
+        }
+        val countsCopy = if (levelCounts.isEmpty()) {
+            emptyMap()
+        } else {
+            Collections.unmodifiableMap(EnumMap(levelCounts))
+        }
+        return LogSnapshot(
+            entries = entriesCopy,
+            countsByLevel = countsCopy,
+            revision = revision,
+        )
+    }
+
+    companion object {
+        const val MAX_LOG_ENTRIES = 2000
+
+        internal fun parseRawLog(message: String): Pair<LogLevel, String> {
+            val level = when {
+                message.contains("[ERROR]", true) || message.contains("ERROR:", true) -> LogLevel.ERROR
+                message.contains("[WARN]", true) || message.contains("WARN:", true) -> LogLevel.WARN
+                message.contains("[DEBUG]", true) || message.contains("DEBUG:", true) -> LogLevel.DEBUG
+                else -> LogLevel.INFO
+            }
+            val cleanMessage = message
+                .replace("[ERROR]", "")
+                .replace("[WARN]", "")
+                .replace("[DEBUG]", "")
+                .replace("[INFO]", "")
+                .trim()
+            return level to cleanMessage
+        }
+    }
+}
 
 /**
  * Bridges ViewModel permission requests to activity-scoped result launchers.
@@ -251,26 +368,39 @@ class MainViewModel(
 class MainActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_START_FROM_TILE = "com.xihale.snirect.START_FROM_TILE"
+        private const val LOG_FLUSH_INTERVAL_MS = 100L
 
-        val logBuffer = mutableStateListOf<LogEntry>()
+        private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+        private val flushRunnable: Runnable = Runnable { logBuffer.flushNow() }
+
+        var logSnapshot by mutableStateOf(LogSnapshot())
+            private set
+
+        private val logBuffer: BatchedLogBuffer = BatchedLogBuffer(
+            maxEntries = BatchedLogBuffer.MAX_LOG_ENTRIES,
+            scheduleFlush = { mainHandler.postDelayed(flushRunnable, LOG_FLUSH_INTERVAL_MS) },
+            cancelScheduledFlush = { mainHandler.removeCallbacks(flushRunnable) },
+            publishSnapshot = { snapshot ->
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    if (snapshot.revision >= logSnapshot.revision) {
+                        logSnapshot = snapshot
+                    }
+                } else {
+                    mainHandler.post {
+                        if (snapshot.revision >= logSnapshot.revision) {
+                            logSnapshot = snapshot
+                        }
+                    }
+                }
+            }
+        )
+
         fun log(message: String) {
-            val level = when {
-                message.contains("[ERROR]", true) || message.contains("ERROR:", true) -> LogLevel.ERROR
-                message.contains("[WARN]", true) || message.contains("WARN:", true) -> LogLevel.WARN
-                message.contains("[DEBUG]", true) || message.contains("DEBUG:", true) -> LogLevel.DEBUG
-                else -> LogLevel.INFO
-            }
-            val cleanMessage = message
-                .replace("[ERROR]", "")
-                .replace("[WARN]", "")
-                .replace("[DEBUG]", "")
-                .replace("[INFO]", "")
-                .trim()
+            logBuffer.append(message)
+        }
 
-            Handler(Looper.getMainLooper()).post {
-                if (logBuffer.size > 2000) logBuffer.removeAt(0)
-                logBuffer.add(LogEntry(level = level, message = cleanMessage))
-            }
+        fun clearLogs() {
+            logBuffer.clear()
         }
     }
 
