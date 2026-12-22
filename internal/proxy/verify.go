@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/xihale/snirect/internal/logger"
@@ -24,19 +23,6 @@ type TLSConnection interface {
 
 // MatchHostname verifies that the certificate matches the given hostname.
 func MatchHostname(cert *x509.Certificate, hostname string, policy rules.CertPolicy) bool {
-	if strings.ContainsAny(hostname, "*?$") {
-		for _, dnsName := range cert.DNSNames {
-			if rules.MatchHost(hostname, dnsName) {
-				return true
-			}
-		}
-		if len(cert.DNSNames) == 0 && cert.Subject.CommonName != "" {
-			if rules.MatchHost(hostname, cert.Subject.CommonName) {
-				return true
-			}
-		}
-	}
-
 	// 1. Strict Check (Standard Library)
 	err := cert.VerifyHostname(hostname)
 	if err == nil {
@@ -126,9 +112,14 @@ func verifyConnCert(conn TLSConnection, host, targetSNI string, policy rules.Cer
 		return false
 	}
 
-	// 4. Allowed list (highest priority)
+	// 4. Certificate chain validation
+	if err := verifyCertificateChain(leaf, state, roots, ignoreExpiry); err != nil {
+		logger.Upstream().Warn("certificate chain validation failed", "host", host, "error", err)
+		return false
+	}
+
+	// 5. Allowed list (highest priority hostname match)
 	// Check if any certificate DNS name matches an allowed pattern.
-	// Skips chain validation and time validity (transit proxy certs may be expired).
 	if len(policy.Allowed) > 0 {
 		for _, allowedPattern := range policy.Allowed {
 			for _, dnsName := range leaf.DNSNames {
@@ -147,12 +138,6 @@ func verifyConnCert(conn TLSConnection, host, targetSNI string, policy rules.Cer
 			}
 		}
 		logger.Upstream().Debug("certificate domains did not match allowed list", "host", host, "domains", leaf.DNSNames, "allowed", policy.Allowed)
-		return false
-	}
-
-	// 5. Certificate chain validation (only for standard hostname verification)
-	if err := verifyCertificateChain(leaf, state, roots); err != nil {
-		logger.Upstream().Warn("certificate chain validation failed", "host", host, "error", err)
 		return false
 	}
 
@@ -185,7 +170,9 @@ func hasServerAuthEKU(cert *x509.Certificate) bool {
 
 // verifyCertificateChain validates the certificate chain up to a trusted root.
 // If roots is nil, Go's cached system root store is used directly without cloning.
-func verifyCertificateChain(leaf *x509.Certificate, state tls.ConnectionState, roots *x509.CertPool) error {
+// When ignoreExpiry is true, verification uses leaf.NotBefore as the reference
+// time so expired leaves still undergo CA signature and trust-anchor checks.
+func verifyCertificateChain(leaf *x509.Certificate, state tls.ConnectionState, roots *x509.CertPool, ignoreExpiry bool) error {
 	// Check chain length before allocating the intermediate pool.
 	if len(state.PeerCertificates) < minChainLength {
 		return fmt.Errorf("chain too short: %d < %d", len(state.PeerCertificates), minChainLength)
@@ -197,12 +184,17 @@ func verifyCertificateChain(leaf *x509.Certificate, state tls.ConnectionState, r
 		intermediates.AddCert(cert)
 	}
 
+	verifyTime := time.Now()
+	if ignoreExpiry {
+		verifyTime = leaf.NotBefore
+	}
+
 	// Build verification options (nil Roots uses Go's singleton systemRootsPool).
 	opts := x509.VerifyOptions{
 		Roots:         roots,
 		Intermediates: intermediates,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		CurrentTime:   time.Now(),
+		CurrentTime:   verifyTime,
 	}
 
 	// Verify the chain

@@ -10,6 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/rules"
 )
 
 func TestIsGitHubHTTPHost(t *testing.T) {
@@ -399,5 +403,135 @@ func TestGitHubRoundTrip_AuthorizationRedirectPolicy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestServeGitHubH1_IdleClientCloses(t *testing.T) {
+	ps := &ProxyServer{
+		Config: &config.Config{},
+		Rules:  rules.NewRules(),
+	}
+	ps.SetIdleTimeout(80 * time.Millisecond)
+
+	clientPeer, client := net.Pipe()
+	remote, remotePeer := net.Pipe()
+	defer clientPeer.Close()
+	defer remotePeer.Close()
+
+	done := make(chan struct{})
+	go func() {
+		ps.serveGitHubH1(client, remote, "github.com", "127.0.0.1:12345", context.Background())
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveGitHubH1 did not close idle client after idleTimeout")
+	}
+
+	buf := make([]byte, 1)
+	if _, err := clientPeer.Read(buf); err == nil {
+		t.Fatal("expected clientPeer to observe closed connection")
+	}
+	if _, err := remotePeer.Read(buf); err == nil {
+		t.Fatal("expected remotePeer to observe closed connection")
+	}
+}
+
+func TestServeGitHubH1_StalledUpstreamCloses(t *testing.T) {
+	ps := &ProxyServer{
+		Config: &config.Config{},
+		Rules:  rules.NewRules(),
+	}
+	ps.SetIdleTimeout(80 * time.Millisecond)
+
+	clientPeer, client := net.Pipe()
+	remote, remotePeer := net.Pipe()
+	defer clientPeer.Close()
+	defer remotePeer.Close()
+
+	done := make(chan struct{})
+	go func() {
+		ps.serveGitHubH1(client, remote, "github.com", "127.0.0.1:12345", context.Background())
+		close(done)
+	}()
+
+	// Upstream reads the request, then stalls without sending any response.
+	upstreamGotReq := make(chan error, 1)
+	go func() {
+		_, err := http.ReadRequest(bufio.NewReader(remotePeer))
+		upstreamGotReq <- err
+	}()
+
+	if _, err := io.WriteString(clientPeer, "GET /owner/repo HTTP/1.1\r\nHost: github.com\r\n\r\n"); err != nil {
+		t.Fatalf("client write failed: %v", err)
+	}
+	if err := <-upstreamGotReq; err != nil {
+		t.Fatalf("upstream failed to read request: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveGitHubH1 did not close stalled upstream after idleTimeout")
+	}
+}
+
+func TestServeGitHubH1_StreamingBodyLongerThanIdle(t *testing.T) {
+	ps := &ProxyServer{
+		Config: &config.Config{},
+		Rules:  rules.NewRules(),
+	}
+	ps.SetIdleTimeout(100 * time.Millisecond)
+
+	clientPeer, client := net.Pipe()
+	remote, remotePeer := net.Pipe()
+	defer clientPeer.Close()
+	defer remotePeer.Close()
+
+	done := make(chan struct{})
+	go func() {
+		ps.serveGitHubH1(client, remote, "github.com", "127.0.0.1:12345", context.Background())
+		close(done)
+	}()
+
+	// Upstream streams 5 chunks spaced 45ms apart (225ms total > 100ms idleTimeout).
+	go func() {
+		defer remotePeer.Close()
+		req, err := http.ReadRequest(bufio.NewReader(remotePeer))
+		if err != nil {
+			return
+		}
+		_ = req.Body.Close()
+		_, _ = io.WriteString(remotePeer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+		for i := 0; i < 5; i++ {
+			time.Sleep(45 * time.Millisecond)
+			_, _ = io.WriteString(remotePeer, "5\r\nchunk\r\n")
+		}
+		_, _ = io.WriteString(remotePeer, "0\r\n\r\n")
+	}()
+
+	if _, err := io.WriteString(clientPeer, "GET /owner/repo HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("client write failed: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(clientPeer), nil)
+	if err != nil {
+		t.Fatalf("client ReadResponse failed: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("client ReadAll failed: %v", err)
+	}
+	want := strings.Repeat("chunk", 5)
+	if string(body) != want {
+		t.Fatalf("streamed body = %q, want %q", string(body), want)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveGitHubH1 did not exit after Connection: close response")
 	}
 }

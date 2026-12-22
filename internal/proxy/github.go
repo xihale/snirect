@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/xihale/snirect/internal/logger"
 )
@@ -93,24 +94,46 @@ func (githubHook) serveH1(s *ProxyServer, client, remote net.Conn, host, clientA
 
 const githubReaderBufSize = 32 * 1024
 
+// idleRW wraps a net.Conn as an io.ReadWriter that refreshes read/write
+// deadlines before each operation. Stalled peers time out after idle, while
+// active streaming transfers longer than idle continue undisturbed.
+type idleRW struct {
+	conn net.Conn
+	idle time.Duration
+}
+
+func (w idleRW) Read(p []byte) (int, error) {
+	_ = w.conn.SetReadDeadline(time.Now().Add(w.idle))
+	return w.conn.Read(p)
+}
+
+func (w idleRW) Write(p []byte) (int, error) {
+	_ = w.conn.SetWriteDeadline(time.Now().Add(w.idle))
+	return w.conn.Write(p)
+}
+
 func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr string, ctx context.Context) {
 	defer client.Close()
 	defer remote.Close()
 
-	cbr := bufio.NewReaderSize(client, githubReaderBufSize)
-	rbr := bufio.NewReaderSize(remote, githubReaderBufSize)
+	idle := s.effectiveIdleTimeout()
+	clientRW := idleRW{conn: client, idle: idle}
+	remoteRW := idleRW{conn: remote, idle: idle}
+	cbr := bufio.NewReaderSize(clientRW, githubReaderBufSize)
+	rbr := bufio.NewReaderSize(remoteRW, githubReaderBufSize)
 	for {
+		_ = client.SetReadDeadline(time.Now().Add(idle))
 		req, err := http.ReadRequest(cbr)
 		if err != nil {
 			return
 		}
-		resp, err := s.githubRoundTrip(ctx, req, remote, rbr, host, clientAddr)
+		resp, err := s.githubRoundTrip(ctx, req, remoteRW, rbr, host, clientAddr)
 		_ = req.Body.Close()
 		if err != nil {
 			logger.Upstream().Debug("github intern round-trip failed", "host", host, "path", req.URL.Path, "error", err)
 			return
 		}
-		err = resp.Write(client)
+		err = resp.Write(clientRW)
 		_ = resp.Body.Close()
 		if err != nil {
 			return
@@ -143,7 +166,7 @@ func isSameOriginOrSubdomain(originHost, targetHost string) bool {
 	return target == "github.com" || (len(target) > len(".github.com") && strings.HasSuffix(target, ".github.com"))
 }
 
-func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, remote net.Conn, rbr *bufio.Reader, host, clientAddr string) (*http.Response, error) {
+func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, remote io.Writer, rbr *bufio.Reader, host, clientAddr string) (*http.Response, error) {
 	if internHost, path, ok := internableRequest(host, req.URL.RequestURI()); ok {
 		allowAuth := isSameOriginOrSubdomain(host, internHost)
 		return s.fetchIntern(ctx, clientAddr, req.Method, host, internHost, path, req.Header, allowAuth, 0)
@@ -227,11 +250,12 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, origi
 		ProtoMinor: 1,
 	}
 
-	if err := out.Write(rc); err != nil {
+	rcRW := idleRW{conn: rc, idle: s.effectiveIdleTimeout()}
+	if err := out.Write(rcRW); err != nil {
 		rc.Close()
 		return nil, err
 	}
-	resp, err := http.ReadResponse(bufio.NewReaderSize(rc, githubReaderBufSize), out)
+	resp, err := http.ReadResponse(bufio.NewReaderSize(rcRW, githubReaderBufSize), out)
 	if err != nil {
 		rc.Close()
 		return nil, err

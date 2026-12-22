@@ -6,6 +6,7 @@ struct SettingsView: View {
 
     @State private var showPort = false
     @State private var portDraft = ""
+    @State private var showCASetup = false
     @State private var copiedPEM = false
     @State private var checking = false
     @State private var update: UpdateCheckResult?
@@ -27,7 +28,13 @@ struct SettingsView: View {
 
             Section { network } header: { SectionTitle("网络") }
             Section { security } header: { SectionTitle("解析与安全") }
-            Section { certificate } header: { SectionTitle("证书") }
+            Section {
+                certificate
+            } header: {
+                SectionTitle("证书")
+            } footer: {
+                SectionTitle("安装描述文件与开启完全信任需在系统“设置 > 通用”中手动完成。")
+            }
             Section { about } header: { SectionTitle("关于") }
         }
         .scrollContentBackground(.hidden)
@@ -55,6 +62,9 @@ struct SettingsView: View {
             Text(updateMessage)
         }
         .sensoryFeedback(.selection, trigger: vpn.settings)
+        .sheet(isPresented: $showCASetup) {
+            CASetupSheet()
+        }
     }
 
     // MARK: Sections
@@ -95,8 +105,22 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var certificate: some View {
-        Button { vpn.installRootCA() } label: {
-            Label("安装 Root CA", systemImage: "checkmark.seal")
+        Button { showCASetup = true } label: {
+            HStack(spacing: 12) {
+                Label(
+                    "安装并信任 Root CA",
+                    systemImage: vpn.caTrustStatus == .trusted ? "checkmark.seal.fill" : "exclamationmark.shield"
+                )
+                .foregroundStyle(Color.primary)
+                Spacer(minLength: 12)
+                Text(vpn.caTrustStatus.displayName)
+                    .font(.subheadline)
+                    .foregroundStyle(caTrustColor)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.secondary)
+            }
         }
         Button {
             Task {
@@ -114,7 +138,15 @@ struct SettingsView: View {
             }
         }
         Button { vpn.openSystemSettings() } label: {
-            Label("打开系统设置", systemImage: "gear")
+            Label("打开应用权限设置", systemImage: "gear")
+        }
+    }
+
+    private var caTrustColor: Color {
+        switch vpn.caTrustStatus {
+        case .trusted: return Theme.success
+        case .untrusted, .notGenerated: return Theme.warning
+        case .unknown: return Theme.secondary
         }
     }
 

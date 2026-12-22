@@ -731,3 +731,398 @@ func TestExchangeParallel_Single(t *testing.T) {
 		t.Errorf("address: got %s, want 127.0.0.1", addr)
 	}
 }
+
+type parallelTestBackend struct {
+	mu          sync.Mutex
+	aaaaDelay   time.Duration
+	aDelay      time.Duration
+	aaaaResp    *miekgdns.Msg
+	aResp       *miekgdns.Msg
+	aaaaErr     error
+	aErr        error
+	aaaaCalls   int
+	aCalls      int
+	aaaaStarted chan struct{}
+	aStarted    chan struct{}
+	aaaaDone    chan struct{}
+	wg          sync.WaitGroup
+}
+
+func (b *parallelTestBackend) Exchange(q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+	return b.ExchangeContext(context.Background(), q)
+}
+
+func (b *parallelTestBackend) ExchangeContext(ctx context.Context, q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+	b.wg.Add(1)
+	defer b.wg.Done()
+
+	qt := q.Question[0].Qtype
+	var (
+		delay   time.Duration
+		resp    *miekgdns.Msg
+		respErr error
+		started chan struct{}
+		done    chan struct{}
+	)
+
+	b.mu.Lock()
+	switch qt {
+	case miekgdns.TypeAAAA:
+		b.aaaaCalls++
+		delay = b.aaaaDelay
+		resp = b.aaaaResp
+		respErr = b.aaaaErr
+		started = b.aaaaStarted
+		done = b.aaaaDone
+	case miekgdns.TypeA:
+		b.aCalls++
+		delay = b.aDelay
+		resp = b.aResp
+		respErr = b.aErr
+		started = b.aStarted
+	}
+	b.mu.Unlock()
+
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	if done != nil {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+
+	if respErr != nil {
+		return nil, "", respErr
+	}
+	if resp == nil {
+		return nil, "", fmt.Errorf("no response configured for qtype %d", qt)
+	}
+	return resp, "mock-parallel", nil
+}
+
+// TestResolver_Standard_ParallelIPv4OnlyMiss verifies that AAAA and A queries
+// run concurrently on an AAAA cache miss, failing if resolveStandard reverts to
+// sequential AAAA-then-A execution.
+func TestResolver_Standard_ParallelIPv4OnlyMiss(t *testing.T) {
+	aaaaStarted := make(chan struct{}, 1)
+	aStarted := make(chan struct{}, 1)
+	aaaaDone := make(chan struct{}, 1)
+
+	backend := &parallelTestBackend{
+		aaaaDelay:   40 * time.Millisecond,
+		aDelay:      40 * time.Millisecond,
+		aaaaResp:    makeDNSResponse(miekgdns.TypeAAAA, nil, 0), // NODATA
+		aResp:       makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.1"}, 300),
+		aaaaStarted: aaaaStarted,
+		aStarted:    aStarted,
+		aaaaDone:    aaaaDone,
+	}
+
+	r := &Resolver{
+		Config: &config.Config{
+			IPv6:    true,
+			Timeout: config.TimeoutConfig{DNS: 5},
+		},
+		backend: backend,
+		cache:   make(map[dnsCacheKey]*cacheEntry),
+	}
+
+	// Verify A starts before AAAA finishes (impossible under sequential execution).
+	aStartedBeforeAAAADone := make(chan bool, 1)
+	go func() {
+		<-aaaaStarted
+		select {
+		case <-aStarted:
+			aStartedBeforeAAAADone <- true
+		case <-aaaaDone:
+			aStartedBeforeAAAADone <- false
+		}
+	}()
+
+	start := time.Now()
+	ip, _, err := r.resolveStandard(context.Background(), "ipv4only.example.com", nil)
+	elapsed := time.Since(start)
+	backend.wg.Wait()
+
+	if err != nil {
+		t.Fatalf("resolveStandard error: %v", err)
+	}
+	if ip != "192.0.2.1" {
+		t.Fatalf("expected IPv4 192.0.2.1, got %s", ip)
+	}
+	if !<-aStartedBeforeAAAADone {
+		t.Fatalf("A query did not start before AAAA completed; resolveStandard appears sequential")
+	}
+	// Sequential would take >= 80ms; parallel should finish near 40ms.
+	if elapsed >= 75*time.Millisecond {
+		t.Fatalf("expected parallel lookup < 75ms, took %v", elapsed)
+	}
+}
+
+// TestResolver_Standard_DualStack_AAAASlightlySlower verifies that when AAAA
+// arrives 10ms after A (within the 50ms resolution delay), IPv6 is still selected.
+func TestResolver_Standard_DualStack_AAAASlightlySlower(t *testing.T) {
+	backend := &parallelTestBackend{
+		aaaaDelay: 20 * time.Millisecond,
+		aDelay:    10 * time.Millisecond,
+		aaaaResp:  makeDNSResponse(miekgdns.TypeAAAA, []string{"2001:db8::1"}, 300),
+		aResp:     makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.1"}, 300),
+	}
+
+	r := &Resolver{
+		Config: &config.Config{
+			IPv6:    true,
+			Timeout: config.TimeoutConfig{DNS: 5},
+		},
+		backend: backend,
+		cache:   make(map[dnsCacheKey]*cacheEntry),
+	}
+
+	ip, _, err := r.resolveStandard(context.Background(), "dualstack.example.com", nil)
+	backend.wg.Wait()
+
+	if err != nil {
+		t.Fatalf("resolveStandard error: %v", err)
+	}
+	if ip != "2001:db8::1" {
+		t.Fatalf("expected IPv6 2001:db8::1, got %s", ip)
+	}
+}
+
+// TestResolver_Standard_StalledAAAA_FallbackAndCachePopulation verifies that a
+// stalled AAAA (500ms) with a fast A (10ms) returns IPv4 in under 100ms, and
+// populates the AAAA cache once the background lookup completes.
+func TestResolver_Standard_StalledAAAA_FallbackAndCachePopulation(t *testing.T) {
+	backend := &parallelTestBackend{
+		aaaaDelay: 500 * time.Millisecond,
+		aDelay:    10 * time.Millisecond,
+		aaaaResp:  makeDNSResponse(miekgdns.TypeAAAA, []string{"2001:db8::99"}, 300),
+		aResp:     makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.99"}, 300),
+	}
+
+	r := &Resolver{
+		Config: &config.Config{
+			IPv6:    true,
+			Timeout: config.TimeoutConfig{DNS: 5},
+		},
+		backend: backend,
+		cache:   make(map[dnsCacheKey]*cacheEntry),
+	}
+
+	start := time.Now()
+	ip, _, err := r.resolveStandard(context.Background(), "stalled.example.com", nil)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("resolveStandard error: %v", err)
+	}
+	if ip != "192.0.2.99" {
+		t.Fatalf("expected IPv4 fallback 192.0.2.99, got %s", ip)
+	}
+	if elapsed >= 100*time.Millisecond {
+		t.Fatalf("expected stalled-AAAA fallback < 100ms, took %v", elapsed)
+	}
+
+	// Wait for the background AAAA lookup to finish and populate the cache.
+	backend.wg.Wait()
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for {
+		if cachedIP, ok := r.getCache("stalled.example.com", miekgdns.TypeAAAA); ok {
+			if cachedIP != "2001:db8::99" {
+				t.Fatalf("expected cached AAAA 2001:db8::99, got %s", cachedIP)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected background AAAA lookup to populate cache")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Subsequent resolveStandard should hit the AAAA cache directly without new queries.
+	ip2, _, err := r.resolveStandard(context.Background(), "stalled.example.com", nil)
+	if err != nil {
+		t.Fatalf("second resolveStandard error: %v", err)
+	}
+	if ip2 != "2001:db8::99" {
+		t.Fatalf("expected cached IPv6 2001:db8::99, got %s", ip2)
+	}
+
+	backend.mu.Lock()
+	aaaaCalls, aCalls := backend.aaaaCalls, backend.aCalls
+	backend.mu.Unlock()
+	if aaaaCalls != 1 || aCalls != 1 {
+		t.Fatalf("expected 1 AAAA and 1 A call total, got AAAA=%d A=%d", aaaaCalls, aCalls)
+	}
+}
+
+// TestResolver_Standard_CacheFastPaths verifies that positive AAAA cache hits
+// skip querying A, and negative AAAA cache hits query A directly without AAAA.
+func TestResolver_Standard_CacheFastPaths(t *testing.T) {
+	t.Run("PositiveAAAACacheHit_SkipsAQuery", func(t *testing.T) {
+		backend := &parallelTestBackend{
+			aaaaResp: makeDNSResponse(miekgdns.TypeAAAA, []string{"2001:db8::1"}, 300),
+			aResp:    makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.1"}, 300),
+		}
+		r := &Resolver{
+			Config:  &config.Config{IPv6: true, Timeout: config.TimeoutConfig{DNS: 5}},
+			backend: backend,
+			cache:   make(map[dnsCacheKey]*cacheEntry),
+		}
+		r.setCache("cached6.example.com", "2001:db8::1", miekgdns.TypeAAAA, 300)
+
+		ip, _, err := r.resolveStandard(context.Background(), "cached6.example.com", nil)
+		if err != nil {
+			t.Fatalf("resolveStandard error: %v", err)
+		}
+		if ip != "2001:db8::1" {
+			t.Fatalf("expected 2001:db8::1, got %s", ip)
+		}
+		backend.mu.Lock()
+		aaaaCalls, aCalls := backend.aaaaCalls, backend.aCalls
+		backend.mu.Unlock()
+		if aaaaCalls != 0 || aCalls != 0 {
+			t.Fatalf("expected 0 upstream queries on positive AAAA cache hit, got AAAA=%d A=%d", aaaaCalls, aCalls)
+		}
+	})
+
+	t.Run("NegativeAAAACacheHit_QueriesADirectly", func(t *testing.T) {
+		backend := &parallelTestBackend{
+			aaaaResp: makeDNSResponse(miekgdns.TypeAAAA, []string{"2001:db8::1"}, 300),
+			aResp:    makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.1"}, 300),
+		}
+		r := &Resolver{
+			Config:  &config.Config{IPv6: true, Timeout: config.TimeoutConfig{DNS: 5}},
+			backend: backend,
+			cache:   make(map[dnsCacheKey]*cacheEntry),
+		}
+		r.setNegativeCache("neg6.example.com", miekgdns.TypeAAAA, time.Minute)
+
+		ip, _, err := r.resolveStandard(context.Background(), "neg6.example.com", nil)
+		if err != nil {
+			t.Fatalf("resolveStandard error: %v", err)
+		}
+		if ip != "192.0.2.1" {
+			t.Fatalf("expected 192.0.2.1, got %s", ip)
+		}
+		backend.mu.Lock()
+		aaaaCalls, aCalls := backend.aaaaCalls, backend.aCalls
+		backend.mu.Unlock()
+		if aaaaCalls != 0 || aCalls != 1 {
+			t.Fatalf("expected 0 AAAA and 1 A query on negative AAAA cache hit, got AAAA=%d A=%d", aaaaCalls, aCalls)
+		}
+	})
+}
+
+// TestResolver_Standard_ContextCancellationDuringDelay verifies that cancelling
+// the caller context while waiting in the 50ms resolution delay returns ctx.Err()
+// immediately.
+func TestResolver_Standard_ContextCancellationDuringDelay(t *testing.T) {
+	backend := &parallelTestBackend{
+		aaaaDelay: 200 * time.Millisecond,
+		aDelay:    1 * time.Millisecond,
+		aaaaResp:  makeDNSResponse(miekgdns.TypeAAAA, []string{"2001:db8::1"}, 300),
+		aResp:     makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.1"}, 300),
+	}
+	r := &Resolver{
+		Config:  &config.Config{IPv6: true, Timeout: config.TimeoutConfig{DNS: 5}},
+		backend: backend,
+		cache:   make(map[dnsCacheKey]*cacheEntry),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, _, err := r.resolveStandard(ctx, "cancel.example.com", nil)
+	elapsed := time.Since(start)
+	backend.wg.Wait()
+
+	if err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if elapsed >= 45*time.Millisecond {
+		t.Fatalf("expected immediate cancellation return < 45ms, took %v", elapsed)
+	}
+}
+
+// TestResolver_Standard_AFailsFirst_AAAASucceeds verifies that if A fails first
+// while AAAA is still in flight, resolveStandard waits for and returns IPv6.
+func TestResolver_Standard_AFailsFirst_AAAASucceeds(t *testing.T) {
+	backend := &parallelTestBackend{
+		aaaaDelay: 25 * time.Millisecond,
+		aDelay:    5 * time.Millisecond,
+		aaaaResp:  makeDNSResponse(miekgdns.TypeAAAA, []string{"2001:db8::2"}, 300),
+		aErr:      fmt.Errorf("A lookup failed"),
+	}
+	r := &Resolver{
+		Config:  &config.Config{IPv6: true, Timeout: config.TimeoutConfig{DNS: 5}},
+		backend: backend,
+		cache:   make(map[dnsCacheKey]*cacheEntry),
+	}
+
+	ip, _, err := r.resolveStandard(context.Background(), "ipv6only.example.com", nil)
+	backend.wg.Wait()
+
+	if err != nil {
+		t.Fatalf("resolveStandard error: %v", err)
+	}
+	if ip != "2001:db8::2" {
+		t.Fatalf("expected 2001:db8::2, got %s", ip)
+	}
+}
+
+// TestResolver_Standard_BothFail verifies that when both AAAA and A fail,
+// resolveStandard returns an error regardless of which fails first.
+func TestResolver_Standard_BothFail(t *testing.T) {
+	cases := []struct {
+		name      string
+		aaaaDelay time.Duration
+		aDelay    time.Duration
+	}{
+		{name: "AAAAFailsFirst", aaaaDelay: 5 * time.Millisecond, aDelay: 15 * time.Millisecond},
+		{name: "AFailsFirst", aaaaDelay: 15 * time.Millisecond, aDelay: 5 * time.Millisecond},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &parallelTestBackend{
+				aaaaDelay: tc.aaaaDelay,
+				aDelay:    tc.aDelay,
+				aaaaErr:   fmt.Errorf("AAAA failed"),
+				aErr:      fmt.Errorf("A failed"),
+			}
+			r := &Resolver{
+				Config:  &config.Config{IPv6: true, Timeout: config.TimeoutConfig{DNS: 5}},
+				backend: backend,
+				cache:   make(map[dnsCacheKey]*cacheEntry),
+			}
+
+			ip, _, err := r.resolveStandard(context.Background(), tc.name+".example.com", nil)
+			backend.wg.Wait()
+
+			if err == nil {
+				t.Fatalf("expected error when both AAAA and A fail, got ip=%q", ip)
+			}
+		})
+	}
+}
