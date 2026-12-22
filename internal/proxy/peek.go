@@ -72,6 +72,11 @@ func peekClientHelloSNI(conn net.Conn) (net.Conn, string, error) {
 	hasFirstRec := false
 
 	fail := func(err error) (net.Conn, string, error) {
+		if len(raw) == 0 {
+			*bp = (*bp)[:0]
+			peekBufPool.Put(bp)
+			return &replayConn{Conn: conn}, "", err
+		}
 		return &replayConn{
 			Conn:    conn,
 			head:    raw,
@@ -260,4 +265,11 @@ func (c *replayConn) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	return c.Conn.Read(p)
+}
+
+func peekedBytes(conn net.Conn) int {
+	if rc, ok := conn.(*replayConn); ok {
+		return len(rc.head)
+	}
+	return 0
 }
