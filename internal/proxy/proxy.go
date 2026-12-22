@@ -443,11 +443,22 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 	//    keyed on the ClientHello SNI: peek it first and route by it. The
 	//    replay conn keeps the stream intact whichever branch runs.
 	if net.ParseIP(host) != nil && port == "443" {
+		_ = clientConn.SetReadDeadline(time.Now().Add(s.dialTimeout()))
 		replay, sni, perr := peekClientHelloSNI(clientConn)
+		_ = clientConn.SetReadDeadline(time.Time{})
 		clientConn = replay
-		if perr != nil || !s.shouldIntercept(sni, port) {
-			// Not a TLS ClientHello, or no rule wants it — splice through
-			// untouched (desktop direct-tunnel semantics for rule-less hosts).
+		if perr != nil {
+			if isTimeout(perr) || (errors.Is(perr, io.EOF) && peekedBytes(replay) == 0) {
+				logger.Client().Debug("client hello peek aborted", "host", host, "error", perr)
+				clientConn.Close()
+				return
+			}
+			// Not a TLS ClientHello — splice through untouched (desktop
+			// direct-tunnel semantics for rule-less hosts).
+			s.directTunnel(r.Context(), replay, host, port)
+			return
+		}
+		if !s.shouldIntercept(sni, port) {
 			s.directTunnel(r.Context(), replay, host, port)
 			return
 		}
@@ -824,13 +835,16 @@ func (s *ProxyServer) getTunnelBufPool() (*sync.Pool, int) {
 	return &s.bufPool, s.bufPoolSize
 }
 
+func (s *ProxyServer) effectiveIdleTimeout() time.Duration {
+	if s.idleTimeout > 0 {
+		return s.idleTimeout
+	}
+	return tunnelIdle
+}
+
 // tunnel pipes data between c1 and c2. It closes both connections when done.
 func (s *ProxyServer) tunnel(c1, c2 net.Conn) {
-	idle := tunnelIdle
-	if s.idleTimeout > 0 {
-		idle = s.idleTimeout
-	}
-	s.tunnelWithIdle(c1, c2, idle)
+	s.tunnelWithIdle(c1, c2, s.effectiveIdleTimeout())
 }
 
 func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
