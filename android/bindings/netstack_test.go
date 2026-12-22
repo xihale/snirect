@@ -123,6 +123,94 @@ func TestRelayToProxy_PreservesBufferedBytes(t *testing.T) {
 	}
 }
 
+func TestRelayToProxy_SendsInternalAuthToken(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	hdrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer conn.Close()
+
+		br := bufio.NewReader(conn)
+		var hdrs strings.Builder
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				errCh <- err
+				return
+			}
+			hdrs.WriteString(line)
+			if line == "\r\n" {
+				break
+			}
+		}
+		hdrCh <- hdrs.String()
+		_, err = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		errCh <- err
+	}()
+
+	clientSide, relayClient := net.Pipe()
+	b := &netstackBridge{
+		localPort:         ln.Addr().(*net.TCPAddr).Port,
+		proxyDialer:       &net.Dialer{Timeout: 5 * time.Second},
+		internalAuthToken: token,
+	}
+	flow := flowTuple{
+		srcIP:   net.IPv4(10, 0, 0, 2).To4(),
+		dstIP:   net.IPv4(1, 2, 3, 4).To4(),
+		srcPort: 54321,
+		dstPort: 8443,
+	}
+
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		b.relayToProxy(relayClient, flow)
+	}()
+
+	_ = clientSide.Close()
+	<-relayDone
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("mock proxy error: %v", err)
+	}
+	gotHdrs := <-hdrCh
+	wantTokenLine := "X-Snirect-Token: " + token + "\r\n"
+	if !strings.Contains(gotHdrs, wantTokenLine) {
+		t.Fatalf("CONNECT headers missing %q:\n%s", wantTokenLine, gotHdrs)
+	}
+	if !strings.Contains(gotHdrs, "X-Snirect-Src: 10.0.0.2:54321\r\n") {
+		t.Fatalf("CONNECT headers missing X-Snirect-Src:\n%s", gotHdrs)
+	}
+}
+
+func TestGenerateInternalAuthToken(t *testing.T) {
+	t1, err := generateInternalAuthToken()
+	if err != nil {
+		t.Fatalf("generateInternalAuthToken() error: %v", err)
+	}
+	t2, err := generateInternalAuthToken()
+	if err != nil {
+		t.Fatalf("generateInternalAuthToken() second call error: %v", err)
+	}
+	if len(t1) != 64 || len(t2) != 64 {
+		t.Fatalf("token lengths = (%d, %d), want (64, 64)", len(t1), len(t2))
+	}
+	if t1 == t2 {
+		t.Fatal("expected distinct per-session tokens across calls")
+	}
+}
+
 func TestPacketBytes_MultiSliceMatchesToView(t *testing.T) {
 	part1 := []byte{0x45, 0x00, 0x00, 0x3c, 0x12, 0x34, 0x40, 0x00, 0x40, 0x06, 0x00, 0x00, 10, 0, 0, 2, 1, 2, 3, 4}
 	part2 := []byte{0x04, 0xd2, 0x01, 0xbb, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0x20, 0x00, 0, 0, 0, 0}

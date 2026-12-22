@@ -2,16 +2,25 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/rules"
 )
 
 // testCert mints a throwaway self-signed pair for handshake tests.
@@ -227,4 +236,148 @@ func FuzzParseSNI(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_ = parseSNI(data)
 	})
+}
+
+func TestHandleConnect_IdlePeekTimesOutAndReleasesSemaphore(t *testing.T) {
+	var dialCount atomic.Int32
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0},
+		Timeout: config.TimeoutConfig{Dial: 1},
+		Limit:   config.LimitConfig{MaxConns: 2},
+	}
+	ps := NewProxyServer(cfg, rules.NewRules(), &mockCertificateManager{}, staticIPResolver{ip: "127.0.0.1"})
+	ps.SetOutboundDialer(&net.Dialer{
+		Timeout: time.Second,
+		Control: func(network, address string, c syscall.RawConn) error {
+			dialCount.Add(1)
+			return nil
+		},
+	})
+	if err := ps.Listen(); err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	go func() { _ = ps.Serve() }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = ps.Shutdown(ctx)
+	}()
+
+	addr := fmt.Sprintf("127.0.0.1:%d", ps.Config.Server.Port)
+	connectReq := "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n"
+
+	// Open 2 idle CONNECT sockets filling MaxConns = 2, sending zero TLS bytes.
+	idleConns := make([]net.Conn, 2)
+	for i := range idleConns {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		defer c.Close()
+		if _, err := io.WriteString(c, connectReq); err != nil {
+			t.Fatalf("write CONNECT %d: %v", i, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		line, err := bufio.NewReader(c).ReadString('\n')
+		if err != nil || !strings.HasPrefix(line, "HTTP/1.1 200") {
+			t.Fatalf("CONNECT %d response = %q, err = %v", i, line, err)
+		}
+		idleConns[i] = c
+	}
+
+	// Wait for the 1s dialTimeout to expire on both idle sockets.
+	for i, c := range idleConns {
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		// Drain remaining response header ("\r\n") and expect EOF/close.
+		_, err := io.ReadAll(c)
+		if err != nil {
+			t.Fatalf("idle conn %d expected clean close, got err: %v", i, err)
+		}
+	}
+
+	// A 3rd CONNECT must succeed immediately because semaphore slots were released.
+	c3, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial 3rd: %v", err)
+	}
+	defer c3.Close()
+	if _, err := io.WriteString(c3, connectReq); err != nil {
+		t.Fatalf("write 3rd CONNECT: %v", err)
+	}
+	_ = c3.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := bufio.NewReader(c3).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "HTTP/1.1 200") {
+		t.Fatalf("3rd CONNECT response = %q, err = %v", line, err)
+	}
+	c3.Close()
+
+	if dialCount.Load() != 0 {
+		t.Fatalf("expected 0 upstream dial attempts on idle peek timeouts, got %d", dialCount.Load())
+	}
+}
+
+func TestHandleConnect_PeekEmptyEOFClosesWithoutDial(t *testing.T) {
+	var dialCount atomic.Int32
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0},
+		Timeout: config.TimeoutConfig{Dial: 5},
+		Limit:   config.LimitConfig{MaxConns: 1},
+	}
+	ps := NewProxyServer(cfg, rules.NewRules(), &mockCertificateManager{}, staticIPResolver{ip: "127.0.0.1"})
+	ps.SetOutboundDialer(&net.Dialer{
+		Timeout: time.Second,
+		Control: func(network, address string, c syscall.RawConn) error {
+			dialCount.Add(1)
+			return nil
+		},
+	})
+	if err := ps.Listen(); err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	go func() { _ = ps.Serve() }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = ps.Shutdown(ctx)
+	}()
+
+	addr := fmt.Sprintf("127.0.0.1:%d", ps.Config.Server.Port)
+	connectReq := "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n"
+
+	// Connect, read 200 OK, and immediately close without sending any bytes.
+	c1, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial 1: %v", err)
+	}
+	if _, err := io.WriteString(c1, connectReq); err != nil {
+		t.Fatalf("write 1: %v", err)
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	br := bufio.NewReader(c1)
+	line, err := br.ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "HTTP/1.1 200") {
+		t.Fatalf("CONNECT 1 response = %q, err = %v", line, err)
+	}
+	_, _ = br.ReadString('\n') // blank line
+	c1.Close()
+
+	// Next CONNECT must immediately acquire the sole semaphore slot and succeed.
+	c2, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial 2: %v", err)
+	}
+	defer c2.Close()
+	if _, err := io.WriteString(c2, connectReq); err != nil {
+		t.Fatalf("write 2: %v", err)
+	}
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err = bufio.NewReader(c2).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "HTTP/1.1 200") {
+		t.Fatalf("CONNECT 2 response = %q, err = %v", line, err)
+	}
+	c2.Close()
+
+	if dialCount.Load() != 0 {
+		t.Fatalf("expected 0 upstream dial attempts on empty EOF, got %d", dialCount.Load())
+	}
 }
