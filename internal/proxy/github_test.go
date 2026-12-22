@@ -1,6 +1,22 @@
 package proxy
 
-import "testing"
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/rules"
+)
 
 func TestIsGitHubHTTPHost(t *testing.T) {
 	for _, h := range []string{"github.com", "www.github.com", "codeload.github.com", "GITHUB.COM"} {
@@ -90,4 +106,492 @@ func TestInternableRequest(t *testing.T) {
 	if _, _, ok := internableRequest("github.com", "/owner/repo"); ok {
 		t.Error("repo HTML should not intern")
 	}
+}
+
+func TestActiveIdleTimeout(t *testing.T) {
+	ps := &ProxyServer{}
+	if got := ps.activeIdleTimeout(); got != tunnelIdle {
+		t.Fatalf("default activeIdleTimeout() = %v, want %v", got, tunnelIdle)
+	}
+	ps.SetIdleTimeout(60 * time.Second)
+	if got := ps.activeIdleTimeout(); got != 60*time.Second {
+		t.Fatalf("configured activeIdleTimeout() = %v, want %v", got, 60*time.Second)
+	}
+}
+
+func TestGitHubReaderPoolSizing(t *testing.T) {
+	t.Run("iOSBufferSize16KiB", func(t *testing.T) {
+		ps := &ProxyServer{
+			Config: &config.Config{
+				Server: config.ServerConfig{BufferSize: 16384},
+			},
+		}
+		br := ps.getGitHubReader(strings.NewReader("hello"))
+		if br.Size() != 16384 {
+			t.Fatalf("reader size = %d, want 16384", br.Size())
+		}
+		ps.putGitHubReader(br)
+	})
+
+	t.Run("DesktopCappedAt32KiB", func(t *testing.T) {
+		ps := &ProxyServer{
+			Config: &config.Config{
+				Server: config.ServerConfig{BufferSize: 65536},
+			},
+		}
+		br := ps.getGitHubReader(strings.NewReader("hello"))
+		if br.Size() != githubReaderBufSize {
+			t.Fatalf("reader size = %d, want %d", br.Size(), githubReaderBufSize)
+		}
+		ps.putGitHubReader(br)
+	})
+}
+
+func TestServeGitHubH1_IdleTimeoutClosesBothConns(t *testing.T) {
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{BufferSize: 16384},
+		},
+	}
+	ps.SetIdleTimeout(80 * time.Millisecond)
+
+	clientPeer, proxyClient := net.Pipe()
+	proxyRemote, remotePeer := net.Pipe()
+	defer clientPeer.Close()
+	defer remotePeer.Close()
+
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		ps.serveGitHubH1(proxyClient, proxyRemote, "github.com", "127.0.0.1:1234", context.Background())
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveGitHubH1 did not exit after idle timeout")
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Fatalf("serveGitHubH1 exited too early: %v", elapsed)
+	}
+
+	// Both client and remote sides must be closed.
+	one := make([]byte, 1)
+	_ = clientPeer.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := clientPeer.Read(one); err == nil || isTimeout(err) {
+		t.Fatalf("expected clientPeer to be closed, got err=%v", err)
+	}
+	_ = remotePeer.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := remotePeer.Read(one); err == nil || isTimeout(err) {
+		t.Fatalf("expected remotePeer to be closed, got err=%v", err)
+	}
+}
+
+func TestServeGitHubH1_StalledUpstreamTimeoutAndCancel(t *testing.T) {
+	reqBytes := []byte("GET /owner/repo HTTP/1.1\r\nHost: github.com\r\n\r\n")
+
+	t.Run("IdleTimeout", func(t *testing.T) {
+		ps := &ProxyServer{}
+		ps.SetIdleTimeout(80 * time.Millisecond)
+
+		clientPeer, proxyClient := net.Pipe()
+		proxyRemote, remotePeer := net.Pipe()
+		defer clientPeer.Close()
+		defer remotePeer.Close()
+
+		done := make(chan struct{})
+		go func() {
+			ps.serveGitHubH1(proxyClient, proxyRemote, "github.com", "127.0.0.1:1234", context.Background())
+			close(done)
+		}()
+
+		// Remote reads request then stalls indefinitely without responding.
+		reqRead := make(chan struct{})
+		go func() {
+			defer close(reqRead)
+			buf := make([]byte, 256)
+			_, _ = remotePeer.Read(buf)
+		}()
+
+		if _, err := clientPeer.Write(reqBytes); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		<-reqRead
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled githubRoundTrip did not time out after idle timeout")
+		}
+	})
+
+	t.Run("ContextCancel", func(t *testing.T) {
+		ps := &ProxyServer{}
+		ps.SetIdleTimeout(30 * time.Second)
+
+		clientPeer, proxyClient := net.Pipe()
+		proxyRemote, remotePeer := net.Pipe()
+		defer clientPeer.Close()
+		defer remotePeer.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			ps.serveGitHubH1(proxyClient, proxyRemote, "github.com", "127.0.0.1:1234", ctx)
+			close(done)
+		}()
+
+		reqRead := make(chan struct{})
+		go func() {
+			defer close(reqRead)
+			buf := make([]byte, 256)
+			_, _ = remotePeer.Read(buf)
+		}()
+
+		if _, err := clientPeer.Write(reqBytes); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		<-reqRead
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("stalled githubRoundTrip did not unblock promptly on context cancellation")
+		}
+	})
+}
+
+func TestFetchIntern_StalledTimeoutAndCancel(t *testing.T) {
+	release := make(chan struct{})
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stalled-headers":
+			<-release
+		case "/stalled-body":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("chunk1"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-release
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		ts.Close()
+	})
+	tsURL, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("parse ts URL: %v", err)
+	}
+
+	makePS := func(idle time.Duration) *ProxyServer {
+		ps := NewProxyServer(&config.Config{
+			CheckHostname: "off",
+			Timeout:       config.TimeoutConfig{Dial: 5},
+			Server:        config.ServerConfig{BufferSize: 16384},
+		}, rules.NewRules(), nil, &mockResolver{
+			resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+				return "127.0.0.1", nil
+			},
+		})
+		ps.SetIdleTimeout(idle)
+		ps.internPort = tsURL.Port()
+		return ps
+	}
+
+	t.Run("IdleTimeout", func(t *testing.T) {
+		ps := makePS(80 * time.Millisecond)
+		start := time.Now()
+		resp, err := ps.fetchIntern(context.Background(), "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "/stalled-headers", nil, 0)
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Fatal("expected timeout error from stalled fetchIntern, got nil")
+		}
+		if !isTimeout(err) {
+			t.Fatalf("expected timeout error, got: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("fetchIntern took too long to time out: %v", elapsed)
+		}
+	})
+
+	t.Run("ContextCancelDuringHeaders", func(t *testing.T) {
+		ps := makePS(30 * time.Second)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		resp, err := ps.fetchIntern(ctx, "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "/stalled-headers", nil, 0)
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Fatal("expected error on context cancellation, got nil")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("fetchIntern did not unblock promptly on cancel: %v", elapsed)
+		}
+	})
+
+	t.Run("ContextCancelDuringBodyRead", func(t *testing.T) {
+		ps := makePS(30 * time.Second)
+		ctx, cancel := context.WithCancel(context.Background())
+		resp, err := ps.fetchIntern(ctx, "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "/stalled-body", nil, 0)
+		if err != nil {
+			t.Fatalf("fetchIntern /stalled-body: %v", err)
+		}
+
+		// Read initial chunk first.
+		first := make([]byte, 6)
+		if _, err := io.ReadFull(resp.Body, first); err != nil {
+			_ = resp.Body.Close()
+			t.Fatalf("read first chunk: %v", err)
+		}
+		if string(first) != "chunk1" {
+			_ = resp.Body.Close()
+			t.Fatalf("got %q, want chunk1", first)
+		}
+
+		readErr := make(chan error, 1)
+		go func() {
+			buf := make([]byte, 16)
+			_, err := resp.Body.Read(buf)
+			readErr <- err
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-readErr:
+			if err == nil {
+				t.Fatal("expected error after canceling context during body read")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("stalled connBody.Read did not unblock on context cancellation")
+		}
+
+		// Double Close must be safe and not double-put pooled reader.
+		_ = resp.Body.Close()
+		_ = resp.Body.Close()
+	})
+}
+
+func TestServeGitHubH1_StreamingActivePastIdle(t *testing.T) {
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{BufferSize: 16384},
+		},
+	}
+	const idle = 120 * time.Millisecond
+	ps.SetIdleTimeout(idle)
+
+	clientPeer, proxyClient := net.Pipe()
+	proxyRemote, remotePeer := net.Pipe()
+	defer clientPeer.Close()
+	defer remotePeer.Close()
+
+	done := make(chan struct{})
+	go func() {
+		ps.serveGitHubH1(proxyClient, proxyRemote, "github.com", "127.0.0.1:1234", context.Background())
+		close(done)
+	}()
+
+	const (
+		numChunks = 10
+		chunkSize = 4096
+	)
+	chunk := bytes.Repeat([]byte("Z"), chunkSize)
+
+	// Remote reads request, then streams chunked response over ~300ms (> 2.5x idle).
+	remoteErr := make(chan error, 1)
+	go func() {
+		br := bufio.NewReader(remotePeer)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			remoteErr <- err
+			return
+		}
+		_ = req.Body.Close()
+
+		if _, err := io.WriteString(remotePeer, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"); err != nil {
+			remoteErr <- err
+			return
+		}
+		chunkHeader := fmt.Sprintf("%x\r\n", chunkSize)
+		for i := 0; i < numChunks; i++ {
+			if _, err := io.WriteString(remotePeer, chunkHeader); err != nil {
+				remoteErr <- err
+				return
+			}
+			if _, err := remotePeer.Write(chunk); err != nil {
+				remoteErr <- err
+				return
+			}
+			if _, err := io.WriteString(remotePeer, "\r\n"); err != nil {
+				remoteErr <- err
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		_, err = io.WriteString(remotePeer, "0\r\n\r\n")
+		remoteErr <- err
+	}()
+
+	req, _ := http.NewRequest(http.MethodGet, "http://github.com/owner/repo/stream", nil)
+	req.Host = "github.com"
+	req.Close = true
+	if err := req.Write(clientPeer); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(clientPeer), req)
+	if err != nil {
+		t.Fatalf("read streaming response: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read streaming body: %v", err)
+	}
+	if err := <-remoteErr; err != nil {
+		t.Fatalf("remote stream error: %v", err)
+	}
+	if len(body) != numChunks*chunkSize {
+		t.Fatalf("received %d bytes, want %d", len(body), numChunks*chunkSize)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveGitHubH1 did not exit after Connection: close")
+	}
+}
+
+func TestServeGitHubH1_InternableRequestAndRedirect(t *testing.T) {
+	const wantBody = "archive-payload-bytes"
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Host == "codeload.github.com" && r.URL.Path == "/owner/repo/tar.gz/refs/tags/v1.0":
+			if gotUA := r.Header.Get("User-Agent"); gotUA != "snirect-test" {
+				http.Error(w, "missing User-Agent", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Location", "https://objects.githubusercontent.com/blob/archive.tar.gz?sig=abc")
+			w.WriteHeader(http.StatusFound)
+		case r.Host == "objects.githubusercontent.com" && r.URL.RequestURI() == "/blob/archive.tar.gz?sig=abc":
+			w.Header().Set("Content-Type", "application/gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, wantBody)
+		default:
+			http.Error(w, fmt.Sprintf("unexpected host=%q uri=%q", r.Host, r.URL.RequestURI()), http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+	tsURL, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("parse ts URL: %v", err)
+	}
+
+	rls := rules.NewRules()
+	rls.AlterHostname["codeload.github.com"] = ""
+
+	ps := NewProxyServer(&config.Config{
+		CheckHostname: "off",
+		Timeout:       config.TimeoutConfig{Dial: 5},
+		Server:        config.ServerConfig{BufferSize: 16384},
+	}, rls, nil, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return "127.0.0.1", nil
+		},
+	})
+	ps.SetIdleTimeout(5 * time.Second)
+	ps.internPort = tsURL.Port()
+
+	t.Run("InternableRequest", func(t *testing.T) {
+		clientPeer, proxyClient := net.Pipe()
+		proxyRemote, remotePeer := net.Pipe()
+		defer clientPeer.Close()
+		defer remotePeer.Close()
+
+		done := make(chan struct{})
+		go func() {
+			ps.serveGitHubH1(proxyClient, proxyRemote, "github.com", "127.0.0.1:1234", context.Background())
+			close(done)
+		}()
+
+		req, _ := http.NewRequest(http.MethodGet, "http://github.com/owner/repo/tar.gz/refs/tags/v1.0", nil)
+		req.Host = "github.com"
+		req.Header.Set("User-Agent", "snirect-test")
+		req.Close = true
+		if err := req.Write(clientPeer); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+
+		resp, err := http.ReadResponse(bufio.NewReader(clientPeer), req)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK || string(body) != wantBody {
+			t.Fatalf("got status=%d body=%q, want 200 %q", resp.StatusCode, string(body), wantBody)
+		}
+		<-done
+	})
+
+	t.Run("InternableRedirect", func(t *testing.T) {
+		clientPeer, proxyClient := net.Pipe()
+		proxyRemote, remotePeer := net.Pipe()
+		defer clientPeer.Close()
+		defer remotePeer.Close()
+
+		done := make(chan struct{})
+		go func() {
+			ps.serveGitHubH1(proxyClient, proxyRemote, "github.com", "127.0.0.1:1234", context.Background())
+			close(done)
+		}()
+
+		go func() {
+			br := bufio.NewReader(remotePeer)
+			req, err := http.ReadRequest(br)
+			if err != nil {
+				return
+			}
+			_ = req.Body.Close()
+			_, _ = io.WriteString(remotePeer, "HTTP/1.1 302 Found\r\nLocation: https://codeload.github.com/owner/repo/tar.gz/refs/tags/v1.0\r\nContent-Length: 0\r\n\r\n")
+		}()
+
+		req, _ := http.NewRequest(http.MethodGet, "http://github.com/owner/repo/archive/v1.0/repo-v1.0.tar.gz", nil)
+		req.Host = "github.com"
+		req.Header.Set("User-Agent", "snirect-test")
+		req.Close = true
+		if err := req.Write(clientPeer); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+
+		resp, err := http.ReadResponse(bufio.NewReader(clientPeer), req)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK || string(body) != wantBody {
+			t.Fatalf("got status=%d body=%q, want 200 %q", resp.StatusCode, string(body), wantBody)
+		}
+		<-done
+	})
 }

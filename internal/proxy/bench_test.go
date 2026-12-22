@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -239,5 +240,68 @@ func BenchmarkIsCodeloadBlobPath(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = isCodeloadBlobPath(paths[i&3])
+	}
+}
+
+func BenchmarkServeGitHubH1(b *testing.B) {
+	reqBytes := []byte("GET /owner/repo HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
+	respBytes := []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+
+	for _, tc := range []struct {
+		name    string
+		bufSize int
+	}{
+		{name: "16KiB", bufSize: 16384},
+		{name: "32KiB", bufSize: 32768},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ps := &ProxyServer{
+				Config: &config.Config{
+					Server: config.ServerConfig{BufferSize: tc.bufSize},
+				},
+			}
+			ctx := context.Background()
+			sink := make([]byte, 256)
+			reqSink := make([]byte, 256)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				clientPeer, proxyClient := net.Pipe()
+				proxyRemote, remotePeer := net.Pipe()
+
+				var wg sync.WaitGroup
+				wg.Add(3)
+				go func() {
+					defer wg.Done()
+					ps.serveGitHubH1(proxyClient, proxyRemote, "github.com", "127.0.0.1:12345", ctx)
+				}()
+				go func() {
+					defer wg.Done()
+					_, _ = clientPeer.Write(reqBytes)
+					for {
+						if _, err := clientPeer.Read(sink); err != nil {
+							break
+						}
+					}
+					_ = clientPeer.Close()
+				}()
+				go func() {
+					defer wg.Done()
+					for {
+						n, err := remotePeer.Read(reqSink)
+						if n > 0 && bytes.Contains(reqSink[:n], []byte("\r\n\r\n")) {
+							_, _ = remotePeer.Write(respBytes)
+							break
+						}
+						if err != nil {
+							break
+						}
+					}
+					_ = remotePeer.Close()
+				}()
+				wg.Wait()
+			}
+		})
 	}
 }
