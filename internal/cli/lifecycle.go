@@ -212,30 +212,61 @@ func installCA(cfg *config.Config, appDir string) {
 	}
 
 	// systemd units have no TTY. sudo then fails with "需要密码" (and run0
-	// would stall on polkit). Skip; `snirect cert install` is the interactive path.
+	// would stall on polkit). Skip privileged OS trust install; `snirect cert install`
+	// is the interactive path. User-owned browser NSS stores can still be updated below.
 	if skipPrivilegedCAInstall() {
-		installed, err := sysproxy.CheckCertStatus(p)
+		installed, err := checkSystemCertFn(p)
 		if err != nil || !installed {
 			logger.Control().Warn("CA not in system trust store; skipping install under systemd (cannot prompt for sudo). Run once: snirect cert install")
 		}
-		return
-	}
-
-	if cfg.CAInstall == "always" {
-		installed, err := sysproxy.ForceInstallCert(p)
+	} else if cfg.CAInstall == "always" {
+		installed, err := forceInstallCertFn(p)
 		if err != nil {
 			logger.Control().Warn("CA install failed", "error", err)
 		} else if installed {
 			logger.Control().Info("CA reinstalled")
 		}
+	} else {
+		installed, err := installSystemCertFn(p)
+		if err != nil {
+			logger.Control().Warn("CA install failed", "error", err)
+		} else if installed {
+			logger.Control().Info("CA installed")
+		}
+	}
+
+	installBrowserNSSCerts(p)
+}
+
+func installBrowserNSSCerts(p string) {
+	if _, err := os.Stat(p); err != nil {
 		return
 	}
 
-	installed, err := sysproxy.InstallCert(p)
-	if err != nil {
-		logger.Control().Warn("CA install failed", "error", err)
-	} else if installed {
-		logger.Control().Info("CA installed")
+	if hasChromeNSSDBFn() {
+		if hasToolFn("certutil") {
+			if err := installChromeCertFn(p); err != nil {
+				logger.Control().Warn("Chrome NSS CA install failed", "error", err, "hint", "snirect cert install")
+			} else {
+				logger.Control().Info("CA installed to Chrome NSS")
+			}
+		} else {
+			logger.Control().Warn("Chrome NSS store detected but certutil is unavailable; skipping Chrome NSS CA install",
+				"error", sysproxy.CertutilNotFoundError(), "hint", "snirect cert install")
+		}
+	}
+
+	if hasFirefoxProfilesFn() {
+		if hasToolFn("certutil") {
+			if err := installFirefoxCertFn(p); err != nil {
+				logger.Control().Warn("Firefox NSS CA install failed", "error", err, "hint", "snirect cert install --firefox")
+			} else {
+				logger.Control().Info("CA installed to Firefox profiles")
+			}
+		} else {
+			logger.Control().Warn("Firefox profiles detected but certutil is unavailable; skipping Firefox CA install",
+				"error", sysproxy.CertutilNotFoundError(), "hint", "snirect cert install --firefox")
+		}
 	}
 }
 
