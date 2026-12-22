@@ -1,3 +1,4 @@
+import SnirectCore
 import SwiftUI
 import UIKit
 
@@ -92,6 +93,35 @@ struct PendingBanner: View {
         }
         .padding(14)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+    }
+}
+
+struct CATrustBanner: View {
+    let status: CATrustStatus
+    let onSetup: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Theme.warning)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(status == .notGenerated ? "尚未配置 Root CA" : "未信任 Root CA")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                Text("HTTPS 代理需要安装并开启完全信任")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("去设置", action: onSetup)
+                .buttonStyle(SecondaryButtonStyle())
+        }
+        .padding(14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.warning.opacity(0.4), lineWidth: 1)
+        )
     }
 }
 

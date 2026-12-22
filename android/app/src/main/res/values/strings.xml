@@ -39,6 +39,7 @@
     <string name="cert_required_msg">CA Certificate is not installed or trusted. HTTPS decryption will not work. Would you like to view the installation guide?</string>
     <string name="action_view_guide">View Guide</string>
     <string name="action_later">Later</string>
+    <string name="action_ok">OK</string>
 
     <!-- Toasts -->
     <string name="toast_cert_install_required">Please install CA certificate first!</string>
@@ -72,10 +73,10 @@
     <string name="setting_dark_theme">Dark Theme</string>
     <string name="lang_en">English</string>
     <string name="lang_zh">简体中文</string>
-    <string name="setting_active_startup">Run on Startup</string>
-    <string name="setting_active_startup_desc">Start app when device boots</string>
-    <string name="setting_active_boot">Boot on Start</string>
-    <string name="setting_active_boot_desc">Connect automatically</string>
+    <string name="setting_active_startup">Connect on App Launch</string>
+    <string name="setting_active_startup_desc">Automatically connect VPN when opening the app</string>
+    <string name="setting_active_boot">Start on Device Boot</string>
+    <string name="setting_active_boot_desc">Automatically start VPN when device boots</string>
     <string name="setting_skip_cert_check">Skip Certificate Check</string>
     <string name="setting_skip_cert_check_desc">Do not check if CA cert is installed before starting</string>
     <string name="setting_skip_cert_check_warning">Vulnerable to MITM attacks</string>
@@ -152,18 +153,23 @@
     <string name="setup_step_2_title">2. Install in System Settings</string>
     <string name="setup_step_2_desc">1. Go to System Settings -> Security -> Encryption &amp; credentials.\n2. Tap \'Install a certificate\' -> \'CA certificate\'.\n3. Tap \'Install anyway\' on the warning.\n4. Select the downloaded \'snirect_ca.crt\' file.</string>
     <string name="action_open_security_settings">Open System Settings</string>
+    <string name="settings_open_failed">Could not open System Settings automatically. Please open Settings -> Security -> Encryption &amp; credentials -> Install a certificate -> CA certificate manually and select \'snirect_ca.crt\'.</string>
     <string name="setup_step_3_title">3. Verify &amp; Start Service</string>
     <string name="setup_step_3_desc">Verify that the certificate is recognized by the system and start your secure connection.</string>
     <string name="action_verify_cert">Verify Status</string>
+    <string name="action_verify_again">Verify Again</string>
+    <string name="action_connect_and_return_home">Connect &amp; Return Home</string>
+    <string name="action_return_home">Return to Home</string>
     <string name="cert_verified_success">CA Certificate is verified and ready!</string>
     <string name="cert_not_verified">Certificate not found in User credentials yet. Please complete step 2.</string>
     <string name="next_step">Next</string>
     <string name="prev_step">Previous</string>
 
+    <string name="help_faq_title">Frequently Asked Questions</string>
     <string name="help_section_1_title">Why Install CA Certificate?</string>
     <string name="help_section_1_content">To support HTTPS decryption and SNI modification, Snirect needs a Root CA certificate installed in your system. This allows the app to handle encrypted traffic for domains like Pixiv.</string>
     <string name="help_section_2_title">How to Install (Android 11+)</string>
-    <string name="help_section_2_content">1. Click \'HTTPS Decryption\' on the home screen to export \'snirect_ca.crt\' to your Downloads folder.\n2. Go to System Settings -> Security -> Encryption &amp; credentials.\n3. Select \'Install a certificate\' -> \'CA certificate\'.\n4. Tap \'Install anyway\' on the warning.\n5. Pick the exported certificate file.</string>
+    <string name="help_section_2_content">1. Tap \'Fix Now\' on the \'CA Certificate\' card on the home screen (or use Step 1 above) to export \'snirect_ca.crt\' to your Downloads folder.\n2. Go to System Settings -> Security -> Encryption &amp; credentials.\n3. Select \'Install a certificate\' -> \'CA certificate\'.\n4. Tap \'Install anyway\' on the warning.\n5. Pick the exported certificate file.</string>
     <string name="help_section_3_title">Starting the Service</string>
     <string name="help_section_3_content">Click \'Connect\' on the main screen. Grant VPN permission if prompted. Once active, your traffic will be routed through the Snirect core for SNI modification.</string>
     <string name="help_section_4_title">DNS</string>
@@ -178,7 +184,12 @@
     <string name="search_apps_placeholder">Search apps...</string>
     <string name="share_logs_chooser">Share Logs</string>
     <string name="tab_all">All</string>
+    <string name="tab_info">Info</string>
+    <string name="tab_warn">Warn</string>
+    <string name="tab_error">Error</string>
+    <string name="tab_debug">Debug</string>
     <string name="no_logs_found">No logs to display</string>
+    <string name="action_copy_log">Copy log</string>
     <string name="toast_log_copied">Log copied to clipboard</string>
     <string name="dialog_clear_logs_title">Clear Logs?</string>
     <string name="dialog_clear_logs_msg">This will remove all buffered log records.</string>
@@ -213,6 +224,10 @@
     <string name="dns_test_running">Testing…</string>
     <string name="dns_test_ok">Reachable · %1$d ms</string>
     <string name="dns_test_failed">Failed: %1$s</string>
+    <string name="dns_test_error_unknown">Unknown error</string>
+    <string name="dns_type_doh">DoH (DNS over HTTPS)</string>
+    <string name="dns_type_dot">DoT (DNS over TLS)</string>
+    <string name="dns_type_udp">UDP</string>
     <string name="label_endpoint_url">Endpoint URL</string>
     <string name="placeholder_endpoint_url">https://dns.google/dns-query</string>
     <string name="action_add">Add</string>

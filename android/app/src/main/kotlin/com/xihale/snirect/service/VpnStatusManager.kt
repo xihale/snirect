@@ -40,7 +40,7 @@ object VpnStatusManager {
     private val _uiState = MutableStateFlow<VpnUiState>(VpnUiState.Disconnected)
     val uiState: StateFlow<VpnUiState> = _uiState.asStateFlow()
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     private var attached = false
 
     /**

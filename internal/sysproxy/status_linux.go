@@ -38,12 +38,14 @@ func gnomeProxyActive() bool {
 }
 
 // kdeProxyActive is true when KDE kioslaverc ProxyType is set to 2 (PAC script),
-// matching the value written by setKDEProxy. kreadconfig5 reads the live value.
+// matching the value written by setKDEProxy. Prefers Plasma 6's kreadconfig6
+// with fallback to Plasma 5's kreadconfig5.
 func kdeProxyActive() bool {
-	if !HasTool("kreadconfig5") {
+	tool, ok := FindKReadConfig(exec.LookPath)
+	if !ok {
 		return false
 	}
-	out, err := exec.Command("kreadconfig5",
+	out, err := exec.Command(tool,
 		"--file", "kioslaverc",
 		"--group", "Proxy Settings",
 		"--key", "ProxyType",

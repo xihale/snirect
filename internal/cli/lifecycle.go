@@ -43,7 +43,9 @@ type ProxyEnv struct {
 // resolver and certificate manager.
 func (env *ProxyEnv) Cleanup() {
 	if env.pacSet {
-		sysproxy.ClearPAC()
+		if err := clearSystemPAC(); err != nil {
+			logger.Control().Warn("failed to clear system proxy", "error", err)
+		}
 	}
 	if env.resolver != nil {
 		env.resolver.Close()
@@ -51,6 +53,15 @@ func (env *ProxyEnv) Cleanup() {
 	if env.certMgr != nil {
 		env.certMgr.Close()
 	}
+}
+
+func (env *ProxyEnv) enableSystemProxy(cmd *cobra.Command, port int) {
+	if err := setSystemPAC(pacURL("127.0.0.1", port)); err != nil {
+		logger.Control().Warn("failed to set system proxy", "error", err)
+		fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to enable system proxy: %v\n", err)
+		return
+	}
+	env.pacSet = true
 }
 
 // proxyServer is the subset of *proxy.ProxyServer the lifecycle uses. Extracted
@@ -122,8 +133,7 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 	port := env.Cfg.Server.Port
 
 	if shouldSetProxy(cmd, env.Cfg) {
-		sysproxy.SetPAC(pacURL("127.0.0.1", port))
-		env.pacSet = true
+		env.enableSystemProxy(cmd, port)
 	}
 	if opts.OnReady != nil {
 		opts.OnReady(port)

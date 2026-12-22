@@ -83,9 +83,10 @@ type netstackBridge struct {
 	rules     *rules.Rules
 	cfg       *coreconfig.Config
 
-	stk         *stack.Stack
-	ep          *channel.Endpoint
-	proxyDialer *net.Dialer // dials 127.0.0.1:localPort (loopback, NOT protect-wrapped)
+	stk               *stack.Stack
+	ep                *channel.Endpoint
+	proxyDialer       *net.Dialer // dials 127.0.0.1:localPort (loopback, NOT protect-wrapped)
+	internalAuthToken string      // per-session secret sent in X-Snirect-Token to local proxy
 
 	mu sync.Mutex
 	// closed is set by Close (external stop or our own fatal path);
@@ -102,7 +103,7 @@ type netstackBridge struct {
 // match. mtu comes from the mobile Config (Kotlin sets it from the VpnService
 // builder); zero or negative falls back to 1500. proxyDialer is used only for
 // the loopback hop to the local proxy.
-func newNetstackBridge(f tunFile, localPort int, mtu int, cfg *coreconfig.Config, resolver *coredns.Resolver, ruleSet *rules.Rules, proxyDialer *net.Dialer) (*netstackBridge, error) {
+func newNetstackBridge(f tunFile, localPort int, mtu int, cfg *coreconfig.Config, resolver *coredns.Resolver, ruleSet *rules.Rules, proxyDialer *net.Dialer, internalAuthToken string) (*netstackBridge, error) {
 	if mtu <= 0 {
 		mtu = 1500
 	}
@@ -139,15 +140,16 @@ func newNetstackBridge(f tunFile, localPort int, mtu int, cfg *coreconfig.Config
 	})
 
 	b := &netstackBridge{
-		f:           f,
-		localPort:   localPort,
-		resolver:    resolver,
-		rules:       ruleSet,
-		cfg:         cfg,
-		stk:         s,
-		ep:          ep,
-		proxyDialer: proxyDialer,
-		done:        make(chan struct{}),
+		f:                 f,
+		localPort:         localPort,
+		resolver:          resolver,
+		rules:             ruleSet,
+		cfg:               cfg,
+		stk:               s,
+		ep:                ep,
+		proxyDialer:       proxyDialer,
+		internalAuthToken: internalAuthToken,
+		done:              make(chan struct{}),
 	}
 
 	b.installForwarders()
@@ -286,7 +288,7 @@ func (b *netstackBridge) relayToProxy(client net.Conn, flow flowTuple) {
 	// consumer of the uid); X-Snirect-Src always carries the flow's source
 	// tuple so the host can retry attribution at certificate-rejection time,
 	// when the socket was certainly established.
-	var reqBuf [256]byte
+	var reqBuf [512]byte
 	req := reqBuf[:0]
 	req = append(req, "CONNECT "...)
 	req = append(req, dst...)
@@ -295,6 +297,11 @@ func (b *netstackBridge) relayToProxy(client net.Conn, flow flowTuple) {
 	req = append(req, "\r\nX-Snirect-Src: "...)
 	req = append(req, src...)
 	req = append(req, "\r\n"...)
+	if b.internalAuthToken != "" {
+		req = append(req, "X-Snirect-Token: "...)
+		req = append(req, b.internalAuthToken...)
+		req = append(req, "\r\n"...)
+	}
 	if flow.dstPort == 443 {
 		if uid := uidOfFlow(flow); uid > 0 {
 			req = append(req, "X-Snirect-Uid: "...)

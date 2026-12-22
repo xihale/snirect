@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -23,11 +24,17 @@ import (
 
 const maxCertCacheSize = 2048
 
+type cachedCert struct {
+	host string
+	cert *tls.Certificate
+	used atomic.Bool
+}
+
 // CertificateManager manages the Root CA and signs leaf certificates for proxying.
 type CertificateManager struct {
 	RootCert     *x509.Certificate
 	RootKey      interface{}
-	certCache    sync.Map // map[string]*tls.Certificate
+	certCache    sync.Map // map[string]*cachedCert
 	sf           singleflight.Group
 	cacheMu      sync.Mutex
 	cacheOrder   *list.List
@@ -264,7 +271,7 @@ func (cm *CertificateManager) SignLeafCert(hosts []string) ([]byte, interface{},
 
 // SetMaxCacheSize configures the maximum number of cached leaf certificates.
 // A non-positive value restores the default (2048). If more entries are
-// currently cached than the new limit, the oldest entries are evicted.
+// currently cached than the new limit, entries are evicted using CLOCK eviction.
 func (cm *CertificateManager) SetMaxCacheSize(n int) {
 	cm.cacheMu.Lock()
 	defer cm.cacheMu.Unlock()
@@ -276,14 +283,9 @@ func (cm *CertificateManager) SetMaxCacheSize(n int) {
 	limit := cm.cacheLimit()
 	if cm.cacheOrder != nil {
 		for cm.cacheOrder.Len() > limit {
-			front := cm.cacheOrder.Front()
-			if front == nil {
+			if !cm.evictOneLocked() {
 				break
 			}
-			oldest := front.Value.(string)
-			cm.cacheOrder.Remove(front)
-			delete(cm.cacheIndex, oldest)
-			cm.certCache.Delete(oldest)
 		}
 	}
 }
@@ -295,6 +297,36 @@ func (cm *CertificateManager) cacheLimit() int {
 	return maxCertCacheSize
 }
 
+// evictOneLocked evicts a single entry from cacheOrder using second-chance
+// CLOCK eviction. Caller must hold cm.cacheMu.
+func (cm *CertificateManager) evictOneLocked() bool {
+	if cm.cacheOrder == nil {
+		return false
+	}
+	n := cm.cacheOrder.Len()
+	if n == 0 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		front := cm.cacheOrder.Front()
+		entry := front.Value.(*cachedCert)
+		if entry.used.Swap(false) {
+			cm.cacheOrder.MoveToBack(front)
+			continue
+		}
+		cm.cacheOrder.Remove(front)
+		delete(cm.cacheIndex, entry.host)
+		cm.certCache.Delete(entry.host)
+		return true
+	}
+	front := cm.cacheOrder.Front()
+	entry := front.Value.(*cachedCert)
+	cm.cacheOrder.Remove(front)
+	delete(cm.cacheIndex, entry.host)
+	cm.certCache.Delete(entry.host)
+	return true
+}
+
 func (cm *CertificateManager) storeCert(host string, cert *tls.Certificate) {
 	cm.cacheMu.Lock()
 	defer cm.cacheMu.Unlock()
@@ -303,23 +335,23 @@ func (cm *CertificateManager) storeCert(host string, cert *tls.Certificate) {
 		cm.cacheIndex = make(map[string]*list.Element)
 		cm.cacheOrder = list.New()
 	}
+	entry := &cachedCert{
+		host: host,
+		cert: cert,
+	}
 	if elem, ok := cm.cacheIndex[host]; ok {
+		elem.Value = entry
 		cm.cacheOrder.MoveToBack(elem)
 	} else {
 		limit := cm.cacheLimit()
 		for cm.cacheOrder.Len() >= limit {
-			front := cm.cacheOrder.Front()
-			if front == nil {
+			if !cm.evictOneLocked() {
 				break
 			}
-			oldest := front.Value.(string)
-			cm.cacheOrder.Remove(front)
-			delete(cm.cacheIndex, oldest)
-			cm.certCache.Delete(oldest)
 		}
-		cm.cacheIndex[host] = cm.cacheOrder.PushBack(host)
+		cm.cacheIndex[host] = cm.cacheOrder.PushBack(entry)
 	}
-	cm.certCache.Store(host, cert)
+	cm.certCache.Store(host, entry)
 }
 
 func (cm *CertificateManager) deleteCert(host string) {
@@ -349,7 +381,12 @@ func (cm *CertificateManager) cleanupRoutine() {
 func (cm *CertificateManager) pruneExpired(now time.Time) {
 	var expired []interface{}
 	cm.certCache.Range(func(key, value interface{}) bool {
-		cert := value.(*tls.Certificate)
+		entry := value.(*cachedCert)
+		cert := entry.cert
+		if cert == nil {
+			expired = append(expired, key)
+			return true
+		}
 		if cert.Leaf != nil {
 			if now.After(cert.Leaf.NotAfter) {
 				expired = append(expired, key)

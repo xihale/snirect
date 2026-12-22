@@ -134,14 +134,20 @@ fun HomeScreen(
         onClearError = {}
     )
 
-    LaunchedEffect(Unit) {
-        if (!didAttemptAutoStart) {
-            didAttemptAutoStart = true
-            val shouldActivate = repository.activateOnStartup.first()
-            if (shouldActivate && viewModel.vpnUiState is VpnUiState.Disconnected) {
-                AppLogger.i("Auto-activation: Triggering VPN flow...")
-                viewModel.toggleVpn(context)
-            }
+    LaunchedEffect(isCertInstalled) {
+        if (didAttemptAutoStart || isCertInstalled == null) return@LaunchedEffect
+        didAttemptAutoStart = true
+        val shouldActivate = repository.activateOnStartup.first()
+        val skipCheck = repository.skipCertCheck.first()
+        if (shouldAutoStartVpn(
+                activateOnStartup = shouldActivate,
+                isCertInstalled = isCertInstalled,
+                skipCertCheck = skipCheck,
+                vpnUiState = viewModel.vpnUiState
+            )
+        ) {
+            AppLogger.i("Auto-activation: Triggering VPN flow...")
+            viewModel.toggleVpn(context)
         }
     }
 
@@ -549,4 +555,16 @@ private fun CaCertificateCard(
             }
         }
     }
+}
+
+internal fun shouldAutoStartVpn(
+    activateOnStartup: Boolean,
+    isCertInstalled: Boolean?,
+    skipCertCheck: Boolean,
+    vpnUiState: VpnUiState
+): Boolean {
+    if (!activateOnStartup) return false
+    if (isCertInstalled == null) return false
+    if (!isCertInstalled && !skipCertCheck) return false
+    return vpnUiState is VpnUiState.Disconnected
 }

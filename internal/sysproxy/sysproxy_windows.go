@@ -3,6 +3,7 @@
 package sysproxy
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -87,47 +88,57 @@ func checkCertStatusPlatform(certPath string) (bool, error) {
 	return installed, nil
 }
 
-func setPACPlatform(pacURL string) {
+func setPACPlatform(pacURL string) error {
 	logger.System().Info("setting system proxy", "pac_url", pacURL)
 
 	key, err := registry.OpenKey(registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`,
+		WindowsInternetSettingsSubkey,
 		registry.SET_VALUE)
 	if err != nil {
 		logger.System().Warn("failed to open registry", "error", err)
-		return
+		return fmt.Errorf("failed to open Windows proxy registry key: %w", err)
 	}
 	defer key.Close()
 
 	if err := key.SetStringValue("AutoConfigURL", pacURL); err != nil {
 		logger.System().Warn("failed to set AutoConfigURL", "error", err)
-		return
+		return fmt.Errorf("failed to set AutoConfigURL: %w", err)
 	}
 
 	notifyProxyChange()
 
 	logger.System().Info("system proxy set")
+	return nil
 }
 
-func clearPACPlatform() {
+func clearPACPlatform() error {
 	logger.System().Info("clearing system proxy")
 
 	key, err := registry.OpenKey(registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`,
+		WindowsInternetSettingsSubkey,
 		registry.SET_VALUE)
 	if err != nil {
-		logger.System().Debug("failed to open registry", "error", err)
-		return
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		logger.System().Warn("failed to open registry", "error", err)
+		return fmt.Errorf("failed to open Windows proxy registry key: %w", err)
 	}
 	defer key.Close()
 
 	if err := key.DeleteValue("AutoConfigURL"); err != nil {
-		logger.System().Debug("failed to delete AutoConfigURL", "error", err)
+		if errors.Is(err, registry.ErrNotExist) {
+			logger.System().Debug("AutoConfigURL already absent")
+			return nil
+		}
+		logger.System().Warn("failed to delete AutoConfigURL", "error", err)
+		return fmt.Errorf("failed to delete AutoConfigURL: %w", err)
 	}
 
 	notifyProxyChange()
 
 	logger.System().Info("system proxy cleared")
+	return nil
 }
 
 func notifyProxyChange() {
