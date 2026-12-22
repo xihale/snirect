@@ -248,7 +248,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                 // Engine-reported failures are already reflected by the state
                 // collector; only local failures (TUN, JNI throw) set it here.
                 if (snirectClient.engineState.value !is EngineState.Failed) {
-                    VpnStatusManager.updateStatus(false, "FAILED:${e.message}")
+                    VpnStatusManager.onFailed(e.message ?: e.javaClass.simpleName)
                 }
                 beginTeardown(callStopEngine = true)
             }
@@ -310,10 +310,10 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
             return
         }
 
-        // Only publish DISCONNECTED when we are actually going idle. A
-        // deferred START already set STARTING; overwriting it here made
+        // Only publish Disconnected when we are actually going idle. A
+        // deferred START already set Starting; overwriting it here made
         // the UI look disconnected while the engine was coming back up.
-        VpnStatusManager.updateStatus(false, "DISCONNECTED")
+        VpnStatusManager.onDisconnected()
 
         stopSelf(stopId)
 
