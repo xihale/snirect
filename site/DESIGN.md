@@ -9,7 +9,7 @@ lang: zh-CN
 
 Static files only, no build step: `index.html`, `styles.css`, `script.js`, `assets/snirect_icon_light.svg`.
 Rule of the page: **show the effect, not the explanation.** Every claim is a real CLI output
-(`snirect rules match`, `snirect status`) or a real rule row from `internal/rules/builtin_rules.go`.
+(`snirect rules match`, `snirect rules list`, `snirect status`) or a real rule row from `internal/rules/builtin_rules.go`.
 
 ## 1. Tokens
 
@@ -31,12 +31,14 @@ Spacing on a 4px grid. Radius: 0. No gradients, no blurred shadows, no rounded p
 
 1. **Header** — wordmark + `CLI / 规则 / Releases / 下载`.
 2. **Hero** — `改写 TLS SNI` (96px, acid underline on the latin half) + a packet card that shows the
-   rewrite itself: `www.android.com` struck through → `g.cn`.
-3. **Results** — two terminal cards, real output only:
-   `snirect rules match zh.wikipedia.org` (SNI stripped) and `snirect rules match www.android.com`
-   (SNI rewritten), plus `snirect status`.
-4. **GFW 场景 · 两条路** — a two-lane flow: 旧 SNI (`zh.wikipedia.org` → same front → GFW RST, hatched ground) against 新 SNI (命中 `*wikipedia.org` → `<stripped>` → 185.15.59.224 境内纯净 IP → 放行).
-   allowed cards (`*wikipedia.org` → `<stripped>` → `185.15.59.224`; `*android.com` → `g.cn` → `64.233.160.142`).
+   rewrite itself: `zh.wikipedia.org` struck through → `<stripped>`.
+3. **Results** — two terminal cards, real CLI output only:
+   `snirect rules match zh.wikipedia.org` (SNI stripped) and an excerpted `snirect rules list`
+   (`*wikipedia.org` entries with explicit `...` markers for omitted rules and `[cert_verify]`),
+   plus an excerpted `snirect status` (including `(proxy running)` and explicit `...` markers for omitted lines/sections).
+4. **GFW 场景 · 两条路** — a two-lane flow: 旧 SNI (`zh.wikipedia.org` → `185.15.59.224` → 握手被重置, hatched ground)
+   against 新 SNI (命中 `*wikipedia.org` → `<stripped>` → 直连目标 IP `185.15.59.224` `Wikimedia 直连 · 无中转` → 放行).
+   Footline explains direct TLS connection to destination IP `185.15.59.224` with SNI stripped and no third-party proxy server.
 5. **隐私边界** — 命中规则 → 本机根 CA 解密，内容本机可见；未命中 → 远端原始证书，端到端 TLS 不解密。
    Footline: 根 CA 只在本机 · 规则编译进二进制 · 运行时不联网拉取。
 6. **Install** — `snirect cert install && snirect run -s` on an ink band, with a copy button.
@@ -45,7 +47,7 @@ Spacing on a 4px grid. Radius: 0. No gradients, no blurred shadows, no rounded p
 ## 3. Rules
 
 - Copy is one line per idea. If a sentence can be deleted without losing the effect, delete it.
-- Terminal cards print what the tool prints: never edit the output to look better.
+- Terminal cards print verbatim CLI output: never edit or silently omit lines to look better; when excerpting long output, mark omitted lines or sections with explicit `...`.
 - Every rule value on the page comes from `internal/rules/builtin_rules.go`; nothing is invented.
 - Blocked states are drawn with a hatched ground, not a new hue: the palette stays paper / ink / indigo / teal / acid.
 - Accent covers <5% of the page. One acid element per screen region.
