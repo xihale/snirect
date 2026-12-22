@@ -6,6 +6,7 @@ package proxy
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -66,9 +67,19 @@ type ProxyServer struct {
 	// looping back into the capture route.
 	outboundDialer *net.Dialer
 
+	// internalAuthToken, when non-empty (mobile only), is a per-session secret
+	// required on the X-Snirect-Token header of incoming CONNECT requests.
+	// Requests missing or presenting a non-matching token are rejected with
+	// 403 Forbidden so local apps on loopback cannot spoof X-Snirect-Uid /
+	// X-Snirect-Src attribution headers.
+	internalAuthToken string
+
 	upstreamCacheOnce sync.Once
 	upstreamCache     tls.ClientSessionCache
 	sessionCacheSize  int // 0 uses defaultSessionCacheSize (1024)
+	certCacheOnce     sync.Once
+	certCache         *certVerifyCache
+	certCacheSize     int // 0 uses defaultCertVerifyCacheSize (1024)
 	idleTimeout       time.Duration
 	ticketKeyOnce     sync.Once
 	ticketKeys        [][32]byte
@@ -109,6 +120,24 @@ func (c *prefixedSessionCache) Put(sessionKey string, cs *tls.ClientSessionState
 // Must be called before Listen/Serve.
 func (s *ProxyServer) SetSessionCacheSize(n int) {
 	s.sessionCacheSize = n
+}
+
+// SetCertVerifyCacheSize sets the LRU capacity for the upstream certificate
+// verification cache. A non-positive value uses the default (1024).
+// Must be called before Listen/Serve.
+func (s *ProxyServer) SetCertVerifyCacheSize(n int) {
+	s.certCacheSize = n
+}
+
+func (s *ProxyServer) certVerifyCache() *certVerifyCache {
+	s.certCacheOnce.Do(func() {
+		size := s.certCacheSize
+		if size <= 0 {
+			size = defaultCertVerifyCacheSize
+		}
+		s.certCache = newCertVerifyCache(size, defaultCertVerifyCacheTTL)
+	})
+	return s.certCache
 }
 
 // SetIdleTimeout configures the idle timeout for both HTTP keep-alive
@@ -202,6 +231,22 @@ func NewProxyServer(cfg *config.Config, rules *rules.Rules, ca CertificateManage
 // callers pass a protect()-wrapped dialer so upstreams bypass the VPN TUN.
 // Must be called before Listen/Serve.
 func (s *ProxyServer) SetOutboundDialer(d *net.Dialer) { s.outboundDialer = d }
+
+// SetInternalAuthToken configures a per-session secret required on the
+// X-Snirect-Token header of incoming CONNECT requests. When non-empty,
+// unauthorized CONNECT requests are rejected with 403 Forbidden and internal
+// attribution headers (X-Snirect-Uid, X-Snirect-Src) are never trusted.
+// Desktop callers leave this unset. Must be called before Listen/Serve.
+func (s *ProxyServer) SetInternalAuthToken(token string) { s.internalAuthToken = token }
+
+func (s *ProxyServer) hasValidInternalAuth(r *http.Request) bool {
+	if s.internalAuthToken == "" {
+		return true
+	}
+	got := r.Header.Get("X-Snirect-Token")
+	return len(got) == len(s.internalAuthToken) &&
+		subtle.ConstantTimeCompare([]byte(got), []byte(s.internalAuthToken)) == 1
+}
 
 // dialOutbound dials a TCP address using the injected dialer if present,
 // otherwise a fresh net.Dialer with the configured dial timeout. The injected
@@ -310,14 +355,19 @@ func (s *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // handleHTTP handles standard HTTP requests (PAC, Cert download, or HTTP->HTTPS redirect).
 func (s *ProxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case strings.HasPrefix(r.URL.Path, "/pac/"):
+	case !r.URL.IsAbs() && r.URL.Host == "" && strings.HasPrefix(r.URL.Path, "/pac/"):
 		s.handlePAC(w, r)
-	case strings.HasPrefix(r.URL.Path, "/CERT/root."):
+	case !r.URL.IsAbs() && r.URL.Host == "" && strings.HasPrefix(r.URL.Path, "/CERT/root."):
 		s.handleCertDownload(w, r)
 	default:
+		if !r.URL.IsAbs() || r.URL.Scheme != "http" || r.URL.Host == "" {
+			http.NotFound(w, r)
+			return
+		}
 		// Redirect HTTP to HTTPS
-		targetURL := "https://" + strings.TrimPrefix(r.URL.String(), "http://")
-		http.Redirect(w, r, targetURL, http.StatusMovedPermanently)
+		target := *r.URL
+		target.Scheme = "https"
+		http.Redirect(w, r, target.String(), http.StatusMovedPermanently)
 	}
 }
 
@@ -366,6 +416,11 @@ func isLoopbackRemote(remoteAddr string) bool {
 
 // handleConnect handles the HTTP CONNECT method for HTTPS tunneling.
 func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
+	if !s.hasValidInternalAuth(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
 	if s.semaphore != nil {
 		select {
 		case s.semaphore <- struct{}{}:
@@ -409,11 +464,22 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 	//    keyed on the ClientHello SNI: peek it first and route by it. The
 	//    replay conn keeps the stream intact whichever branch runs.
 	if net.ParseIP(host) != nil && port == "443" {
+		_ = clientConn.SetReadDeadline(time.Now().Add(s.dialTimeout()))
 		replay, sni, perr := peekClientHelloSNI(clientConn)
+		_ = clientConn.SetReadDeadline(time.Time{})
 		clientConn = replay
-		if perr != nil || !s.shouldIntercept(sni, port) {
-			// Not a TLS ClientHello, or no rule wants it — splice through
-			// untouched (desktop direct-tunnel semantics for rule-less hosts).
+		if perr != nil {
+			if isTimeout(perr) || (errors.Is(perr, io.EOF) && peekedBytes(replay) == 0) {
+				logger.Client().Debug("client hello peek aborted", "host", host, "error", perr)
+				clientConn.Close()
+				return
+			}
+			// Not a TLS ClientHello — splice through untouched (desktop
+			// direct-tunnel semantics for rule-less hosts).
+			s.directTunnel(r.Context(), replay, host, port)
+			return
+		}
+		if !s.shouldIntercept(sni, port) {
 			s.directTunnel(r.Context(), replay, host, port)
 			return
 		}
@@ -436,8 +502,12 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// handshake abort after this is the client rejecting our cert (pinning),
 	// not a broken upstream.
 	servedCert := false
-	uid := clientUID(r)
-	src := r.Header.Get("X-Snirect-Src")
+	var uid int
+	var src string
+	if s.hasValidInternalAuth(r) {
+		uid = clientUID(r)
+		src = r.Header.Get("X-Snirect-Src")
+	}
 	ticketKeys := s.sessionTicketKeys()
 
 	clientTLS := &tls.Config{
@@ -711,13 +781,13 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 // the client-facing name the rules key on — the ClientHello SNI (which equals
 // the CONNECT host for browser traffic), never the bare address of a
 // transparent flow, which would miss every hostname rule.
-func (s *ProxyServer) verifyServerCert(conn *tls.Conn, hostname, targetSNI string) bool {
+func (s *ProxyServer) verifyServerCert(conn TLSConnection, hostname, targetSNI string) bool {
 	policy, ok := s.Rules.GetCertVerify(hostname)
 	if !ok {
 		policy = s.Config.CheckHostnamePolicy()
 	}
 	ignoreExpiry := s.Rules.GetIgnoreExpiry(hostname)
-	return VerifyCert(conn, hostname, targetSNI, policy, ignoreExpiry)
+	return verifyConnCertWithCache(conn, hostname, targetSNI, policy, ignoreExpiry, nil, s.certVerifyCache())
 }
 
 func (s *ProxyServer) directTunnel(ctx context.Context, clientConn net.Conn, host, port string) {
@@ -786,13 +856,16 @@ func (s *ProxyServer) getTunnelBufPool() (*sync.Pool, int) {
 	return &s.bufPool, s.bufPoolSize
 }
 
+func (s *ProxyServer) effectiveIdleTimeout() time.Duration {
+	if s.idleTimeout > 0 {
+		return s.idleTimeout
+	}
+	return tunnelIdle
+}
+
 // tunnel pipes data between c1 and c2. It closes both connections when done.
 func (s *ProxyServer) tunnel(c1, c2 net.Conn) {
-	idle := tunnelIdle
-	if s.idleTimeout > 0 {
-		idle = s.idleTimeout
-	}
-	s.tunnelWithIdle(c1, c2, idle)
+	s.tunnelWithIdle(c1, c2, s.effectiveIdleTimeout())
 }
 
 func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {

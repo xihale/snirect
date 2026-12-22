@@ -2,10 +2,14 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -146,37 +150,52 @@ var (
 	hostLookup   EngineCallbacks
 )
 
-func setHostLookup(cb EngineCallbacks) {
+func setHostLookup(cb EngineCallbacks) EngineCallbacks {
 	hostLookupMu.Lock()
+	prev := hostLookup
 	hostLookup = cb
 	hostLookupMu.Unlock()
+	return prev
 }
 
-// hostUIDOfFlow resolves a flow's uid: native netlink first, the host's
-// getConnectionOwnerUid fallback second (it only sees ESTABLISHED sockets, so
-// the two complement each other). Both failing yields 0 (anonymous); the host
-// retries at certificate-rejection time via the X-Snirect-Src tuple.
-func hostUIDOfFlow(srcIP net.IP, srcPort uint16, dstIP net.IP, dstPort uint16) int {
-	if uid := uidOfTCPFlow(srcIP, srcPort, dstIP, dstPort); uid > 0 {
+// certRejectUIDLookup is the netlink lookup hook used by resolveCertRejectUID.
+// Overridden only in unit tests to verify tuple parsing without a live socket.
+var certRejectUIDLookup = uidOfTCPFlow
+
+// resolveCertRejectUID lazily resolves the owning UID via native netlink
+// SOCK_DIAG when a MITM client rejects our leaf certificate. It parses both
+// IPv4 and bracketed IPv6 src tuples and host targets while the rejected
+// client socket is still alive. Returns 0 when unresolvable so the Kotlin host
+// can gate its Binder IPC fallback on autoBlacklistEnabled.
+func resolveCertRejectUID(uid int, src, host string) int {
+	if uid > 0 || src == "" || host == "" {
 		return uid
 	}
-	hostLookupMu.RLock()
-	cb := hostLookup
-	hostLookupMu.RUnlock()
-	if cb == nil {
+	srcHost, srcPortStr, err := net.SplitHostPort(src)
+	if err != nil {
 		return 0
 	}
-	defer func() { _ = recover() }() // a JVM exception must not kill the relay
-	return int(cb.LookupUID(srcIP.String(), int32(srcPort), dstIP.String(), int32(dstPort)))
-}
-
-// uidOfFlow resolves the flow's uid through hostUIDOfFlow from typed IP/port
-// values (0 when the tuple is invalid or unattributable).
-func uidOfFlow(flow flowTuple) int {
-	if flow.srcIP == nil || flow.dstIP == nil || flow.srcPort == 0 || flow.dstPort == 0 {
+	srcPort, err := strconv.Atoi(srcPortStr)
+	if err != nil || srcPort <= 0 || srcPort > 65535 {
 		return 0
 	}
-	return hostUIDOfFlow(flow.srcIP, flow.srcPort, flow.dstIP, flow.dstPort)
+	srcIP := net.ParseIP(srcHost)
+	if srcIP == nil {
+		return 0
+	}
+	dstHost := strings.Trim(host, "[]")
+	dstPort := uint16(443)
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		dstHost = h
+		if parsedPort, perr := strconv.Atoi(p); perr == nil && parsedPort > 0 && parsedPort <= 65535 {
+			dstPort = uint16(parsedPort)
+		}
+	}
+	dstIP := net.ParseIP(dstHost)
+	if dstIP == nil {
+		return 0
+	}
+	return certRejectUIDLookup(srcIP, uint16(srcPort), dstIP, dstPort)
 }
 
 // SetDataDir records where the CA cert/key live. Must be called before
@@ -320,12 +339,24 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	parts.resolver = resolver
 
 	// 3. Local proxy server. Outbound dials use the protect() bypass dialer so
-	//    the proxy's upstream traffic escapes the TUN.
+	//    the proxy's upstream traffic escapes the TUN. A fresh per-session
+	//    token authenticates the loopback hop from netstackBridge so local apps
+	//    cannot spoof X-Snirect-Uid / X-Snirect-Src attribution headers.
+	authToken, err := generateInternalAuthToken()
+	if err != nil {
+		LogError("CORE: Auth Token Init Failed: %v", err)
+		fail(fmt.Sprintf("auth token init failed: %v", err))
+		return
+	}
 	srv := proxy.NewProxyServer(coreCfg, ruleSet, cm, resolver)
 	srv.SetOutboundDialer(bypassDialer)
-	// Cert-pinning telemetry: forward rejected clients to the host app, which
-	// owns the policy (strike counting, auto-exclusion, VPN restart).
+	srv.SetInternalAuthToken(authToken)
+	// Cert-pinning telemetry: attempt lazy netlink UID attribution while the
+	// rejected socket is still alive, then forward to the host app, which
+	// owns the policy (auto-blacklist gate, fallback lookup, strike counting,
+	// auto-exclusion, VPN restart).
 	srv.OnClientCertReject = func(uid int, src, host, reason string) {
+		uid = resolveCertRejectUID(uid, src, host)
 		cbCertRejected(cb, uid, src, host, reason)
 	}
 	if err := srv.Listen(); err != nil {
@@ -346,7 +377,7 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 		fail(fmt.Sprintf("tun fd: %v", err))
 		return
 	}
-	bridge, err := newNetstackBridge(tun, port, config.MTU, coreCfg, resolver, ruleSet, loopback)
+	bridge, err := newNetstackBridge(tun, port, config.MTU, coreCfg, resolver, ruleSet, loopback, authToken)
 	if err != nil {
 		LogError("CORE: Netstack Init Failed: %v", err)
 		fail(fmt.Sprintf("netstack init failed: %v", err))
@@ -418,6 +449,17 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 
 	LogError("CORE: Engine died: %v", fatal)
 	fireEngineError(gen, cb, fatal.Error())
+}
+
+// generateInternalAuthToken returns a 32-byte cryptographically random hex
+// token used to authenticate loopback CONNECT requests between netstackBridge
+// and ProxyServer for a single engine session.
+func generateInternalAuthToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 // isCurrentEpoch reports whether gen is still the live engine generation.

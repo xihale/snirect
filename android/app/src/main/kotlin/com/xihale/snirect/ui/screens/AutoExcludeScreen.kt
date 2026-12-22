@@ -49,9 +49,8 @@ fun AutoExcludeScreen(
     LaunchedEffect(Unit) {
         repository.autoExcludedPackages.collect { excluded = it }
     }
-    LaunchedEffect(Unit) {
-        val cached = InstalledAppsCache.peek()?.apps ?: InstalledAppsCache.load(context).apps
-        appInfo = cached.associateBy { it.packageName }
+    LaunchedEffect(excluded) {
+        appInfo = InstalledAppsCache.resolvePackages(context, excluded)
     }
 
     AppScreenScaffold(
@@ -116,7 +115,6 @@ fun AutoExcludeScreen(
                 AutoExcludeItem(
                     packageName = pkg,
                     label = displayLabel,
-                    icon = info?.icon,
                     onRemove = {
                         scope.launch { repository.setAutoExcludedPackages(excluded - pkg) }
                         Toast.makeText(
@@ -135,9 +133,18 @@ fun AutoExcludeScreen(
 private fun AutoExcludeItem(
     packageName: String,
     label: String,
-    icon: ImageBitmap?,
     onRemove: () -> Unit
 ) {
+    val context = LocalContext.current
+    val icon by produceState<ImageBitmap?>(
+        initialValue = InstalledAppsCache.peekIcon(packageName),
+        key1 = packageName
+    ) {
+        if (value == null) {
+            value = InstalledAppsCache.loadIcon(context, packageName)
+        }
+    }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -156,9 +163,10 @@ private fun AutoExcludeItem(
                 modifier = Modifier.size(44.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    if (icon != null) {
+                    val resolvedIcon = icon
+                    if (resolvedIcon != null) {
                         Image(
-                            bitmap = icon,
+                            bitmap = resolvedIcon,
                             contentDescription = label,
                             modifier = Modifier.size(32.dp)
                         )
@@ -194,7 +202,7 @@ private fun AutoExcludeItem(
             IconButton(onClick = onRemove) {
                 Icon(
                     imageVector = Icons.Outlined.Close,
-                    contentDescription = stringResource(R.string.action_cancel),
+                    contentDescription = stringResource(R.string.action_remove),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }

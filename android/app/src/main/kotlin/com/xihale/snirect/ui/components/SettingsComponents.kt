@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.sp
 import com.xihale.snirect.R
 import com.xihale.snirect.service.SnirectVpnService
 import com.xihale.snirect.service.VpnStatusManager
+import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectOnWarning
 import com.xihale.snirect.ui.theme.SnirectWarning
@@ -280,7 +281,8 @@ fun PendingVpnRestartBanner(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val isRunning by VpnStatusManager.isRunning.collectAsState()
+    val uiState by VpnStatusManager.uiState.collectAsState()
+    val isRunning = uiState is VpnUiState.Running
     val hasPendingChanges by VpnStatusManager.hasPendingChanges.collectAsState()
     val isDark = isSystemInDarkTheme()
 

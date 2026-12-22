@@ -336,39 +336,55 @@ func checkCertStatusPlatform(certPath string) (bool, error) {
 	return installed, nil
 }
 
-func setPACPlatform(pacURL string) {
+func setPACPlatform(pacURL string) error {
 	de := getDesktopEnvironment()
 	switch de {
 	case "gnome":
-		if HasTool("gsettings") {
-			logger.System().Info("detected GNOME-like environment, setting proxy via gsettings")
-			setGnomeProxy(pacURL)
-		} else {
+		if !HasTool("gsettings") {
 			logger.System().Warn("detected GNOME-like environment but gsettings not found, cannot set proxy")
+			return fmt.Errorf("detected GNOME desktop but gsettings was not found; configure proxy environment variables with `snirect proxy env`")
 		}
+		logger.System().Info("detected GNOME-like environment, setting proxy via gsettings")
+		return setGnomeProxy(pacURL)
 	case "kde":
-		if HasTool("kwriteconfig5") {
-			logger.System().Info("detected KDE, setting proxy via kwriteconfig5")
-			setKDEProxy(pacURL)
-		} else {
-			logger.System().Warn("detected KDE but kwriteconfig5 not found, cannot set proxy")
+		tool, ok := FindKWriteConfig(exec.LookPath)
+		if !ok {
+			logger.System().Warn("detected KDE but neither kwriteconfig6 nor kwriteconfig5 found, cannot set proxy")
+			return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; configure proxy environment variables with `snirect proxy env`")
 		}
+		logger.System().Info("detected KDE, setting proxy", "tool", tool)
+		return setKDEProxy(tool, pacURL)
 	default:
 		logger.System().Warn("auto-proxy setting not supported for desktop environment", "desktop_environment", de)
+		if de == "" {
+			return fmt.Errorf("automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset); configure proxy environment variables with `snirect proxy env`")
+		}
+		return fmt.Errorf("automatic system proxy is not supported for desktop environment %q; configure proxy environment variables with `snirect proxy env`", de)
 	}
 }
 
-func clearPACPlatform() {
+func clearPACPlatform() error {
 	de := getDesktopEnvironment()
 	switch de {
 	case "gnome":
-		if HasTool("gsettings") {
-			clearGnomeProxy()
+		if !HasTool("gsettings") {
+			logger.System().Warn("detected GNOME-like environment but gsettings not found, cannot clear proxy")
+			return fmt.Errorf("detected GNOME desktop but gsettings was not found; clear proxy environment variables manually if set")
 		}
+		return clearGnomeProxy()
 	case "kde":
-		if HasTool("kwriteconfig5") {
-			clearKDEProxy()
+		tool, ok := FindKWriteConfig(exec.LookPath)
+		if !ok {
+			logger.System().Warn("detected KDE but neither kwriteconfig6 nor kwriteconfig5 found, cannot clear proxy")
+			return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; clear proxy environment variables manually if set")
 		}
+		return clearKDEProxy(tool)
+	default:
+		logger.System().Warn("auto-proxy clearing not supported for desktop environment", "desktop_environment", de)
+		if de == "" {
+			return fmt.Errorf("automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset)")
+		}
+		return fmt.Errorf("automatic system proxy is not supported for desktop environment %q", de)
 	}
 }
 
@@ -388,41 +404,60 @@ func getDesktopEnvironment() string {
 	return xdg
 }
 
-func setGnomeProxy(pacURL string) {
-	runCommand("gsettings", "set", "org.gnome.system.proxy", "mode", "auto")
-	runCommand("gsettings", "set", "org.gnome.system.proxy", "autoconfig-url", pacURL)
+func setGnomeProxy(pacURL string) error {
+	if err := runCommand("gsettings", "set", "org.gnome.system.proxy", "mode", "auto"); err != nil {
+		return err
+	}
+	return runCommand("gsettings", "set", "org.gnome.system.proxy", "autoconfig-url", pacURL)
 }
 
-func clearGnomeProxy() {
-	runCommand("gsettings", "set", "org.gnome.system.proxy", "mode", "none")
-	runCommand("gsettings", "set", "org.gnome.system.proxy", "autoconfig-url", "")
+func clearGnomeProxy() error {
+	if err := runCommand("gsettings", "set", "org.gnome.system.proxy", "mode", "none"); err != nil {
+		return err
+	}
+	return runCommand("gsettings", "set", "org.gnome.system.proxy", "autoconfig-url", "")
 }
 
-func setKDEProxy(pacURL string) {
-	runCommand("kwriteconfig5", "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "2")
-	runCommand("kwriteconfig5", "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "Proxy Config Script", pacURL)
+func setKDEProxy(tool, pacURL string) error {
+	if err := runCommand(tool, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "2"); err != nil {
+		return err
+	}
+	if err := runCommand(tool, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "Proxy Config Script", pacURL); err != nil {
+		return err
+	}
 
 	if HasTool("dbus-send") {
-		runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
+		_ = runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
 	}
+	return nil
 }
 
-func clearKDEProxy() {
-	runCommand("kwriteconfig5", "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0")
-	runCommand("kwriteconfig5", "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "Proxy Config Script", "")
+func clearKDEProxy(tool string) error {
+	if err := runCommand(tool, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"); err != nil {
+		return err
+	}
+	if err := runCommand(tool, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "Proxy Config Script", ""); err != nil {
+		return err
+	}
 
 	if HasTool("dbus-send") {
-		runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
+		_ = runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
 	}
+	return nil
 }
 
-func runCommand(name string, args ...string) {
+func runCommand(name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	if output, err := cmd.CombinedOutput(); err != nil {
-		logger.System().Debug("command failed", "command", name, "args", args, "error", err, "output", string(output))
-	} else {
-		logger.System().Debug("command executed", "command", name, "args", args)
+		outStr := strings.TrimSpace(string(output))
+		logger.System().Debug("command failed", "command", name, "args", args, "error", err, "output", outStr)
+		if outStr != "" {
+			return fmt.Errorf("%s failed: %w (%s)", name, err, outStr)
+		}
+		return fmt.Errorf("%s failed: %w", name, err)
 	}
+	logger.System().Debug("command executed", "command", name, "args", args)
+	return nil
 }
 
 func cleanSnirectPK11TrustAnchors() {

@@ -1,9 +1,9 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
-	"os"
-	"os/exec"
+	"runtime"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/service"
@@ -11,6 +11,36 @@ import (
 )
 
 var certFirefox bool
+
+// Package-level seams for deterministic unit tests.
+var (
+	setupCAFn            = service.SetupCA
+	loadAppConfigFn      = loadAppConfig
+	installSystemCertFn  = sysproxy.InstallCert
+	forceInstallCertFn   = sysproxy.ForceInstallCert
+	checkSystemCertFn    = sysproxy.CheckCertStatus
+	installChromeCertFn  = sysproxy.InstallChromeCert
+	installFirefoxCertFn = sysproxy.InstallFirefoxCert
+	hasChromeNSSDBFn     = sysproxy.HasChromeNSSDB
+	hasFirefoxProfilesFn = sysproxy.HasFirefoxProfiles
+	inspectTrustFn       = sysproxy.InspectTrust
+	hasToolFn            = sysproxy.HasTool
+	serviceInstallFn     = service.Install
+	cliGOOS              = func() string { return runtime.GOOS }
+)
+
+func certInstallPrivilegeHint(goos string) string {
+	switch goos {
+	case "linux":
+		return "Try running with sudo"
+	case "darwin":
+		return "Approve the macOS login keychain authorization prompt or install the certificate manually in Keychain Access"
+	case "windows":
+		return "Ensure certutil is available and your current user account can modify the current-user Root certificate store (no admin privileges required)"
+	default:
+		return "Ensure you have permission to modify the system trust store"
+	}
+}
 
 var certCmd = &cobra.Command{
 	Use:   "cert",
@@ -20,47 +50,63 @@ var certCmd = &cobra.Command{
 var certInstallCmd = &cobra.Command{
 	Use:   "install",
 	Short: "Install root CA to system trust store",
-	Long: `Install the root CA certificate to the system trust store.
+	Long: `Install the root CA certificate to the system trust store and detected browser NSS stores.
 
 Platform details:
   Linux:   trust (p11-kit) preferred; falls back to distro anchor dirs via
-           update-ca-trust / update-ca-certificates; requires sudo
-  macOS:   security add-trusted-cert
-  Windows: certutil -addstore (requires admin)`,
+           update-ca-trust / update-ca-certificates (requires sudo);
+           also updates Chrome NSS (~/.pki/nssdb) and Firefox profiles when certutil is available
+  macOS:   security add-trusted-cert into user login keychain (prompts for keychain authorization)
+  Windows: certutil -addstore -user Root (current-user store; no admin privileges required)`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := service.SetupCA(false); err != nil {
+		out := cmd.OutOrStdout()
+
+		if err := setupCAFn(false); err != nil {
 			return fmt.Errorf("initialize CA failed: %w", err)
 		}
 
-		_, appDir, err := loadAppConfig()
+		_, appDir, err := loadAppConfigFn()
 		if err != nil {
 			return err
 		}
 		p := certPath(appDir)
 
-		installed, err := sysproxy.InstallCert(p)
+		installed, err := installSystemCertFn(p)
 		if err != nil {
-			return fmt.Errorf("install failed: %w\n\nTry running with sudo or admin privileges", err)
+			return fmt.Errorf("install failed: %w\n\n%s", err, certInstallPrivilegeHint(cliGOOS()))
 		}
 		if installed {
-			fmt.Println("Root CA installed to system trust store")
+			fmt.Fprintln(out, "System:     installed")
 		} else {
-			fmt.Println("Root CA already installed in system trust store")
+			fmt.Fprintln(out, "System:     already installed")
 		}
 
-		_ = sysproxy.InstallChromeCert(p)
+		if cliGOOS() == "linux" {
+			if !hasChromeNSSDBFn() {
+				fmt.Fprintln(out, "Chrome NSS: skipped (database not found)")
+			} else if err := installChromeCertFn(p); err != nil {
+				if errors.Is(err, sysproxy.ErrChromeNSSNotFound) {
+					fmt.Fprintln(out, "Chrome NSS: skipped (database not found)")
+				} else {
+					fmt.Fprintf(out, "Chrome NSS: failed (%v)\n", err)
+				}
+			} else {
+				fmt.Fprintln(out, "Chrome NSS: installed")
+			}
+		}
 
-		if certFirefox {
-			if err := sysproxy.InstallFirefoxCert(p); err != nil {
+		if !hasFirefoxProfilesFn() {
+			if certFirefox {
+				return fmt.Errorf("firefox cert install failed: %w", sysproxy.ErrNoFirefoxProfiles)
+			}
+			fmt.Fprintln(out, "Firefox:    skipped (no profiles found)")
+		} else if err := installFirefoxCertFn(p); err != nil {
+			fmt.Fprintf(out, "Firefox:    failed (%v)\n", err)
+			if certFirefox {
 				return fmt.Errorf("firefox cert install failed: %w", err)
 			}
-			fmt.Println("Root CA installed to Firefox profiles")
 		} else {
-			if _, err := exec.LookPath("certutil"); err == nil {
-				if err := sysproxy.InstallFirefoxCert(p); err == nil {
-					fmt.Println("Root CA installed to Firefox profiles")
-				}
-			}
+			fmt.Fprintln(out, "Firefox:    installed")
 		}
 
 		return nil
@@ -72,7 +118,7 @@ var certRemoveCmd = &cobra.Command{
 	Aliases: []string{"remove"},
 	Short:   "Remove root CA from system trust store",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		_, appDir, err := loadAppConfig()
+		_, appDir, err := loadAppConfigFn()
 		if err != nil {
 			return err
 		}
@@ -87,7 +133,7 @@ var certRemoveCmd = &cobra.Command{
 			return fmt.Errorf("firefox cert remove failed: %w", err)
 		}
 
-		fmt.Println("Root CA removed from system trust store")
+		fmt.Fprintln(cmd.OutOrStdout(), "Root CA removed from system trust store")
 		return nil
 	},
 }
@@ -96,36 +142,49 @@ var certStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Check root CA installation status",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		_, appDir, err := loadAppConfig()
+		out := cmd.OutOrStdout()
+
+		_, appDir, err := loadAppConfigFn()
 		if err != nil {
 			return err
 		}
 		p := certPath(appDir)
-		if _, err := os.Stat(p); os.IsNotExist(err) {
-			fmt.Printf("Certificate file not found: %s\n", p)
-			fmt.Println("Run 'snirect' first to generate the certificate")
+		report := inspectTrustFn(p)
+		if !report.CertExists {
+			fmt.Fprintf(out, "Certificate file not found: %s\n", p)
+			fmt.Fprintln(out, "Run: snirect cert install")
 			return nil
 		}
 
-		installed, err := sysproxy.CheckCertStatus(p)
-		if err != nil {
-			return fmt.Errorf("check failed: %w", err)
-		}
-		if installed {
-			fmt.Printf("System CA: installed (%s)\n", p)
-		} else {
-			fmt.Printf("System CA: not installed (%s)\n", p)
-			fmt.Println("Run: snirect cert install")
-		}
-
-		if sysproxy.HasFirefoxProfiles() {
-			ffInstalled, err := sysproxy.CheckFirefoxCert()
-			if err != nil {
-				fmt.Printf("Firefox:   unknown (%v)\n", err)
-			} else if ffInstalled {
-				fmt.Println("Firefox:   installed")
-			} else {
-				fmt.Println("Firefox:   not installed")
+		for _, store := range report.PresentStores() {
+			label := store.Name + ":"
+			suffix := ""
+			if store.Name == "System" {
+				suffix = fmt.Sprintf(" (%s)", p)
+			}
+			switch store.State {
+			case sysproxy.TrustInstalled:
+				fmt.Fprintf(out, "%-12s %s%s\n", label, store.State, suffix)
+			case sysproxy.TrustUnknown:
+				detail := store.Detail
+				if detail != "" {
+					detail = fmt.Sprintf(" (%s)", detail)
+				}
+				if store.FixHint != "" {
+					fmt.Fprintf(out, "%-12s %s%s  → %s\n", label, store.State, detail, store.FixHint)
+				} else {
+					fmt.Fprintf(out, "%-12s %s%s\n", label, store.State, detail)
+				}
+			default:
+				detail := suffix
+				if store.Detail != "" {
+					detail = fmt.Sprintf(" (%s)", store.Detail)
+				}
+				if store.FixHint != "" {
+					fmt.Fprintf(out, "%-12s %s%s  → %s\n", label, store.State, detail, store.FixHint)
+				} else {
+					fmt.Fprintf(out, "%-12s %s%s\n", label, store.State, detail)
+				}
 			}
 		}
 		return nil

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/xihale/snirect/internal/logger"
 )
@@ -93,24 +94,46 @@ func (githubHook) serveH1(s *ProxyServer, client, remote net.Conn, host, clientA
 
 const githubReaderBufSize = 32 * 1024
 
+// idleRW wraps a net.Conn as an io.ReadWriter that refreshes read/write
+// deadlines before each operation. Stalled peers time out after idle, while
+// active streaming transfers longer than idle continue undisturbed.
+type idleRW struct {
+	conn net.Conn
+	idle time.Duration
+}
+
+func (w idleRW) Read(p []byte) (int, error) {
+	_ = w.conn.SetReadDeadline(time.Now().Add(w.idle))
+	return w.conn.Read(p)
+}
+
+func (w idleRW) Write(p []byte) (int, error) {
+	_ = w.conn.SetWriteDeadline(time.Now().Add(w.idle))
+	return w.conn.Write(p)
+}
+
 func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr string, ctx context.Context) {
 	defer client.Close()
 	defer remote.Close()
 
-	cbr := bufio.NewReaderSize(client, githubReaderBufSize)
-	rbr := bufio.NewReaderSize(remote, githubReaderBufSize)
+	idle := s.effectiveIdleTimeout()
+	clientRW := idleRW{conn: client, idle: idle}
+	remoteRW := idleRW{conn: remote, idle: idle}
+	cbr := bufio.NewReaderSize(clientRW, githubReaderBufSize)
+	rbr := bufio.NewReaderSize(remoteRW, githubReaderBufSize)
 	for {
+		_ = client.SetReadDeadline(time.Now().Add(idle))
 		req, err := http.ReadRequest(cbr)
 		if err != nil {
 			return
 		}
-		resp, err := s.githubRoundTrip(ctx, req, remote, rbr, host, clientAddr)
+		resp, err := s.githubRoundTrip(ctx, req, remoteRW, rbr, host, clientAddr)
 		_ = req.Body.Close()
 		if err != nil {
 			logger.Upstream().Debug("github intern round-trip failed", "host", host, "path", req.URL.Path, "error", err)
 			return
 		}
-		err = resp.Write(client)
+		err = resp.Write(clientRW)
 		_ = resp.Body.Close()
 		if err != nil {
 			return
@@ -121,9 +144,32 @@ func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr st
 	}
 }
 
-func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, remote net.Conn, rbr *bufio.Reader, host, clientAddr string) (*http.Response, error) {
+func normalizeGitHubHost(host string) string {
+	host = strings.TrimSpace(host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+// isSameOriginOrSubdomain reports whether Authorization may be forwarded from
+// originHost to targetHost. Modeled on Go net/http redirect credential rules:
+// credentials are only kept when the initial host is a GitHub HTTP host
+// (github.com, www.github.com, codeload.github.com) and the target host is
+// github.com or a subdomain of github.com (such as codeload.github.com).
+func isSameOriginOrSubdomain(originHost, targetHost string) bool {
+	origin := normalizeGitHubHost(originHost)
+	target := normalizeGitHubHost(targetHost)
+	if !isGitHubHTTPHost(origin) {
+		return false
+	}
+	return target == "github.com" || (len(target) > len(".github.com") && strings.HasSuffix(target, ".github.com"))
+}
+
+func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, remote io.Writer, rbr *bufio.Reader, host, clientAddr string) (*http.Response, error) {
 	if internHost, path, ok := internableRequest(host, req.URL.RequestURI()); ok {
-		return s.fetchIntern(ctx, clientAddr, req.Method, internHost, path, req.Header, 0)
+		allowAuth := isSameOriginOrSubdomain(host, internHost)
+		return s.fetchIntern(ctx, clientAddr, req.Method, host, internHost, path, req.Header, allowAuth, 0)
 	}
 
 	if err := req.Write(remote); err != nil {
@@ -137,7 +183,8 @@ func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, re
 		if internHost, path, ok := internableRedirect(resp.Header.Get("Location")); ok {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			return s.fetchIntern(ctx, clientAddr, req.Method, internHost, path, req.Header, 0)
+			allowAuth := isSameOriginOrSubdomain(host, internHost)
+			return s.fetchIntern(ctx, clientAddr, req.Method, host, internHost, path, req.Header, allowAuth, 0)
 		}
 	}
 	return resp, nil
@@ -160,10 +207,10 @@ func internableRequest(host, reqURI string) (internHost, path string, ok bool) {
 
 const maxInternRedirects = 4
 
-func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host, path string, hdr http.Header, depth int) (*http.Response, error) {
-	if depth > maxInternRedirects {
-		return nil, errTooManyInternRedirects
-	}
+// dialInternUpstream dials an interned redirect target over TLS and verifies
+// its certificate. Overridden in tests to route hostnames to in-memory servers
+// without binding port 443.
+var dialInternUpstream = func(s *ProxyServer, ctx context.Context, host, clientAddr string) (net.Conn, error) {
 	targetSNI := s.determineSNI(host, host)
 	rc, err := s.connectToRemote(ctx, host, "443", clientAddr, host, targetSNI, []string{"http/1.1"})
 	if err != nil {
@@ -173,6 +220,20 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host,
 		rc.Close()
 		return nil, errUpstreamCert
 	}
+	return rc, nil
+}
+
+func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, originHost, host, path string, hdr http.Header, allowAuth bool, depth int) (*http.Response, error) {
+	if depth > maxInternRedirects {
+		return nil, errTooManyInternRedirects
+	}
+	rc, err := dialInternUpstream(s, ctx, host, clientAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	allowAuth = allowAuth && isSameOriginOrSubdomain(originHost, host)
+	reqHdr := internRequestHeader(hdr, allowAuth)
 
 	u, err := url.ParseRequestURI(path)
 	if err != nil {
@@ -182,18 +243,19 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host,
 		Method:     method,
 		URL:        &url.URL{Scheme: "https", Host: host, Path: u.Path, RawQuery: u.RawQuery},
 		Host:       host,
-		Header:     internRequestHeader(hdr),
+		Header:     reqHdr,
 		Close:      true,
 		Proto:      "HTTP/1.1",
 		ProtoMajor: 1,
 		ProtoMinor: 1,
 	}
 
-	if err := out.Write(rc); err != nil {
+	rcRW := idleRW{conn: rc, idle: s.effectiveIdleTimeout()}
+	if err := out.Write(rcRW); err != nil {
 		rc.Close()
 		return nil, err
 	}
-	resp, err := http.ReadResponse(bufio.NewReaderSize(rc, githubReaderBufSize), out)
+	resp, err := http.ReadResponse(bufio.NewReaderSize(rcRW, githubReaderBufSize), out)
 	if err != nil {
 		rc.Close()
 		return nil, err
@@ -203,7 +265,8 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host,
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			rc.Close()
-			return s.fetchIntern(ctx, clientAddr, method, internHost, next, hdr, depth+1)
+			nextAllowAuth := allowAuth && isSameOriginOrSubdomain(originHost, internHost)
+			return s.fetchIntern(ctx, clientAddr, method, originHost, internHost, next, reqHdr, nextAllowAuth, depth+1)
 		}
 	}
 	// Body is tied to rc; the caller Close()s the body which closes the conn
@@ -214,14 +277,19 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, host,
 	return resp, nil
 }
 
-func internRequestHeader(src http.Header) http.Header {
+func internRequestHeader(src http.Header, allowAuth bool) http.Header {
 	h := make(http.Header)
 	if src == nil {
 		return h
 	}
-	for _, k := range []string{"User-Agent", "Range", "Authorization", "If-None-Match", "If-Modified-Since", "Accept"} {
+	for _, k := range []string{"User-Agent", "Range", "If-None-Match", "If-Modified-Since", "Accept"} {
 		if v := src.Values(k); len(v) > 0 {
 			h[k] = append([]string(nil), v...)
+		}
+	}
+	if allowAuth {
+		if v := src.Values("Authorization"); len(v) > 0 {
+			h["Authorization"] = append([]string(nil), v...)
 		}
 	}
 	return h

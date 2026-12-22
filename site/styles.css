@@ -186,31 +186,102 @@ h1 .hl{
   margin:24px 0 0;font-family:var(--mono);font-size:13px;letter-spacing:.06em;color:var(--muted);
 }
 
-/* ---------- install ---------- */
-.install{
-  display:flex;align-items:center;gap:24px;flex-wrap:wrap;
-  margin:0 40px 56px;padding:26px 28px;
-  background:var(--ink);color:var(--paper);border:var(--rule);box-shadow:var(--shadow);
+/* ---------- install tabs ---------- */
+.install-section{
+  margin:0 40px 72px;
+  scroll-margin-top:24px;
 }
-.install code{
-  font-family:var(--mono);font-size:22px;font-weight:700;letter-spacing:-.01em;
+.platform-tabs{
+  display:flex;flex-wrap:wrap;align-items:flex-end;
+}
+.platform-tab{
+  position:relative;
+  margin-right:-3px;margin-bottom:-3px;
+  padding:11px 22px;
+  background:var(--white);color:var(--ink);
+  border:var(--rule);
+  font-family:var(--mono);font-size:13.5px;letter-spacing:.04em;font-weight:400;
+  cursor:pointer;
+}
+.platform-tab:hover{background:#F4F2E4}
+.platform-tab[aria-selected="true"]{
+  background:var(--acid);font-weight:700;z-index:2;
+}
+.platform-tab:focus-visible,
+.copy:focus-visible,
+.action-primary:focus-visible,
+.action-secondary:focus-visible,
+.top-nav a:focus-visible{
+  outline:3px solid var(--indigo);
+  outline-offset:2px;
+  z-index:3;
+}
+.install-panel{
+  position:relative;z-index:1;
+  display:grid;grid-template-columns:2fr 1fr;
+  border:var(--rule);box-shadow:var(--shadow);
+  background:var(--white);
+}
+.install-panel[hidden]{display:none}
+.install-term{
+  background:var(--ink);color:var(--paper);
+  padding:28px 32px;
+  font-family:var(--mono);
+  display:flex;flex-direction:column;justify-content:center;gap:16px;
+  min-width:0;
+}
+.install-head{
+  margin:0;
+  font-size:14px;font-weight:700;letter-spacing:.04em;color:var(--acid);
+}
+.install-steps{
+  margin:0;padding:0;list-style:none;
+  display:flex;flex-direction:column;gap:12px;
+  font-size:13.5px;line-height:1.7;color:var(--paper);
+}
+.install-steps code{
+  font-family:var(--mono);color:var(--acid);word-break:break-word;
+}
+.install-cmd{
+  display:flex;align-items:center;gap:16px;flex-wrap:wrap;
+  margin-top:4px;padding:14px 16px;
+  background:#1A1A18;border:2px solid #3A3A35;
+}
+.install-cmd code{
+  font-family:var(--mono);font-size:16px;font-weight:700;color:var(--paper);
+  word-break:break-all;
 }
 .copy{
   margin-left:auto;font-family:var(--mono);font-size:13px;letter-spacing:.1em;font-weight:700;
   background:var(--acid);color:var(--ink);border:2px solid var(--paper);
-  padding:8px 16px;cursor:pointer;
+  padding:7px 14px;cursor:pointer;
 }
 .copy:hover{background:var(--white)}
+.install-actions{
+  background:var(--white);
+  border-left:var(--rule);
+  padding:28px;
+  display:flex;flex-direction:column;justify-content:center;gap:16px;
+}
+.action-primary{
+  display:block;width:100%;text-align:center;text-decoration:none;
+  background:var(--acid);color:var(--ink);
+  border:var(--rule);box-shadow:var(--shadow-sm);
+  padding:14px 20px;
+  font-family:var(--sans);font-size:14px;font-weight:700;letter-spacing:.04em;
+}
+.action-primary:hover{transform:translate(-2px,-2px);box-shadow:8px 8px 0 var(--ink)}
+.action-primary:active{transform:translate(3px,3px);box-shadow:2px 2px 0 var(--ink)}
+.action-secondary{
+  display:block;width:100%;text-align:center;text-decoration:none;
+  background:var(--white);color:var(--ink);
+  border:2px solid var(--ink);
+  padding:12px 16px;
+  font-family:var(--mono);font-size:12px;line-height:1.5;
+}
+.action-secondary:hover{background:#F4F2E4}
 
-/* ---------- platforms / footer ---------- */
-.platforms{
-  display:flex;flex-wrap:wrap;gap:12px;
-  padding:0 40px 72px;
-}
-.platforms span{
-  font-family:var(--mono);font-size:13px;letter-spacing:.12em;
-  border:2px solid var(--ink);padding:8px 14px;background:var(--white);
-}
+/* ---------- footer ---------- */
 .foot{
   display:flex;align-items:center;gap:20px;flex-wrap:wrap;
   padding:24px 40px;border-top:var(--rule);
@@ -232,9 +303,10 @@ h1 .hl{
   .lane .badge{justify-self:start;margin-bottom:14px}
   .arrow{width:3px;height:26px;justify-self:center;align-self:center}
   .arrow::after{right:-5px;top:auto;bottom:0;border-left:5.5px solid transparent;border-right:5.5px solid transparent;border-top:10px solid var(--ink);border-bottom:0}
-  .install{margin-left:24px;margin-right:24px;flex-direction:column;align-items:flex-start}
-  .copy{margin-left:0}
-  .platforms{padding-left:24px;padding-right:24px}
+  .install-section{margin:0 24px 56px}
+  .install-panel{grid-template-columns:1fr}
+  .install-actions{border-left:0;border-top:var(--rule);padding:24px}
+  .install-term{padding:24px}
   .top{padding:0 24px}
   .top-nav{gap:18px}
   .foot{padding:24px}
@@ -243,6 +315,11 @@ h1 .hl{
   h1{font-size:52px}
   .lede{font-size:17px}
   .term pre{font-size:12.5px}
-  .install code{font-size:16px}
+  .platform-tab{padding:9px 14px;font-size:12.5px}
+  .install-term{padding:20px 18px}
+  .install-actions{padding:20px 18px}
+  .install-cmd{flex-direction:column;align-items:flex-start;gap:12px}
+  .install-cmd code{font-size:13.5px}
+  .copy{margin-left:0}
   .top-nav a:not(.btn){display:none}
 }

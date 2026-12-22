@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -37,6 +36,7 @@ import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.service.SnirectVpnService
 import com.xihale.snirect.service.VpnStatusManager
+import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ui.screens.AppWhitelistScreen
 import com.xihale.snirect.ui.screens.AutoExcludeScreen
@@ -51,6 +51,124 @@ import com.xihale.snirect.ui.theme.SnirectTheme
 import com.xihale.snirect.util.AppLogger
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.util.Collections
+import java.util.EnumMap
+
+data class LogSnapshot(
+    val entries: List<LogEntry> = emptyList(),
+    val countsByLevel: Map<LogLevel, Int> = emptyMap(),
+    val revision: Long = 0L,
+)
+
+internal class BatchedLogBuffer(
+    private val maxEntries: Int = MAX_LOG_ENTRIES,
+    private val scheduleFlush: (() -> Unit) -> Unit,
+    private val cancelScheduledFlush: () -> Unit = {},
+    private val publishSnapshot: (LogSnapshot) -> Unit,
+) {
+    private val lock = Any()
+    private val ring = ArrayDeque<LogEntry>(maxEntries.coerceAtMost(256))
+    private val levelCounts = EnumMap<LogLevel, Int>(LogLevel::class.java)
+    private var revision: Long = 0L
+    private var flushPending: Boolean = false
+
+    fun append(rawMessage: String, timestamp: Long = System.currentTimeMillis()) {
+        val (level, cleanMessage) = parseRawLog(rawMessage)
+        appendEntry(LogEntry(level = level, message = cleanMessage, timestamp = timestamp))
+    }
+
+    fun appendEntry(entry: LogEntry) {
+        val shouldSchedule: Boolean
+        synchronized(lock) {
+            if (ring.size >= maxEntries) {
+                val evicted = ring.removeFirst()
+                decrementCount(evicted.level)
+            }
+            ring.addLast(entry)
+            incrementCount(entry.level)
+            revision++
+            shouldSchedule = !flushPending
+            if (shouldSchedule) {
+                flushPending = true
+            }
+        }
+        if (shouldSchedule) {
+            scheduleFlush(::flushNow)
+        }
+    }
+
+    fun flushNow() {
+        val snapshot = synchronized(lock) {
+            if (!flushPending) return
+            flushPending = false
+            buildSnapshotLocked()
+        }
+        publishSnapshot(snapshot)
+    }
+
+    fun clear() {
+        val snapshot = synchronized(lock) {
+            ring.clear()
+            levelCounts.clear()
+            revision++
+            flushPending = false
+            cancelScheduledFlush()
+            buildSnapshotLocked()
+        }
+        publishSnapshot(snapshot)
+    }
+
+    private fun incrementCount(level: LogLevel) {
+        levelCounts[level] = (levelCounts[level] ?: 0) + 1
+    }
+
+    private fun decrementCount(level: LogLevel) {
+        val updated = (levelCounts[level] ?: 0) - 1
+        if (updated > 0) {
+            levelCounts[level] = updated
+        } else {
+            levelCounts.remove(level)
+        }
+    }
+
+    private fun buildSnapshotLocked(): LogSnapshot {
+        val entriesCopy = if (ring.isEmpty()) {
+            emptyList()
+        } else {
+            Collections.unmodifiableList(ArrayList(ring))
+        }
+        val countsCopy = if (levelCounts.isEmpty()) {
+            emptyMap()
+        } else {
+            Collections.unmodifiableMap(EnumMap(levelCounts))
+        }
+        return LogSnapshot(
+            entries = entriesCopy,
+            countsByLevel = countsCopy,
+            revision = revision,
+        )
+    }
+
+    companion object {
+        const val MAX_LOG_ENTRIES = 2000
+
+        internal fun parseRawLog(message: String): Pair<LogLevel, String> {
+            val level = when {
+                message.contains("[ERROR]", true) || message.contains("ERROR:", true) -> LogLevel.ERROR
+                message.contains("[WARN]", true) || message.contains("WARN:", true) -> LogLevel.WARN
+                message.contains("[DEBUG]", true) || message.contains("DEBUG:", true) -> LogLevel.DEBUG
+                else -> LogLevel.INFO
+            }
+            val cleanMessage = message
+                .replace("[ERROR]", "")
+                .replace("[WARN]", "")
+                .replace("[DEBUG]", "")
+                .replace("[INFO]", "")
+                .trim()
+            return level to cleanMessage
+        }
+    }
+}
 
 /**
  * Bridges ViewModel permission requests to activity-scoped result launchers.
@@ -81,8 +199,8 @@ class MainViewModel(
     private val repository: ConfigRepository,
     private var permissionGateway: PermissionGateway,
 ) : ViewModel() {
-    var isRunning by mutableStateOf(false)
-    var statusText by mutableStateOf("DISCONNECTED")
+    var vpnUiState by mutableStateOf(VpnStatusManager.uiState.value)
+        private set
 
     // Process-lifetime cache: scanning AndroidCAStore walks every trusted
     // alias and is too expensive to repeat on every Home recomposition.
@@ -96,10 +214,7 @@ class MainViewModel(
         // of truth; the ViewModel only republishes it for Compose.
         VpnStatusManager.attach(SnirectClient.from(appContext))
         viewModelScope.launch {
-            VpnStatusManager.isRunning.collect { isRunning = it }
-        }
-        viewModelScope.launch {
-            VpnStatusManager.statusText.collect { statusText = it }
+            VpnStatusManager.uiState.collect { vpnUiState = it }
         }
         refreshCertStatus()
     }
@@ -135,32 +250,40 @@ class MainViewModel(
         permissionGateway = gateway
     }
 
+    fun dismissVpnError() {
+        VpnStatusManager.dismissFailure()
+    }
+
     fun toggleVpn(context: Context) {
-        if (isRunning || statusText == "STARTING") {
-            stopVpn(context)
-        } else if (statusText == "STOPPING") {
-            // Teardown is still closing the TUN; a start here used to race
-            // the previous session and crash. The button is disabled, but
-            // keep the ViewModel itself idempotent.
-            return
-        } else {
-            // Publish before the suspend cert scan so a tile launch and the
-            // Home auto-start cannot both decide to connect.
-            VpnStatusManager.updateStatus(false, "STARTING")
-            viewModelScope.launch {
-                val skipCheck = repository.skipCertCheck.first()
-                // Reuse the Home cache when it already says installed; only
-                // rescan when unknown or previously missing (user may have
-                // just imported the CA).
-                if (!skipCheck) {
-                    val installed = if (isCertInstalled == true) true else scanCertStatus()
-                    if (!installed) {
-                        VpnStatusManager.updateStatus(false, "DISCONNECTED")
-                        Toast.makeText(context, context.getString(R.string.toast_cert_install_required), Toast.LENGTH_LONG).show()
-                        return@launch
+        when (VpnStatusManager.uiState.value) {
+            VpnUiState.Starting,
+            VpnUiState.Running -> stopVpn(context)
+            VpnUiState.Stopping -> {
+                // Teardown is still closing the TUN; a start here used to race
+                // the previous session and crash. The button is disabled, but
+                // keep the ViewModel itself idempotent.
+                return
+            }
+            VpnUiState.Disconnected,
+            is VpnUiState.Failed -> {
+                // Publish before the suspend cert scan so a tile launch and the
+                // Home auto-start cannot both decide to connect.
+                VpnStatusManager.onStarting()
+                viewModelScope.launch {
+                    val skipCheck = repository.skipCertCheck.first()
+                    // Reuse the Home cache when it already says installed; only
+                    // rescan when unknown or previously missing (user may have
+                    // just imported the CA).
+                    if (!skipCheck) {
+                        val installed = if (isCertInstalled == true) true else scanCertStatus()
+                        if (!installed) {
+                            VpnStatusManager.onDisconnected()
+                            Toast.makeText(context, context.getString(R.string.toast_cert_install_required), Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
                     }
+                    prepareVpn(context)
                 }
-                prepareVpn(context)
             }
         }
     }
@@ -178,7 +301,7 @@ class MainViewModel(
     fun onVpnConsentResult(granted: Boolean) {
         if (!granted) {
             AppLogger.w("VPN consent denied by user")
-            VpnStatusManager.updateStatus(false, "DISCONNECTED")
+            VpnStatusManager.onDisconnected()
             Toast.makeText(appContext, appContext.getString(R.string.toast_vpn_permission_denied), Toast.LENGTH_SHORT).show()
             return
         }
@@ -188,7 +311,7 @@ class MainViewModel(
                 val installed = if (isCertInstalled == true) true else scanCertStatus()
                 if (!installed) {
                     AppLogger.w("VPN Launcher: Blocked - CA certificate not installed")
-                    VpnStatusManager.updateStatus(false, "DISCONNECTED")
+                    VpnStatusManager.onDisconnected()
                     Toast.makeText(appContext, appContext.getString(R.string.toast_cert_install_required), Toast.LENGTH_LONG).show()
                     return@launch
                 }
@@ -204,7 +327,7 @@ class MainViewModel(
         // Plain started service: the app is in the foreground here, and no
         // notification/status-bar presence is wanted for the VPN session.
         context.startService(intent)
-        VpnStatusManager.updateStatus(false, "STARTING")
+        VpnStatusManager.onStarting()
     }
 
     private fun stopVpn(context: Context) {
@@ -212,65 +335,46 @@ class MainViewModel(
             action = SnirectVpnService.ACTION_STOP
         }
         context.startService(intent)
-        VpnStatusManager.updateStatus(false, "STOPPING")
-    }
-
-    fun installCert(context: Context) {
-        viewModelScope.launch {
-            try {
-                AppLogger.i("Starting CA certificate export using MediaStore...")
-                val certBytes = SnirectClient.from(context).caCertificate() ?: throw Exception("Go core returned null cert")
-                if (certBytes.isEmpty()) throw Exception("Go core returned empty cert")
-
-                val resolver = context.contentResolver
-                val contentValues = android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "snirect_ca.crt")
-                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/x-x509-ca-cert")
-                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
-                }
-
-                val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-                uri?.let {
-                    resolver.openOutputStream(it)?.use { outputStream ->
-                        outputStream.write(certBytes)
-                    }
-                    AppLogger.i("CA cert saved to Downloads via MediaStore: $uri")
-                    Toast.makeText(context, context.getString(R.string.toast_saved_to_downloads), Toast.LENGTH_LONG).show()
-
-                    val intent = Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)
-                    context.startActivity(intent)
-                } ?: throw Exception("Failed to create MediaStore entry")
-            } catch (e: Exception) {
-                AppLogger.e("CA export failed", e)
-                Toast.makeText(context, context.getString(R.string.toast_export_failed, e.message), Toast.LENGTH_SHORT).show()
-            }
-        }
+        VpnStatusManager.onStopping()
     }
 }
 
 class MainActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_START_FROM_TILE = "com.xihale.snirect.START_FROM_TILE"
+        private const val LOG_FLUSH_INTERVAL_MS = 100L
 
-        val logBuffer = mutableStateListOf<LogEntry>()
+        private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+        private val flushRunnable: Runnable = Runnable { logBuffer.flushNow() }
+
+        var logSnapshot by mutableStateOf(LogSnapshot())
+            private set
+
+        private val logBuffer: BatchedLogBuffer = BatchedLogBuffer(
+            maxEntries = BatchedLogBuffer.MAX_LOG_ENTRIES,
+            scheduleFlush = { mainHandler.postDelayed(flushRunnable, LOG_FLUSH_INTERVAL_MS) },
+            cancelScheduledFlush = { mainHandler.removeCallbacks(flushRunnable) },
+            publishSnapshot = { snapshot ->
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    if (snapshot.revision >= logSnapshot.revision) {
+                        logSnapshot = snapshot
+                    }
+                } else {
+                    mainHandler.post {
+                        if (snapshot.revision >= logSnapshot.revision) {
+                            logSnapshot = snapshot
+                        }
+                    }
+                }
+            }
+        )
+
         fun log(message: String) {
-            val level = when {
-                message.contains("[ERROR]", true) || message.contains("ERROR:", true) -> LogLevel.ERROR
-                message.contains("[WARN]", true) || message.contains("WARN:", true) -> LogLevel.WARN
-                message.contains("[DEBUG]", true) || message.contains("DEBUG:", true) -> LogLevel.DEBUG
-                else -> LogLevel.INFO
-            }
-            val cleanMessage = message
-                .replace("[ERROR]", "")
-                .replace("[WARN]", "")
-                .replace("[DEBUG]", "")
-                .replace("[INFO]", "")
-                .trim()
+            logBuffer.append(message)
+        }
 
-            Handler(Looper.getMainLooper()).post {
-                if (logBuffer.size > 2000) logBuffer.removeAt(0)
-                logBuffer.add(LogEntry(level = level, message = cleanMessage))
-            }
+        fun clearLogs() {
+            logBuffer.clear()
         }
     }
 

@@ -8,6 +8,11 @@ import (
 	"github.com/xihale/snirect/internal/sysproxy"
 )
 
+var (
+	setSystemPAC   = sysproxy.SetPAC
+	clearSystemPAC = sysproxy.ClearPAC
+)
+
 var proxyCmd = &cobra.Command{
 	Use:   "proxy",
 	Short: "Manage system proxy settings",
@@ -23,8 +28,10 @@ var proxyOnCmd = &cobra.Command{
 			return err
 		}
 		url := pacURL("127.0.0.1", cfg.Server.Port)
-		sysproxy.SetPAC(url)
-		fmt.Printf("System proxy enabled: %s\n", url)
+		if err := setSystemPAC(url); err != nil {
+			return fmt.Errorf("failed to enable system proxy: %w", err)
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "System proxy enabled: %s\n", url)
 		return nil
 	},
 }
@@ -33,9 +40,12 @@ var proxyOffCmd = &cobra.Command{
 	Use:     "off",
 	Aliases: []string{"unset", "clear"},
 	Short:   "Disable system proxy settings",
-	Run: func(cmd *cobra.Command, args []string) {
-		sysproxy.ClearPAC()
-		fmt.Println("System proxy disabled")
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := clearSystemPAC(); err != nil {
+			return fmt.Errorf("failed to disable system proxy: %w", err)
+		}
+		fmt.Fprintln(cmd.OutOrStdout(), "System proxy disabled")
+		return nil
 	},
 }
 

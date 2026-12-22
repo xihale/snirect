@@ -55,6 +55,36 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
         var isServiceRunning = false
             private set
+
+        /**
+         * Parses an `ip:port` or bracketed IPv6 `[ip]:port` source tuple from
+         * `X-Snirect-Src`. Returns null for malformed inputs or out-of-range ports.
+         */
+        internal fun parseHostPort(src: String): Pair<String, Int>? {
+            val trimmed = src.trim()
+            if (trimmed.isEmpty()) return null
+            val host: String
+            val portStr: String
+            if (trimmed.startsWith('[')) {
+                val closeBracket = trimmed.indexOf(']')
+                if (closeBracket <= 1 || closeBracket + 2 > trimmed.length || trimmed[closeBracket + 1] != ':') {
+                    return null
+                }
+                host = trimmed.substring(1, closeBracket)
+                portStr = trimmed.substring(closeBracket + 2)
+            } else {
+                val colon = trimmed.indexOf(':')
+                // Reject missing port or unbracketed IPv6 addresses (multiple colons).
+                if (colon <= 0 || colon != trimmed.lastIndexOf(':')) {
+                    return null
+                }
+                host = trimmed.substring(0, colon)
+                portStr = trimmed.substring(colon + 1)
+            }
+            val port = portStr.toIntOrNull() ?: return null
+            if (port !in 1..65535) return null
+            return host to port
+        }
     }
 
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -254,7 +284,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                 // Engine-reported failures are already reflected by the state
                 // collector; only local failures (TUN, JNI throw) set it here.
                 if (snirectClient.engineState.value !is EngineState.Failed) {
-                    VpnStatusManager.updateStatus(false, "FAILED:${e.message}")
+                    VpnStatusManager.onFailed(e.message ?: e.javaClass.simpleName)
                 }
                 beginTeardown(callStopEngine = true)
             }
@@ -317,10 +347,10 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
             return
         }
 
-        // Only publish DISCONNECTED when we are actually going idle. A
-        // deferred START already set STARTING; overwriting it here made
+        // Only publish Disconnected when we are actually going idle. A
+        // deferred START already set Starting; overwriting it here made
         // the UI look disconnected while the engine was coming back up.
-        VpnStatusManager.updateStatus(false, "DISCONNECTED")
+        VpnStatusManager.onDisconnected()
 
         stopSelf(stopId)
 
@@ -580,13 +610,18 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         return success
     }
 
-    // Reflection handle for ConnectivityManager.getConnectionOwnerUid. Hidden
-    // (SystemApi) but callable from apps — NetGuard/PCAPdroid rely on it for
-    // unrooted per-app attribution on Android 10+, where SELinux denies both
-    // /proc/net and the app-side netlink sock_diag (verified on EMUI 10).
+    // Cached ConnectivityManager handle alongside the reflection handle for
+    // ConnectivityManager.getConnectionOwnerUid. Hidden (SystemApi) but
+    // callable from apps — NetGuard/PCAPdroid rely on it for unrooted per-app
+    // attribution on Android 10+, where SELinux denies both /proc/net and the
+    // app-side netlink sock_diag (verified on EMUI 10).
+    private val connectivityManager: ConnectivityManager? by lazy {
+        applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
+
     private val connOwnerUidMethod: Method? by lazy {
         runCatching {
-            val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val cm = connectivityManager ?: return@runCatching null
             cm.javaClass.methods.firstOrNull { m ->
                 m.name == "getConnectionOwnerUid" &&
                     m.parameterTypes.size == 3 &&
@@ -605,20 +640,23 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     /**
      * Resolves the uid owning a TCP socket via the hidden
      * ConnectivityManager.getConnectionOwnerUid. Only meaningful for sockets
-     * in the ESTABLISHED state (netd's diag query misses SYN_SENT): called
-     * once per :443 flow at relay time (wins the race on some flows) and
-     * again at certificate-rejection time, when the socket was certainly
-     * established.
+     * in the ESTABLISHED state (netd's diag query misses SYN_SENT): invoked
+     * lazily at certificate-rejection time when auto-blacklist is enabled and
+     * native netlink attribution returned 0.
      */
     private fun resolveUidOwner(srcIP: String, srcPort: Int, dstIP: String, dstPort: Int): Int {
         if (connOwnerUidBroken) return 0
+        val cm = connectivityManager ?: run {
+            connOwnerUidBroken = true
+            AppLogger.w("sockdiag fallback: ConnectivityManager unavailable; app attribution stays anonymous")
+            return 0
+        }
         val method = connOwnerUidMethod ?: run {
             connOwnerUidBroken = true
             AppLogger.w("sockdiag fallback: getConnectionOwnerUid unavailable; app attribution stays anonymous")
             return 0
         }
         return try {
-            val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val uid = method.invoke(
                 cm,
                 OsConstants.IPPROTO_TCP,
@@ -646,26 +684,20 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     }
 
     private suspend fun handleCertRejected(payload: String) {
+        if (!repository.autoBlacklistEnabled.first()) return
+
         val json = runCatching { JSONObject(payload) }.getOrNull() ?: return
         var uid = json.optInt("uid", 0)
-        val host = json.optString("host", "?")
+        val host = json.optString("host", "").trim()
         val src = json.optString("src", "")
 
-        // The core only attributes at flow start (native netlink), where the
-        // socket is SYN_SENT and EMUI's getConnectionOwnerUid can't see it
-        // either. Resolve now instead: the just-rejected socket was
-        // established, so the diag query can still find it.
-        if (uid <= 0 && src.isNotEmpty()) {
-            val srcIP: String?
-            val srcPort: Int
-            try {
-                val colon = src.lastIndexOf(':')
-                srcIP = src.substring(0, colon)
-                srcPort = src.substring(colon + 1).toInt()
-            } catch (_: Exception) {
-                return
-            }
-            uid = resolveUidOwner(srcIP, srcPort, host, 443)
+        // Fallback when native netlink attribution in Go returned 0 (e.g.
+        // SELinux denial on EMUI 10): resolve via ConnectivityManager now,
+        // while the just-rejected socket was established.
+        if (uid <= 0 && src.isNotEmpty() && host.isNotEmpty() && host != "?") {
+            val (srcIP, srcPort) = parseHostPort(src) ?: return
+            val dstIP = host.removePrefix("[").removeSuffix("]")
+            uid = resolveUidOwner(srcIP, srcPort, dstIP, 443)
         }
         if (uid < 10_000) {
             AppLogger.d("cert-reject event unattributed: uid=$uid")
@@ -675,9 +707,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         val pkg = packageManager.getPackagesForUid(uid)?.firstOrNull() ?: return
         if (pkg == packageName || pkg == "android" || pkg.startsWith("com.android.")) return
 
-        val enabled = repository.autoBlacklistEnabled.first()
-        AppLogger.d("Cert reject: $pkg -> $host${if (enabled) "" else " (auto-blacklist off)"}")
-        if (!enabled) return
+        AppLogger.d("Cert reject: $pkg -> ${host.ifEmpty { "?" }}")
 
         val now = System.currentTimeMillis()
         val strikes = certRejectStrikes.getOrPut(pkg) {

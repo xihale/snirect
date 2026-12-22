@@ -71,11 +71,11 @@ func CheckCertStatus(certPath string) (bool, error) {
 }
 
 // SetPAC sets the system proxy auto-config URL.
-func SetPAC(pacURL string) {
-	setPACPlatform(pacURL)
+func SetPAC(pacURL string) error {
+	return setPACPlatform(pacURL)
 }
 
 // ClearPAC removes the system proxy auto-config URL.
-func ClearPAC() {
-	clearPACPlatform()
+func ClearPAC() error {
+	return clearPACPlatform()
 }
