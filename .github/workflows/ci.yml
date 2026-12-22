@@ -5,8 +5,6 @@ on:
     branches: [ main, master ]
     tags-ignore:
       - "v*"
-  pull_request:
-    branches: [ main, master ]
 
 jobs:
   test-and-lint:
