@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"io"
@@ -117,6 +118,44 @@ func BenchmarkVerifyCert(b *testing.B) {
 			_ = verifyCertificateChain(leaf, state, nil)
 		}
 	})
+
+	b.Run("WarmCacheHit", func(b *testing.B) {
+		conn := &mockConn{state: buildConnState(leaf, inter, root)}
+		cache := newCertVerifyCache(defaultCertVerifyCacheSize, defaultCertVerifyCacheTTL)
+		verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool) error {
+			return verifyCertificateChain(l, st, pool)
+		}
+		if !verifyConnCertCached(conn, "bench.example.com", "", policy, false, nil, cache, verifier) {
+			b.Fatal("expected initial verifyConnCertCached to pass")
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !verifyConnCertCached(conn, "bench.example.com", "", policy, false, nil, cache, verifier) {
+				b.Fatal("expected cached verifyConnCertCached to pass")
+			}
+		}
+	})
+
+	b.Run("WarmCacheHitLoose", func(b *testing.B) {
+		conn := &mockConn{state: buildConnState(leaf, inter, root)}
+		loosePolicy := rules.CertPolicy{Enabled: true, Strict: false}
+		cache := newCertVerifyCache(defaultCertVerifyCacheSize, defaultCertVerifyCacheTTL)
+		verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool) error {
+			return verifyCertificateChain(l, st, pool)
+		}
+		// sub.bench.example.com triggers looselyMatch on cold miss, then skips it on warm hits.
+		if !verifyConnCertCached(conn, "sub.bench.example.com", "", loosePolicy, false, nil, cache, verifier) {
+			b.Fatal("expected initial loose verifyConnCertCached to pass")
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !verifyConnCertCached(conn, "sub.bench.example.com", "", loosePolicy, false, nil, cache, verifier) {
+				b.Fatal("expected cached loose verifyConnCertCached to pass")
+			}
+		}
+	})
 }
 
 func BenchmarkProxy_Tunnel_Throughput(b *testing.B) {
@@ -190,13 +229,13 @@ func buildRealisticClientHello(sni string, targetSize int) []byte {
 	}
 
 	var body bytes.Buffer
-	body.Write([]byte{0x03, 0x03})                 // legacy_version TLS 1.2
-	body.Write(make([]byte, 32))                   // random
-	body.WriteByte(32)                             // session_id len
-	body.Write(make([]byte, 32))                   // session_id
-	body.Write([]byte{0x00, 0x20})                 // cipher_suites len (32)
-	body.Write(make([]byte, 32))                   // cipher_suites
-	body.Write([]byte{0x01, 0x00})                 // compression_methods
+	body.Write([]byte{0x03, 0x03}) // legacy_version TLS 1.2
+	body.Write(make([]byte, 32))   // random
+	body.WriteByte(32)             // session_id len
+	body.Write(make([]byte, 32))   // session_id
+	body.Write([]byte{0x00, 0x20}) // cipher_suites len (32)
+	body.Write(make([]byte, 32))   // cipher_suites
+	body.Write([]byte{0x01, 0x00}) // compression_methods
 	extBytes := ext.Bytes()
 	body.Write([]byte{byte(len(extBytes) >> 8), byte(len(extBytes))})
 	body.Write(extBytes)

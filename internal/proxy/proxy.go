@@ -69,6 +69,9 @@ type ProxyServer struct {
 	upstreamCacheOnce sync.Once
 	upstreamCache     tls.ClientSessionCache
 	sessionCacheSize  int // 0 uses defaultSessionCacheSize (1024)
+	certCacheOnce     sync.Once
+	certCache         *certVerifyCache
+	certCacheSize     int // 0 uses defaultCertVerifyCacheSize (1024)
 	idleTimeout       time.Duration
 	ticketKeyOnce     sync.Once
 	ticketKeys        [][32]byte
@@ -109,6 +112,24 @@ func (c *prefixedSessionCache) Put(sessionKey string, cs *tls.ClientSessionState
 // Must be called before Listen/Serve.
 func (s *ProxyServer) SetSessionCacheSize(n int) {
 	s.sessionCacheSize = n
+}
+
+// SetCertVerifyCacheSize sets the LRU capacity for the upstream certificate
+// verification cache. A non-positive value uses the default (1024).
+// Must be called before Listen/Serve.
+func (s *ProxyServer) SetCertVerifyCacheSize(n int) {
+	s.certCacheSize = n
+}
+
+func (s *ProxyServer) certVerifyCache() *certVerifyCache {
+	s.certCacheOnce.Do(func() {
+		size := s.certCacheSize
+		if size <= 0 {
+			size = defaultCertVerifyCacheSize
+		}
+		s.certCache = newCertVerifyCache(size, defaultCertVerifyCacheTTL)
+	})
+	return s.certCache
 }
 
 // SetIdleTimeout configures the idle timeout for both HTTP keep-alive
@@ -711,13 +732,13 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 // the client-facing name the rules key on — the ClientHello SNI (which equals
 // the CONNECT host for browser traffic), never the bare address of a
 // transparent flow, which would miss every hostname rule.
-func (s *ProxyServer) verifyServerCert(conn *tls.Conn, hostname, targetSNI string) bool {
+func (s *ProxyServer) verifyServerCert(conn TLSConnection, hostname, targetSNI string) bool {
 	policy, ok := s.Rules.GetCertVerify(hostname)
 	if !ok {
 		policy = s.Config.CheckHostnamePolicy()
 	}
 	ignoreExpiry := s.Rules.GetIgnoreExpiry(hostname)
-	return VerifyCert(conn, hostname, targetSNI, policy, ignoreExpiry)
+	return verifyConnCertWithCache(conn, hostname, targetSNI, policy, ignoreExpiry, nil, s.certVerifyCache())
 }
 
 func (s *ProxyServer) directTunnel(ctx context.Context, clientConn net.Conn, host, port string) {
