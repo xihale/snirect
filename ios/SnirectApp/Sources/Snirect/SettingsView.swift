@@ -5,7 +5,6 @@ struct SettingsView: View {
     @EnvironmentObject private var vpn: VPNManager
 
     @State private var showPort = false
-    @State private var portDraft = ""
     @State private var copiedPEM = false
     @State private var checking = false
     @State private var update: UpdateCheckResult?
@@ -33,16 +32,11 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("设置")
-        .alert("代理端口", isPresented: $showPort) {
-            TextField("0 为自动", text: $portDraft).keyboardType(.numberPad)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                let text = portDraft.trimmingCharacters(in: .whitespaces)
-                let value = text.isEmpty ? 0 : Int(text)
-                if let value, (0...65535).contains(value) { vpn.updateSettings { $0.port = value } }
+        .sheet(isPresented: $showPort) {
+            PortEditorSheet(initialPort: vpn.settings.port) { port in
+                vpn.updateSettings { $0.port = port }
             }
-        } message: {
-            Text("1–65535；0 表示自动分配")
+            .presentationDetents([.medium])
         }
         .alert(updateTitle, isPresented: $showUpdate) {
             if let update, update.hasUpdate, let url = URL(string: update.releaseURL) {
@@ -66,7 +60,6 @@ struct SettingsView: View {
         ))
 
         Button {
-            portDraft = vpn.settings.port == 0 ? "" : String(vpn.settings.port)
             showPort = true
         } label: {
             valueRow("代理端口", vpn.settings.port == 0 ? "自动" : String(vpn.settings.port), chevron: true)
@@ -221,12 +214,18 @@ struct HostnameCheckView: View {
 // MARK: - DNS
 
 struct DNSSettingsView: View {
+    private struct EditorRequest: Identifiable {
+        let id = UUID()
+        let index: Int?
+        let initialValue: String
+    }
+
     @EnvironmentObject private var vpn: VPNManager
 
     @State private var bootstrap = ""
-    @State private var draft = ""
-    @State private var editing: Int?
-    @State private var showEditor = false
+    @State private var bootstrapError: String?
+    @State private var editorRequest: EditorRequest?
+    @State private var showLastUpstreamDialog = false
 
     var body: some View {
         List {
@@ -234,7 +233,7 @@ struct DNSSettingsView: View {
             Section {
                 ForEach(Array(vpn.settings.nameservers.enumerated()), id: \.offset) { index, server in
                     Button {
-                        editing = index; draft = server; showEditor = true
+                        editorRequest = EditorRequest(index: index, initialValue: server)
                     } label: {
                         HStack(spacing: 10) {
                             Text(kind(server))
@@ -248,43 +247,77 @@ struct DNSSettingsView: View {
                         }
                     }
                 }
-                .onDelete { offsets in
-                    vpn.updateSettings { s in
-                        for i in offsets.sorted(by: >) { s.nameservers.remove(at: i) }
-                    }
-                }
+                .onDelete(perform: handleDeleteUpstreams)
                 Button {
-                    editing = nil; draft = ""; showEditor = true
+                    editorRequest = EditorRequest(index: nil, initialValue: "")
                 } label: { Label("添加上游", systemImage: "plus") }
-            } header: { SectionTitle("上游 (DoH / DoT)") }
+            } header: {
+                SectionTitle("上游 (DoH / DoT / DoQ)")
+            } footer: {
+                if vpn.settings.nameservers.count <= 1 {
+                    Text("至少保留 1 个上游；删除最后一项时将提示恢复默认 DNS 配置。")
+                        .foregroundStyle(Theme.secondary)
+                }
+            }
             Section {
                 TextField("tls://223.5.5.5", text: $bootstrap)
                     .font(.footnote.monospaced())
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.done)
+                    .onChange(of: bootstrap) { _, newValue in
+                        let validation = SettingsValidator.validateBootstrapDNSList(newValue)
+                        bootstrapError = validation.errorMessage
+                    }
                     .onSubmit(saveBootstrap)
-            } header: { SectionTitle("引导 DNS（逗号分隔）") }
+            } header: {
+                SectionTitle("引导 DNS（逗号分隔）")
+            } footer: {
+                if let bootstrapError {
+                    Text(bootstrapError)
+                        .foregroundStyle(Theme.danger)
+                } else {
+                    Text("留空将回退到默认引导 DNS（\(SnirectSettings.defaultBootstrapDNS.joined(separator: ", "))）。")
+                        .foregroundStyle(Theme.secondary)
+                }
+            }
         }
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("DNS")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { EditButton() }
-        .onAppear { bootstrap = vpn.settings.bootstrapDNS.joined(separator: ", ") }
+        .onAppear {
+            bootstrap = vpn.settings.bootstrapDNS.joined(separator: ", ")
+            bootstrapError = nil
+        }
         .onDisappear(perform: saveBootstrap)
-        .alert(editing == nil ? "添加上游" : "编辑上游", isPresented: $showEditor) {
-            TextField("https://… 或 tls://…", text: $draft)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !value.isEmpty else { return }
+        .sheet(item: $editorRequest) { request in
+            DNSUpstreamEditorSheet(
+                title: request.index == nil ? "添加上游" : "编辑上游",
+                initialValue: request.initialValue
+            ) { value in
                 vpn.updateSettings { s in
-                    if let i = editing, i < s.nameservers.count { s.nameservers[i] = value } else { s.nameservers.append(value) }
+                    if let i = request.index, i < s.nameservers.count {
+                        s.nameservers[i] = value
+                    } else {
+                        s.nameservers.append(value)
+                    }
                 }
             }
+            .presentationDetents([.medium])
+        }
+        .confirmationDialog(
+            "不能清空全部上游 DNS",
+            isPresented: $showLastUpstreamDialog,
+            titleVisibility: .visible
+        ) {
+            Button("恢复默认上游") {
+                vpn.updateSettings { $0.nameservers = SnirectSettings.defaultNameservers }
+            }
+            Button("保留当前", role: .cancel) {}
+        } message: {
+            Text("若删除最后一个上游，连接时会自动回退到默认 DNS 配置。你可以选择恢复默认上游，或保留当前配置。")
         }
     }
 
@@ -293,6 +326,7 @@ struct DNSSettingsView: View {
             Button {
                 vpn.updateSettings { $0.nameservers = preset.nameservers; $0.bootstrapDNS = preset.bootstrapDNS }
                 bootstrap = preset.bootstrapDNS.joined(separator: ", ")
+                bootstrapError = nil
             } label: {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
@@ -308,14 +342,166 @@ struct DNSSettingsView: View {
         }
     }
 
+    private func handleDeleteUpstreams(at offsets: IndexSet) {
+        let remainingCount = vpn.settings.nameservers.count - offsets.count
+        guard remainingCount > 0 else {
+            showLastUpstreamDialog = true
+            return
+        }
+        vpn.updateSettings { s in
+            for i in offsets.sorted(by: >) where i < s.nameservers.count {
+                s.nameservers.remove(at: i)
+            }
+        }
+    }
+
     private func saveBootstrap() {
-        let list = bootstrap.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        vpn.updateSettings { $0.bootstrapDNS = list.isEmpty ? SnirectSettings.defaultBootstrapDNS : list }
+        let validation = SettingsValidator.validateBootstrapDNSList(bootstrap)
+        bootstrapError = validation.errorMessage
+        guard validation.isValid else { return }
+        vpn.updateSettings {
+            $0.bootstrapDNS = validation.entries.isEmpty ? SnirectSettings.defaultBootstrapDNS : validation.entries
+        }
     }
 
     private func kind(_ s: String) -> String {
-        s.hasPrefix("https://") ? "DoH" : (s.hasPrefix("tls://") ? "DoT" : "UDP")
+        let lower = s.lowercased()
+        if lower.hasPrefix("https://") { return "DoH" }
+        if lower.hasPrefix("tls://") { return "DoT" }
+        if lower.hasPrefix("quic://") { return "DoQ" }
+        if lower.hasPrefix("tcp://") { return "TCP" }
+        return "UDP"
+    }
+}
+
+private struct PortEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var isFocused: Bool
+    @State private var draft: String
+
+    let onSave: (Int) -> Void
+
+    init(initialPort: Int, onSave: @escaping (Int) -> Void) {
+        _draft = State(initialValue: initialPort == 0 ? "" : String(initialPort))
+        self.onSave = onSave
+    }
+
+    private var validation: PortValidationResult {
+        SettingsValidator.validatePort(draft)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("0 为自动", text: $draft)
+                        .keyboardType(.numberPad)
+                        .monospacedDigit()
+                        .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
+                } header: {
+                    SectionTitle("本地代理端口")
+                } footer: {
+                    if let error = validation.errorMessage {
+                        Text(error)
+                            .foregroundStyle(Theme.danger)
+                    } else {
+                        Text("输入 1–65535 指定固定端口；留空或输入 0 由系统自动分配。")
+                            .foregroundStyle(Theme.secondary)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle("代理端口")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存", action: commit)
+                        .disabled(!validation.isValid)
+                }
+            }
+            .onAppear { isFocused = true }
+        }
+    }
+
+    private func commit() {
+        guard let port = validation.port else { return }
+        onSave(port)
+        dismiss()
+    }
+}
+
+private struct DNSUpstreamEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var isFocused: Bool
+    @State private var draft: String
+
+    let title: String
+    let onSave: (String) -> Void
+
+    init(title: String, initialValue: String, onSave: @escaping (String) -> Void) {
+        self.title = title
+        _draft = State(initialValue: initialValue)
+        self.onSave = onSave
+    }
+
+    private var validation: DNSValidationResult {
+        SettingsValidator.validateDNSUpstream(draft)
+    }
+
+    private var showInlineError: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validation.isValid
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://dns.alidns.com/dns-query", text: $draft)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
+                } header: {
+                    SectionTitle("上游地址")
+                } footer: {
+                    if showInlineError, let error = validation.errorMessage {
+                        Text(error)
+                            .foregroundStyle(Theme.danger)
+                    } else {
+                        Text(SettingsValidator.dnsFormatHint)
+                            .foregroundStyle(Theme.secondary)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存", action: commit)
+                        .disabled(!validation.isValid)
+                }
+            }
+            .onAppear { isFocused = true }
+        }
+    }
+
+    private func commit() {
+        guard let normalized = validation.normalized else { return }
+        onSave(normalized)
+        dismiss()
     }
 }

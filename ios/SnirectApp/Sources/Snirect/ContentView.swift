@@ -6,7 +6,7 @@ struct ContentView: View {
 
     var body: some View {
         TabView(selection: $tab) {
-            NavigationStack { HomeView() }
+            NavigationStack { HomeView(onViewLogs: openLogs) }
                 .tabItem { Label("概览", systemImage: "shield") }
                 .tag(AppTab.home)
             NavigationStack { LogsView() }
@@ -24,9 +24,22 @@ struct ContentView: View {
             get: { vpn.errorMessage != nil },
             set: { if !$0 { vpn.clearError() } }
         )) {
+            Button("重试连接") {
+                vpn.clearError()
+                vpn.reconnect()
+            }
+            Button("查看日志") {
+                vpn.clearError()
+                openLogs()
+            }
             Button("好", role: .cancel) {}
         } message: {
             Text(vpn.errorMessage ?? "")
         }
+    }
+
+    private func openLogs() {
+        tab = .logs
+        Task { await vpn.refreshStatusAndLogs() }
     }
 }

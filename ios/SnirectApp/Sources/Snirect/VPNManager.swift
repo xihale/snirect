@@ -3,10 +3,18 @@ import NetworkExtension
 import SnirectCore
 import UIKit
 
+struct TunnelHealthIssue: Equatable {
+    let title: String
+    let detail: String
+    let isDegraded: Bool
+}
+
 @MainActor
 final class VPNManager: ObservableObject {
     @Published private(set) var vpnStatus: NEVPNStatus = .disconnected
     @Published private(set) var proxyStatus: ProxyStatus = ProxyStatus()
+    @Published private(set) var hasReceivedProxyStatus: Bool = false
+    @Published private(set) var lastDisconnectError: String?
     @Published private(set) var logsText: String = ""
     @Published private(set) var logEntries: [LogEntry] = []
     @Published private(set) var certServerURL: String?
@@ -20,9 +28,12 @@ final class VPNManager: ObservableObject {
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var pollTask: Task<Void, Never>?
+    private var wirelessProbeTask: Task<Void, Never>?
     private var certBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var isSceneActive: Bool = true
     private var isLogsVisible: Bool = false
+    private var isUserInitiatedDisconnect: Bool = false
+    private var isExpectingConnection: Bool = false
 
     static let fallbackShortVersion = "0.1.0"
     static let betaPrereleaseSuffix = "-beta.1"
@@ -51,12 +62,12 @@ final class VPNManager: ObservableObject {
             guard let connection = notification.object as? NEVPNConnection else { return }
             let newStatus = connection.status
             Task { @MainActor [weak self] in
-                self?.handleStatusChange(newStatus)
+                self?.handleStatusChange(newStatus, connection: connection)
             }
         }
 
+        triggerWirelessDataPermissionAsync()
         Task {
-            await triggerWirelessDataPermission()
             await loadManager()
             if isSceneActive {
                 await refreshStatus(includeLogs: isLogsVisible)
@@ -69,6 +80,7 @@ final class VPNManager: ObservableObject {
             NotificationCenter.default.removeObserver(statusObserver)
         }
         pollTask?.cancel()
+        wirelessProbeTask?.cancel()
     }
 
     // MARK: - Derived State
@@ -76,13 +88,13 @@ final class VPNManager: ObservableObject {
     var statusLabel: String {
         switch vpnStatus {
         case .connected:
-            return "已连接"
+            return isProxyDegraded ? "代理异常" : "已连接"
         case .connecting, .reasserting:
             return "连接中"
         case .disconnecting:
             return "断开中"
         case .disconnected, .invalid:
-            return "未连接"
+            return lastDisconnectError != nil ? "连接失败" : "未连接"
         @unknown default:
             return "未连接"
         }
@@ -90,6 +102,43 @@ final class VPNManager: ObservableObject {
 
     var isConnected: Bool {
         vpnStatus == .connected
+    }
+
+    var isProxyDegraded: Bool {
+        guard vpnStatus == .connected else { return false }
+        if !proxyStatus.lastError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return hasReceivedProxyStatus && !proxyStatus.running
+    }
+
+    var isProxyHealthy: Bool {
+        vpnStatus == .connected
+            && proxyStatus.running
+            && proxyStatus.lastError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var hasTunnelError: Bool {
+        !isConnectedOrTransitioning && lastDisconnectError != nil
+    }
+
+    var tunnelHealthIssue: TunnelHealthIssue? {
+        if isProxyDegraded {
+            let detail = proxyStatus.lastError.trimmingCharacters(in: .whitespacesAndNewlines)
+            return TunnelHealthIssue(
+                title: "代理服务意外退出",
+                detail: detail.isEmpty ? "本地代理未运行，请重试连接或查看日志" : detail,
+                isDegraded: true
+            )
+        }
+        if let disconnectError = lastDisconnectError, !isConnectedOrTransitioning {
+            return TunnelHealthIssue(
+                title: "隧道启动失败",
+                detail: disconnectError,
+                isDegraded: false
+            )
+        }
+        return nil
     }
 
     var isTransitioning: Bool {
@@ -157,7 +206,11 @@ final class VPNManager: ObservableObject {
                     case .connected, .connecting, .reasserting:
                         return
                     default:
-                        await triggerWirelessDataPermission()
+                        triggerWirelessDataPermissionAsync()
+                        isUserInitiatedDisconnect = false
+                        isExpectingConnection = true
+                        lastDisconnectError = nil
+                        hasReceivedProxyStatus = false
                         settings.save()
                         let options: [String: NSObject] = [
                             "configJSON": settings.toConfigJSON() as NSString,
@@ -169,12 +222,17 @@ final class VPNManager: ObservableObject {
                 } else {
                     switch activeManager.connection.status {
                     case .connected, .connecting, .reasserting:
+                        isUserInitiatedDisconnect = true
+                        isExpectingConnection = false
+                        lastDisconnectError = nil
                         activeManager.connection.stopVPNTunnel()
                     default:
                         return
                     }
                 }
             } catch {
+                isExpectingConnection = false
+                lastDisconnectError = error.localizedDescription
                 errorMessage = "VPN 启动失败：\(error.localizedDescription)"
             }
         }
@@ -191,6 +249,8 @@ final class VPNManager: ObservableObject {
             do {
                 let activeManager = try await ensureManager()
                 if activeManager.connection.status != .disconnected && activeManager.connection.status != .invalid {
+                    isUserInitiatedDisconnect = true
+                    isExpectingConnection = false
                     activeManager.connection.stopVPNTunnel()
                     for _ in 0..<30 {
                         if activeManager.connection.status == .disconnected || activeManager.connection.status == .invalid {
@@ -200,7 +260,11 @@ final class VPNManager: ObservableObject {
                     }
                 }
 
-                await triggerWirelessDataPermission()
+                triggerWirelessDataPermissionAsync()
+                isUserInitiatedDisconnect = false
+                isExpectingConnection = true
+                lastDisconnectError = nil
+                hasReceivedProxyStatus = false
                 settings.save()
                 let options: [String: NSObject] = [
                     "configJSON": settings.toConfigJSON() as NSString,
@@ -209,6 +273,8 @@ final class VPNManager: ObservableObject {
                 appliedSettings = settings
                 hasPendingConfigChanges = false
             } catch {
+                isExpectingConnection = false
+                lastDisconnectError = error.localizedDescription
                 errorMessage = "重新连接失败：\(error.localizedDescription)"
             }
         }
@@ -342,6 +408,7 @@ final class VPNManager: ObservableObject {
            let decoded = try? JSONDecoder().decode(ProxyStatus.self, from: statusData)
         {
             proxyStatus = decoded
+            hasReceivedProxyStatus = true
         }
 
         if includeLogs {
@@ -379,14 +446,18 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Private
 
-    /// Triggers iOS's native "Allow Wireless Data" prompt on CH/A devices.
-    /// PacketTunnelProvider extensions cannot show this prompt themselves and
-    /// otherwise fail all outbound dials with EHOSTUNREACH ("no route to host").
-    private func triggerWirelessDataPermission() async {
-        guard let url = URL(string: "https://captive.apple.com/hotspot-detect.html") else { return }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
-        req.httpMethod = "HEAD"
-        _ = try? await URLSession.shared.data(for: req)
+    /// Triggers iOS's native "Allow Wireless Data" prompt on CH/A devices asynchronously
+    /// without blocking tunnel startup. PacketTunnelProvider extensions cannot show this
+    /// prompt themselves and otherwise fail all outbound dials with EHOSTUNREACH ("no route to host").
+    private func triggerWirelessDataPermissionAsync() {
+        guard wirelessProbeTask == nil else { return }
+        wirelessProbeTask = Task(priority: .utility) { [weak self] in
+            defer { self?.wirelessProbeTask = nil }
+            guard let url = URL(string: "https://captive.apple.com/hotspot-detect.html") else { return }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
+            req.httpMethod = "HEAD"
+            _ = try? await URLSession.shared.data(for: req)
+        }
     }
 
     private func updateLogs(_ raw: String) {
@@ -405,7 +476,7 @@ final class VPNManager: ObservableObject {
                 if existing.connection.status == .connected && appliedSettings == nil {
                     appliedSettings = settings
                 }
-                handleStatusChange(existing.connection.status)
+                handleStatusChange(existing.connection.status, connection: existing.connection)
             } else {
                 vpnStatus = .disconnected
             }
@@ -437,28 +508,68 @@ final class VPNManager: ObservableObject {
         try await target.loadFromPreferences()
 
         manager = target
-        handleStatusChange(target.connection.status)
+        handleStatusChange(target.connection.status, connection: target.connection)
         return target
     }
 
-    private func handleStatusChange(_ newStatus: NEVPNStatus) {
+    private func handleStatusChange(_ newStatus: NEVPNStatus, connection: NEVPNConnection? = nil) {
+        let previousStatus = vpnStatus
         vpnStatus = newStatus
 
         if newStatus == .connected {
+            isUserInitiatedDisconnect = false
+            isExpectingConnection = false
+            lastDisconnectError = nil
             if appliedSettings == nil {
                 appliedSettings = settings
             }
             startPolling()
         } else {
-            if newStatus == .disconnected || newStatus == .invalid {
+            if newStatus == .connecting || newStatus == .reasserting {
+                lastDisconnectError = nil
+                hasReceivedProxyStatus = false
+            } else if newStatus == .disconnected || newStatus == .invalid {
                 hasPendingConfigChanges = false
                 appliedSettings = nil
+                hasReceivedProxyStatus = false
+                proxyStatus = ProxyStatus()
+
+                let wasUserInitiated = isUserInitiatedDisconnect
+                let wasExpectingConnection = isExpectingConnection
+                isUserInitiatedDisconnect = false
+                isExpectingConnection = false
+
+                let transitionedFromActive = previousStatus == .connecting
+                    || previousStatus == .reasserting
+                    || previousStatus == .connected
+                    || previousStatus == .disconnecting
+                if !wasUserInitiated,
+                   (wasExpectingConnection || transitionedFromActive),
+                   let activeConnection = connection ?? manager?.connection
+                {
+                    Task { [weak self] in
+                        await self?.loadLastDisconnectError(from: activeConnection)
+                    }
+                }
             }
             stopPolling()
             if isSceneActive {
                 Task { await refreshStatus(includeLogs: isLogsVisible) }
             }
         }
+    }
+
+    private func loadLastDisconnectError(from connection: NEVPNConnection) async {
+        let disconnectError: Error? = await withCheckedContinuation { continuation in
+            connection.fetchLastDisconnectError { error in
+                continuation.resume(returning: error)
+            }
+        }
+        guard let disconnectError else { return }
+        guard vpnStatus == .disconnected || vpnStatus == .invalid else { return }
+        let message = disconnectError.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty else { return }
+        lastDisconnectError = message
     }
 
     private func startPolling() {
