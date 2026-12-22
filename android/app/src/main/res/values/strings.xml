@@ -35,6 +35,7 @@
     <string name="cert_required_msg">CA Certificate is not installed or trusted. HTTPS decryption will not work. Would you like to view the installation guide?</string>
     <string name="action_view_guide">View Guide</string>
     <string name="action_later">Later</string>
+    <string name="action_ok">OK</string>
 
     <!-- Toasts -->
     <string name="toast_cert_install_required">Please install CA certificate first!</string>
@@ -68,10 +69,10 @@
     <string name="setting_dark_theme">Dark Theme</string>
     <string name="lang_en">English</string>
     <string name="lang_zh">简体中文</string>
-    <string name="setting_active_startup">Run on Startup</string>
-    <string name="setting_active_startup_desc">Start app when device boots</string>
-    <string name="setting_active_boot">Boot on Start</string>
-    <string name="setting_active_boot_desc">Connect automatically</string>
+    <string name="setting_active_startup">Connect on App Launch</string>
+    <string name="setting_active_startup_desc">Automatically connect VPN when opening the app</string>
+    <string name="setting_active_boot">Start on Device Boot</string>
+    <string name="setting_active_boot_desc">Automatically start VPN when device boots</string>
     <string name="setting_skip_cert_check">Skip Certificate Check</string>
     <string name="setting_skip_cert_check_desc">Do not check if CA cert is installed before starting</string>
     <string name="setting_skip_cert_check_warning">Vulnerable to MITM attacks</string>
@@ -174,7 +175,12 @@
     <string name="search_apps_placeholder">Search apps...</string>
     <string name="share_logs_chooser">Share Logs</string>
     <string name="tab_all">All</string>
+    <string name="tab_info">Info</string>
+    <string name="tab_warn">Warn</string>
+    <string name="tab_error">Error</string>
+    <string name="tab_debug">Debug</string>
     <string name="no_logs_found">No logs to display</string>
+    <string name="action_copy_log">Copy log</string>
     <string name="toast_log_copied">Log copied to clipboard</string>
     <string name="dialog_clear_logs_title">Clear Logs?</string>
     <string name="dialog_clear_logs_msg">This will remove all buffered log records.</string>
@@ -209,6 +215,10 @@
     <string name="dns_test_running">Testing…</string>
     <string name="dns_test_ok">Reachable · %1$d ms</string>
     <string name="dns_test_failed">Failed: %1$s</string>
+    <string name="dns_test_error_unknown">Unknown error</string>
+    <string name="dns_type_doh">DoH (DNS over HTTPS)</string>
+    <string name="dns_type_dot">DoT (DNS over TLS)</string>
+    <string name="dns_type_udp">UDP</string>
     <string name="label_endpoint_url">Endpoint URL</string>
     <string name="placeholder_endpoint_url">https://dns.google/dns-query</string>
     <string name="action_add">Add</string>

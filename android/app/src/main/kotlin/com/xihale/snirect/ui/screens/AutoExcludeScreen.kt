@@ -183,7 +183,7 @@ private fun AutoExcludeItem(
             IconButton(onClick = onRemove) {
                 Icon(
                     imageVector = Icons.Outlined.Close,
-                    contentDescription = stringResource(R.string.action_cancel),
+                    contentDescription = stringResource(R.string.action_remove),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }

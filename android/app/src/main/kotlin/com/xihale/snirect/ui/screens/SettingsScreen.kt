@@ -246,7 +246,7 @@ fun SettingsScreen(
                 SettingsTile(
                     icon = Icons.Outlined.Compress,
                     title = stringResource(R.string.setting_mtu),
-                    subtitle = "$mtu Bytes",
+                    subtitle = "$mtu ${stringResource(R.string.label_bytes)}",
                     trailing = {
                         Icon(
                             imageVector = Icons.Outlined.Edit,
