@@ -261,10 +261,9 @@ var (
 // takes over: SNI-rewrite/MITM for :443, direct tunnel otherwise, upstream
 // dials through its protect()-wrapped outbound dialer.
 //
-// src is the flow's TUN-side source ("ip:port"). Before the CONNECT goes out,
-// the kernel is asked who owns that socket (inet_diag, see sockdiag): when
-// resolvable, the uid rides along in an X-Snirect-Uid header so the proxy can
-// attribute a client-side certificate rejection (pinning) back to the app.
+// src is the flow's TUN-side source ("ip:port"). It rides along in an
+// X-Snirect-Src header so the proxy can attribute a client-side certificate
+// rejection (pinning) lazily at rejection time without blocking connection setup.
 func (b *netstackBridge) relayToProxy(client net.Conn, flow flowTuple) {
 	defer client.Close()
 	proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(b.localPort))
@@ -281,11 +280,10 @@ func (b *netstackBridge) relayToProxy(client net.Conn, flow flowTuple) {
 	// Synthesize the proxy handshake (audit B1). Without this the proxy's
 	// http.Server would parse the app's TLS ClientHello as a request line and
 	// reject the flow; with it, the flow enters handleConnect like any
-	// desktop CONNECT. X-Snirect-Uid carries flow attribution (netlink, or
-	// the host getConnectionOwnerUid fallback for :443 — MITM is the only
-	// consumer of the uid); X-Snirect-Src always carries the flow's source
-	// tuple so the host can retry attribution at certificate-rejection time,
-	// when the socket was certainly established.
+	// desktop CONNECT. X-Snirect-Src always carries the flow's source tuple so
+	// UID attribution can happen lazily on MITM certificate rejection while
+	// the rejected socket is still alive, avoiding per-connection netlink and
+	// Binder IPC stalls on normal handshakes.
 	var reqBuf [256]byte
 	req := reqBuf[:0]
 	req = append(req, "CONNECT "...)
@@ -294,15 +292,7 @@ func (b *netstackBridge) relayToProxy(client net.Conn, flow flowTuple) {
 	req = append(req, dst...)
 	req = append(req, "\r\nX-Snirect-Src: "...)
 	req = append(req, src...)
-	req = append(req, "\r\n"...)
-	if flow.dstPort == 443 {
-		if uid := uidOfFlow(flow); uid > 0 {
-			req = append(req, "X-Snirect-Uid: "...)
-			req = strconv.AppendInt(req, int64(uid), 10)
-			req = append(req, "\r\n"...)
-		}
-	}
-	req = append(req, "\r\n"...)
+	req = append(req, "\r\n\r\n"...)
 	if _, err := upstream.Write(req); err != nil {
 		LogWarn("netstack: send CONNECT %s failed: %v", dst, err)
 		return
