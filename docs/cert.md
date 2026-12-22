@@ -54,3 +54,15 @@ Android 7.0（`targetSdk` ≥ 24）起，应用默认只信任系统证书库，
   - Root 设备：通过 Magisk 模块将用户证书移入系统证书区。
   - Xposed：使用 LSPosed + TrustMeAlready 等模块绕过证书校验。
   - 免 Root：用 LSPatch / NPatch 对目标 APK 重新打包注入。
+
+## iOS 证书安装与完全信任
+
+iOS 客户端（iOS 17+，`ios-v*`）发布的是未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`），安装前需满足签名条件：使用 **TrollStore** 直接安装，或使用**付费 Apple Developer 证书**重签主程序与 `PlugIns/SnirectTunnel.appex`（需包含 `packet-tunnel-provider` Network Extension 权限与共享 App Group；免费 Apple ID 不支持该权限）。
+
+应用安装后，需导入并完全信任本机根 CA（`Snirect Root CA`），否则命中规则的 HTTPS 站点将无法完成本地 MITM 握手：
+
+1. 在 Snirect iOS 应用内导出根证书配置描述文件（`.mobileconfig`）。
+2. 在系统**设置**中安装该描述文件（`设置` → `已下载描述文件`，或 `设置` → `通用` → `VPN 与设备管理` → 选中 `Snirect Root CA` → 点击**安装**）。
+3. 安装描述文件后，必须手动开启根证书的完全信任：前往 **`设置 > 通用 > 关于本机 > 证书信任设置`**（**`Settings > General > About > Certificate Trust Settings`**），打开 **Snirect Root CA** 开关。
+
+对于启用证书固定（Certificate Pinning）的 iOS App，它们不会信任用户安装的根 CA，无法被本地代理解密。

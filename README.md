@@ -8,6 +8,7 @@
 [![CI](https://github.com/xihale/snirect/actions/workflows/ci.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/ci.yml)
 [![Release CLI](https://github.com/xihale/snirect/actions/workflows/release-cli.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/release-cli.yml)
 [![Release Android](https://github.com/xihale/snirect/actions/workflows/release-android.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/release-android.yml)
+[![Release iOS](https://github.com/xihale/snirect/actions/workflows/release-ios.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/release-ios.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 </div>
@@ -16,11 +17,11 @@
 
 Snirect 是一个本地 HTTP/HTTPS 代理，在 TLS 握手阶段按内置规则改写或剥离 ClientHello 中的 SNI，并对命中规则的站点使用本机根 CA 做 MITM 中转；未命中规则的站点保持 TLS 原样透传。内置规则同步自 [Cealing-Host](https://github.com/SpaceTimee/Cealing-Host) 并做了适配，编译期静态写入，运行时不联网拉取。
 
-支持 Linux、macOS、Windows 桌面端 CLI 与 Android 客户端（基于 `VpnService` + gVisor netstack）。
+支持 Linux、macOS、Windows 桌面端 CLI、Android 客户端（基于 `VpnService` + gVisor netstack）与 iOS 客户端（Beta，iOS 17+，基于 `NEPacketTunnelProvider` + Go 核心）。
 
 ## 安装与快速开始
 
-从 [Releases](https://github.com/xihale/snirect/releases) 下载桌面端二进制或 Android APK；Arch Linux 可通过 AUR 安装 `snirect` / `snirect-bin`；也可本地执行 `make build` 编译。
+从 [Releases](https://github.com/xihale/snirect/releases) 下载对应平台产物：桌面端 CLI（`v*`）、Android APK（`android-v*`）或 iOS 未签名 `arm64` IPA（`ios-v*`，iOS 17+，需 TrollStore 直接安装或付费 Apple Developer 证书重签以获得 `packet-tunnel-provider` 权限，免费账号不支持）。Arch Linux 可通过 AUR 安装 `snirect` / `snirect-bin`；也可本地执行 `make build` 编译。
 
 ```bash
 # 1. 生成并安装根证书（系统存在 certutil 时自动写入 NSS 信任库）
@@ -43,13 +44,13 @@ snirect status
 
 - [命令行用法](docs/cli.md)
 - [配置文件与 PAC](docs/config.md)
-- [证书信任（Steam / Firefox / 开发工具 / Android）](docs/cert.md)
+- [证书信任（Steam / Firefox / 开发工具 / Android / iOS）](docs/cert.md)
 - [内置规则与分流导出（dae / clash）](docs/rules.md)
 
 ### 开发文档
 
 - [代码地图与模块索引](CODEMAP.md)
-- [编译与发版](docs/build.md)
+- [编译与发版（CLI / Android / iOS）](docs/build.md)
 - [Android 绑定层架构（gomobile）](android/bindings/README.md)
 
 ## 致谢

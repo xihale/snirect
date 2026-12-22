@@ -29,7 +29,7 @@ Spacing on a 4px grid. Radius: 0. No gradients, no blurred shadows, no rounded p
 
 ## 2. Page structure
 
-1. **Header** — wordmark + `CLI / 规则 / Releases / 下载`.
+1. **Header** — wordmark + `CLI / 规则 / Releases / 下载`（`下载` 平滑滚动至 `#install` 选型模块，`Releases` 保留 GitHub Releases 入口）。
 2. **Hero** — `改写 TLS SNI` (96px, acid underline on the latin half) + a packet card that shows the
    rewrite itself: `zh.wikipedia.org` struck through → `<stripped>`.
 3. **Results** — two terminal cards, real CLI output only:
@@ -41,8 +41,8 @@ Spacing on a 4px grid. Radius: 0. No gradients, no blurred shadows, no rounded p
    Footline explains direct TLS connection to destination IP `185.15.59.224` with SNI stripped and no third-party proxy server.
 5. **隐私边界** — 命中规则 → 本机根 CA 解密，内容本机可见；未命中 → 远端原始证书，端到端 TLS 不解密。
    Footline: 根 CA 只在本机 · 规则编译进二进制 · 运行时不联网拉取。
-6. **Install** — `snirect cert install && snirect run -s` on an ink band, with a copy button.
-7. **Platforms / footer** — Linux, macOS, Windows, Android.
+6. **Install (`#install`)** — 五平台交互标签模块（`Linux`、`macOS`、`Windows`、`Android`、`iOS (Beta)`），按访问者系统自动预选并回退至 `Linux`，支持方向键切换；左侧黑底终端区展示对应发版轨道、获取步骤、桌面端可复制命令（`snirect cert install && snirect run -s`）或移动端签名/证书前提，右侧白底动作区提供下载入口与对应 `docs/cert.md` 证书指南链接。
+7. **Footer** — 仓库地址与 MIT License。
 
 ## 3. Rules
 
