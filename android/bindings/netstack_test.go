@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -431,3 +432,262 @@ func BenchmarkHandleDNS_StaticHostOverride(b *testing.B) {
 		bridge.handleDNS(conn)
 	}
 }
+
+type stubLookupCallbacks struct {
+	delay       time.Duration
+	lookupCalls atomic.Int64
+}
+
+func (s *stubLookupCallbacks) OnStatusChanged(status string) {}
+func (s *stubLookupCallbacks) Protect(fd int) bool           { return true }
+func (s *stubLookupCallbacks) OnEngineStarted()              {}
+func (s *stubLookupCallbacks) OnEngineError(reason string)   {}
+func (s *stubLookupCallbacks) OnEngineStopped(reason string) {}
+func (s *stubLookupCallbacks) OnCertRejected(payload string) {}
+func (s *stubLookupCallbacks) LookupUID(srcIP string, srcPort int32, dstIP string, dstPort int32) int32 {
+	s.lookupCalls.Add(1)
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
+	return 10123
+}
+
+func TestRelayToProxy_Port443SkipsUIDLookup(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	stub := &stubLookupCallbacks{}
+	prev := setHostLookup(stub)
+	t.Cleanup(func() { setHostLookup(prev) })
+
+	hdrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		defer conn.Close()
+
+		br := bufio.NewReader(conn)
+		var hdrs strings.Builder
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				errCh <- err
+				return
+			}
+			hdrs.WriteString(line)
+			if line == "\r\n" {
+				break
+			}
+		}
+		hdrCh <- hdrs.String()
+		_, err = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		errCh <- err
+	}()
+
+	clientSide, relayClient := net.Pipe()
+	b := &netstackBridge{
+		localPort:   ln.Addr().(*net.TCPAddr).Port,
+		proxyDialer: &net.Dialer{Timeout: 5 * time.Second},
+	}
+	flow := flowTuple{
+		srcIP:   net.IPv4(10, 0, 0, 2).To4(),
+		dstIP:   net.IPv4(1, 2, 3, 4).To4(),
+		srcPort: 45678,
+		dstPort: 443,
+	}
+
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		b.relayToProxy(relayClient, flow)
+	}()
+
+	_, _ = io.Copy(io.Discard, clientSide)
+	_ = clientSide.Close()
+	<-relayDone
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("mock proxy error: %v", err)
+	}
+	gotHdrs := <-hdrCh
+	if !strings.Contains(gotHdrs, "CONNECT 1.2.3.4:443 HTTP/1.1\r\n") {
+		t.Fatalf("missing CONNECT line in headers: %q", gotHdrs)
+	}
+	if !strings.Contains(gotHdrs, "X-Snirect-Src: 10.0.0.2:45678\r\n") {
+		t.Fatalf("missing X-Snirect-Src header: %q", gotHdrs)
+	}
+	if strings.Contains(gotHdrs, "X-Snirect-Uid:") {
+		t.Fatalf("unexpected X-Snirect-Uid header in port 443 CONNECT: %q", gotHdrs)
+	}
+	if calls := stub.lookupCalls.Load(); calls != 0 {
+		t.Fatalf("expected 0 LookupUID calls during port 443 relayToProxy, got %d", calls)
+	}
+}
+
+func BenchmarkRelayToProxy_Port443Burst32(b *testing.B) {
+	const burst = 32
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	var acceptWG sync.WaitGroup
+	acceptWG.Add(1)
+	go func() {
+		defer acceptWG.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if line == "\r\n" {
+						break
+					}
+				}
+				_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+			}(conn)
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		acceptWG.Wait()
+	}()
+
+	stub := &stubLookupCallbacks{delay: 5 * time.Millisecond}
+	prev := setHostLookup(stub)
+	defer setHostLookup(prev)
+
+	bridge := &netstackBridge{
+		localPort:   ln.Addr().(*net.TCPAddr).Port,
+		proxyDialer: &net.Dialer{Timeout: 5 * time.Second},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	start := time.Now()
+	for i := 0; i < b.N; i++ {
+		var wg sync.WaitGroup
+		wg.Add(burst)
+		for j := 0; j < burst; j++ {
+			flow := flowTuple{
+				srcIP:   net.IPv4(10, 0, 0, 2).To4(),
+				dstIP:   net.IPv4(1, 2, 3, 4).To4(),
+				srcPort: uint16(40000 + j),
+				dstPort: 443,
+			}
+			go func(f flowTuple) {
+				defer wg.Done()
+				clientSide, relayClient := net.Pipe()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					bridge.relayToProxy(relayClient, f)
+				}()
+				_, _ = io.Copy(io.Discard, clientSide)
+				_ = clientSide.Close()
+				<-done
+			}(flow)
+		}
+		wg.Wait()
+	}
+	elapsed := time.Since(start)
+	b.StopTimer()
+	if elapsed > 0 {
+		totalHandshakes := float64(b.N * burst)
+		b.ReportMetric(totalHandshakes/elapsed.Seconds(), "handshakes/s")
+	}
+	b.ReportMetric(float64(stub.lookupCalls.Load())/float64(b.N), "lookups/burst")
+}
+
+func TestResolveCertRejectUID(t *testing.T) {
+	type call struct {
+		srcIP   string
+		srcPort uint16
+		dstIP   string
+		dstPort uint16
+	}
+	var gotCalls []call
+	prev := certRejectUIDLookup
+	certRejectUIDLookup = func(srcIP net.IP, srcPort uint16, dstIP net.IP, dstPort uint16) int {
+		gotCalls = append(gotCalls, call{
+			srcIP:   srcIP.String(),
+			srcPort: srcPort,
+			dstIP:   dstIP.String(),
+			dstPort: dstPort,
+		})
+		return 10456
+	}
+	t.Cleanup(func() { certRejectUIDLookup = prev })
+
+	// Already attributed UID passes through without querying netlink.
+	if uid := resolveCertRejectUID(10999, "10.0.0.1:38428", "20.205.243.168"); uid != 10999 {
+		t.Fatalf("existing uid: got %d, want 10999", uid)
+	}
+	if len(gotCalls) != 0 {
+		t.Fatalf("expected 0 lookups when uid already set, got %d", len(gotCalls))
+	}
+
+	// IPv4 src and bare IPv4 host default to port 443.
+	if uid := resolveCertRejectUID(0, "10.0.0.1:38428", "20.205.243.168"); uid != 10456 {
+		t.Fatalf("ipv4 uid: got %d, want 10456", uid)
+	}
+	if len(gotCalls) != 1 || gotCalls[0] != (call{"10.0.0.1", 38428, "20.205.243.168", 443}) {
+		t.Fatalf("unexpected ipv4 lookup args: %+v", gotCalls)
+	}
+
+	// Bracketed IPv6 src and bare IPv6 host.
+	gotCalls = nil
+	if uid := resolveCertRejectUID(0, "[fd00::1]:54321", "2001:db8::1"); uid != 10456 {
+		t.Fatalf("ipv6 uid: got %d, want 10456", uid)
+	}
+	if len(gotCalls) != 1 || gotCalls[0] != (call{"fd00::1", 54321, "2001:db8::1", 443}) {
+		t.Fatalf("unexpected ipv6 lookup args: %+v", gotCalls)
+	}
+
+	// Bracketed IPv6 host with explicit port.
+	gotCalls = nil
+	if uid := resolveCertRejectUID(0, "[fd00::1]:54321", "[2001:db8::1]:8443"); uid != 10456 {
+		t.Fatalf("ipv6 host:port uid: got %d, want 10456", uid)
+	}
+	if len(gotCalls) != 1 || gotCalls[0] != (call{"fd00::1", 54321, "2001:db8::1", 8443}) {
+		t.Fatalf("unexpected ipv6 host:port lookup args: %+v", gotCalls)
+	}
+
+	// Malformed or non-IP inputs return 0 without calling netlink.
+	gotCalls = nil
+	for _, tc := range []struct{ src, host string }{
+		{"", "20.205.243.168"},
+		{"10.0.0.1:38428", ""},
+		{"10.0.0.1", "20.205.243.168"},
+		{"10.0.0.1:0", "20.205.243.168"},
+		{"10.0.0.1:70000", "20.205.243.168"},
+		{"not-an-ip:38428", "20.205.243.168"},
+		{"10.0.0.1:38428", "example.com"},
+	} {
+		if uid := resolveCertRejectUID(0, tc.src, tc.host); uid != 0 {
+			t.Fatalf("resolveCertRejectUID(0, %q, %q) = %d, want 0", tc.src, tc.host, uid)
+		}
+	}
+	if len(gotCalls) != 0 {
+		t.Fatalf("expected 0 lookups for invalid inputs, got %+v", gotCalls)
+	}
+}
+
+
