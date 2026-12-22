@@ -214,38 +214,6 @@ class MainViewModel(
         context.startService(intent)
         VpnStatusManager.updateStatus(false, "STOPPING")
     }
-
-    fun installCert(context: Context) {
-        viewModelScope.launch {
-            try {
-                AppLogger.i("Starting CA certificate export using MediaStore...")
-                val certBytes = SnirectClient.from(context).caCertificate() ?: throw Exception("Go core returned null cert")
-                if (certBytes.isEmpty()) throw Exception("Go core returned empty cert")
-
-                val resolver = context.contentResolver
-                val contentValues = android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "snirect_ca.crt")
-                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/x-x509-ca-cert")
-                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
-                }
-
-                val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-                uri?.let {
-                    resolver.openOutputStream(it)?.use { outputStream ->
-                        outputStream.write(certBytes)
-                    }
-                    AppLogger.i("CA cert saved to Downloads via MediaStore: $uri")
-                    Toast.makeText(context, context.getString(R.string.toast_saved_to_downloads), Toast.LENGTH_LONG).show()
-
-                    val intent = Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)
-                    context.startActivity(intent)
-                } ?: throw Exception("Failed to create MediaStore entry")
-            } catch (e: Exception) {
-                AppLogger.e("CA export failed", e)
-                Toast.makeText(context, context.getString(R.string.toast_export_failed, e.message), Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
 }
 
 class MainActivity : AppCompatActivity() {

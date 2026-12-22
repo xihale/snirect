@@ -29,6 +29,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.*
@@ -76,6 +78,22 @@ fun HelpScreen(
     var isVerified by remember { mutableStateOf(false) }
     var verifyChecked by remember { mutableStateOf(false) }
     var awaitingSettingsReturn by remember { mutableStateOf(false) }
+    var settingsLaunchFailed by remember { mutableStateOf(false) }
+
+    val runVerification: () -> Unit = {
+        if (!isVerifying) {
+            isVerifying = true
+            coroutineScope.launch {
+                val installed = viewModel?.scanCertStatus()
+                    ?: withContext(Dispatchers.IO) {
+                        SnirectClient.from(context).isCaCertificateInstalled()
+                    }
+                isVerifying = false
+                isVerified = installed
+                verifyChecked = true
+            }
+        }
+    }
 
     // Re-check the CA cert on every ON_RESUME: first entry, and when the user
     // comes back from system security settings. Export already jumps to install;
@@ -288,16 +306,42 @@ fun HelpScreen(
                                     textAlign = TextAlign.Start
                                 )
 
+                                if (settingsLaunchFailed) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.WarningAmber,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                            Text(
+                                                text = stringResource(R.string.settings_open_failed),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                }
+
                                 val openSettingsInteraction = remember { MutableInteractionSource() }
                                 Button(
                                     onClick = {
-                                        try {
-                                            awaitingSettingsReturn = true
-                                            val intent = Intent(Settings.ACTION_SECURITY_SETTINGS)
-                                            context.startActivity(intent)
-                                        } catch (e: Exception) {
+                                        settingsLaunchFailed = false
+                                        awaitingSettingsReturn = true
+                                        val launched = launchSecuritySettings(
+                                            startAction = { action -> context.startActivity(Intent(action)) }
+                                        )
+                                        if (!launched) {
                                             awaitingSettingsReturn = false
-                                            AppLogger.e("Failed to open security settings", e)
+                                            settingsLaunchFailed = true
                                         }
                                     },
                                     shape = CircleShape,
@@ -354,36 +398,80 @@ fun HelpScreen(
                                     }
                                 }
 
-                                val verifyInteraction = remember { MutableInteractionSource() }
-                                Button(
-                                    onClick = {
-                                        isVerifying = true
-                                        coroutineScope.launch {
-                                            val installed = viewModel?.scanCertStatus()
-                                                ?: withContext(Dispatchers.IO) {
-                                                    SnirectClient.from(context).isCaCertificateInstalled()
+                                if (isVerified) {
+                                    val isVpnActive = viewModel?.isRunning == true || viewModel?.statusText == "STARTING"
+                                    val primaryInteraction = remember { MutableInteractionSource() }
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                if (!isVpnActive) {
+                                                    viewModel?.toggleVpn(context)
                                                 }
-                                            isVerifying = false
-                                            isVerified = installed
-                                            verifyChecked = true
+                                                if (!navController.popBackStack("home", inclusive = false)) {
+                                                    navController.popBackStack()
+                                                }
+                                            },
+                                            shape = CircleShape,
+                                            interactionSource = primaryInteraction,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(50.dp)
+                                                .pressScale(interactionSource = primaryInteraction)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isVpnActive) Icons.Outlined.Home else Icons.Outlined.PowerSettingsNew,
+                                                contentDescription = null
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = stringResource(
+                                                    if (isVpnActive) R.string.action_return_home
+                                                    else R.string.action_connect_and_return_home
+                                                )
+                                            )
                                         }
-                                    },
-                                    shape = CircleShape,
-                                    interactionSource = verifyInteraction,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(50.dp)
-                                        .pressScale(interactionSource = verifyInteraction)
-                                ) {
-                                    if (isVerifying) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(20.dp),
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            strokeWidth = 2.dp
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
+
+                                        TextButton(
+                                            onClick = runVerification,
+                                            enabled = !isVerifying,
+                                            shape = CircleShape,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            if (isVerifying) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(16.dp),
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    strokeWidth = 2.dp
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                            }
+                                            Text(stringResource(R.string.action_verify_again))
+                                        }
                                     }
-                                    Text(stringResource(R.string.action_verify_cert))
+                                } else {
+                                    val verifyInteraction = remember { MutableInteractionSource() }
+                                    Button(
+                                        onClick = runVerification,
+                                        shape = CircleShape,
+                                        interactionSource = verifyInteraction,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(50.dp)
+                                            .pressScale(interactionSource = verifyInteraction)
+                                    ) {
+                                        if (isVerifying) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(20.dp),
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                strokeWidth = 2.dp
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                        }
+                                        Text(stringResource(R.string.action_verify_cert))
+                                    }
                                 }
                             }
                         }
@@ -393,7 +481,7 @@ fun HelpScreen(
             }
 
             // 3. FAQ / REFERENCE ACCORDION SECTION
-            SettingsGroup(title = stringResource(R.string.help_title)) {
+            SettingsGroup(title = stringResource(R.string.help_faq_title)) {
                 AccordionItem(
                     title = stringResource(R.string.help_section_1_title),
                     content = stringResource(R.string.help_section_1_content)
@@ -623,6 +711,25 @@ private suspend fun exportCertificate(context: Context, onComplete: (Boolean) ->
                 Toast.makeText(context, context.getString(R.string.toast_export_failed, e.message), Toast.LENGTH_SHORT).show()
                 onComplete(false)
             }
+        }
+    }
+}
+
+internal fun launchSecuritySettings(
+    startAction: (String) -> Unit,
+    onError: (String, Exception) -> Unit = { message, e -> AppLogger.e(message, e) }
+): Boolean {
+    return try {
+        startAction(Settings.ACTION_SECURITY_SETTINGS)
+        true
+    } catch (e: Exception) {
+        onError("Failed to open security settings, falling back to general settings", e)
+        try {
+            startAction(Settings.ACTION_SETTINGS)
+            true
+        } catch (fallbackError: Exception) {
+            onError("Failed to open system settings", fallbackError)
+            false
         }
     }
 }

@@ -148,18 +148,23 @@
     <string name="setup_step_2_title">2. 在系统设置中安装证书</string>
     <string name="setup_step_2_desc">1. 进入系统设置 -> 安全 -> 加密与凭据。\n2. 点击“安装证书” -> 选择“CA 证书”。\n3. 在警告提示中选择“仍然安装”。\n4. 选择刚导出的“snirect_ca.crt”文件完成安装。</string>
     <string name="action_open_security_settings">打开系统安全设置</string>
+    <string name="settings_open_failed">无法自动打开系统设置。请手动进入 设置 -> 安全 -> 加密与凭据 -> 安装证书 -> CA 证书，并选择“snirect_ca.crt”。</string>
     <string name="setup_step_3_title">3. 验证状态并启动服务</string>
     <string name="setup_step_3_desc">验证系统是否已识别并信任此证书，并开启安全连接。</string>
     <string name="action_verify_cert">验证证书状态</string>
+    <string name="action_verify_again">重新验证</string>
+    <string name="action_connect_and_return_home">连接并返回主页</string>
+    <string name="action_return_home">返回主页</string>
     <string name="cert_verified_success">CA 证书验证成功，准备就绪！</string>
     <string name="cert_not_verified">尚未在用户凭据中检测到证书，请确认已完成第 2 步。</string>
     <string name="next_step">下一步</string>
     <string name="prev_step">上一步</string>
 
+    <string name="help_faq_title">常见问题</string>
     <string name="help_section_1_title">为什么要安装 CA 证书？</string>
     <string name="help_section_1_content">为了支持 HTTPS 解密和 SNI 修改，Snirect 需要在系统中安装根证书。这允许应用处理 Pixiv 等域名的加密流量。</string>
     <string name="help_section_2_title">如何安装 (Android 11+)</string>
-    <string name="help_section_2_content">1. 点击主界面下方的“HTTPS 解密”卡片，将“snirect_ca.crt”导出至下载文件夹。\n2. 进入系统设置 -> 安全 -> 加密与凭据。\n3. 选择“安装证书” -> “CA 证书”。\n4. 在警告弹窗点击“仍然安装”。\n5. 选择刚才导出的证书文件。</string>
+    <string name="help_section_2_content">1. 点击主界面“CA 根证书”卡片中的“立即处理”（或使用上方第 1 步），将“snirect_ca.crt”导出至下载文件夹。\n2. 进入系统设置 -> 安全 -> 加密与凭据。\n3. 选择“安装证书” -> “CA 证书”。\n4. 在警告弹窗点击“仍然安装”。\n5. 选择刚才导出的证书文件。</string>
     <string name="help_section_3_title">启动服务</string>
     <string name="help_section_3_content">在主界面点击“连接”。如果弹出 VPN 权限请求，请授权。激活后，您的流量将通过 Snirect 核心进行 SNI 修改。</string>
     <string name="help_section_4_title">DNS</string>

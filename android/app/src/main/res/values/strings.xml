@@ -148,18 +148,23 @@
     <string name="setup_step_2_title">2. Install in System Settings</string>
     <string name="setup_step_2_desc">1. Go to System Settings -> Security -> Encryption &amp; credentials.\n2. Tap \'Install a certificate\' -> \'CA certificate\'.\n3. Tap \'Install anyway\' on the warning.\n4. Select the downloaded \'snirect_ca.crt\' file.</string>
     <string name="action_open_security_settings">Open System Settings</string>
+    <string name="settings_open_failed">Could not open System Settings automatically. Please open Settings -> Security -> Encryption &amp; credentials -> Install a certificate -> CA certificate manually and select \'snirect_ca.crt\'.</string>
     <string name="setup_step_3_title">3. Verify &amp; Start Service</string>
     <string name="setup_step_3_desc">Verify that the certificate is recognized by the system and start your secure connection.</string>
     <string name="action_verify_cert">Verify Status</string>
+    <string name="action_verify_again">Verify Again</string>
+    <string name="action_connect_and_return_home">Connect &amp; Return Home</string>
+    <string name="action_return_home">Return to Home</string>
     <string name="cert_verified_success">CA Certificate is verified and ready!</string>
     <string name="cert_not_verified">Certificate not found in User credentials yet. Please complete step 2.</string>
     <string name="next_step">Next</string>
     <string name="prev_step">Previous</string>
 
+    <string name="help_faq_title">Frequently Asked Questions</string>
     <string name="help_section_1_title">Why Install CA Certificate?</string>
     <string name="help_section_1_content">To support HTTPS decryption and SNI modification, Snirect needs a Root CA certificate installed in your system. This allows the app to handle encrypted traffic for domains like Pixiv.</string>
     <string name="help_section_2_title">How to Install (Android 11+)</string>
-    <string name="help_section_2_content">1. Click \'HTTPS Decryption\' on the home screen to export \'snirect_ca.crt\' to your Downloads folder.\n2. Go to System Settings -> Security -> Encryption &amp; credentials.\n3. Select \'Install a certificate\' -> \'CA certificate\'.\n4. Tap \'Install anyway\' on the warning.\n5. Pick the exported certificate file.</string>
+    <string name="help_section_2_content">1. Tap \'Fix Now\' on the \'CA Certificate\' card on the home screen (or use Step 1 above) to export \'snirect_ca.crt\' to your Downloads folder.\n2. Go to System Settings -> Security -> Encryption &amp; credentials.\n3. Select \'Install a certificate\' -> \'CA certificate\'.\n4. Tap \'Install anyway\' on the warning.\n5. Pick the exported certificate file.</string>
     <string name="help_section_3_title">Starting the Service</string>
     <string name="help_section_3_content">Click \'Connect\' on the main screen. Grant VPN permission if prompted. Once active, your traffic will be routed through the Snirect core for SNI modification.</string>
     <string name="help_section_4_title">DNS</string>

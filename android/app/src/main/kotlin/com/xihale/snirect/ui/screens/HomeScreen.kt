@@ -129,18 +129,21 @@ fun HomeScreen(
         onClearError = {}
     )
 
-    LaunchedEffect(Unit) {
-        if (!didAttemptAutoStart) {
-            didAttemptAutoStart = true
-            val shouldActivate = repository.activateOnStartup.first()
-            if (shouldActivate &&
-                !viewModel.isRunning &&
-                viewModel.statusText != "STARTING" &&
-                viewModel.statusText != "STOPPING"
-            ) {
-                AppLogger.i("Auto-activation: Triggering VPN flow...")
-                viewModel.toggleVpn(context)
-            }
+    LaunchedEffect(isCertInstalled) {
+        if (didAttemptAutoStart || isCertInstalled == null) return@LaunchedEffect
+        didAttemptAutoStart = true
+        val shouldActivate = repository.activateOnStartup.first()
+        val skipCheck = repository.skipCertCheck.first()
+        if (shouldAutoStartVpn(
+                activateOnStartup = shouldActivate,
+                isCertInstalled = isCertInstalled,
+                skipCertCheck = skipCheck,
+                isRunning = viewModel.isRunning,
+                statusText = viewModel.statusText
+            )
+        ) {
+            AppLogger.i("Auto-activation: Triggering VPN flow...")
+            viewModel.toggleVpn(context)
         }
     }
 
@@ -397,4 +400,17 @@ private fun CaCertificateCard(
             }
         }
     }
+}
+
+internal fun shouldAutoStartVpn(
+    activateOnStartup: Boolean,
+    isCertInstalled: Boolean?,
+    skipCertCheck: Boolean,
+    isRunning: Boolean,
+    statusText: String
+): Boolean {
+    if (!activateOnStartup) return false
+    if (isCertInstalled == null) return false
+    if (!isCertInstalled && !skipCertCheck) return false
+    return !isRunning && statusText != "STARTING" && statusText != "STOPPING"
 }
