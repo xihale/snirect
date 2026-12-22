@@ -18,6 +18,8 @@ final class VPNManager: ObservableObject {
     @Published private(set) var logsText: String = ""
     @Published private(set) var logEntries: [LogEntry] = []
     @Published private(set) var certServerURL: String?
+    @Published private(set) var caTrustStatus: CATrustStatus = .unknown
+    @Published private(set) var isCheckingCATrust: Bool = false
     @Published var errorMessage: String?
     @Published private(set) var isBusy: Bool = false
     @Published private(set) var isRefreshing: Bool = false
@@ -29,6 +31,7 @@ final class VPNManager: ObservableObject {
     private var statusObserver: NSObjectProtocol?
     private var pollTask: Task<Void, Never>?
     private var wirelessProbeTask: Task<Void, Never>?
+    private var certServerExpiryTask: Task<Void, Never>?
     private var certBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var isSceneActive: Bool = true
     private var isLogsVisible: Bool = false
@@ -68,6 +71,10 @@ final class VPNManager: ObservableObject {
 
         triggerWirelessDataPermissionAsync()
         Task {
+            await refreshCATrustStatus()
+        }
+
+        Task {
             await loadManager()
             if isSceneActive {
                 await refreshStatus(includeLogs: isLogsVisible)
@@ -81,6 +88,7 @@ final class VPNManager: ObservableObject {
         }
         pollTask?.cancel()
         wirelessProbeTask?.cancel()
+        certServerExpiryTask?.cancel()
     }
 
     // MARK: - Derived State
@@ -301,6 +309,22 @@ final class VPNManager: ObservableObject {
         }.value
     }
 
+    @discardableResult
+    func refreshCATrustStatus() async -> CATrustStatus {
+        isCheckingCATrust = true
+        defer { isCheckingCATrust = false }
+
+        let status = await Task.detached(priority: .userInitiated) {
+            CATrustChecker.checkCurrentRootCA()
+        }.value
+
+        caTrustStatus = status
+        if status == .trusted && certServerURL != nil {
+            stopCertServer()
+        }
+        return status
+    }
+
     func installRootCA() {
         errorMessage = nil
 
@@ -318,6 +342,11 @@ final class VPNManager: ObservableObject {
 
             self.certServerURL = urlString
             self.beginCertBackgroundTask()
+            self.scheduleCertServerExpiry(expectedURL: urlString)
+
+            if self.caTrustStatus == .notGenerated || self.caTrustStatus == .unknown {
+                await self.refreshCATrustStatus()
+            }
 
             UIApplication.shared.open(url) { [weak self] success in
                 if !success {
@@ -329,7 +358,24 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    func openCertServerURL() {
+        guard let urlString = certServerURL, let url = URL(string: urlString) else {
+            installRootCA()
+            return
+        }
+
+        UIApplication.shared.open(url) { [weak self] success in
+            if !success {
+                Task { @MainActor [weak self] in
+                    self?.errorMessage = "无法打开 Safari 访问 \(urlString)"
+                }
+            }
+        }
+    }
+
     func stopCertServer() {
+        certServerExpiryTask?.cancel()
+        certServerExpiryTask = nil
         Task.detached(priority: .utility) {
             _ = SnirectCoreBridge.stopCertServer()
         }
@@ -366,6 +412,7 @@ final class VPNManager: ObservableObject {
         guard isSceneActive != active else { return }
         isSceneActive = active
         if active {
+            Task { await refreshCATrustStatus() }
             if vpnStatus == .connected {
                 startPolling()
             } else {
@@ -608,6 +655,20 @@ final class VPNManager: ObservableObject {
             } catch {
                 continuation.resume(returning: nil)
             }
+        }
+    }
+
+    private func scheduleCertServerExpiry(expectedURL: String) {
+        certServerExpiryTask?.cancel()
+        certServerExpiryTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(300))
+            } catch {
+                return
+            }
+            guard let self, self.certServerURL == expectedURL else { return }
+            self.certServerURL = nil
+            self.endCertBackgroundTask()
         }
     }
 
