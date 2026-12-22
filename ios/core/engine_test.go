@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -227,6 +230,8 @@ func TestLogsRingBufferAndFileMirror(t *testing.T) {
 		t.Fatalf("expected [control] side tag in log line, got: %q", logs)
 	}
 
+	globalLogSink.flush()
+
 	mirrorPath := filepath.Join(dir, "tunnel.log")
 	data, err := os.ReadFile(mirrorPath)
 	if err != nil {
@@ -261,6 +266,7 @@ func TestLogSinkPersistentHandleAndRotation(t *testing.T) {
 	for i := 0; i < 320; i++ {
 		sink.appendLine(payload)
 	}
+	sink.flush()
 
 	mirrorPath := filepath.Join(dir, "tunnel.log")
 	info, err := os.Stat(mirrorPath)
@@ -281,12 +287,156 @@ func TestLogSinkPersistentHandleAndRotation(t *testing.T) {
 	sink.mu.Unlock()
 
 	sink.appendLine("after-reopen-marker")
+	sink.flush()
 	data, err := os.ReadFile(mirrorPath)
 	if err != nil {
 		t.Fatalf("read tunnel.log after reopen: %v", err)
 	}
 	if !strings.Contains(string(data), "after-reopen-marker") {
 		t.Fatalf("expected marker after reopen in tunnel.log")
+	}
+}
+
+func TestLogSinkCircularBufferWrapAround(t *testing.T) {
+	sink := newLogSink()
+	const total = maxLogRingSize + 137
+
+	for i := 0; i < total; i++ {
+		sink.appendLine(fmt.Sprintf("line-%04d", i))
+	}
+
+	all := strings.Split(sink.getLogs(maxLogRingSize), "\n")
+	if len(all) != maxLogRingSize {
+		t.Fatalf("expected %d lines, got %d", maxLogRingSize, len(all))
+	}
+	firstExpected := total - maxLogRingSize
+	for i, got := range all {
+		want := fmt.Sprintf("line-%04d", firstExpected+i)
+		if got != want {
+			t.Fatalf("line[%d]: got %q, want %q", i, got, want)
+		}
+	}
+
+	// Requesting fewer lines returns the newest subset in chronological order.
+	recent := strings.Split(sink.getLogs(10), "\n")
+	if len(recent) != 10 {
+		t.Fatalf("expected 10 recent lines, got %d", len(recent))
+	}
+	for i, got := range recent {
+		want := fmt.Sprintf("line-%04d", total-10+i)
+		if got != want {
+			t.Fatalf("recent[%d]: got %q, want %q", i, got, want)
+		}
+	}
+
+	// Default maxLines when <= 0 returns defaultLogLines newest lines.
+	def := strings.Split(sink.getLogs(0), "\n")
+	if len(def) != defaultLogLines {
+		t.Fatalf("expected %d default lines, got %d", defaultLogLines, len(def))
+	}
+	if def[0] != fmt.Sprintf("line-%04d", total-defaultLogLines) || def[len(def)-1] != fmt.Sprintf("line-%04d", total-1) {
+		t.Fatalf("unexpected default range: first=%q last=%q", def[0], def[len(def)-1])
+	}
+
+	// Clear resets ring buffer cleanly and subsequent writes start fresh.
+	sink.clear()
+	if got := sink.getLogs(10); got != "" {
+		t.Fatalf("expected empty logs after clear, got %q", got)
+	}
+	sink.appendLine("fresh-0")
+	sink.appendLine("fresh-1")
+	if got := sink.getLogs(10); got != "fresh-0\nfresh-1" {
+		t.Fatalf("unexpected logs after clear+append: %q", got)
+	}
+}
+
+func TestLogSinkDropOnFullNonBlocking(t *testing.T) {
+	sink := newLogSink()
+	// Simulate mirroring enabled while the writer goroutine is not draining writeCh.
+	sink.mu.Lock()
+	sink.mirrorEnabled = true
+	sink.mu.Unlock()
+
+	const burst = logWriteQueueSize + 150
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < burst; i++ {
+			sink.appendLine(fmt.Sprintf("burst-%04d", i))
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("appendLine blocked when writeCh was full")
+	}
+
+	if got := len(sink.writeCh); got != logWriteQueueSize {
+		t.Fatalf("expected writeCh to be full (%d), got %d", logWriteQueueSize, got)
+	}
+
+	// In-memory ring buffer must still retain the newest maxLogRingSize lines in order.
+	lines := strings.Split(sink.getLogs(maxLogRingSize), "\n")
+	if len(lines) != maxLogRingSize {
+		t.Fatalf("expected %d lines in ring buffer, got %d", maxLogRingSize, len(lines))
+	}
+	wantFirst := fmt.Sprintf("burst-%04d", burst-maxLogRingSize)
+	wantLast := fmt.Sprintf("burst-%04d", burst-1)
+	if lines[0] != wantFirst || lines[len(lines)-1] != wantLast {
+		t.Fatalf("unexpected ring buffer bounds: got [%q .. %q], want [%q .. %q]", lines[0], lines[len(lines)-1], wantFirst, wantLast)
+	}
+}
+
+func TestLogSinkConcurrentAppendAndGetLogs(t *testing.T) {
+	dir := t.TempDir()
+	sink := newLogSink()
+	sink.setDataDir(dir)
+	defer sink.close()
+
+	const writers = 16
+	const perWriter = 200
+	var wg sync.WaitGroup
+
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				sink.appendLine(fmt.Sprintf("w=%d i=%d payload=%s", id, i, strings.Repeat("a", 64)))
+			}
+		}(w)
+	}
+
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				_ = sink.getLogs(defaultLogLines)
+			}
+		}()
+	}
+
+	wg.Wait()
+	sink.flush()
+
+	lines := strings.Split(sink.getLogs(maxLogRingSize), "\n")
+	if len(lines) != maxLogRingSize {
+		t.Fatalf("expected full ring buffer (%d lines), got %d", maxLogRingSize, len(lines))
+	}
+
+	// Verify clear drains queued writes in order so tunnel.log ends up empty.
+	for i := 0; i < 64; i++ {
+		sink.appendLine(fmt.Sprintf("pre-clear-%d", i))
+	}
+	sink.clear()
+	data, err := os.ReadFile(filepath.Join(dir, "tunnel.log"))
+	if err != nil {
+		t.Fatalf("read tunnel.log after clear: %v", err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("expected truncated tunnel.log (0 bytes) after clear, got %d bytes", len(data))
 	}
 }
 
@@ -359,4 +509,28 @@ func TestCheckUpdate(t *testing.T) {
 	if resp.HasUpdate || !strings.Contains(resp.Error, "network unreachable") {
 		t.Fatalf("unexpected error response: %+v", resp)
 	}
+}
+
+func BenchmarkLogSinkAppendLineParallel(b *testing.B) {
+	dir := b.TempDir()
+	sink := newLogSink()
+	sink.setDataDir(dir)
+	defer sink.close()
+
+	procs := runtime.GOMAXPROCS(0)
+	parallelism := (iosMaxConns + procs - 1) / procs
+	if parallelism < 1 {
+		parallelism = 1
+	}
+	b.SetParallelism(parallelism)
+
+	line := "15:04:05 [INFO] [proxy] connected host=example.com latency=12ms"
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			sink.appendLine(line)
+		}
+	})
+	b.StopTimer()
 }
