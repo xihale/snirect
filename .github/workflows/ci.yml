@@ -28,6 +28,9 @@ jobs:
       - name: Test
         run: make test
 
+      - name: Check iOS zero-gVisor deps
+        run: make check-ios-deps
+
       - name: Build Cross CLI
         run: make crossAll
 
