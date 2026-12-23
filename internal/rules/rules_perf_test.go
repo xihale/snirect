@@ -59,18 +59,18 @@ func TestRules_EquivalenceAcrossBuiltinRules(t *testing.T) {
 	// exercising exact matches, subdomains, undotted suffix matches, misses,
 	// trailing dots, and mixed casing.
 	candidates := map[string]struct{}{
-		"example.com":                     {},
-		"unknown.invalid":                 {},
-		"EXAMPLE.COM.":                    {},
-		"":                                {},
-		".":                               {},
-		"   ":                             {},
-		"www.youtube.com":                 {},
-		"WWW.YOUTUBE.COM.":                {},
+		"example.com":                      {},
+		"unknown.invalid":                  {},
+		"EXAMPLE.COM.":                     {},
+		"":                                 {},
+		".":                                {},
+		"   ":                              {},
+		"www.youtube.com":                  {},
+		"WWW.YOUTUBE.COM.":                 {},
 		"r1---sn-4g5e6nez.googlevideo.com": {},
-		"notyoutube.com":                  {},
-		"mygithub.com":                    {},
-		"api.github.com.":                 {},
+		"notyoutube.com":                   {},
+		"mygithub.com":                     {},
+		"api.github.com.":                  {},
 	}
 
 	addFromMap := func(keys []string) {
@@ -142,9 +142,9 @@ func TestRules_PrecedenceAndNormalizationEdgeCases(t *testing.T) {
 	r.AlterHostname["*.sub.example.com"] = "dot-sub"
 	r.AlterHostname["*x.example.com"] = "any-x"
 	r.AlterHostname["exact.sub.example.com"] = "exact"
-	r.AlterHostname["*.a.com"] = "dot-a"   // len 7, '.' (46) < 'b' (98)
-	r.AlterHostname["*ba.com"] = "any-ba"  // len 7
-	r.AlterHostname["*-a.com"] = "dash-a"  // len 7, '-' (45) < '.' (46)
+	r.AlterHostname["*.a.com"] = "dot-a"  // len 7, '.' (46) < 'b' (98)
+	r.AlterHostname["*ba.com"] = "any-ba" // len 7
+	r.AlterHostname["*-a.com"] = "dash-a" // len 7, '-' (45) < '.' (46)
 
 	r.CertVerify["*.example.com"] = []interface{}{"front.example.net", "*.front.example.net"}
 	r.CertVerify["strict.example.com"] = "strict"
