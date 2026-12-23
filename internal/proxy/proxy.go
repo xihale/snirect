@@ -101,6 +101,15 @@ type ProxyServer struct {
 	shuttingDown  bool
 	hijackedConns map[net.Conn]struct{}
 	hijackedWG    sync.WaitGroup
+
+	pacDomainsOnce sync.Once
+	pacSuffixes    []string
+	pacExacts      []string
+	pacMu          sync.Mutex
+	pacCached      bool
+	pacCachedHost  string
+	pacCachedPort  int
+	pacCachedBody  string
 }
 
 const defaultSessionCacheSize = 1024
@@ -380,19 +389,64 @@ func (s *ProxyServer) handlePAC(w http.ResponseWriter, r *http.Request) {
 	setLocalEndpointHeaders(w)
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
 
-	appDir, _ := config.GetAppDataDir()
-	pacPath := filepath.Join(appDir, "pac")
-	port := s.Config.Server.Port
+	host := config.PreparsedDefaultConfig.Server.PACHost
+	port := config.PreparsedDefaultConfig.Server.Port
+	if s.Config != nil {
+		if s.Config.Server.PACHost != "" {
+			host = s.Config.Server.PACHost
+		}
+		if s.Config.Server.Port != 0 {
+			port = s.Config.Server.Port
+		}
+	}
 
-	if content, err := os.ReadFile(pacPath); err == nil {
-		sContent := strings.ReplaceAll(string(content), "{{port}}", fmt.Sprintf("%d", port))
-		sContent = strings.ReplaceAll(sContent, "{{host}}", s.Config.Server.PACHost)
+	if content, ok := readCustomPACOverride(); ok {
+		sContent := strings.ReplaceAll(string(content), "{{port}}", strconv.Itoa(port))
+		sContent = strings.ReplaceAll(sContent, "{{host}}", host)
 		_, _ = w.Write([]byte(sContent))
 		return
 	}
 
-	pacContent := fmt.Sprintf(`function FindProxyForURL(url, host) { return "PROXY %s:%d"; }`, s.Config.Server.PACHost, port)
-	_, _ = w.Write([]byte(pacContent))
+	_, _ = w.Write([]byte(s.dynamicPAC(host, port)))
+}
+
+func readCustomPACOverride() ([]byte, bool) {
+	appDir, err := config.GetAppDataDir()
+	if err != nil || appDir == "" {
+		return nil, false
+	}
+	if content, err := os.ReadFile(config.CustomPACPath(appDir)); err == nil {
+		return content, true
+	}
+	if content, err := os.ReadFile(filepath.Join(appDir, config.LegacyPACFileName)); err == nil {
+		if !config.IsLegacyDefaultPAC(content) {
+			return content, true
+		}
+	}
+	return nil, false
+}
+
+func (s *ProxyServer) dynamicPAC(host string, port int) string {
+	s.pacMu.Lock()
+	if s.pacCached && s.pacCachedHost == host && s.pacCachedPort == port {
+		out := s.pacCachedBody
+		s.pacMu.Unlock()
+		return out
+	}
+	s.pacMu.Unlock()
+
+	s.pacDomainsOnce.Do(func() {
+		s.pacSuffixes, s.pacExacts = s.Rules.ExportDomains()
+	})
+	body := rules.FormatPAC(s.pacSuffixes, s.pacExacts, host, port)
+
+	s.pacMu.Lock()
+	s.pacCached = true
+	s.pacCachedHost = host
+	s.pacCachedPort = port
+	s.pacCachedBody = body
+	s.pacMu.Unlock()
+	return body
 }
 
 func (s *ProxyServer) handleCertDownload(w http.ResponseWriter, r *http.Request) {

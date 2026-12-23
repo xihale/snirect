@@ -1,7 +1,9 @@
 package rules
 
 import (
+	"net"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -148,5 +150,67 @@ func FormatClash(suffixes, exacts []string, policy string) string {
 		b.WriteString(policy)
 		b.WriteString("\n")
 	}
+	return b.String()
+}
+
+// FormatPAC renders the domain set as an ES5-compatible Proxy Auto-Config (PAC)
+// script with separate exact-host and domain-suffix lookup maps. FindProxyForURL
+// checks exact hosts first, then walks domain suffixes with hasOwnProperty, and
+// returns DIRECT for all other hosts.
+func FormatPAC(suffixes, exacts []string, host string, port int) string {
+	var b strings.Builder
+
+	writeJSMap := func(name string, items []string) {
+		b.WriteString("var ")
+		b.WriteString(name)
+		b.WriteString(" = {")
+		if len(items) > 0 {
+			b.WriteString("\n")
+			for i, item := range items {
+				b.WriteString("  ")
+				b.WriteString(strconv.Quote(item))
+				b.WriteString(": 1")
+				if i < len(items)-1 {
+					b.WriteString(",")
+				}
+				b.WriteString("\n")
+			}
+		}
+		b.WriteString("};\n\n")
+	}
+
+	writeJSMap("exactHosts", exacts)
+	writeJSMap("suffixDomains", suffixes)
+
+	proxyAddr := net.JoinHostPort(host, strconv.Itoa(port))
+	b.WriteString("var proxy = ")
+	b.WriteString(strconv.Quote("PROXY " + proxyAddr))
+	b.WriteString(";\n")
+	b.WriteString("var direct = \"DIRECT\";\n")
+	b.WriteString("var hasOwnProperty = Object.prototype.hasOwnProperty;\n\n")
+	b.WriteString("function FindProxyForURL(url, host) {\n")
+	b.WriteString("  if (!host) {\n")
+	b.WriteString("    return direct;\n")
+	b.WriteString("  }\n")
+	b.WriteString("  host = host.toLowerCase();\n")
+	b.WriteString("  while (host.length > 0 && host.charAt(host.length - 1) === \".\") {\n")
+	b.WriteString("    host = host.substring(0, host.length - 1);\n")
+	b.WriteString("  }\n")
+	b.WriteString("  if (hasOwnProperty.call(exactHosts, host)) {\n")
+	b.WriteString("    return proxy;\n")
+	b.WriteString("  }\n")
+	b.WriteString("  var suffix = host;\n")
+	b.WriteString("  while (true) {\n")
+	b.WriteString("    if (hasOwnProperty.call(suffixDomains, suffix)) {\n")
+	b.WriteString("      return proxy;\n")
+	b.WriteString("    }\n")
+	b.WriteString("    var dot = suffix.indexOf(\".\");\n")
+	b.WriteString("    if (dot === -1) {\n")
+	b.WriteString("      return direct;\n")
+	b.WriteString("    }\n")
+	b.WriteString("    suffix = suffix.substring(dot + 1);\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+
 	return b.String()
 }
