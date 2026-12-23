@@ -29,8 +29,23 @@ public struct DNSValidationResult: Equatable, Sendable {
     }
 }
 
+public struct BypassDomainValidationResult: Equatable, Sendable {
+    public let isValid: Bool
+    public let normalized: String?
+    public let errorMessage: String?
+
+    public static func valid(_ normalized: String) -> BypassDomainValidationResult {
+        BypassDomainValidationResult(isValid: true, normalized: normalized, errorMessage: nil)
+    }
+
+    public static func invalid(_ message: String) -> BypassDomainValidationResult {
+        BypassDomainValidationResult(isValid: false, normalized: nil, errorMessage: message)
+    }
+}
+
 public enum SettingsValidator {
     public static let dnsFormatHint = "支持 https://、tls://、quic://、tcp://、udp:// 或 IP/域名（如 https://dns.alidns.com/dns-query、tls://223.5.5.5、1.1.1.1）"
+    public static let bypassFormatHint = "支持精确域名（example.com）、通配符子域名（*.example.com）或 IP / CIDR（192.168.1.1、10.0.0.0/8、fd00::/8）"
 
     public static func validatePort(_ raw: String) -> PortValidationResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,6 +123,116 @@ public enum SettingsValidator {
             }
         }
         return (true, parts, nil)
+    }
+
+    /// Validates a proxy bypass rule for `NEProxySettings.exceptionList`.
+    /// Accepts normalized exact hostnames, `*.example.com` wildcard subdomains,
+    /// and IPv4/IPv6 addresses or CIDR blocks. Rejects whitespace, schemes, paths,
+    /// ports, empty entries, and unsupported wildcard patterns.
+    public static func validateBypassDomain(_ raw: String) -> BypassDomainValidationResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .invalid("请输入要绕过的域名或 IP/CIDR")
+        }
+        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+            || trimmed.rangeOfCharacter(from: .controlCharacters) != nil
+        {
+            return .invalid("规则不能包含空格或控制字符")
+        }
+        if trimmed.contains("://") {
+            return .invalid("请勿包含协议前缀（如 https://），仅填写域名或 IP/CIDR")
+        }
+        if trimmed.contains("?") || trimmed.contains("#") {
+            return .invalid("规则不能包含查询参数或锚点")
+        }
+
+        let lowered = trimmed.lowercased()
+
+        // Handle CIDR notation (IPv4/prefix or IPv6/prefix) and reject URL paths.
+        if lowered.contains("/") {
+            let parts = lowered.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2 else {
+                return .invalid("规则不能包含路径；CIDR 仅支持单个斜杠（如 10.0.0.0/8）")
+            }
+            let rawIP = String(parts[0])
+            let prefixPart = String(parts[1])
+
+            let isV4 = isValidIPv4(rawIP)
+            let v6IP = stripIPv6Brackets(rawIP)
+            let isV6 = !isV4 && isValidIPv6(v6IP)
+            guard isV4 || isV6 else {
+                let candidateDomain = rawIP.hasPrefix("*.") ? String(rawIP.dropFirst(2)) : rawIP
+                if !candidateDomain.hasSuffix("..") && isValidDomain(candidateDomain) {
+                    return .invalid("域名规则不能包含路径")
+                }
+                return .invalid("CIDR 格式无效。\(bypassFormatHint)")
+            }
+            let ipPart = isV4 ? rawIP : v6IP
+
+            guard !prefixPart.isEmpty,
+                  prefixPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let prefix = Int(prefixPart)
+            else {
+                return .invalid(isV4 ? "IPv4 CIDR 前缀长度必须在 0–32 之间" : "IPv6 CIDR 前缀长度必须在 0–128 之间")
+            }
+            let maxPrefix = isV4 ? 32 : 128
+            guard (0...maxPrefix).contains(prefix) else {
+                return .invalid(isV4 ? "IPv4 CIDR 前缀长度必须在 0–32 之间" : "IPv6 CIDR 前缀长度必须在 0–128 之间")
+            }
+            return .valid("\(ipPart)/\(prefix)")
+        }
+
+        // Handle wildcard subdomains (`*.example.com`).
+        if lowered.contains("*") {
+            guard lowered.hasPrefix("*.") else {
+                return .invalid("通配符仅支持 *.example.com 格式")
+            }
+            let suffix = String(lowered.dropFirst(2))
+            guard !suffix.isEmpty, !suffix.contains("*") else {
+                return .invalid("通配符仅支持 *.example.com 格式")
+            }
+            let normalizedSuffix = suffix.hasSuffix(".") ? String(suffix.dropLast()) : suffix
+            guard !normalizedSuffix.hasSuffix("."), isValidDomain(normalizedSuffix) else {
+                return .invalid("通配符域名格式无效，示例：*.example.com")
+            }
+            return .valid("*.\(normalizedSuffix)")
+        }
+
+        // Exact IPv4 literal.
+        if isValidIPv4(lowered) {
+            return .valid(lowered)
+        }
+
+        // Exact IPv6 literal (bare or bracketed without port).
+        let unbracketed = stripIPv6Brackets(lowered)
+        if isValidIPv6(unbracketed) {
+            return .valid(unbracketed)
+        }
+
+        // Reject host:port or malformed colon syntax.
+        if lowered.contains(":") {
+            return .invalid("不支持指定端口，请仅填写域名或 IP/CIDR")
+        }
+
+        // Exact hostname.
+        let normalizedHost = lowered.hasSuffix(".") ? String(lowered.dropLast()) : lowered
+        guard !normalizedHost.hasSuffix("."), isValidDomain(normalizedHost) else {
+            return .invalid("格式无效。\(bypassFormatHint)")
+        }
+        return .valid(normalizedHost)
+    }
+
+    /// Normalizes and deduplicates a list of bypass domain/IP/CIDR entries, preserving order.
+    public static func normalizeBypassDomains(_ entries: [String]) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for entry in entries {
+            let validation = validateBypassDomain(entry)
+            if let normalized = validation.normalized, seen.insert(normalized).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
     }
 
     // MARK: - Private Helpers
