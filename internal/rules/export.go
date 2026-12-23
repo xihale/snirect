@@ -65,11 +65,14 @@ func (r *Rules) ExportDomains() (suffixes, exacts []string) {
 
 	suffixes = make([]string, 0, len(suffixSet))
 	for s := range suffixSet {
+		if r.isExcludedLocked(s) {
+			continue
+		}
 		// Nested under a different, wider suffix? Drop it — matching the
 		// wider one already routes every host this one would.
 		wider := false
 		for w := range suffixSet {
-			if w != s && strings.HasSuffix(s, "."+w) {
+			if w != s && !r.isExcludedLocked(w) && strings.HasSuffix(s, "."+w) {
 				wider = true
 				break
 			}
@@ -81,9 +84,12 @@ func (r *Rules) ExportDomains() (suffixes, exacts []string) {
 
 	exacts = make([]string, 0, len(exactSet))
 	for e := range exactSet {
+		if r.isExcludedLocked(e) {
+			continue
+		}
 		covered := false
 		for s := range suffixSet {
-			if e == s || strings.HasSuffix(e, "."+s) {
+			if !r.isExcludedLocked(s) && (e == s || strings.HasSuffix(e, "."+s)) {
 				covered = true
 				break
 			}
