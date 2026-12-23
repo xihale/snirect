@@ -265,4 +265,19 @@
     <string name="empty_logs_search_hint">没有匹配的日志，请尝试其他关键词。</string>
     <string name="empty_logs_filter_hint">当前级别暂无日志，请切换到「全部」查看其他日志。</string>
     <string name="empty_logs_hint">启动 VPN 服务后，日志将显示在这里。</string>
+
+    <!-- 分流批量操作、冲突徽章与手动排除选择器 -->
+    <string name="action_select_all">全选</string>
+    <string name="action_clear_selection">清空</string>
+    <string name="badge_auto_excluded_conflict">已自动排除（已绕过）</string>
+    <string name="auto_exclude_add_dialog_title">手动添加自动排除应用</string>
+    <string name="auto_exclude_added">已将 %1$s 加入自动排除列表</string>
+    <string name="action_close">关闭</string>
+
+    <!-- 首页状态摘要卡片 -->
+    <string name="home_status_uptime">运行时长</string>
+    <string name="home_status_filter_mode">应用过滤</string>
+    <string name="home_filter_summary_whitelist">白名单（%1$d 个应用）</string>
+    <string name="home_filter_summary_blacklist">黑名单（%1$d 个应用）</string>
+    <string name="home_filter_auto_excluded_suffix"> · %1$d 个已自动排除</string>
 </resources>
