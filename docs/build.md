@@ -64,9 +64,31 @@ fi
 
 发版只走 **git tag + GitHub Actions**，桌面端 CLI、Android 与 iOS 各自独立：
 
-- **CLI**：推送 `v*`（如 `v0.5.0`）→ [release-cli.yml](../.github/workflows/release-cli.yml)：运行测试、交叉编译 6 平台二进制、生成 `checksums.txt` 发布到 GitHub Releases，并同步更新 AUR（`snirect` / `snirect-bin`）。默认关闭 UPX，手动触发 workflow 时可勾选启用。
-- **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：分别构建 `arm64` 与 `x86_64` Release APK（配置了仓库签名 Secrets 时自动签名）并生成校验和挂到 Releases。
-- **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上运行 Go 核心测试与 zero-gVisor 检查，安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 构建未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256` 发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
+- **CLI**：推送 `v*`（如 `v0.5.0`）→ [release-cli.yml](../.github/workflows/release-cli.yml)：运行测试、交叉编译 6 平台二进制、生成 `checksums.txt`、签发 GitHub Artifact Attestations 构建溯源证明并发布到 GitHub Releases，随后同步更新 AUR（`snirect` / `snirect-bin`）。默认关闭 UPX，手动触发 workflow 时可勾选启用。
+- **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：分别构建 `arm64` 与 `x86_64` Release APK（配置了仓库签名 Secrets 时自动签名）、生成校验和与 GitHub Artifact Attestations 后挂到 Releases。
+- **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上运行 Go 核心测试与 zero-gVisor 检查，安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 构建未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256`，签发 GitHub Artifact Attestations 后发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
 - **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`）、`test`（单元测试）与 `build`（6 平台交叉编译及 `android/bindings` 编译检查）三个 job。
 
 三端分别通过 `scripts/git_version.sh 'v*'`、`scripts/git_version.sh 'android-v*'` 与 `ios-v*` tag（由 `scripts/package_ios_ipa.sh` 解析）推导版本号，互不干扰。
+
+### 验证发布产物来源（Artifact Attestations）
+
+所有通过 tag 发布的 CLI 二进制、Android APK、iOS IPA 及校验和文件均附带由 GitHub Actions 生成的 SLSA v1.0 构建溯源证明（Artifact Attestations）。用户与下游打包维护者（如 AUR `snirect-bin`）可使用 [GitHub CLI (`gh`)](https://cli.github.com/) 直接校验下载产物的构建来源与提交记录，无需额外导入公钥或签名文件：
+
+```bash
+# 桌面端 CLI 二进制（例如 Linux amd64 / arm64，亦适用于 AUR snirect-bin 校验）
+gh attestation verify snirect-linux-amd64 --repo xihale/snirect
+gh attestation verify snirect-linux-arm64 --repo xihale/snirect
+
+# Android APK
+gh attestation verify snirect-android-arm64-v0.4.1.apk --repo xihale/snirect
+gh attestation verify snirect-android-x86_64-v0.4.1.apk --repo xihale/snirect
+
+# iOS 未签名 IPA
+gh attestation verify snirect-ios-arm64-v0.1.0-beta.1.ipa --repo xihale/snirect
+
+# 校验和文件（checksums.txt 或 .sha256）
+gh attestation verify checksums.txt --repo xihale/snirect
+```
+
+> 注：校验需安装 `gh` CLI 并能访问 GitHub Attestations API。手动 `workflow_dispatch` 触发的非 tag 构建不会发布 Release，也不会生成构建溯源证明。

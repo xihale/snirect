@@ -178,7 +178,7 @@ func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsB
 func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.Dialer) nameResolver {
 	var upstreams []stdUpstream
 	for _, ns := range servers {
-		if isHostnameEndpoint(ns) {
+		if IsHostnameEndpoint(ns) {
 			logger.DNS().Warn("dns bootstrap skipped (needs an IP literal)", "upstream", ns)
 			continue
 		}
@@ -311,10 +311,11 @@ func ensureHostPort(addr, defaultPort string) string {
 	return addr + ":" + defaultPort
 }
 
-// isHostnameEndpoint reports whether an http(s)/tls/tcp/udp entry's host is a
-// name rather than an IP literal. Used to reject hostname bootstrap servers
-// (they cannot resolve themselves).
-func isHostnameEndpoint(ns string) bool {
+// IsHostnameEndpoint reports whether an http(s)/tls/tcp/udp or bare DNS
+// endpoint's host is a name rather than an IP literal. Used to identify
+// hostname upstreams and reject hostname bootstrap servers (they cannot
+// resolve themselves).
+func IsHostnameEndpoint(ns string) bool {
 	lower := strings.ToLower(ns)
 	rest := ns
 	switch {
