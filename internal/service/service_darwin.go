@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/xihale/snirect/internal/config"
 )
 
 const plistLabel = "com.xihale.snirect"
@@ -32,28 +34,17 @@ func installPlatform(exe string, args []string) error {
 		return fmt.Errorf("creating LaunchAgents dir: %w", err)
 	}
 
-	var argItems strings.Builder
-	fmt.Fprintf(&argItems, "\t\t<string>%s</string>\n", exe)
-	for _, arg := range args {
-		fmt.Fprintf(&argItems, "\t\t<string>%s</string>\n", arg)
+	logPath, err := config.DefaultServiceLogPath()
+	if err != nil {
+		return fmt.Errorf("resolving service log path: %w", err)
+	}
+	if logPath != "" {
+		if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
+			return fmt.Errorf("creating log dir: %w", err)
+		}
 	}
 
-	plistContent := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>%s</string>
-	<key>ProgramArguments</key>
-	<array>
-%s	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-</dict>
-</plist>
-`, plistLabel, argItems.String())
+	plistContent := renderDarwinPlist(plistLabel, exe, args, logPath)
 
 	if err := os.WriteFile(p, []byte(plistContent), 0644); err != nil {
 		return fmt.Errorf("writing plist file: %w", err)

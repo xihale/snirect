@@ -8,12 +8,15 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
+	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/rules"
 )
 
 var (
 	rulesDAEPolicy   string
 	rulesClashPolicy string
+	rulesPACHost     string
+	rulesPACPort     int
 )
 
 var rulesCmd = &cobra.Command{
@@ -93,7 +96,7 @@ var rulesMatchCmd = &cobra.Command{
 
 var rulesExportCmd = &cobra.Command{
 	Use:   "export",
-	Short: "Export builtin domain rules for upstream routers",
+	Short: "Export builtin domain rules for upstream routers and PAC",
 }
 
 var exportDAECmd = &cobra.Command{
@@ -106,6 +109,13 @@ var exportClashCmd = &cobra.Command{
 	Use:   "clash",
 	Short: "Print builtin domains as clash rules",
 	RunE:  runClashExport,
+}
+
+var exportPACCmd = &cobra.Command{
+	Use:   "pac",
+	Short: "Print builtin domains as a PAC script",
+	Long:  "Print a dynamically generated PAC script from built-in rules. Save the output to pac.custom in the config directory to customize PAC routing.",
+	RunE:  runPACExport,
 }
 
 var rulesDAECmd = &cobra.Command{
@@ -137,6 +147,16 @@ func runClashExport(cmd *cobra.Command, args []string) error {
 	}
 	suffixes, exacts := r.ExportDomains()
 	fmt.Print(rules.FormatClash(suffixes, exacts, rulesClashPolicy))
+	return nil
+}
+
+func runPACExport(cmd *cobra.Command, args []string) error {
+	r, err := rules.LoadRules()
+	if err != nil {
+		return fmt.Errorf("failed to load builtin rules: %w", err)
+	}
+	suffixes, exacts := r.ExportDomains()
+	fmt.Fprint(cmd.OutOrStdout(), rules.FormatPAC(suffixes, exacts, rulesPACHost, rulesPACPort))
 	return nil
 }
 
@@ -185,10 +205,12 @@ func init() {
 	rulesDAECmd.Flags().StringVar(&rulesDAEPolicy, "policy", "snirect", "dae group the rules point to")
 	exportClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
 	rulesClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
+	exportPACCmd.Flags().StringVar(&rulesPACHost, "host", config.PreparsedDefaultConfig.Server.PACHost, "proxy host written into the PAC script")
+	exportPACCmd.Flags().IntVar(&rulesPACPort, "port", config.PreparsedDefaultConfig.Server.Port, "proxy port written into the PAC script")
 
 	rulesDAECmd.Hidden = true
 	rulesClashCmd.Hidden = true
 
-	rulesExportCmd.AddCommand(exportDAECmd, exportClashCmd)
+	rulesExportCmd.AddCommand(exportDAECmd, exportClashCmd, exportPACCmd)
 	rulesCmd.AddCommand(rulesListCmd, rulesMatchCmd, rulesExportCmd, rulesDAECmd, rulesClashCmd)
 }
