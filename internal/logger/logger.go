@@ -31,6 +31,7 @@ var (
 	logLevel        *slog.LevelVar
 	mu              sync.Mutex
 	logFile         *os.File
+	consoleEnabled  atomic.Bool
 )
 
 // Side names the part of the system a log line concerns. It is rendered as
@@ -49,6 +50,7 @@ const (
 )
 
 func init() {
+	consoleEnabled.Store(true)
 	logLevel = &slog.LevelVar{}
 	logLevel.Set(slog.LevelInfo)
 	if err := updateLogger(""); err != nil {
@@ -70,9 +72,12 @@ func buildSnapshot(mh *MultiHandler) *loggerSnapshot {
 }
 
 func updateLogger(path string) error {
-	consoleWriter := &consoleHandler{
-		w:   os.Stdout,
-		wMu: &sync.Mutex{},
+	var consoleWriter *consoleHandler
+	if consoleEnabled.Load() {
+		consoleWriter = &consoleHandler{
+			w:   os.Stdout,
+			wMu: &sync.Mutex{},
+		}
 	}
 
 	var newFile *os.File
@@ -162,12 +167,19 @@ func (h *MultiHandler) Handle(ctx context.Context, r slog.Record) error {
 			return err
 		}
 	}
-	return h.console.Handle(ctx, r)
+	if h.console != nil {
+		return h.console.Handle(ctx, r)
+	}
+	return nil
 }
 
 func (h *MultiHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	var nextConsole *consoleHandler
+	if h.console != nil {
+		nextConsole = h.console.WithAttrs(attrs).(*consoleHandler)
+	}
 	newH := &MultiHandler{
-		console: h.console.WithAttrs(attrs).(*consoleHandler),
+		console: nextConsole,
 		level:   h.level,
 	}
 	if h.file != nil {
@@ -189,8 +201,12 @@ func (h *MultiHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 }
 
 func (h *MultiHandler) WithGroup(name string) slog.Handler {
+	var nextConsole *consoleHandler
+	if h.console != nil {
+		nextConsole = h.console.WithGroup(name).(*consoleHandler)
+	}
 	newH := &MultiHandler{
-		console: h.console.WithGroup(name).(*consoleHandler),
+		console: nextConsole,
 		level:   h.level,
 	}
 	if h.file != nil {
@@ -207,6 +223,39 @@ func (h *MultiHandler) WithGroup(name string) slog.Handler {
 		newH.sinks = newSinks
 	}
 	return newH
+}
+
+// SetConsoleEnabled enables or disables writing formatted log records to
+// os.Stdout. Desktop CLI and daemon binaries keep console output enabled by
+// default; mobile embedders call SetConsoleEnabled(false) after installing
+// their platform sink to avoid duplicate formatting and stdout writes.
+func SetConsoleEnabled(enabled bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	consoleEnabled.Store(enabled)
+	snap := currentSnapshot.Load()
+	if snap == nil || snap.handler == nil {
+		return
+	}
+	mh := snap.handler
+	var nextConsole *consoleHandler
+	if enabled {
+		nextConsole = &consoleHandler{
+			w:   os.Stdout,
+			wMu: &sync.Mutex{},
+		}
+	}
+	mh.sinksMu.RLock()
+	sinksCopy := append([]slog.Handler(nil), mh.sinks...)
+	mh.sinksMu.RUnlock()
+
+	nextMH := &MultiHandler{
+		console: nextConsole,
+		file:    mh.file,
+		level:   mh.level,
+		sinks:   sinksCopy,
+	}
+	currentSnapshot.Store(buildSnapshot(nextMH))
 }
 
 // InstallSink attaches an extra handler to the live logger's MultiHandler. It

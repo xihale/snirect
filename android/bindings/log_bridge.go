@@ -29,7 +29,9 @@ var installOnce sync.Once
 // below currentLogLevel before they reach logChan.
 func installMobileSink() {
 	installOnce.Do(func() {
-		logger.InstallSink(&mobileHandler{})
+		if logger.InstallSink(&mobileHandler{}) {
+			logger.SetConsoleEnabled(false)
+		}
 	})
 }
 

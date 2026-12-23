@@ -440,6 +440,58 @@ func TestLogSinkConcurrentAppendAndGetLogs(t *testing.T) {
 	}
 }
 
+func TestLogSinkBufferedFlushOnIdleFlushAndClose(t *testing.T) {
+	// 1. A small line stays buffered until the idle timer fires.
+	idleDir := t.TempDir()
+	idleSink := newLogSink()
+	idleSink.flushDelay = 80 * time.Millisecond
+	idleSink.setDataDir(idleDir)
+	defer idleSink.close()
+
+	idlePath := filepath.Join(idleDir, "tunnel.log")
+	idleSink.appendLine("idle-flush-marker")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, err := os.ReadFile(idlePath)
+		if err == nil && strings.Contains(string(data), "idle-flush-marker") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected idle timer to flush tunnel.log, last data=%q err=%v", string(data), err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 2. Explicit flush() persists buffered lines immediately even with a long idle window.
+	dir := t.TempDir()
+	sink := newLogSink()
+	sink.flushDelay = 10 * time.Second
+	sink.setDataDir(dir)
+	defer sink.close()
+
+	mirrorPath := filepath.Join(dir, "tunnel.log")
+	sink.appendLine("explicit-flush-marker")
+	sink.flush()
+	data, err := os.ReadFile(mirrorPath)
+	if err != nil {
+		t.Fatalf("read tunnel.log after flush: %v", err)
+	}
+	if !strings.Contains(string(data), "explicit-flush-marker") {
+		t.Fatalf("expected explicit-flush-marker after flush(), got %q", string(data))
+	}
+
+	// 3. close() flushes buffered lines before closing the file handle.
+	sink.appendLine("close-flush-marker")
+	sink.close()
+	data, err = os.ReadFile(mirrorPath)
+	if err != nil {
+		t.Fatalf("read tunnel.log after close: %v", err)
+	}
+	if !strings.Contains(string(data), "close-flush-marker") {
+		t.Fatalf("expected close-flush-marker after close(), got %q", string(data))
+	}
+}
+
 func TestCheckUpdate(t *testing.T) {
 	releasesJSON := `[
 		{"tag_name":"v9.9.9","html_url":"https://github.com/xihale/snirect/releases/tag/v9.9.9","draft":false,"prerelease":false,"assets":[]},

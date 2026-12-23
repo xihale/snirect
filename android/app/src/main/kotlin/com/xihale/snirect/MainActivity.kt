@@ -65,11 +65,14 @@ internal class BatchedLogBuffer(
     private val scheduleFlush: (() -> Unit) -> Unit,
     private val cancelScheduledFlush: () -> Unit = {},
     private val publishSnapshot: (LogSnapshot) -> Unit,
+    initialActive: Boolean = true,
 ) {
     private val lock = Any()
     private val ring = ArrayDeque<LogEntry>(maxEntries.coerceAtMost(256))
     private val levelCounts = EnumMap<LogLevel, Int>(LogLevel::class.java)
     private var revision: Long = 0L
+    private var active: Boolean = initialActive
+    private var dirty: Boolean = false
     private var flushPending: Boolean = false
 
     fun append(rawMessage: String, timestamp: Long = System.currentTimeMillis()) {
@@ -87,7 +90,8 @@ internal class BatchedLogBuffer(
             ring.addLast(entry)
             incrementCount(entry.level)
             revision++
-            shouldSchedule = !flushPending
+            dirty = true
+            shouldSchedule = active && !flushPending
             if (shouldSchedule) {
                 flushPending = true
             }
@@ -97,10 +101,39 @@ internal class BatchedLogBuffer(
         }
     }
 
+    fun setActive(isActive: Boolean) {
+        val snapshotToPublish = synchronized(lock) {
+            if (active == isActive) return
+            active = isActive
+            if (isActive) {
+                if (dirty) {
+                    dirty = false
+                    if (flushPending) {
+                        flushPending = false
+                        cancelScheduledFlush()
+                    }
+                    buildSnapshotLocked()
+                } else {
+                    null
+                }
+            } else {
+                if (flushPending) {
+                    flushPending = false
+                    cancelScheduledFlush()
+                }
+                null
+            }
+        }
+        if (snapshotToPublish != null) {
+            publishSnapshot(snapshotToPublish)
+        }
+    }
+
     fun flushNow() {
         val snapshot = synchronized(lock) {
-            if (!flushPending) return
+            if (!active || !flushPending) return
             flushPending = false
+            dirty = false
             buildSnapshotLocked()
         }
         publishSnapshot(snapshot)
@@ -113,9 +146,17 @@ internal class BatchedLogBuffer(
             revision++
             flushPending = false
             cancelScheduledFlush()
-            buildSnapshotLocked()
+            if (active) {
+                dirty = false
+                buildSnapshotLocked()
+            } else {
+                dirty = true
+                null
+            }
         }
-        publishSnapshot(snapshot)
+        if (snapshot != null) {
+            publishSnapshot(snapshot)
+        }
     }
 
     private fun incrementCount(level: LogLevel) {
@@ -366,11 +407,16 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-            }
+            },
+            initialActive = false,
         )
 
         fun log(message: String) {
             logBuffer.append(message)
+        }
+
+        fun setLogUiActive(active: Boolean) {
+            logBuffer.setActive(active)
         }
 
         fun clearLogs() {
@@ -490,6 +536,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        AppLogger.flush()
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -79,6 +79,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler()
     }
 
+    override func sleep(completionHandler: @escaping () -> Void) {
+        SnirectCoreBridge.flushLogs()
+        completionHandler()
+    }
+
     override func handleAppMessage(
         _ messageData: Data,
         completionHandler: ((Data?) -> Void)?

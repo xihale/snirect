@@ -179,6 +179,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
             }
         }
         serviceScope.cancel()
+        AppLogger.flush()
         super.onDestroy()
     }
 
@@ -351,6 +352,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         // deferred START already set Starting; overwriting it here made
         // the UI look disconnected while the engine was coming back up.
         VpnStatusManager.onDisconnected()
+        AppLogger.flush()
 
         stopSelf(stopId)
 
