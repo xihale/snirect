@@ -5,10 +5,19 @@ import (
 	"net"
 	"strings"
 	"syscall"
+	"time"
 
 	coreconfig "github.com/xihale/snirect/internal/config"
 	coredns "github.com/xihale/snirect/internal/dns"
 	ruleslib "github.com/xihale/snirect/internal/rules"
+)
+
+const (
+	androidDNSCacheSize     = 1024
+	androidBufferSize       = 16384
+	androidSessionCacheSize = 128
+	androidCertCacheSize    = 128
+	androidIdleTimeout      = 60 * time.Second
 )
 
 // Config is the JSON-shaped engine configuration handed in from the Kotlin side
@@ -17,12 +26,16 @@ import (
 // reachable from Android, so we keep this slim mirror and expand it into a
 // core config.Config where the shared resolver/proxy code needs one.
 type Config struct {
-	NameServers  []string `json:"nameservers"`
-	BootstrapDNS []string `json:"bootstrap_dns"`
-	CheckHN      bool     `json:"check_hostname"`
-	MTU          int      `json:"mtu"`
-	EnableIPv6   bool     `json:"enable_ipv6"`
-	LogLevel     string   `json:"log_level"`
+	NameServers     []string `json:"nameservers"`
+	BootstrapDNS    []string `json:"bootstrap_dns"`
+	CheckHN         bool     `json:"check_hostname"`
+	MTU             int      `json:"mtu"`
+	EnableIPv6      bool     `json:"enable_ipv6"`
+	LogLevel        string   `json:"log_level"`
+	CustomRulesPath string   `json:"custom_rules_path,omitempty"`
+	CustomRulesJSON string   `json:"custom_rules_json,omitempty"`
+	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
+	RuleUpdateURLs  []string `json:"rule_update_urls,omitempty"`
 }
 
 // initEngine loads the compiled built-in rules and builds the resolver from an
@@ -57,9 +70,13 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 		LogInfo("Engine: hostname DNS upstreams will be resolved via bootstrap %s", strings.Join(config.BootstrapDNS, ", "))
 	}
 
-	rules, err := ruleslib.LoadRules()
+	rules, err := loadAndroidRules(config)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to load built-in rules: %v", err)
+		LogWarn("Engine: layered rules load failed (%v); falling back to built-in rules", err)
+		rules, err = ruleslib.LoadRules()
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("failed to load built-in rules: %v", err)
+		}
 	}
 
 	coreCfg := buildCoreConfig(config)
@@ -128,10 +145,8 @@ func hasIPLiteralBootstrap(servers []string) bool {
 
 // buildCoreConfig expands the slim mobile Config into a core config.Config so
 // the shared resolver/proxy code (which reads the richer struct) gets sensible
-// values. Mobile exposes only the knobs below; everything else stays at zero.
-//
-// Server.Port=0 asks the proxy to auto-pick a free loopback port; Server.Address
-// is 127.0.0.1 so the netstack bridge's loopback hop never touches the TUN.
+// mobile-sized values. Mobile exposes only the knobs below; everything else
+// stays at zero.
 func buildCoreConfig(c *Config) *coreconfig.Config {
 	return &coreconfig.Config{
 		IPv6: c.EnableIPv6,
@@ -150,14 +165,15 @@ func buildCoreConfig(c *Config) *coreconfig.Config {
 			DNS:  5,
 		},
 		Limit: coreconfig.LimitConfig{
-			DNSCacheSize: 10000,
+			DNSCacheSize: androidDNSCacheSize,
 		},
 		Preference: coreconfig.PreferenceConfig{
 			Mode: coreconfig.IPPreferenceStandard,
 		},
 		Server: coreconfig.ServerConfig{
-			Address: "127.0.0.1",
-			Port:    0, // auto-pick
+			Address:    "127.0.0.1",
+			Port:       0,
+			BufferSize: androidBufferSize,
 		},
 	}
 }

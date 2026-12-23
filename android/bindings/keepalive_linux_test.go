@@ -25,11 +25,10 @@ func (f *fakeEngineCallbacks) Protect(fd int) bool {
 	f.lastFD.Store(int64(fd))
 	return f.protectResult
 }
-func (f *fakeEngineCallbacks) OnEngineStarted()                             {}
-func (f *fakeEngineCallbacks) OnEngineError(string)                         {}
-func (f *fakeEngineCallbacks) OnEngineStopped(string)                       {}
-func (f *fakeEngineCallbacks) OnCertRejected(string)                        {}
-func (f *fakeEngineCallbacks) LookupUID(string, int32, string, int32) int32 { return 0 }
+func (f *fakeEngineCallbacks) OnEngineStarted()       {}
+func (f *fakeEngineCallbacks) OnEngineError(string)   {}
+func (f *fakeEngineCallbacks) OnEngineStopped(string) {}
+func (f *fakeEngineCallbacks) OnCertRejected(string)  {}
 
 type androidKeepAliveOpts struct {
 	enabled  int
@@ -127,19 +126,6 @@ func TestAndroidDialerKeepAliveProfiles(t *testing.T) {
 		opts := readAndroidKeepAliveOpts(t, conn)
 		if opts.enabled != 0 {
 			t.Fatalf("dnsBypassDialer SO_KEEPALIVE = %d, want 0", opts.enabled)
-		}
-	})
-
-	t.Run("loopbackDialer disables keepalive", func(t *testing.T) {
-		conn, err := loopbackDialer().DialContext(context.Background(), "tcp", ln.Addr().String())
-		if err != nil {
-			t.Fatalf("dial: %v", err)
-		}
-		defer conn.Close()
-
-		opts := readAndroidKeepAliveOpts(t, conn)
-		if opts.enabled != 0 {
-			t.Fatalf("loopbackDialer SO_KEEPALIVE = %d, want 0", opts.enabled)
 		}
 	})
 }

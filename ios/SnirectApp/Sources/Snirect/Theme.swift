@@ -78,16 +78,17 @@ struct SectionTitle: View {
 
 struct PendingBanner: View {
     @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .foregroundStyle(Theme.warning)
-            Text("配置已更改，重新连接后生效")
+            Text(L10n.string("banner.pending.message", locale: locale))
                 .font(.subheadline)
                 .foregroundStyle(Color.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Button("重新连接") { vpn.reconnect() }
+            Button(L10n.string("action.reconnect", locale: locale)) { vpn.reconnect() }
                 .buttonStyle(SecondaryButtonStyle())
                 .disabled(vpn.isBusy)
         }
@@ -97,6 +98,7 @@ struct PendingBanner: View {
 }
 
 struct CATrustBanner: View {
+    @Environment(\.locale) private var locale
     let status: CATrustStatus
     let onSetup: () -> Void
 
@@ -105,15 +107,18 @@ struct CATrustBanner: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(Theme.warning)
             VStack(alignment: .leading, spacing: 2) {
-                Text(status == .notGenerated ? "尚未配置 Root CA" : "未信任 Root CA")
+                Text(L10n.string(
+                    status == .notGenerated ? "banner.ca.notConfigured" : "banner.ca.notTrusted",
+                    locale: locale
+                ))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.primary)
-                Text("HTTPS 代理需要安装并开启完全信任")
+                Text(L10n.string("banner.ca.subtitle", locale: locale))
                     .font(.caption)
                     .foregroundStyle(Theme.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Button("去设置", action: onSetup)
+            Button(L10n.string("banner.ca.setup", locale: locale), action: onSetup)
                 .buttonStyle(SecondaryButtonStyle())
         }
         .padding(14)

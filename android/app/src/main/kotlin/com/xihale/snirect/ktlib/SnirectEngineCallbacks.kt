@@ -40,15 +40,4 @@ interface SnirectEngineCallbacks {
      * Default: no-op.
      */
     fun onCertRejected(payload: String) {}
-
-    /**
-     * Resolves the uid owning a TCP socket via
-     * `ConnectivityManager.getConnectionOwnerUid` (a system_server binder call
-     * that works even where the app's own netlink/proc access is
-     * SELinux-denied). The core calls this for :443 flows whose native netlink
-     * lookup came up empty; the socket may still be mid-handshake (SYN_SENT),
-     * in which case 0 is expected and the core retries at certificate-
-     * rejection time via the X-Snirect-Src tuple. Default: no-op (0).
-     */
-    fun lookupUID(srcIP: String, srcPort: Int, dstIP: String, dstPort: Int): Int = 0
 }

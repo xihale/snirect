@@ -25,11 +25,19 @@ import (
 	"github.com/xihale/snirect/internal/update"
 )
 
-func TestCAAndMobileConfigGeneration(t *testing.T) {
+func setTestDataDir(t testing.TB, eng *coreEngine) string {
+	t.Helper()
 	dir := t.TempDir()
-	eng := &coreEngine{}
 	eng.setDataDir(dir)
-	t.Cleanup(func() { eng.setDataDir("") })
+	t.Cleanup(func() {
+		eng.setDataDir("")
+	})
+	return dir
+}
+
+func TestCAAndMobileConfigGeneration(t *testing.T) {
+	eng := &coreEngine{}
+	setTestDataDir(t, eng)
 
 	pemStr := eng.getCACertPEM()
 	if pemStr == "" {
@@ -87,10 +95,8 @@ func TestCAAndMobileConfigGeneration(t *testing.T) {
 }
 
 func TestProxyStartStopLifecycleAndStatus(t *testing.T) {
-	dir := t.TempDir()
 	eng := &coreEngine{}
-	eng.setDataDir(dir)
-	t.Cleanup(func() { eng.setDataDir("") })
+	setTestDataDir(t, eng)
 
 	// Initial status: not running.
 	var st statusResponse
@@ -169,8 +175,7 @@ func TestProxyStartStopLifecycleAndStatus(t *testing.T) {
 
 func TestStartProxyInvalidConfigJSON(t *testing.T) {
 	eng := &coreEngine{}
-	eng.setDataDir(t.TempDir())
-	t.Cleanup(func() { eng.setDataDir("") })
+	setTestDataDir(t, eng)
 
 	raw := eng.startProxy("{invalid-json")
 	var resp startProxyResponse
@@ -183,10 +188,8 @@ func TestStartProxyInvalidConfigJSON(t *testing.T) {
 }
 
 func TestStartProxyExportsMatchDomains(t *testing.T) {
-	dir := t.TempDir()
 	eng := &coreEngine{}
-	eng.setDataDir(dir)
-	t.Cleanup(func() { eng.setDataDir("") })
+	setTestDataDir(t, eng)
 
 	loadedRules, err := rules.LoadRules()
 	if err != nil {
@@ -297,8 +300,7 @@ func TestStartProxyAbortsWhenMatchDomainsEmpty(t *testing.T) {
 		},
 		hookDomains: func() []string { return nil },
 	}
-	eng.setDataDir(t.TempDir())
-	t.Cleanup(func() { eng.setDataDir("") })
+	setTestDataDir(t, eng)
 
 	raw := eng.startProxy("{}")
 	var resp startProxyResponse
@@ -311,10 +313,8 @@ func TestStartProxyAbortsWhenMatchDomainsEmpty(t *testing.T) {
 }
 
 func TestCertServerServesMobileConfig(t *testing.T) {
-	dir := t.TempDir()
 	eng := &coreEngine{}
-	eng.setDataDir(dir)
-	t.Cleanup(func() { eng.setDataDir("") })
+	setTestDataDir(t, eng)
 
 	raw := eng.startCertServer()
 	var resp certServerResponse
@@ -365,7 +365,9 @@ func TestLogsRingBufferAndFileMirror(t *testing.T) {
 	dir := t.TempDir()
 	globalLogSink.reset()
 	globalLogSink.setDataDir(dir)
-	t.Cleanup(func() { globalLogSink.setDataDir("") })
+	t.Cleanup(func() {
+		globalLogSink.setDataDir("")
+	})
 	installLogSink()
 
 	logger.Control().Info("ios-test-log-marker", "host", "example.com")
@@ -588,6 +590,58 @@ func TestLogSinkConcurrentAppendAndGetLogs(t *testing.T) {
 	}
 }
 
+func TestLogSinkBufferedFlushOnIdleFlushAndClose(t *testing.T) {
+	// 1. A small line stays buffered until the idle timer fires.
+	idleDir := t.TempDir()
+	idleSink := newLogSink()
+	idleSink.flushDelay = 80 * time.Millisecond
+	idleSink.setDataDir(idleDir)
+	defer idleSink.close()
+
+	idlePath := filepath.Join(idleDir, "tunnel.log")
+	idleSink.appendLine("idle-flush-marker")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, err := os.ReadFile(idlePath)
+		if err == nil && strings.Contains(string(data), "idle-flush-marker") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected idle timer to flush tunnel.log, last data=%q err=%v", string(data), err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 2. Explicit flush() persists buffered lines immediately even with a long idle window.
+	dir := t.TempDir()
+	sink := newLogSink()
+	sink.flushDelay = 10 * time.Second
+	sink.setDataDir(dir)
+	defer sink.close()
+
+	mirrorPath := filepath.Join(dir, "tunnel.log")
+	sink.appendLine("explicit-flush-marker")
+	sink.flush()
+	data, err := os.ReadFile(mirrorPath)
+	if err != nil {
+		t.Fatalf("read tunnel.log after flush: %v", err)
+	}
+	if !strings.Contains(string(data), "explicit-flush-marker") {
+		t.Fatalf("expected explicit-flush-marker after flush(), got %q", string(data))
+	}
+
+	// 3. close() flushes buffered lines before closing the file handle.
+	sink.appendLine("close-flush-marker")
+	sink.close()
+	data, err = os.ReadFile(mirrorPath)
+	if err != nil {
+		t.Fatalf("read tunnel.log after close: %v", err)
+	}
+	if !strings.Contains(string(data), "close-flush-marker") {
+		t.Fatalf("expected close-flush-marker after close(), got %q", string(data))
+	}
+}
+
 func TestLogSinkGetLogsSinceDeltasEvictionAndClear(t *testing.T) {
 	sink := newLogSink()
 
@@ -770,6 +824,90 @@ func TestCheckUpdate(t *testing.T) {
 	}
 }
 
+func TestIOSLayeredRules_StartReloadSyncAndReset(t *testing.T) {
+	eng := &coreEngine{}
+	setTestDataDir(t, eng)
+
+	startCfg := `{
+		"custom_rules_json": "{\"hosts\":{\"custom.ios.test\":\"10.10.0.1\"},\"alter_hostname\":{\"custom.ios.test\":\"sni.ios\"}}",
+		"exclude_domains": ["excluded.github.com"]
+	}`
+	rawStart := eng.startProxy(startCfg)
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil || !startResp.OK {
+		t.Fatalf("startProxy failed: raw=%s err=%v", rawStart, err)
+	}
+	defer eng.stopProxy()
+
+	eng.mu.Lock()
+	activeRules := eng.rules
+	eng.mu.Unlock()
+	if activeRules == nil {
+		t.Fatal("expected activeRules to be initialized")
+	}
+
+	if ip, ok := activeRules.GetHost("custom.ios.test"); !ok || ip != "10.10.0.1" {
+		t.Fatalf("initial custom host = (%q, %v), want (10.10.0.1, true)", ip, ok)
+	}
+	if _, ok := activeRules.GetHost("excluded.github.com"); ok {
+		t.Fatal("excluded.github.com should return no match")
+	}
+
+	// Malformed reload returns error and preserves active rules.
+	var sr simpleResponse
+	if err := json.Unmarshal([]byte(eng.reloadRules(`{"custom_rules_json":"{bad json"}`)), &sr); err != nil {
+		t.Fatalf("unmarshal bad reload: %v", err)
+	}
+	if sr.OK || sr.Error == "" {
+		t.Fatalf("expected error on bad reload, got %+v", sr)
+	}
+	if ip, ok := activeRules.GetHost("custom.ios.test"); !ok || ip != "10.10.0.1" {
+		t.Fatalf("active rules altered after failed reload: got (%q, %v)", ip, ok)
+	}
+
+	// Valid hot-reload updates rules in-place without restarting proxy.
+	if err := json.Unmarshal([]byte(eng.reloadRules(`{"custom_rules_json":"{\"hosts\":{\"custom.ios.test\":\"10.10.0.2\"}}"}`)), &sr); err != nil || !sr.OK {
+		t.Fatalf("valid reload failed: %+v (err=%v)", sr, err)
+	}
+	if ip, ok := activeRules.GetHost("custom.ios.test"); !ok || ip != "10.10.0.2" {
+		t.Fatalf("hot-reloaded host = (%q, %v), want (10.10.0.2, true)", ip, ok)
+	}
+
+	// Sync upstream rules with mirror fallback.
+	eng.newRuleSyncClient = func(r *rules.Rules) *update.RuleSyncClient {
+		c := update.NewRuleSyncClient(r, nil)
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://primary.ios.test/rules.json" {
+				return nil, errors.New("primary timeout")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`[[["synced.ios.test"], "", "12.34.56.78"]]`)),
+			}, nil
+		}
+		return c
+	}
+
+	var syncResp ruleSyncResponse
+	if err := json.Unmarshal([]byte(eng.syncRules(`["https://primary.ios.test/rules.json", "https://mirror.ios.test/rules.json"]`)), &syncResp); err != nil {
+		t.Fatalf("unmarshal syncRules: %v", err)
+	}
+	if !syncResp.OK || syncResp.SourceURL != "https://mirror.ios.test/rules.json" || !syncResp.Changed {
+		t.Fatalf("unexpected syncRules response: %+v", syncResp)
+	}
+	if ip, ok := activeRules.GetHost("synced.ios.test"); !ok || ip != "12.34.56.78" {
+		t.Fatalf("synced host = (%q, %v), want (12.34.56.78, true)", ip, ok)
+	}
+
+	// Reset upstream cache and verify active ruleset updates in-place.
+	if err := json.Unmarshal([]byte(eng.resetUpstreamRules()), &sr); err != nil || !sr.OK {
+		t.Fatalf("resetUpstreamRules failed: %+v (err=%v)", sr, err)
+	}
+	if _, ok := activeRules.GetHost("synced.ios.test"); ok {
+		t.Fatal("synced.ios.test should be cleared after resetUpstreamRules")
+	}
+}
+
 func BenchmarkLogSinkAppendLineParallel(b *testing.B) {
 	dir := b.TempDir()
 	sink := newLogSink()
@@ -795,9 +933,8 @@ func BenchmarkLogSinkAppendLineParallel(b *testing.B) {
 }
 
 func TestEngineQuiesceHooks(t *testing.T) {
-	dir := t.TempDir()
 	eng := &coreEngine{}
-	eng.setDataDir(dir)
+	setTestDataDir(t, eng)
 
 	// Safe no-ops when proxy is not running.
 	eng.onSleep()

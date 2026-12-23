@@ -418,12 +418,16 @@ public enum SnirectCoreBridge {
         SnirectClearLogs()
     }
 
+    public static func flushLogs() {
+        SnirectFlushLogs()
+    }
+
     public static func checkUpdate(currentVersion: String) -> UpdateCheckResult {
         let raw = withMutableCString(currentVersion) { cVersion in
             takeCString(SnirectCheckUpdate(cVersion))
         }
         return decode(UpdateCheckResult.self, from: raw)
-            ?? UpdateCheckResult(error: raw.isEmpty ? "检查更新失败" : raw)
+            ?? UpdateCheckResult(error: raw.isEmpty ? CoreL10n.string("update.error.checkFailed") : raw)
     }
 
     public static func startCertServer() -> CertServerResult {
@@ -443,7 +447,7 @@ public enum SnirectCoreBridge {
             takeCString(SnirectProbeDNS(cJSON))
         }
         return decode(DNSProbeSummary.self, from: raw)
-            ?? DNSProbeSummary(ok: false, error: raw.isEmpty ? "DNS 测速失败" : raw)
+            ?? DNSProbeSummary(ok: false, error: raw.isEmpty ? CoreL10n.string("dns.probe.failed") : raw)
     }
 
     public static func testHost(_ host: String, configJSON: String) -> HostTestResult {
@@ -469,7 +473,7 @@ public enum SnirectCoreBridge {
             }
         }
         return decode(DiagnosticExportResult.self, from: raw)
-            ?? DiagnosticExportResult(ok: false, error: raw.isEmpty ? "导出诊断报告失败" : raw)
+            ?? DiagnosticExportResult(ok: false, error: raw.isEmpty ? CoreL10n.string("diagnostics.export.failed") : raw)
     }
 
     /// Reads the last `maxLines` lines from the shared `<dataDir>/tunnel.log` fallback file.

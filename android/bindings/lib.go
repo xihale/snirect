@@ -2,8 +2,6 @@ package core
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -14,8 +12,9 @@ import (
 	"time"
 
 	"github.com/xihale/snirect/internal/cert"
-	"github.com/xihale/snirect/internal/keepalive"
+	coreconfig "github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/proxy"
+	ruleslib "github.com/xihale/snirect/internal/rules"
 )
 
 // EngineCallbacks is the gomobile interface the Kotlin side implements. The
@@ -51,22 +50,14 @@ type EngineCallbacks interface {
 	// after our leaf certificate was delivered (certificate pinning).
 	// payload is a JSON object:
 	// {"uid":10123,"src":"10.0.0.1:38428","host":"20.205.243.168","err":"EOF"}.
-	// uid is the flow attribution (native netlink, or the host's
-	// getConnectionOwnerUid fallback — it only sees ESTABLISHED sockets, so it
-	// wins the race on some flows and misses others); src lets the host retry
-	// the resolution at rejection time, when the socket was certainly
-	// established. Unlike the lifecycle callbacks this is a per-connection
-	// telemetry event: it may fire many times, and it is NOT epoch-guarded —
-	// a rejection observed by a dying engine still happened and is still
-	// worth counting.
+	// uid is lazily attributed via native netlink SOCK_DIAG at rejection time
+	// (0 when unresolvable); src lets the host fall back to
+	// ConnectivityManager.getConnectionOwnerUid at rejection time, when the
+	// socket was established. Unlike the lifecycle callbacks this is a
+	// per-connection telemetry event: it may fire many times, and it is NOT
+	// epoch-guarded — a rejection observed by a dying engine still happened
+	// and is still worth counting.
 	OnCertRejected(payload string)
-	// LookupUID resolves the owning uid of a TCP socket via
-	// ConnectivityManager.getConnectionOwnerUid (a system_server binder call
-	// that works even where the app's own netlink/proc access is
-	// SELinux-denied, e.g. EMUI 10). Returns 0 when unresolvable. Called at
-	// most once per captured :443 flow, only when the native netlink lookup
-	// came up empty.
-	LookupUID(srcIP string, srcPort int32, dstIP string, dstPort int32) int32
 }
 
 // engineParts bundles the resources a running engine owns. Ownership is
@@ -75,10 +66,12 @@ type EngineCallbacks interface {
 // teardown — never both. CertificateManager.Close and Resolver.Close panic on
 // double close, so ownership must never be ambiguous.
 type engineParts struct {
-	certManager *cert.CertificateManager
-	proxyServer *proxy.ProxyServer
-	bridge      *netstackBridge
-	resolver    closeableResolver
+	certManager  *cert.CertificateManager
+	proxyServer  *proxy.ProxyServer
+	bridge       *netstackBridge
+	resolver     closeableResolver
+	rules        *ruleslib.Rules
+	bypassDialer *net.Dialer
 }
 
 // any reports whether the parts hold anything that needs tearing down.
@@ -133,6 +126,11 @@ type app struct {
 	engine engineParts
 
 	dataDir string
+
+	customRulesPath string
+	customRulesJSON string
+	excludeDomains  []string
+	ruleUpdateURLs  []string
 }
 
 // closeableResolver is the slice of *dns.Resolver StartEngine needs (Close).
@@ -142,22 +140,6 @@ type closeableResolver interface {
 }
 
 var appState = &app{}
-
-// hostLookup holds the current engine's LookupUID callback. Package-level
-// (like lastCb) because relay goroutines may outlive a structured hand-off;
-// a stale engine calling it after StopEngine is harmless (stateless lookup).
-var (
-	hostLookupMu sync.RWMutex
-	hostLookup   EngineCallbacks
-)
-
-func setHostLookup(cb EngineCallbacks) EngineCallbacks {
-	hostLookupMu.Lock()
-	prev := hostLookup
-	hostLookup = cb
-	hostLookupMu.Unlock()
-	return prev
-}
 
 // certRejectUIDLookup is the netlink lookup hook used by resolveCertRejectUID.
 // Overridden only in unit tests to verify tuple parsing without a live socket.
@@ -242,7 +224,6 @@ func StartEngine(fd int, configStr string, cb EngineCallbacks) {
 	cbMutex.Lock()
 	lastCb = cb
 	cbMutex.Unlock()
-	setHostLookup(cb)
 
 	// Synchronous phase: JSON parse only. A malformed config never spawns a
 	// goroutine; the caller learns via OnEngineError on the passed callback.
@@ -271,6 +252,10 @@ func StartEngine(fd int, configStr string, cb EngineCallbacks) {
 	superseded := appState.engine
 	appState.engine = engineParts{}
 	appState.hasEngine = true
+	appState.customRulesPath = config.CustomRulesPath
+	appState.customRulesJSON = config.CustomRulesJSON
+	appState.excludeDomains = append([]string(nil), config.ExcludeDomains...)
+	appState.ruleUpdateURLs = append([]string(nil), config.RuleUpdateURLs...)
 	appState.mu.Unlock()
 
 	go runEngine(gen, fd, config, cb, superseded)
@@ -338,48 +323,25 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 		return
 	}
 	parts.resolver = resolver
+	parts.rules = ruleSet
+	parts.bypassDialer = bypassDialer
 
-	// 3. Local proxy server. Outbound dials use the protect() bypass dialer so
-	//    the proxy's upstream traffic escapes the TUN. A fresh per-session
-	//    token authenticates the loopback hop from netstackBridge so local apps
-	//    cannot spoof X-Snirect-Uid / X-Snirect-Src attribution headers.
-	authToken, err := generateInternalAuthToken()
-	if err != nil {
-		LogError("CORE: Auth Token Init Failed: %v", err)
-		fail(fmt.Sprintf("auth token init failed: %v", err))
-		return
-	}
-	srv := proxy.NewProxyServer(coreCfg, ruleSet, cm, resolver)
-	srv.SetOutboundDialer(bypassDialer)
-	srv.SetInternalAuthToken(authToken)
-	// Cert-pinning telemetry: attempt lazy netlink UID attribution while the
-	// rejected socket is still alive, then forward to the host app, which
-	// owns the policy (auto-blacklist gate, fallback lookup, strike counting,
-	// auto-exclusion, VPN restart).
-	srv.OnClientCertReject = func(uid int, src, host, reason string) {
-		uid = resolveCertRejectUID(uid, src, host)
-		cbCertRejected(cb, uid, src, host, reason)
-	}
-	if err := srv.Listen(); err != nil {
-		LogError("CORE: Proxy Listen Failed: %v", err)
-		fail(fmt.Sprintf("proxy listen failed: %v", err))
-		return
-	}
+	// 3. In-process proxy server. Outbound dials use the protect() bypass
+	//    dialer so the proxy's upstream traffic escapes the TUN. Android has
+	//    no local HTTP proxy consumers, so we skip Listen/Serve and hand TUN
+	//    TCP flows directly to ProxyServer.HandleTransparentConn in process.
+	srv := newAndroidProxyServer(coreCfg, ruleSet, cm, resolver, bypassDialer, cb)
 	parts.proxyServer = srv
-	port := coreCfg.Server.Port
-	LogInfo("CORE: proxy listening on 127.0.0.1:%d", port)
 
-	// 4. netstack bridge over the VpnService FD. The loopback hop to the proxy
-	//    uses a plain (non-protect) dialer with keepalive disabled: it never
-	//    enters the TUN.
-	loopback := loopbackDialer()
+	// 4. netstack bridge over the VpnService FD, handing TCP flows directly to
+	//    srv in process and answering DNS / fast-rejecting QUIC UDP :443.
 	tun, err := newTunFile(fd)
 	if err != nil {
 		LogError("CORE: TUN fd wrap failed: %v", err)
 		fail(fmt.Sprintf("tun fd: %v", err))
 		return
 	}
-	bridge, err := newNetstackBridge(tun, port, config.MTU, coreCfg, resolver, ruleSet, loopback, authToken)
+	bridge, err := newNetstackBridge(tun, srv, config.MTU, coreCfg, resolver, ruleSet)
 	if err != nil {
 		LogError("CORE: Netstack Init Failed: %v", err)
 		fail(fmt.Sprintf("netstack init failed: %v", err))
@@ -407,17 +369,14 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	// from double-closing them (Resolver.Close panics on a second close).
 	parts = engineParts{}
 
-	// 6. Run loops. Serve's accept loop and the bridge's TUN pumps both start
-	//    immediately; a death on either channel is a fatal engine error.
-	serveErrCh := make(chan error, 1)
-	go func() { serveErrCh <- srv.Serve() }()
-
+	// 6. Run loops. The bridge's TUN pumps start immediately; a fatal TUN error
+	//    surfaces as OnEngineError.
 	runErrCh := make(chan error, 1)
 	go func() { runErrCh <- bridge.Run() }()
 
-	// 7. All components ready (proxy listening, resolver up, netstack pumps
-	//    running): announce. The epoch check keeps a stop that raced us from
-	//    seeing Started after its own Stopped (modulo the unavoidable
+	// 7. All components ready (in-process proxy ready, resolver up, netstack
+	//    pumps running): announce. The epoch check keeps a stop that raced us
+	//    from seeing Started after its own Stopped (modulo the unavoidable
 	//    check-then-fire window; Kotlin treats Stopped as terminal-idle, so a
 	//    late Started is overwritten harmlessly).
 	if isCurrentEpoch(gen) {
@@ -429,20 +388,8 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	// 8. Block until the engine dies on its own or is stopped. Run returns a
 	//    non-nil error only when the bridge hit a fatal TUN error; a nil
 	//    return means Close() was called (StopEngine or our own death-path
-	//    teardown). Serve returns nil on Shutdown, non-nil on accept death.
-	var fatal error
-	select {
-	case err := <-serveErrCh:
-		if err != nil {
-			fatal = fmt.Errorf("proxy server failed: %v", err)
-		}
-		_ = bridge.Close() // unblock Run; its nil result is drained below
-		<-runErrCh
-	case err := <-runErrCh:
-		if err != nil {
-			fatal = err
-		}
-	}
+	//    teardown).
+	fatal := <-runErrCh
 
 	if fatal == nil {
 		// Clean stop: StopEngine owns the teardown and fires OnEngineStopped.
@@ -453,15 +400,24 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	fireEngineError(gen, cb, fatal.Error())
 }
 
-// generateInternalAuthToken returns a 32-byte cryptographically random hex
-// token used to authenticate loopback CONNECT requests between netstackBridge
-// and ProxyServer for a single engine session.
-func generateInternalAuthToken() (string, error) {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
+// newAndroidProxyServer constructs and configures an in-process ProxyServer
+// with Android mobile cache/timeout sizing, protect() outbound dialer, and
+// lazy OnClientCertReject attribution.
+func newAndroidProxyServer(coreCfg *coreconfig.Config, ruleSet *ruleslib.Rules, cm proxy.CertificateManager, resolver proxy.Resolver, bypassDialer *net.Dialer, cb EngineCallbacks) *proxy.ProxyServer {
+	srv := proxy.NewProxyServer(coreCfg, ruleSet, cm, resolver)
+	srv.SetOutboundDialer(bypassDialer)
+	srv.SetSessionCacheSize(androidSessionCacheSize)
+	srv.SetCertVerifyCacheSize(androidCertCacheSize)
+	srv.SetIdleTimeout(androidIdleTimeout)
+	// Cert-pinning telemetry: attempt lazy netlink UID attribution while the
+	// rejected socket is still alive, then forward to the host app, which
+	// owns the policy (auto-blacklist gate, fallback lookup, strike counting,
+	// auto-exclusion, VPN restart).
+	srv.OnClientCertReject = func(uid int, src, host, reason string) {
+		uid = resolveCertRejectUID(uid, src, host)
+		cbCertRejected(cb, uid, src, host, reason)
 	}
-	return hex.EncodeToString(b[:]), nil
+	return srv
 }
 
 // isCurrentEpoch reports whether gen is still the live engine generation.
@@ -657,10 +613,4 @@ func cbCertRejected(cb EngineCallbacks, uid int, src, host, reason string) {
 	}
 	defer func() { _ = recover() }()
 	cb.OnCertRejected(string(payload))
-}
-
-// loopbackDialer returns a plain dialer with TCP keepalive disabled for the
-// netstackBridge -> local ProxyServer loopback hop.
-func loopbackDialer() *net.Dialer {
-	return keepalive.NewNoKeepAliveDialer(30 * time.Second)
 }

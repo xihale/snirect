@@ -1,20 +1,24 @@
 package main
 
 import (
+	"bufio"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/xihale/snirect/internal/logger"
 )
 
 const (
-	defaultLogLines   = 200
-	maxLogRingSize    = 500
-	maxLogFileBytes   = 256 * 1024 // 256 KiB
-	logWriteQueueSize = 512
+	defaultLogLines    = 200
+	maxLogRingSize     = 500
+	maxLogFileBytes    = 256 * 1024 // 256 KiB
+	logWriteQueueSize  = 512
+	logFileBufSize     = 4 * 1024 // 4 KiB
+	logFlushIdleWindow = 3 * time.Second
 )
 
 type logWriteOp uint8
@@ -60,9 +64,11 @@ type logSink struct {
 	writeCh chan logWriteItem
 
 	// Owned exclusively by the background writer goroutine once started.
-	logPath  string
-	file     *os.File
-	fileSize int64
+	logPath    string
+	file       *os.File
+	bufWriter  *bufio.Writer
+	fileSize   int64
+	flushDelay time.Duration
 }
 
 func newLogSink() *logSink {
@@ -70,6 +76,7 @@ func newLogSink() *logSink {
 		entries:    make([]logEntry, maxLogRingSize),
 		generation: 1,
 		writeCh:    make(chan logWriteItem, logWriteQueueSize),
+		flushDelay: logFlushIdleWindow,
 	}
 }
 
@@ -82,40 +89,103 @@ func (s *logSink) ensureWriterLocked() {
 }
 
 func (s *logSink) writerLoop() {
-	for item := range s.writeCh {
-		switch item.op {
-		case logOpAppend:
-			s.mirrorToFileWriter(item.line)
-		case logOpSetDir:
-			s.closeFileWriter()
-			if item.dir == "" {
-				s.logPath = ""
-			} else {
-				_ = os.MkdirAll(item.dir, 0o700)
-				s.logPath = filepath.Join(item.dir, "tunnel.log")
+	var (
+		flushTimer *time.Timer
+		flushCh    <-chan time.Time
+	)
+	stopTimer := func() {
+		if flushTimer == nil {
+			return
+		}
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
 			}
-			s.mu.Lock()
-			s.mirrorEnabled = s.logPath != ""
-			s.mu.Unlock()
-			close(item.done)
-		case logOpClear:
-			s.closeFileWriter()
-			if s.logPath != "" {
-				if err := os.Truncate(s.logPath, 0); err != nil && !os.IsNotExist(err) {
-					_ = os.WriteFile(s.logPath, nil, 0o600)
+		}
+		flushTimer = nil
+		flushCh = nil
+	}
+	armTimerIfDirty := func() {
+		if s.bufWriter != nil && s.bufWriter.Buffered() > 0 {
+			if flushTimer == nil {
+				delay := s.flushDelay
+				if delay <= 0 {
+					delay = logFlushIdleWindow
 				}
+				flushTimer = time.NewTimer(delay)
+				flushCh = flushTimer.C
 			}
-			close(item.done)
-		case logOpReset, logOpClose:
-			s.closeFileWriter()
-			close(item.done)
-		case logOpFlush:
-			close(item.done)
+		} else {
+			stopTimer()
+		}
+	}
+
+	for {
+		select {
+		case item, ok := <-s.writeCh:
+			if !ok {
+				stopTimer()
+				s.closeFileWriter()
+				return
+			}
+			switch item.op {
+			case logOpAppend:
+				s.mirrorToFileWriter(item.line)
+				armTimerIfDirty()
+			case logOpSetDir:
+				stopTimer()
+				s.closeFileWriter()
+				if item.dir == "" {
+					s.logPath = ""
+				} else {
+					_ = os.MkdirAll(item.dir, 0o700)
+					s.logPath = filepath.Join(item.dir, "tunnel.log")
+				}
+				s.mu.Lock()
+				s.mirrorEnabled = s.logPath != ""
+				s.mu.Unlock()
+				close(item.done)
+			case logOpClear:
+				stopTimer()
+				s.closeFileWriter()
+				if s.logPath != "" {
+					if err := os.Truncate(s.logPath, 0); err != nil && !os.IsNotExist(err) {
+						_ = os.WriteFile(s.logPath, nil, 0o600)
+					}
+				}
+				close(item.done)
+			case logOpReset, logOpClose:
+				stopTimer()
+				s.closeFileWriter()
+				close(item.done)
+			case logOpFlush:
+				stopTimer()
+				s.flushFileWriter()
+				close(item.done)
+			}
+		case <-flushCh:
+			flushTimer = nil
+			flushCh = nil
+			s.flushFileWriter()
 		}
 	}
 }
 
+func (s *logSink) flushFileWriter() {
+	if s.bufWriter == nil {
+		return
+	}
+	if err := s.bufWriter.Flush(); err != nil {
+		s.closeFileWriter()
+	}
+}
+
 func (s *logSink) closeFileWriter() {
+	if s.bufWriter != nil {
+		_ = s.bufWriter.Flush()
+		s.bufWriter = nil
+	}
 	if s.file != nil {
 		_ = s.file.Close()
 		s.file = nil
@@ -198,6 +268,7 @@ func (s *logSink) openFileWriter() error {
 		size = info.Size()
 	}
 	s.file = f
+	s.bufWriter = bufio.NewWriterSize(f, logFileBufSize)
 	s.fileSize = size
 	return nil
 }
@@ -228,6 +299,7 @@ func (s *logSink) rotateFileWriter() {
 		return
 	}
 	s.file = f
+	s.bufWriter = bufio.NewWriterSize(f, logFileBufSize)
 	s.fileSize = int64(n)
 }
 
@@ -243,12 +315,16 @@ func (s *logSink) mirrorToFileWriter(line string) {
 		s.rotateFileWriter()
 		return
 	}
-	n, err := s.file.WriteString(line + "\n")
+	n, err := s.bufWriter.WriteString(line)
 	if err != nil {
 		s.closeFileWriter()
 		return
 	}
-	s.fileSize += int64(n)
+	if err := s.bufWriter.WriteByte('\n'); err != nil {
+		s.closeFileWriter()
+		return
+	}
+	s.fileSize += int64(n + 1)
 }
 
 func (s *logSink) getLogs(maxLines int) string {
@@ -391,7 +467,9 @@ func installLogSink() {
 				globalLogSink.appendLine(line)
 			},
 		})
-		if !logger.InstallSink(sink) {
+		if logger.InstallSink(sink) {
+			logger.SetConsoleEnabled(false)
+		} else {
 			globalLogSink.appendLine("[WARN] failed to install iOS log sink")
 		}
 	})

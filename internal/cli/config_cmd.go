@@ -69,7 +69,17 @@ func printConfig(cfg *config.Config) {
 	c := color.If
 	fmt.Printf("%s=== Configuration ===%s\n", c(color.Bold)+c(color.Cyan), c(color.Reset))
 
-	data, err := toml.Marshal(cfg)
+	safeCfg := *cfg
+	if safeCfg.Server.Upstream.Enabled() {
+		if redacted := safeCfg.Server.Upstream.RedactedURL(); redacted != "" {
+			safeCfg.Server.Upstream.URL = redacted
+		}
+	}
+	if safeCfg.Server.Upstream.Password != "" {
+		safeCfg.Server.Upstream.Password = "***"
+	}
+
+	data, err := toml.Marshal(&safeCfg)
 	if err != nil {
 		fmt.Printf("(marshal error: %v)\n", err)
 		return

@@ -49,6 +49,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
@@ -73,7 +76,27 @@ import java.util.Locale
 @Composable
 fun LogsScreen(navController: NavController) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> MainActivity.setLogUiActive(true)
+                Lifecycle.Event.ON_STOP -> MainActivity.setLogUiActive(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            MainActivity.setLogUiActive(true)
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            MainActivity.setLogUiActive(false)
+        }
+    }
+
     val logSnapshot = MainActivity.logSnapshot
     val logs = logSnapshot.entries
     val countsByLevel = logSnapshot.countsByLevel

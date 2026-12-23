@@ -204,6 +204,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
             }
         }
         serviceScope.cancel()
+        AppLogger.flush()
         super.onDestroy()
     }
 
@@ -376,6 +377,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         // deferred START already set Starting; overwriting it here made
         // the UI look disconnected while the engine was coming back up.
         VpnStatusManager.onDisconnected()
+        AppLogger.flush()
 
         stopSelf(stopId)
 
@@ -657,9 +659,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     }
 
     @Volatile private var connOwnerUidBroken = false
-
-    override fun lookupUID(srcIP: String, srcPort: Int, dstIP: String, dstPort: Int): Int =
-        resolveUidOwner(srcIP, srcPort, dstIP, dstPort)
 
     /**
      * Resolves the uid owning a TCP socket via the hidden
