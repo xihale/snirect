@@ -25,10 +25,19 @@ import (
 	"github.com/xihale/snirect/internal/update"
 )
 
-func TestCAAndMobileConfigGeneration(t *testing.T) {
+func setTestDataDir(t testing.TB, eng *coreEngine) string {
+	t.Helper()
 	dir := t.TempDir()
-	eng := &coreEngine{}
 	eng.setDataDir(dir)
+	t.Cleanup(func() {
+		eng.setDataDir("")
+	})
+	return dir
+}
+
+func TestCAAndMobileConfigGeneration(t *testing.T) {
+	eng := &coreEngine{}
+	setTestDataDir(t, eng)
 
 	pemStr := eng.getCACertPEM()
 	if pemStr == "" {
@@ -86,9 +95,8 @@ func TestCAAndMobileConfigGeneration(t *testing.T) {
 }
 
 func TestProxyStartStopLifecycleAndStatus(t *testing.T) {
-	dir := t.TempDir()
 	eng := &coreEngine{}
-	eng.setDataDir(dir)
+	setTestDataDir(t, eng)
 
 	// Initial status: not running.
 	var st statusResponse
@@ -167,7 +175,7 @@ func TestProxyStartStopLifecycleAndStatus(t *testing.T) {
 
 func TestStartProxyInvalidConfigJSON(t *testing.T) {
 	eng := &coreEngine{}
-	eng.setDataDir(t.TempDir())
+	setTestDataDir(t, eng)
 
 	raw := eng.startProxy("{invalid-json")
 	var resp startProxyResponse
@@ -180,9 +188,8 @@ func TestStartProxyInvalidConfigJSON(t *testing.T) {
 }
 
 func TestStartProxyExportsMatchDomains(t *testing.T) {
-	dir := t.TempDir()
 	eng := &coreEngine{}
-	eng.setDataDir(dir)
+	setTestDataDir(t, eng)
 
 	loadedRules, err := rules.LoadRules()
 	if err != nil {
@@ -293,7 +300,7 @@ func TestStartProxyAbortsWhenMatchDomainsEmpty(t *testing.T) {
 		},
 		hookDomains: func() []string { return nil },
 	}
-	eng.setDataDir(t.TempDir())
+	setTestDataDir(t, eng)
 
 	raw := eng.startProxy("{}")
 	var resp startProxyResponse
@@ -306,9 +313,8 @@ func TestStartProxyAbortsWhenMatchDomainsEmpty(t *testing.T) {
 }
 
 func TestCertServerServesMobileConfig(t *testing.T) {
-	dir := t.TempDir()
 	eng := &coreEngine{}
-	eng.setDataDir(dir)
+	setTestDataDir(t, eng)
 
 	raw := eng.startCertServer()
 	var resp certServerResponse
@@ -359,6 +365,9 @@ func TestLogsRingBufferAndFileMirror(t *testing.T) {
 	dir := t.TempDir()
 	globalLogSink.reset()
 	globalLogSink.setDataDir(dir)
+	t.Cleanup(func() {
+		globalLogSink.setDataDir("")
+	})
 	installLogSink()
 
 	logger.Control().Info("ios-test-log-marker", "host", "example.com")
@@ -816,9 +825,8 @@ func TestCheckUpdate(t *testing.T) {
 }
 
 func TestIOSLayeredRules_StartReloadSyncAndReset(t *testing.T) {
-	dir := t.TempDir()
 	eng := &coreEngine{}
-	eng.setDataDir(dir)
+	setTestDataDir(t, eng)
 
 	startCfg := `{
 		"custom_rules_json": "{\"hosts\":{\"custom.ios.test\":\"10.10.0.1\"},\"alter_hostname\":{\"custom.ios.test\":\"sni.ios\"}}",
@@ -925,9 +933,8 @@ func BenchmarkLogSinkAppendLineParallel(b *testing.B) {
 }
 
 func TestEngineQuiesceHooks(t *testing.T) {
-	dir := t.TempDir()
 	eng := &coreEngine{}
-	eng.setDataDir(dir)
+	setTestDataDir(t, eng)
 
 	// Safe no-ops when proxy is not running.
 	eng.onSleep()
