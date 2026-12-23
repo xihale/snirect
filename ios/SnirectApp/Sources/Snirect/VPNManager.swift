@@ -280,6 +280,22 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    func exportSettingsBackupData() throws -> Data {
+        try settings.exportBackupData()
+    }
+
+    func previewSettingsBackup(from data: Data) throws -> SettingsBackupImportPreview {
+        try SnirectSettings.previewBackup(from: data, mergingInto: settings)
+    }
+
+    func applyImportedSettings(_ imported: SnirectSettings) {
+        updateSettings { $0 = imported }
+    }
+
+    func resetSettingsToDefaults() {
+        updateSettings { $0 = SnirectSettings() }
+    }
+
     // MARK: - User Actions
 
     func toggleVPN() {

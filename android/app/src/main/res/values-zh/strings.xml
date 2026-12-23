@@ -265,4 +265,31 @@
     <string name="home_filter_summary_whitelist">白名单（%1$d 个应用）</string>
     <string name="home_filter_summary_blacklist">黑名单（%1$d 个应用）</string>
     <string name="home_filter_auto_excluded_suffix"> · %1$d 个已自动排除</string>
+
+    <!-- 备份与重置 -->
+    <string name="group_backup_reset">备份与重置</string>
+    <string name="setting_export_settings">导出设置</string>
+    <string name="setting_export_settings_desc">将配置保存为 JSON 文件（不含 CA 私钥与日志）</string>
+    <string name="setting_import_settings">导入设置</string>
+    <string name="setting_import_settings_desc">从 Android 或 iOS 的 Snirect JSON 备份恢复</string>
+    <string name="setting_reset_defaults">恢复默认设置</string>
+    <string name="setting_reset_defaults_desc">恢复出厂默认配置，保留已安装的 CA 根证书</string>
+    <string name="backup_export_success">设置已导出</string>
+    <string name="backup_export_failed">导出设置失败：%1$s</string>
+    <string name="backup_import_title">导入设置</string>
+    <string name="backup_import_source">来源平台：%1$s</string>
+    <string name="backup_import_section_general">通用与网络设置</string>
+    <string name="backup_import_section_general_desc">DNS（%1$d 个上游）、IPv6、MTU、日志级别与应用偏好</string>
+    <string name="backup_import_section_filters">应用过滤列表</string>
+    <string name="backup_import_section_filters_desc">过滤模式、%1$d 个已选应用、%2$d 个自动排除应用</string>
+    <string name="backup_import_section_unavailable">此备份不包含该部分</string>
+    <string name="action_import">导入</string>
+    <string name="backup_import_success">设置已恢复</string>
+    <string name="backup_import_failed_title">导入失败</string>
+    <string name="backup_file_too_large">备份文件超过 1 MiB 大小限制。</string>
+    <string name="backup_read_failed">无法读取所选文件。</string>
+    <string name="reset_defaults_title">恢复默认设置？</string>
+    <string name="reset_defaults_msg">所有自定义 DNS 服务器、网络规则与应用过滤列表都将恢复为出厂默认值。您已安装的 CA 根证书将保持不变。</string>
+    <string name="action_reset">恢复默认</string>
+    <string name="reset_defaults_success">已恢复默认设置</string>
 </resources>

@@ -295,6 +295,11 @@ func TestDoHUpstream_HTTP1_PoolReuseAndErrorDrain(t *testing.T) {
 			for err := range errCh {
 				t.Fatalf("burst %d failed: %v", b, err)
 			}
+			// Allow net/http.Transport's persistConn.readLoop goroutines to return
+			// closed connections to the idle pool before starting the next burst.
+			if b+1 < bursts {
+				time.Sleep(15 * time.Millisecond)
+			}
 		}
 
 		if got := h1Count.Load(); got != total {

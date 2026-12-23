@@ -1,5 +1,6 @@
 import SnirectCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject private var vpn: VPNManager
@@ -12,6 +13,16 @@ struct SettingsView: View {
     @State private var checking = false
     @State private var update: UpdateCheckResult?
     @State private var showUpdate = false
+
+    @State private var showExporter = false
+    @State private var exportDocument = SettingsBackupDocument()
+    @State private var showImporter = false
+    @State private var pendingImport: SettingsBackupImportPreview?
+    @State private var showImportConfirm = false
+    @State private var showResetConfirm = false
+    @State private var backupNoticeTitle = ""
+    @State private var backupNoticeMessage = ""
+    @State private var showBackupNotice = false
 
     private let github = URL(string: "https://github.com/xihale/snirect")!
 
@@ -36,6 +47,13 @@ struct SettingsView: View {
                 SectionTitle(L10n.string("settings.section.certificate", locale: locale))
             } footer: {
                 SectionTitle(L10n.string("settings.certificate.footer", locale: locale))
+            }
+            Section {
+                backupAndReset
+            } header: {
+                SectionTitle("备份与重置")
+            } footer: {
+                SectionTitle("导出文件仅包含网络与解析偏好设置，不包含 Root CA 私钥或日志。")
             }
             Section { about } header: { SectionTitle(L10n.string("settings.section.about", locale: locale)) }
         }
@@ -62,6 +80,58 @@ struct SettingsView: View {
         .sensoryFeedback(.selection, trigger: languageManager.language)
         .sheet(isPresented: $showCASetup) {
             CASetupSheet()
+        }
+        .fileExporter(
+            isPresented: $showExporter,
+            document: exportDocument,
+            contentType: .json,
+            defaultFilename: SettingsBackupLimits.defaultFilename
+        ) { result in
+            switch result {
+            case .success:
+                presentBackupNotice(title: "导出成功", message: "设置已保存为 JSON 备份文件。")
+            case let .failure(error):
+                presentBackupNotice(title: "导出失败", message: error.localizedDescription)
+            }
+        }
+        .fileImporter(
+            isPresented: $showImporter,
+            allowedContentTypes: [.json]
+        ) { result in
+            handleImportSelection(result)
+        }
+        .alert("确认导入设置", isPresented: $showImportConfirm, presenting: pendingImport) { preview in
+            Button("导入") {
+                vpn.applyImportedSettings(preview.settings)
+                pendingImport = nil
+                presentBackupNotice(
+                    title: "导入成功",
+                    message: "已恢复：\(preview.restoredFields.joined(separator: "、"))。"
+                )
+            }
+            Button("取消", role: .cancel) {
+                pendingImport = nil
+            }
+        } message: { preview in
+            Text(importPreviewMessage(preview))
+        }
+        .confirmationDialog(
+            "恢复默认设置？",
+            isPresented: $showResetConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("恢复默认", role: .destructive) {
+                vpn.resetSettingsToDefaults()
+                presentBackupNotice(title: "已恢复默认设置", message: "所有偏好设置已重置为出厂默认值，Root CA 证书保持不变。")
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("所有自定义 DNS、端口、IPv6 与日志级别都将恢复为出厂默认值，已安装的 Root CA 证书不受影响。")
+        }
+        .alert(backupNoticeTitle, isPresented: $showBackupNotice) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(backupNoticeMessage)
         }
     }
 
@@ -184,6 +254,76 @@ struct SettingsView: View {
         case .untrusted, .notGenerated: return Theme.warning
         case .unknown: return Theme.secondary
         }
+    }
+
+    @ViewBuilder private var backupAndReset: some View {
+        Button {
+            do {
+                let data = try vpn.exportSettingsBackupData()
+                exportDocument = SettingsBackupDocument(data: data)
+                showExporter = true
+            } catch {
+                presentBackupNotice(title: "导出失败", message: error.localizedDescription)
+            }
+        } label: {
+            Label("导出设置", systemImage: "square.and.arrow.up")
+        }
+
+        Button {
+            showImporter = true
+        } label: {
+            Label("导入设置", systemImage: "square.and.arrow.down")
+        }
+
+        Button(role: .destructive) {
+            showResetConfirm = true
+        } label: {
+            Label("恢复默认设置", systemImage: "arrow.counterclockwise")
+        }
+    }
+
+    private func handleImportSelection(_ result: Result<URL, Error>) {
+        do {
+            let url = try result.get()
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            if let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               fileSize > SettingsBackupLimits.maxBackupBytes
+            {
+                throw SettingsBackupError.fileTooLarge(
+                    actualBytes: fileSize,
+                    maxBytes: SettingsBackupLimits.maxBackupBytes
+                )
+            }
+
+            let data = try Data(contentsOf: url)
+            let preview = try vpn.previewSettingsBackup(from: data)
+            pendingImport = preview
+            showImportConfirm = true
+        } catch {
+            presentBackupNotice(title: "导入失败", message: error.localizedDescription)
+        }
+    }
+
+    private func importPreviewMessage(_ preview: SettingsBackupImportPreview) -> String {
+        var lines: [String] = []
+        if let platform = preview.sourcePlatform {
+            lines.append("来源平台：\(platform.uppercased())")
+        }
+        lines.append("将恢复以下设置：")
+        lines.append(preview.restoredFields.joined(separator: "、"))
+        return lines.joined(separator: "\n")
+    }
+
+    private func presentBackupNotice(title: String, message: String) {
+        backupNoticeTitle = title
+        backupNoticeMessage = message
+        showBackupNotice = true
     }
 
     @ViewBuilder private var about: some View {
@@ -721,6 +861,24 @@ private struct DNSUpstreamEditorSheet: View {
         guard let normalized = validation.normalized else { return }
         onSave(normalized)
         dismiss()
+    }
+}
+
+private struct SettingsBackupDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+
+    var data: Data
+
+    init(data: Data = Data()) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
     }
 }
 

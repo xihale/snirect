@@ -265,4 +265,31 @@
     <string name="home_filter_summary_whitelist">Allow (%1$d apps)</string>
     <string name="home_filter_summary_blacklist">Block (%1$d apps)</string>
     <string name="home_filter_auto_excluded_suffix"> · %1$d auto-excluded</string>
+
+    <!-- Backup & Reset -->
+    <string name="group_backup_reset">Backup &amp; Reset</string>
+    <string name="setting_export_settings">Export Settings</string>
+    <string name="setting_export_settings_desc">Save configuration to a JSON file (excludes CA key &amp; logs)</string>
+    <string name="setting_import_settings">Import Settings</string>
+    <string name="setting_import_settings_desc">Restore from a Snirect Android or iOS JSON backup</string>
+    <string name="setting_reset_defaults">Reset to Defaults</string>
+    <string name="setting_reset_defaults_desc">Restore factory settings while keeping your CA certificate</string>
+    <string name="backup_export_success">Settings exported successfully</string>
+    <string name="backup_export_failed">Failed to export settings: %1$s</string>
+    <string name="backup_import_title">Import Settings</string>
+    <string name="backup_import_source">Source: %1$s</string>
+    <string name="backup_import_section_general">General &amp; Network Settings</string>
+    <string name="backup_import_section_general_desc">DNS (%1$d upstreams), IPv6, MTU, log level, and app preferences</string>
+    <string name="backup_import_section_filters">App Filter Lists</string>
+    <string name="backup_import_section_filters_desc">Filter mode, %1$d selected apps, %2$d auto-excluded apps</string>
+    <string name="backup_import_section_unavailable">Not included in this backup</string>
+    <string name="action_import">Import</string>
+    <string name="backup_import_success">Settings restored successfully</string>
+    <string name="backup_import_failed_title">Import Failed</string>
+    <string name="backup_file_too_large">Backup file exceeds the 1 MiB size limit.</string>
+    <string name="backup_read_failed">Could not read the selected file.</string>
+    <string name="reset_defaults_title">Reset to Defaults?</string>
+    <string name="reset_defaults_msg">All custom DNS servers, network rules, and app filter lists will be restored to factory defaults. Your installed CA certificate will remain untouched.</string>
+    <string name="action_reset">Reset</string>
+    <string name="reset_defaults_success">Settings restored to defaults</string>
 </resources>
