@@ -35,10 +35,7 @@ jobs:
       - name: Test and zero-gVisor check
         run: |
           go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
-          if go list -deps ./ios/core | grep -qi gvisor; then
-            echo "::error::gVisor dependency leaked into ./ios/core"
-            exit 1
-          fi
+          make check-ios-deps
 
       - name: Install xtool
         run: |
