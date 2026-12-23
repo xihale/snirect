@@ -1,30 +1,42 @@
 package com.xihale.snirect.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ui.components.AppEmptyState
 import com.xihale.snirect.ui.components.AppScreenScaffold
+import com.xihale.snirect.ui.components.AppSearchField
 import com.xihale.snirect.ui.components.AppTopBarStyle
 import com.xihale.snirect.ui.components.PendingVpnRestartBanner
 import com.xihale.snirect.ui.theme.SnirectSpacing
@@ -45,12 +57,29 @@ fun AutoExcludeScreen(
 
     var excluded by remember { mutableStateOf(setOf<String>()) }
     var appInfo by remember { mutableStateOf<Map<String, AppItem>>(emptyMap()) }
+    var showAddPicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         repository.autoExcludedPackages.collect { excluded = it }
     }
     LaunchedEffect(excluded) {
         appInfo = InstalledAppsCache.resolvePackages(context, excluded)
+    }
+
+    if (showAddPicker) {
+        AutoExcludeAppPickerDialog(
+            excludedPackages = excluded,
+            onPick = { app ->
+                val updated = excluded + app.packageName
+                scope.launch { repository.setAutoExcludedPackages(updated) }
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.auto_exclude_added, app.label),
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = { showAddPicker = false }
+        )
     }
 
     AppScreenScaffold(
@@ -71,11 +100,25 @@ fun AutoExcludeScreen(
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
                 )
-                if (excluded.isNotEmpty()) {
-                    TextButton(onClick = {
-                        scope.launch { repository.setAutoExcludedPackages(emptySet()) }
-                    }) {
-                        Text(stringResource(R.string.auto_exclude_clear_all))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    TextButton(onClick = { showAddPicker = true }) {
+                        Icon(
+                            imageVector = Icons.Outlined.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(stringResource(R.string.action_add))
+                    }
+                    if (excluded.isNotEmpty()) {
+                        TextButton(onClick = {
+                            scope.launch { repository.setAutoExcludedPackages(emptySet()) }
+                        }) {
+                            Text(stringResource(R.string.auto_exclude_clear_all))
+                        }
                     }
                 }
             }
@@ -209,3 +252,244 @@ private fun AutoExcludeItem(
         }
     }
 }
+
+@Composable
+private fun AutoExcludeAppPickerDialog(
+    excludedPackages: Set<String>,
+    onPick: (AppItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val cached = InstalledAppsCache.peek()
+    var allApps by remember { mutableStateOf(cached?.apps ?: emptyList()) }
+    var isLoading by remember { mutableStateOf(cached == null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showSystemApps by remember { mutableStateOf(false) }
+
+    var canQueryPackages by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.QUERY_ALL_PACKAGES
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event != Lifecycle.Event.ON_RESUME) return@LifecycleEventObserver
+            canQueryPackages = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.QUERY_ALL_PACKAGES
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(canQueryPackages) {
+        if (!canQueryPackages) {
+            allApps = emptyList()
+            isLoading = false
+            return@LaunchedEffect
+        }
+        val snap = InstalledAppsCache.load(context)
+        allApps = snap.apps
+        isLoading = false
+    }
+
+    val candidates = remember(allApps, excludedPackages, searchQuery, showSystemApps, context.packageName) {
+        filterAutoExcludePickerApps(
+            allApps = allApps,
+            excludedPackages = excludedPackages,
+            ownPackageName = context.packageName,
+            searchQuery = searchQuery,
+            showSystemApps = showSystemApps
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.auto_exclude_add_dialog_title)) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when {
+                    !canQueryPackages -> {
+                        AppEmptyState(
+                            icon = Icons.Outlined.Apps,
+                            title = stringResource(R.string.app_list_no_permission_title),
+                            supportingText = stringResource(R.string.app_list_no_permission_hint)
+                        )
+                    }
+
+                    isLoading -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(200.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+
+                    else -> {
+                        AppSearchField(
+                            query = searchQuery,
+                            onQueryChange = { searchQuery = it },
+                            placeholder = stringResource(R.string.search_apps_placeholder)
+                        )
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { showSystemApps = !showSystemApps }
+                        ) {
+                            Switch(
+                                checked = showSystemApps,
+                                onCheckedChange = { showSystemApps = it },
+                                modifier = Modifier.scale(0.8f)
+                            )
+                            Text(
+                                text = stringResource(R.string.show_system_apps),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+
+                        if (candidates.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(180.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.no_apps_found),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 320.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                items(candidates, key = { it.packageName }) { app ->
+                                    AutoExcludePickerItem(
+                                        app = app,
+                                        onClick = { onPick(app) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_close))
+            }
+        }
+    )
+}
+
+@Composable
+private fun AutoExcludePickerItem(
+    app: AppItem,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val icon by produceState<ImageBitmap?>(
+        initialValue = InstalledAppsCache.peekIcon(app.packageName),
+        key1 = app.packageName
+    ) {
+        if (value == null) {
+            value = InstalledAppsCache.loadIcon(context, app.packageName)
+        }
+    }
+
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                modifier = Modifier.size(36.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    val resolvedIcon = icon
+                    if (resolvedIcon != null) {
+                        Image(
+                            bitmap = resolvedIcon,
+                            contentDescription = app.label,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Apps,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = app.label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = app.packageName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+internal fun filterAutoExcludePickerApps(
+    allApps: List<AppItem>,
+    excludedPackages: Set<String>,
+    ownPackageName: String,
+    searchQuery: String,
+    showSystemApps: Boolean
+): List<AppItem> = allApps.asSequence()
+    .filter { it.packageName != ownPackageName }
+    .filter { it.packageName !in excludedPackages }
+    .filter { showSystemApps || !it.isSystem }
+    .filter {
+        if (searchQuery.isBlank()) {
+            true
+        } else {
+            it.label.contains(searchQuery, ignoreCase = true) ||
+                it.packageName.contains(searchQuery, ignoreCase = true)
+        }
+    }
+    .toList()

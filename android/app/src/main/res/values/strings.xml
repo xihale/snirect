@@ -265,4 +265,19 @@
     <string name="empty_logs_search_hint">No logs match your search. Try a different keyword.</string>
     <string name="empty_logs_filter_hint">No logs recorded at this level yet. Switch to All to view other logs.</string>
     <string name="empty_logs_hint">Logs will appear here once the VPN service starts.</string>
+
+    <!-- Split-Tunnel Batch Actions, Conflict Badge & Manual Exclude Picker -->
+    <string name="action_select_all">Select all</string>
+    <string name="action_clear_selection">Clear</string>
+    <string name="badge_auto_excluded_conflict">Auto-excluded (bypassed)</string>
+    <string name="auto_exclude_add_dialog_title">Add App to Auto-Excluded</string>
+    <string name="auto_exclude_added">Added %1$s to auto-excluded apps.</string>
+    <string name="action_close">Close</string>
+
+    <!-- Home Status Summary Card -->
+    <string name="home_status_uptime">Session Uptime</string>
+    <string name="home_status_filter_mode">App Filtering</string>
+    <string name="home_filter_summary_whitelist">Allow (%1$d apps)</string>
+    <string name="home_filter_summary_blacklist">Block (%1$d apps)</string>
+    <string name="home_filter_auto_excluded_suffix"> · %1$d auto-excluded</string>
 </resources>
