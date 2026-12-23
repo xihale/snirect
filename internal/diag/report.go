@@ -167,8 +167,8 @@ func buildConfigSummary(input ReportInput) ConfigSummary {
 	}
 	summary.CheckHostnameAllow = len(cfg.CheckHostnameAllow)
 	summary.IPv6 = cfg.IPv6
-	switch {
-	case cfg.ECS == "" || cfg.ECS == "auto":
+	switch cfg.ECS {
+	case "", "auto":
 		summary.ECS = cfg.ECS
 	default:
 		summary.ECS = "[REDACTED_CIDR]"

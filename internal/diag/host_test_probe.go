@@ -36,7 +36,7 @@ func ParseHostTarget(raw string, defaultPort string) (string, string, error) {
 		s = s[:idx]
 	}
 
-	host := s
+	var host string
 	port := defaultPort
 	if h, p, err := net.SplitHostPort(s); err == nil {
 		host = h
