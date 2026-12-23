@@ -42,6 +42,7 @@ type dnsCacheKey struct {
 type cacheEntry struct {
 	ip           string
 	negative     bool
+	rcode        int
 	expiresAt    time.Time
 	lastAccessed atomic.Int64 // UnixNano, updated lock-free under RLock
 }
@@ -54,8 +55,9 @@ type ipRecord struct {
 var errNegativeCacheHit = errors.New("dns negative cache hit")
 
 type negativeDNSError struct {
-	ttl time.Duration
-	err error
+	ttl   time.Duration
+	rcode int
+	err   error
 }
 
 func (e *negativeDNSError) Error() string { return e.err.Error() }
@@ -463,7 +465,7 @@ func (r *Resolver) queryDNS(ctx context.Context, target string, qType uint16, cl
 	if reply.Rcode != dns.RcodeSuccess {
 		err := fmt.Errorf("dns rcode %s from %s", dns.RcodeToString[reply.Rcode], addr)
 		if reply.Rcode == dns.RcodeNameError {
-			return nil, "", &negativeDNSError{ttl: r.negativeTTLFromMsg(reply), err: err}
+			return nil, "", &negativeDNSError{ttl: r.negativeTTLFromMsg(reply), rcode: dns.RcodeNameError, err: err}
 		}
 		return nil, "", err
 	}
@@ -482,34 +484,72 @@ func (r *Resolver) queryDNS(ctx context.Context, target string, qType uint16, cl
 	}
 	if len(records) == 0 {
 		return nil, "", &negativeDNSError{
-			ttl: r.negativeTTLFromMsg(reply),
-			err: fmt.Errorf("no records of type %d found", qType),
+			ttl:   r.negativeTTLFromMsg(reply),
+			rcode: dns.RcodeSuccess,
+			err:   fmt.Errorf("no records of type %d found", qType),
 		}
 	}
 	return records, addr, nil
 }
 
 type lookupResult struct {
-	ip  string
-	ttl uint32
+	ip       string
+	ttl      uint32
+	negative bool
+	rcode    int
+	negErr   error
 }
 
 func sfLookupKey(host string, qType uint16) string {
 	return host + ":" + strconv.FormatUint(uint64(qType), 10)
 }
 
+// LookupRecord resolves a single A or AAAA record through the shared DNS cache
+// and singleflight group, returning the resolved IP, remaining record TTL, and
+// DNS response code (RcodeSuccess for positive or NODATA, RcodeNameError for
+// NXDOMAIN). Transport and server errors return RcodeServerFailure with a
+// non-nil error.
+func (r *Resolver) LookupRecord(ctx context.Context, host string, qType uint16) (string, uint32, int, error) {
+	if qType != dns.TypeA && qType != dns.TypeAAAA {
+		return "", 0, dns.RcodeNotImplemented, fmt.Errorf("unsupported record type %d", qType)
+	}
+	target := strings.ToLower(strings.TrimSuffix(host, "."))
+	lr, err := r.lookupTypeEntry(ctx, target, qType, nil)
+	if err != nil {
+		return "", 0, dns.RcodeServerFailure, err
+	}
+	if lr.negative {
+		return "", 0, lr.rcode, nil
+	}
+	return lr.ip, lr.ttl, dns.RcodeSuccess, nil
+}
+
 // lookupType returns the first A or AAAA record for the target. It consults
 // the shared DNS cache first and stores upstream answers under the record's
 // TTL, so repeated lookups do not re-query upstreams.
 func (r *Resolver) lookupType(ctx context.Context, target string, qType uint16, clientIP net.IP) (string, uint32, error) {
-	if ip, neg, ok := r.getCacheEntry(target, qType); ok {
-		if neg {
-			return "", 0, errNegativeCacheHit
+	lr, err := r.lookupTypeEntry(ctx, target, qType, clientIP)
+	if err != nil {
+		return "", 0, err
+	}
+	if lr.negative {
+		if lr.negErr != nil {
+			return "", 0, lr.negErr
 		}
-		return ip, 0, nil
+		return "", 0, errNegativeCacheHit
+	}
+	return lr.ip, lr.ttl, nil
+}
+
+func (r *Resolver) lookupTypeEntry(ctx context.Context, target string, qType uint16, clientIP net.IP) (lookupResult, error) {
+	if ip, ttl, neg, rcode, ok := r.getCacheEntryWithTTL(target, qType); ok {
+		return lookupResult{ip: ip, ttl: ttl, negative: neg, rcode: rcode}, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return "", 0, err
+		return lookupResult{}, err
+	}
+	if r.backend == nil {
+		return lookupResult{}, fmt.Errorf("dns backend not configured")
 	}
 
 	sfKey := sfLookupKey(target, qType)
@@ -518,11 +558,8 @@ func (r *Resolver) lookupType(ctx context.Context, target string, qType uint16, 
 		defer r.untrackLookupSF(sfKey)
 
 		epoch := r.cacheEpoch.Load()
-		if ip, neg, ok := r.getCacheEntry(target, qType); ok {
-			if neg {
-				return nil, errNegativeCacheHit
-			}
-			return lookupResult{ip: ip, ttl: 0}, nil
+		if ip, ttl, neg, rcode, ok := r.getCacheEntryWithTTL(target, qType); ok {
+			return lookupResult{ip: ip, ttl: ttl, negative: neg, rcode: rcode}, nil
 		}
 
 		// Detached bounded timeout prevents one caller's cancellation from aborting peers.
@@ -532,28 +569,31 @@ func (r *Resolver) lookupType(ctx context.Context, target string, qType uint16, 
 		records, addr, err := r.queryDNS(flightCtx, target, qType, clientIP)
 		if err != nil {
 			var negErr *negativeDNSError
-			if errors.As(err, &negErr) && r.cacheEpoch.Load() == epoch {
-				r.setNegativeCache(target, qType, negErr.ttl)
+			if errors.As(err, &negErr) {
+				if r.cacheEpoch.Load() == epoch {
+					r.setNegativeCacheWithRcode(target, qType, negErr.ttl, negErr.rcode)
+				}
+				return lookupResult{negative: true, rcode: negErr.rcode, negErr: negErr}, nil
 			}
 			return nil, err
 		}
 		first := records[0]
-		logger.DNS().Debug("dns query resolved", "target", target, "ip", first.ip, "type", dns.TypeToString[qType], "ttl", first.ttl, "upstream", addr)
+		ttl := normalizeCacheTTL(first.ttl)
+		logger.DNS().Debug("dns query resolved", "target", target, "ip", first.ip, "type", dns.TypeToString[qType], "ttl", ttl, "upstream", addr)
 		if r.cacheEpoch.Load() == epoch {
-			r.setCache(target, first.ip, qType, first.ttl)
+			r.setCache(target, first.ip, qType, ttl)
 		}
-		return lookupResult(first), nil
+		return lookupResult{ip: first.ip, ttl: ttl, rcode: dns.RcodeSuccess}, nil
 	})
 
 	select {
 	case <-ctx.Done():
-		return "", 0, ctx.Err()
+		return lookupResult{}, ctx.Err()
 	case res := <-ch:
 		if res.Err != nil {
-			return "", 0, res.Err
+			return lookupResult{}, res.Err
 		}
-		lr := res.Val.(lookupResult)
-		return lr.ip, lr.ttl, nil
+		return res.Val.(lookupResult), nil
 	}
 }
 
@@ -650,6 +690,11 @@ func (r *Resolver) getCache(host string, qType uint16) (string, bool) {
 }
 
 func (r *Resolver) getCacheEntry(host string, qType uint16) (string, bool, bool) {
+	ip, _, neg, _, ok := r.getCacheEntryWithTTL(host, qType)
+	return ip, neg, ok
+}
+
+func (r *Resolver) getCacheEntryWithTTL(host string, qType uint16) (string, uint32, bool, int, bool) {
 	key := dnsCacheKey{host: host, qType: qType}
 	now := time.Now()
 
@@ -659,35 +704,51 @@ func (r *Resolver) getCacheEntry(host string, qType uint16) (string, bool, bool)
 		entry.lastAccessed.Store(now.UnixNano())
 		ip := entry.ip
 		neg := entry.negative
+		rcode := entry.rcode
+		rem := entry.expiresAt.Sub(now)
 		r.cacheMu.RUnlock()
-		return ip, neg, true
+		ttl := uint32(rem / time.Second)
+		if ttl == 0 {
+			ttl = 1
+		}
+		return ip, ttl, neg, rcode, true
 	}
 	r.cacheMu.RUnlock()
-	return "", false, false
+	return "", 0, false, 0, false
+}
+
+func normalizeCacheTTL(ttl uint32) uint32 {
+	if ttl == 0 {
+		return 60 // Minimum 1m
+	}
+	if ttl > 86400 {
+		return 86400 // Maximum 24h
+	}
+	return ttl
 }
 
 func (r *Resolver) setCache(host, ip string, qType uint16, ttl uint32) {
-	if ttl == 0 {
-		ttl = 60 // Minimum 1m
-	}
-	if ttl > 86400 {
-		ttl = 86400 // Maximum 24h
-	}
-	r.putCacheEntry(dnsCacheKey{host: host, qType: qType}, ip, false, time.Duration(ttl)*time.Second)
+	ttl = normalizeCacheTTL(ttl)
+	r.putCacheEntry(dnsCacheKey{host: host, qType: qType}, ip, false, dns.RcodeSuccess, time.Duration(ttl)*time.Second)
 }
 
 func (r *Resolver) setNegativeCache(host string, qType uint16, ttl time.Duration) {
+	r.setNegativeCacheWithRcode(host, qType, ttl, dns.RcodeSuccess)
+}
+
+func (r *Resolver) setNegativeCacheWithRcode(host string, qType uint16, ttl time.Duration, rcode int) {
 	if ttl <= 0 {
 		ttl = r.negCacheTTL()
 	}
-	r.putCacheEntry(dnsCacheKey{host: host, qType: qType}, "", true, ttl)
+	r.putCacheEntry(dnsCacheKey{host: host, qType: qType}, "", true, rcode, ttl)
 }
 
-func (r *Resolver) putCacheEntry(key dnsCacheKey, ip string, negative bool, ttl time.Duration) {
+func (r *Resolver) putCacheEntry(key dnsCacheKey, ip string, negative bool, rcode int, ttl time.Duration) {
 	now := time.Now()
 	entry := &cacheEntry{
 		ip:        ip,
 		negative:  negative,
+		rcode:     rcode,
 		expiresAt: now.Add(ttl),
 	}
 	entry.lastAccessed.Store(now.UnixNano())

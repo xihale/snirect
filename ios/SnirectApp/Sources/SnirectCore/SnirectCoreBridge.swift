@@ -13,7 +13,30 @@ public struct StartProxyResult: Codable, Sendable {
     public let ok: Bool
     public let port: Int?
     public let addr: String?
+    public let matchDomains: [String]?
     public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case port
+        case addr
+        case matchDomains = "match_domains"
+        case error
+    }
+
+    public init(
+        ok: Bool,
+        port: Int? = nil,
+        addr: String? = nil,
+        matchDomains: [String]? = nil,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.port = port
+        self.addr = addr
+        self.matchDomains = matchDomains
+        self.error = error
+    }
 }
 
 public struct StopResult: Codable, Sendable {
@@ -61,11 +84,12 @@ public struct UpdateCheckResult: Codable, Sendable {
     }
 }
 
-public struct ProxyStatus: Codable, Sendable {
+public struct ProxyStatus: Codable, Equatable, Sendable {
     public let running: Bool
     public let port: Int
     public let addr: String
     public let uptimeSec: Int64
+    public let startedAtUnix: Int64
     public let lastError: String
 
     enum CodingKeys: String, CodingKey {
@@ -73,6 +97,7 @@ public struct ProxyStatus: Codable, Sendable {
         case port
         case addr
         case uptimeSec = "uptime_sec"
+        case startedAtUnix = "started_at_unix"
         case lastError = "last_error"
     }
 
@@ -81,13 +106,71 @@ public struct ProxyStatus: Codable, Sendable {
         port: Int = 0,
         addr: String = "",
         uptimeSec: Int64 = 0,
+        startedAtUnix: Int64 = 0,
         lastError: String = ""
     ) {
         self.running = running
         self.port = port
         self.addr = addr
         self.uptimeSec = uptimeSec
+        self.startedAtUnix = startedAtUnix
         self.lastError = lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        running = try c.decode(Bool.self, forKey: .running)
+        port = try c.decode(Int.self, forKey: .port)
+        addr = try c.decode(String.self, forKey: .addr)
+        uptimeSec = try c.decodeIfPresent(Int64.self, forKey: .uptimeSec) ?? 0
+        startedAtUnix = try c.decodeIfPresent(Int64.self, forKey: .startedAtUnix) ?? 0
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+    }
+
+    public var startedAt: Date? {
+        startedAtUnix > 0 ? Date(timeIntervalSince1970: TimeInterval(startedAtUnix)) : nil
+    }
+
+    public static func == (lhs: ProxyStatus, rhs: ProxyStatus) -> Bool {
+        lhs.running == rhs.running
+            && lhs.port == rhs.port
+            && lhs.addr == rhs.addr
+            && lhs.startedAtUnix == rhs.startedAtUnix
+            && lhs.lastError == rhs.lastError
+    }
+}
+
+public struct LogDelta: Codable, Equatable, Sendable {
+    public let nextSeq: UInt64
+    public let generation: UInt64
+    public let reset: Bool
+    public let lines: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case nextSeq = "next_seq"
+        case generation
+        case reset
+        case lines
+    }
+
+    public init(
+        nextSeq: UInt64 = 0,
+        generation: UInt64 = 0,
+        reset: Bool = false,
+        lines: [String] = []
+    ) {
+        self.nextSeq = nextSeq
+        self.generation = generation
+        self.reset = reset
+        self.lines = lines
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nextSeq = try c.decode(UInt64.self, forKey: .nextSeq)
+        generation = try c.decode(UInt64.self, forKey: .generation)
+        reset = try c.decodeIfPresent(Bool.self, forKey: .reset) ?? false
+        lines = try c.decodeIfPresent([String].self, forKey: .lines) ?? []
     }
 }
 
@@ -128,7 +211,7 @@ public enum SnirectCoreBridge {
             takeCString(SnirectStartProxy(cJSON))
         }
         return decode(StartProxyResult.self, from: raw)
-            ?? StartProxyResult(ok: false, port: nil, addr: nil, error: "Invalid core response: \(raw)")
+            ?? StartProxyResult(ok: false, port: nil, addr: nil, matchDomains: nil, error: "Invalid core response: \(raw)")
     }
 
     public static func stopProxy() -> StopResult {
@@ -159,6 +242,15 @@ public enum SnirectCoreBridge {
 
     public static func getLogs(maxLines: Int = 200) -> String {
         takeCString(SnirectGetLogs(Int32(maxLines)))
+    }
+
+    public static func getLogsSinceJSON(afterSeq: UInt64, maxLines: Int = 200) -> String {
+        takeCString(SnirectGetLogsSince(afterSeq, Int32(maxLines)))
+    }
+
+    public static func getLogsSince(afterSeq: UInt64, maxLines: Int = 200) -> LogDelta? {
+        let raw = getLogsSinceJSON(afterSeq: afterSeq, maxLines: maxLines)
+        return decode(LogDelta.self, from: raw)
     }
 
     public static func clearLogs() {

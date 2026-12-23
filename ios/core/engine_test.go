@@ -13,12 +13,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/xihale/snirect/internal/logger"
+	"github.com/xihale/snirect/internal/proxy"
+	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/update"
 )
 
@@ -92,9 +95,11 @@ func TestProxyStartStopLifecycleAndStatus(t *testing.T) {
 	if err := json.Unmarshal([]byte(eng.getStatus()), &st); err != nil {
 		t.Fatalf("unmarshal initial status: %v", err)
 	}
-	if st.Running || st.Port != 0 {
+	if st.Running || st.Port != 0 || st.StartedAtUnix != 0 {
 		t.Fatalf("expected stopped initial status, got %+v", st)
 	}
+
+	beforeStart := time.Now().Unix()
 
 	// Start proxy with empty config (uses defaults + auto port).
 	rawStart := eng.startProxy("{}")
@@ -124,12 +129,16 @@ func TestProxyStartStopLifecycleAndStatus(t *testing.T) {
 		t.Fatalf("expected idempotent start on port %d, got %+v", startResp.Port, startResp2)
 	}
 
-	// Status reports running.
+	// Status reports running with started_at_unix populated.
+	afterStart := time.Now().Unix()
 	if err := json.Unmarshal([]byte(eng.getStatus()), &st); err != nil {
 		t.Fatalf("unmarshal running status: %v", err)
 	}
 	if !st.Running || st.Port != startResp.Port || st.Addr != startResp.Addr {
 		t.Fatalf("unexpected running status: %+v", st)
+	}
+	if st.StartedAtUnix < beforeStart || st.StartedAtUnix > afterStart {
+		t.Fatalf("expected started_at_unix in [%d, %d], got %d", beforeStart, afterStart, st.StartedAtUnix)
 	}
 
 	// Stop proxy cleanly.
@@ -146,7 +155,7 @@ func TestProxyStartStopLifecycleAndStatus(t *testing.T) {
 	if err := json.Unmarshal([]byte(eng.getStatus()), &st); err != nil {
 		t.Fatalf("unmarshal stopped status: %v", err)
 	}
-	if st.Running || st.Port != 0 {
+	if st.Running || st.Port != 0 || st.StartedAtUnix != 0 {
 		t.Fatalf("expected stopped status after stopProxy, got %+v", st)
 	}
 
@@ -167,6 +176,132 @@ func TestStartProxyInvalidConfigJSON(t *testing.T) {
 	}
 	if resp.OK || resp.Error == "" {
 		t.Fatalf("expected ok=false with error, got %+v", resp)
+	}
+}
+
+func TestStartProxyExportsMatchDomains(t *testing.T) {
+	dir := t.TempDir()
+	eng := &coreEngine{}
+	eng.setDataDir(dir)
+
+	loadedRules, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules() failed: %v", err)
+	}
+	suffixes, exacts := loadedRules.ExportDomains()
+
+	rawStart := eng.startProxy("{}")
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil {
+		t.Fatalf("unmarshal start response: %v (raw=%s)", err, rawStart)
+	}
+	if !startResp.OK {
+		t.Fatalf("expected start ok=true, got %+v", startResp)
+	}
+	defer eng.stopProxy()
+
+	domains := startResp.MatchDomains
+	if len(domains) == 0 {
+		t.Fatalf("expected non-empty match_domains")
+	}
+	if !slices.IsSorted(domains) {
+		t.Fatalf("expected match_domains to be sorted")
+	}
+
+	seen := make(map[string]struct{}, len(domains))
+	for _, d := range domains {
+		if d == "" || strings.TrimSpace(d) != d {
+			t.Errorf("invalid empty or untrimmed match_domain %q", d)
+		}
+		if net.ParseIP(d) != nil {
+			t.Errorf("bare IP literal %q must not appear in match_domains", d)
+		}
+		if _, dup := seen[d]; dup {
+			t.Errorf("duplicate match_domain %q", d)
+		}
+		seen[d] = struct{}{}
+	}
+
+	for _, s := range suffixes {
+		if _, ok := seen[s]; !ok {
+			t.Errorf("exported suffix %q missing from match_domains", s)
+		}
+	}
+	for _, e := range exacts {
+		if _, ok := seen[e]; !ok {
+			t.Errorf("exported exact host %q missing from match_domains", e)
+		}
+	}
+	for _, h := range proxy.HookDomains() {
+		covered := false
+		for _, d := range domains {
+			if h == d || strings.HasSuffix(h, "."+d) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			t.Errorf("hook domain %q is not covered by match_domains", h)
+		}
+	}
+
+	// Idempotent second start must also return the same match_domains.
+	rawStart2 := eng.startProxy("{}")
+	var startResp2 startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart2), &startResp2); err != nil {
+		t.Fatalf("unmarshal second start response: %v", err)
+	}
+	if !slices.Equal(startResp2.MatchDomains, domains) {
+		t.Fatalf("idempotent startProxy returned different match_domains: got %d, want %d", len(startResp2.MatchDomains), len(domains))
+	}
+}
+
+func TestBuildMatchDomainsMergesHooksAndFiltersIPs(t *testing.T) {
+	r := rules.NewRules()
+	r.AlterHostname = map[string]string{
+		"*github.com": "",
+		"1.2.3.4":     "",
+	}
+	r.Hosts = map[string]string{
+		"docker.io":            "1.2.3.4",
+		"registry-1.docker.io": "1.2.3.4",
+		"2001:db8::1":          "2001:db8::1",
+	}
+	r.Init()
+
+	got := buildMatchDomains(r, []string{
+		"github.com",
+		"www.github.com",        // covered by suffix github.com
+		"codeload.github.com",   // covered by suffix github.com
+		"HookOnly.Example.COM.", // uncovered hook-only domain
+		"127.0.0.1",             // bare IP literal must be excluded
+		"   ",                   // blank entry must be excluded
+	})
+
+	want := []string{"docker.io", "github.com", "hookonly.example.com", "registry-1.docker.io"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("buildMatchDomains() = %v, want %v", got, want)
+	}
+}
+
+func TestStartProxyAbortsWhenMatchDomainsEmpty(t *testing.T) {
+	eng := &coreEngine{
+		loadRules: func() (*rules.Rules, error) {
+			r := rules.NewRules()
+			r.Init()
+			return r, nil
+		},
+		hookDomains: func() []string { return nil },
+	}
+	eng.setDataDir(t.TempDir())
+
+	raw := eng.startProxy("{}")
+	var resp startProxyResponse
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v (raw=%s)", err, raw)
+	}
+	if resp.OK || !strings.Contains(resp.Error, "empty") {
+		t.Fatalf("expected ok=false with empty domain list error, got %+v", resp)
 	}
 }
 
@@ -443,6 +578,117 @@ func TestLogSinkConcurrentAppendAndGetLogs(t *testing.T) {
 	}
 	if len(data) != 0 {
 		t.Fatalf("expected truncated tunnel.log (0 bytes) after clear, got %d bytes", len(data))
+	}
+}
+
+func TestLogSinkGetLogsSinceDeltasEvictionAndClear(t *testing.T) {
+	sink := newLogSink()
+
+	decodeDelta := func(raw string) logDeltaResponse {
+		t.Helper()
+		var resp logDeltaResponse
+		if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+			t.Fatalf("unmarshal log delta: %v (raw=%s)", err, raw)
+		}
+		return resp
+	}
+
+	// Empty initial snapshot.
+	initial := decodeDelta(sink.getLogsSince(0, 50))
+	if !initial.Reset || initial.NextSeq != 0 || initial.Generation == 0 || len(initial.Lines) != 0 {
+		t.Fatalf("unexpected empty initial delta: %+v", initial)
+	}
+	baseGen := initial.Generation
+
+	// Append 3 lines and read initial snapshot with afterSeq=0.
+	sink.appendLine("line-1")
+	sink.appendLine("line-2")
+	sink.appendLine("line-3")
+
+	snap := decodeDelta(sink.getLogsSince(0, 50))
+	if !snap.Reset || snap.NextSeq != 3 || snap.Generation != baseGen {
+		t.Fatalf("unexpected snapshot metadata: %+v", snap)
+	}
+	if strings.Join(snap.Lines, ",") != "line-1,line-2,line-3" {
+		t.Fatalf("unexpected snapshot lines: %v", snap.Lines)
+	}
+
+	// Empty no-op delta when caught up.
+	noop := decodeDelta(sink.getLogsSince(snap.NextSeq, 50))
+	if noop.Reset || noop.NextSeq != 3 || noop.Generation != baseGen || len(noop.Lines) != 0 {
+		t.Fatalf("expected no-op delta, got %+v", noop)
+	}
+
+	// Incremental delta returns only newly appended lines.
+	sink.appendLine("line-4")
+	sink.appendLine("line-5")
+	inc := decodeDelta(sink.getLogsSince(snap.NextSeq, 50))
+	if inc.Reset || inc.NextSeq != 5 || inc.Generation != baseGen {
+		t.Fatalf("unexpected incremental metadata: %+v", inc)
+	}
+	if strings.Join(inc.Lines, ",") != "line-4,line-5" {
+		t.Fatalf("unexpected incremental lines: %v", inc.Lines)
+	}
+
+	// Unread lines exceeding maxLines triggers bounded reset snapshot.
+	for i := 6; i <= 25; i++ {
+		sink.appendLine(fmt.Sprintf("line-%d", i))
+	}
+	capped := decodeDelta(sink.getLogsSince(inc.NextSeq, 5))
+	if !capped.Reset || capped.NextSeq != 25 || len(capped.Lines) != 5 {
+		t.Fatalf("expected capped reset snapshot of 5 lines, got %+v", capped)
+	}
+	if capped.Lines[0] != "line-21" || capped.Lines[4] != "line-25" {
+		t.Fatalf("unexpected capped lines: %v", capped.Lines)
+	}
+
+	// Ring-buffer eviction beyond maxLogRingSize triggers reset: true with bounded snapshot.
+	staleSeq := capped.NextSeq
+	for i := 0; i < maxLogRingSize+40; i++ {
+		sink.appendLine(fmt.Sprintf("evict-%04d", i))
+	}
+	evicted := decodeDelta(sink.getLogsSince(staleSeq, 10))
+	wantLastSeq := staleSeq + uint64(maxLogRingSize+40)
+	if !evicted.Reset || evicted.NextSeq != wantLastSeq || len(evicted.Lines) != 10 {
+		t.Fatalf("expected eviction reset snapshot, got %+v", evicted)
+	}
+	if evicted.Lines[0] != fmt.Sprintf("evict-%04d", maxLogRingSize+30) || evicted.Lines[9] != fmt.Sprintf("evict-%04d", maxLogRingSize+39) {
+		t.Fatalf("unexpected evicted snapshot bounds: %v", evicted.Lines)
+	}
+
+	// Future/restarted cursor (afterSeq > next_seq) triggers reset: true.
+	restarted := decodeDelta(sink.getLogsSince(evicted.NextSeq+999, 5))
+	if !restarted.Reset || restarted.NextSeq != evicted.NextSeq || len(restarted.Lines) != 5 {
+		t.Fatalf("expected reset for future cursor, got %+v", restarted)
+	}
+
+	// Clear bumps generation and empties buffer.
+	sink.clear()
+	afterClearNoop := decodeDelta(sink.getLogsSince(evicted.NextSeq, 50))
+	if afterClearNoop.Generation != baseGen+1 || len(afterClearNoop.Lines) != 0 {
+		t.Fatalf("expected generation bump (%d) and empty lines after clear, got %+v", baseGen+1, afterClearNoop)
+	}
+	// Stale cursor before clear sees reset: true and empty lines.
+	afterClearStale := decodeDelta(sink.getLogsSince(evicted.NextSeq-1, 50))
+	if !afterClearStale.Reset || afterClearStale.Generation != baseGen+1 || len(afterClearStale.Lines) != 0 {
+		t.Fatalf("expected reset and generation bump for stale cursor after clear, got %+v", afterClearStale)
+	}
+
+	// Appending after clear preserves bumped generation and returns new lines.
+	sink.appendLine("post-clear-1")
+	postClear := decodeDelta(sink.getLogsSince(afterClearNoop.NextSeq, 50))
+	if postClear.Generation != baseGen+1 || postClear.NextSeq != afterClearNoop.NextSeq+1 {
+		t.Fatalf("unexpected post-clear delta metadata: %+v", postClear)
+	}
+	if strings.Join(postClear.Lines, ",") != "post-clear-1" {
+		t.Fatalf("unexpected post-clear lines: %v", postClear.Lines)
+	}
+
+	// Reset also bumps generation.
+	sink.reset()
+	afterReset := decodeDelta(sink.getLogsSince(postClear.NextSeq, 50))
+	if afterReset.Generation != baseGen+2 || len(afterReset.Lines) != 0 {
+		t.Fatalf("expected generation bump (%d) after reset, got %+v", baseGen+2, afterReset)
 	}
 }
 

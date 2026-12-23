@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
 )
@@ -48,6 +49,7 @@ func newTransport(r *rules.Rules) *http.Transport {
 	return &http.Transport{
 		Proxy:             nil, // never inherit HTTP_PROXY (loop / chicken-egg)
 		ForceAttemptHTTP2: false,
+		DialContext:       keepalive.NewNoKeepAliveDialer(30 * time.Second).DialContext,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialTLS(ctx, r, addr)
 		},
@@ -63,7 +65,7 @@ func dialTLS(ctx context.Context, r *rules.Rules, addr string) (net.Conn, error)
 	if mapped, ok := r.GetHost(host); ok && mapped != "" {
 		ip = mapped
 	}
-	raw, err := (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
+	raw, err := keepalive.NewNoKeepAliveDialer(30*time.Second).DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
 	if err != nil {
 		return nil, err
 	}

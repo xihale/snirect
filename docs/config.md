@@ -54,11 +54,21 @@ logfile = ""                   # 留空输出到控制台；相对路径相对�
 - **证书校验（`check_hostname` / `check_hostname_allow`）**：仅作用于被规则或站点钩子拦截（MITM）的域名；无规则站点直接原样透传 TLS，不受此配置影响。`check_hostname_allow` 非空时整体替代 `check_hostname`（域名模式语法见 [内置规则与分流导出](rules.md)）。
 - **引导 DNS（`bootstrap_dns`）**：当 `DNS.nameserver` 包含域名形式的 DoH/DoT 地址时，使用 `bootstrap_dns` 解析上游域名，因此 `bootstrap_dns` 必须填写 IP 字面量（如 `tls://223.5.5.5`、`1.1.1.1:53`）。
 
-## PAC 脚本（`pac`）
+## PAC 脚本（动态生成与 `pac.custom` 覆盖）
 
-配置目录下的 `pac` 文件在开启系统代理时通过 `http://<host>:<port>/pac/` 下发给系统。文件内可使用以下占位符：
+开启系统代理时，Snirect 会通过 `http://<host>:<port>/pac/` 根据当前内置规则在内存中**动态生成** PAC 脚本，升级版本后无需重置即可自动同步最新域名。
+
+如需自定义 PAC 分流规则，可先导出当前生成的脚本作为起点，编辑后保存到配置目录的 `pac.custom`：
+
+```bash
+snirect rules export pac > ~/.config/snirect/pac.custom
+```
+
+当 `pac.custom` 存在时，Snirect 会优先提供该文件（自动替换其中的占位符）：
 
 - `{{host}}`：替换为 `server.pac_host`
 - `{{port}}`：替换为实际监听端口
 
-将不需要走代理或使用证书固定（Certificate Pinning，如网银、部分桌面客户端）的域名从 `pac` 中排除，即可让对应流量直连而不经过本地代理。
+从旧版本升级时，未修改过的默认 `pac` 文件会被自动忽略并切换为动态生成；若检测到用户手动修改过的旧 `pac` 文件，启动时会自动迁移为 `pac.custom` 以保留自定义规则。
+
+将不需要走代理或使用证书固定（Certificate Pinning，如网银、部分桌面客户端）的域名在自定义 PAC 中返回 `DIRECT`，即可让对应流量直连而不经过本地代理。

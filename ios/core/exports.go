@@ -58,6 +58,11 @@ func SnirectGetLogs(maxLines C.int) *C.char {
 	return C.CString(defaultEngine.getLogs(int(maxLines)))
 }
 
+//export SnirectGetLogsSince
+func SnirectGetLogsSince(afterSeq C.ulonglong, maxLines C.int) *C.char {
+	return C.CString(defaultEngine.getLogsSince(uint64(afterSeq), int(maxLines)))
+}
+
 //export SnirectClearLogs
 func SnirectClearLogs() {
 	defaultEngine.clearLogs()
