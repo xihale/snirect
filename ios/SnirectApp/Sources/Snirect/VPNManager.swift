@@ -45,6 +45,13 @@ final class VPNManager: ObservableObject {
     private var isLogsVisible: Bool = false
     private var isUserInitiatedDisconnect: Bool = false
     private var isExpectingConnection: Bool = false
+    private var lastLogSeq: UInt64 = 0
+    private var lastLogGeneration: UInt64 = 0
+    private var hasLogCursor: Bool = false
+    private var nextLogEntryID: Int = 0
+
+    private static let maxCachedLogEntries = 500
+    private static let logPollIntervalSeconds: Double = 5.0
 
     static let fallbackShortVersion = "0.1.0"
     static let betaPrereleaseSuffix = "-beta.1"
@@ -189,7 +196,21 @@ final class VPNManager: ObservableObject {
     }
 
     var uptimeText: String {
-        let clamped = max(0, proxyStatus.uptimeSec)
+        uptimeText(at: Date())
+    }
+
+    func uptimeText(at now: Date) -> String {
+        let elapsed: Int64
+        if let startedAt = proxyStatus.startedAt {
+            elapsed = max(0, Int64(now.timeIntervalSince(startedAt)))
+        } else {
+            elapsed = max(0, proxyStatus.uptimeSec)
+        }
+        return Self.formatUptime(elapsed)
+    }
+
+    private static func formatUptime(_ seconds: Int64) -> String {
+        let clamped = max(0, seconds)
         let hours = clamped / 3600
         let minutes = (clamped % 3600) / 60
         let secs = clamped % 60
@@ -399,8 +420,13 @@ final class VPNManager: ObservableObject {
             SnirectCoreBridge.configureSharedDataDir()
             SnirectCoreBridge.clearLogs()
         }.value
-        logsText = ""
-        logEntries = []
+        resetLogCursor()
+        if !logsText.isEmpty {
+            logsText = ""
+        }
+        if !logEntries.isEmpty {
+            logEntries = []
+        }
     }
 
     func checkForUpdates() async -> UpdateCheckResult {
@@ -515,10 +541,9 @@ final class VPNManager: ObservableObject {
         isSceneActive = active
         if active {
             Task { await refreshCATrustStatus() }
-            if vpnStatus == .connected {
-                startPolling()
-            } else {
-                Task { await refreshStatus(includeLogs: isLogsVisible) }
+            Task { await refreshStatus(includeLogs: isLogsVisible) }
+            if vpnStatus == .connected && isLogsVisible {
+                startPolling(delayFirstTick: true)
             }
         } else {
             stopPolling()
@@ -529,23 +554,38 @@ final class VPNManager: ObservableObject {
         guard isLogsVisible != visible else { return }
         isLogsVisible = visible
         if visible && isSceneActive {
-            Task { await refreshLogs() }
+            if vpnStatus == .connected {
+                startPolling(delayFirstTick: false)
+            } else {
+                Task { await refreshLogs() }
+            }
+        } else {
+            stopPolling()
         }
     }
 
     func refreshStatusAndLogs() async {
-        await refreshStatus(includeLogs: true)
+        await refreshStatus(includeLogs: true, isUserInitiated: true)
     }
 
-    func refreshStatus(includeLogs: Bool) async {
-        isRefreshing = true
-        defer { isRefreshing = false }
+    func refreshStatus(includeLogs: Bool, isUserInitiated: Bool = false) async {
+        if isUserInitiated {
+            isRefreshing = true
+        }
+        defer {
+            if isUserInitiated {
+                isRefreshing = false
+            }
+        }
 
         guard let session = manager?.connection as? NETunnelProviderSession,
               vpnStatus == .connected
         else {
             if vpnStatus != .connected {
-                proxyStatus = ProxyStatus()
+                let emptyStatus = ProxyStatus()
+                if proxyStatus != emptyStatus {
+                    proxyStatus = emptyStatus
+                }
             }
             if includeLogs {
                 await fetchFallbackLogs()
@@ -556,8 +596,12 @@ final class VPNManager: ObservableObject {
         if let statusData = await sendProviderMessage("status", session: session),
            let decoded = try? JSONDecoder().decode(ProxyStatus.self, from: statusData)
         {
-            proxyStatus = decoded
-            hasReceivedProxyStatus = true
+            if proxyStatus != decoded {
+                proxyStatus = decoded
+            }
+            if !hasReceivedProxyStatus {
+                hasReceivedProxyStatus = true
+            }
         }
 
         if includeLogs {
@@ -576,10 +620,19 @@ final class VPNManager: ObservableObject {
     }
 
     private func fetchLogs(session: NETunnelProviderSession) async {
+        let afterSeq = hasLogCursor ? lastLogSeq : 0
+        if let deltaData = await sendProviderMessage("logs:\(afterSeq)", session: session),
+           let delta = try? JSONDecoder().decode(LogDelta.self, from: deltaData)
+        {
+            applyLogDelta(delta)
+            return
+        }
+
         if let logsData = await sendProviderMessage("logs", session: session),
            let text = String(data: logsData, encoding: .utf8),
            !text.isEmpty
         {
+            resetLogCursor()
             updateLogs(text)
         } else {
             await fetchFallbackLogs()
@@ -590,6 +643,7 @@ final class VPNManager: ObservableObject {
         let fallback = await Task.detached(priority: .utility) {
             SnirectCoreBridge.readFallbackTunnelLog(maxLines: 250)
         }.value
+        resetLogCursor()
         updateLogs(fallback)
     }
 
@@ -609,10 +663,63 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    private func resetLogCursor() {
+        lastLogSeq = 0
+        lastLogGeneration = 0
+        hasLogCursor = false
+        nextLogEntryID = 0
+    }
+
+    private func applyLogDelta(_ delta: LogDelta) {
+        let generationChanged = hasLogCursor && delta.generation != lastLogGeneration
+        let shouldReset = !hasLogCursor || delta.reset || generationChanged
+
+        lastLogSeq = delta.nextSeq
+        lastLogGeneration = delta.generation
+        hasLogCursor = true
+
+        if shouldReset {
+            let parsed = LogParser.parseLines(delta.lines, startingID: 0)
+            nextLogEntryID = parsed.count
+            let joined = parsed.map(\.rawLine).joined(separator: "\n")
+            if joined != logsText {
+                logsText = joined
+            }
+            if parsed != logEntries {
+                logEntries = parsed
+            }
+            return
+        }
+
+        guard !delta.lines.isEmpty else { return }
+
+        let appended = LogParser.parseLines(delta.lines, startingID: nextLogEntryID)
+        guard !appended.isEmpty else { return }
+        nextLogEntryID += appended.count
+
+        var combined = logEntries
+        combined.append(contentsOf: appended)
+        if combined.count > Self.maxCachedLogEntries {
+            combined.removeFirst(combined.count - Self.maxCachedLogEntries)
+            logEntries = combined
+            logsText = combined.map(\.rawLine).joined(separator: "\n")
+        } else {
+            logEntries = combined
+            let appendedText = appended.map(\.rawLine).joined(separator: "\n")
+            if logsText.isEmpty {
+                logsText = appendedText
+            } else {
+                logsText += "\n" + appendedText
+            }
+        }
+    }
+
     private func updateLogs(_ raw: String) {
         guard raw != logsText else { return }
+        let parsed = LogParser.parse(raw)
+        nextLogEntryID = parsed.count
         logsText = raw
-        logEntries = LogParser.parse(raw)
+        logEntries = parsed
     }
 
     private func loadManager() async {
@@ -672,7 +779,12 @@ final class VPNManager: ObservableObject {
             if appliedSettings == nil {
                 appliedSettings = settings
             }
-            startPolling()
+            if isSceneActive {
+                Task { await refreshStatus(includeLogs: isLogsVisible) }
+                if isLogsVisible {
+                    startPolling(delayFirstTick: true)
+                }
+            }
         } else {
             if newStatus == .connecting || newStatus == .reasserting {
                 lastDisconnectError = nil
@@ -681,7 +793,11 @@ final class VPNManager: ObservableObject {
                 hasPendingConfigChanges = false
                 appliedSettings = nil
                 hasReceivedProxyStatus = false
-                proxyStatus = ProxyStatus()
+                let emptyStatus = ProxyStatus()
+                if proxyStatus != emptyStatus {
+                    proxyStatus = emptyStatus
+                }
+                resetLogCursor()
 
                 let wasUserInitiated = isUserInitiatedDisconnect
                 let wasExpectingConnection = isExpectingConnection
@@ -721,18 +837,25 @@ final class VPNManager: ObservableObject {
         lastDisconnectError = message
     }
 
-    private func startPolling() {
-        guard isSceneActive, vpnStatus == .connected else {
+    private func startPolling(delayFirstTick: Bool = false) {
+        guard isSceneActive, vpnStatus == .connected, isLogsVisible else {
             stopPolling()
             return
         }
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
+            if delayFirstTick {
+                do {
+                    try await Task.sleep(for: .seconds(Self.logPollIntervalSeconds))
+                } catch {
+                    return
+                }
+            }
             while !Task.isCancelled {
                 guard let self else { return }
-                await self.refreshStatus(includeLogs: self.isLogsVisible)
+                await self.refreshLogs()
                 do {
-                    try await Task.sleep(for: .seconds(2.5))
+                    try await Task.sleep(for: .seconds(Self.logPollIntervalSeconds))
                 } catch {
                     break
                 }

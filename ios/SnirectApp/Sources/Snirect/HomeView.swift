@@ -130,7 +130,7 @@ struct HomeView: View {
         VStack(spacing: 0) {
             row("本地代理", vpn.isProxyHealthy ? vpn.localProxyAddress : "—", mono: true)
             Divider().padding(.leading, 16)
-            row("运行时长", vpn.isProxyHealthy ? vpn.uptimeText : "—", mono: true)
+            uptimeRow
             Divider().padding(.leading, 16)
             row("上游 DNS", vpn.settings.dnsSummary)
             Divider().padding(.leading, 16)
@@ -141,6 +141,17 @@ struct HomeView: View {
             caStatusRow
         }
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var uptimeRow: some View {
+        if vpn.isProxyHealthy {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                row("运行时长", vpn.uptimeText(at: context.date), mono: true)
+            }
+        } else {
+            row("运行时长", "—", mono: true)
+        }
     }
 
     @ViewBuilder

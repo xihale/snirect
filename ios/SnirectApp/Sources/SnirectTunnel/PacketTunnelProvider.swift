@@ -103,15 +103,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let response: String
-        switch command {
-        case "status":
+        if command == "status" {
             response = SnirectCoreBridge.getStatusJSON()
-        case "logs":
+        } else if command == "logs" {
             response = SnirectCoreBridge.getLogs(maxLines: 200)
-        case "clearLogs":
+        } else if command.hasPrefix("logs:") {
+            let seqStr = String(command.dropFirst("logs:".count))
+            if let afterSeq = UInt64(seqStr) {
+                response = SnirectCoreBridge.getLogsSinceJSON(afterSeq: afterSeq, maxLines: 200)
+            } else {
+                response = "{\"error\":\"invalid log cursor\"}"
+            }
+        } else if command == "clearLogs" {
             SnirectCoreBridge.clearLogs()
             response = "{\"ok\":true}"
-        default:
+        } else {
             response = "{\"error\":\"unknown command\"}"
         }
         completionHandler?(Data(response.utf8))
