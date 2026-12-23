@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -49,13 +50,17 @@ var configPathCmd = &cobra.Command{
 var configResetCmd = &cobra.Command{
 	Use:   "reset",
 	Short: "Reset configuration to defaults",
-	Long:  "Reset configuration and PAC files to default values. Certificates and rules are preserved.",
+	Long:  "Reset config.toml to default values. PAC scripts are generated dynamically from built-in rules unless a custom override (pac.custom) exists; custom PAC overrides, certificates, and rules are preserved.",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		appDir, err := config.EnsureConfig(true)
 		if err != nil {
 			return fmt.Errorf("reset failed: %w", err)
 		}
 		fmt.Printf("Configuration reset to defaults: %s\n", appDir)
+		customPAC := config.CustomPACPath(appDir)
+		if _, err := os.Stat(customPAC); err == nil {
+			fmt.Printf("Custom PAC override preserved: %s\n", customPAC)
+		}
 		return nil
 	},
 }
