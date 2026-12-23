@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.net.Uri
 import android.os.Build
 import android.util.LruCache
@@ -115,7 +116,7 @@ object InstalledAppsCache {
         val pm = context.packageManager
         val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
             .addCategory(Intent.CATEGORY_BROWSABLE)
-        val browsers = pm.queryIntentActivities(browserIntent, PackageManager.MATCH_ALL)
+        val browsers = queryIntentActivitiesMatchAll(pm, browserIntent)
             .mapNotNull { it.activityInfo?.packageName }
             .toSet()
 
@@ -131,6 +132,20 @@ object InstalledAppsCache {
 
         return Snapshot(apps = apps, browserPackages = browsers)
     }
+
+    private fun queryIntentActivitiesMatchAll(
+        pm: PackageManager,
+        intent: Intent,
+    ): List<ResolveInfo> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(
+                intent,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+        }
 
     private fun getInstalledApplicationsNoMeta(pm: PackageManager): List<ApplicationInfo> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

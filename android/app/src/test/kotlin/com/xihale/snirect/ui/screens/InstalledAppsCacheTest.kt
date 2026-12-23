@@ -55,14 +55,22 @@ class InstalledAppsCacheTest {
         val appA = appInfo("com.example.alpha", system = false)
         val appB = appInfo("com.example.beta", system = true)
 
-        `when`(packageManager.queryIntentActivities(any(Intent::class.java), eq(PackageManager.MATCH_ALL)))
-            .thenReturn(emptyList())
+        `when`(
+            packageManager.queryIntentActivities(
+                any(Intent::class.java),
+                any(PackageManager.ResolveInfoFlags::class.java)
+            )
+        ).thenReturn(emptyList())
         `when`(packageManager.getInstalledApplications(any(PackageManager.ApplicationInfoFlags::class.java)))
             .thenReturn(listOf(appB, appA))
         `when`(packageManager.getApplicationLabel(appA)).thenReturn("Alpha")
         `when`(packageManager.getApplicationLabel(appB)).thenReturn("Beta")
 
         val snapshot = InstalledAppsCache.load(context)
+
+        val resolveFlagsCaptor = ArgumentCaptor.forClass(PackageManager.ResolveInfoFlags::class.java)
+        verify(packageManager).queryIntentActivities(any(Intent::class.java), resolveFlagsCaptor.capture())
+        assertEquals(PackageManager.MATCH_ALL.toLong(), resolveFlagsCaptor.value.value)
 
         val flagsCaptor = ArgumentCaptor.forClass(PackageManager.ApplicationInfoFlags::class.java)
         verify(packageManager).getInstalledApplications(flagsCaptor.capture())
@@ -81,6 +89,7 @@ class InstalledAppsCacheTest {
     fun load_preApi33_queriesWithIntFlagZero() = runTest {
         val appA = appInfo("com.example.alpha", system = false)
 
+        @Suppress("DEPRECATION")
         `when`(packageManager.queryIntentActivities(any(Intent::class.java), eq(PackageManager.MATCH_ALL)))
             .thenReturn(emptyList())
         @Suppress("DEPRECATION")
@@ -89,6 +98,8 @@ class InstalledAppsCacheTest {
 
         val snapshot = InstalledAppsCache.load(context)
 
+        @Suppress("DEPRECATION")
+        verify(packageManager).queryIntentActivities(any(Intent::class.java), eq(PackageManager.MATCH_ALL))
         @Suppress("DEPRECATION")
         verify(packageManager).getInstalledApplications(0)
         verify(packageManager, never()).getApplicationIcon(any(ApplicationInfo::class.java))
@@ -189,8 +200,12 @@ class InstalledAppsCacheTest {
         val appA = appInfo("com.example.alpha", system = false)
         val appB = appInfo("com.example.beta", system = true)
 
-        `when`(packageManager.queryIntentActivities(any(Intent::class.java), eq(PackageManager.MATCH_ALL)))
-            .thenReturn(emptyList())
+        `when`(
+            packageManager.queryIntentActivities(
+                any(Intent::class.java),
+                any(PackageManager.ResolveInfoFlags::class.java)
+            )
+        ).thenReturn(emptyList())
         `when`(packageManager.getInstalledApplications(any(PackageManager.ApplicationInfoFlags::class.java)))
             .thenReturn(listOf(appA, appB))
         `when`(packageManager.getApplicationLabel(appA)).thenReturn("Alpha")
