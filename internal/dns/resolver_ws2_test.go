@@ -479,9 +479,12 @@ func TestBootstrapResolver_Singleflight(t *testing.T) {
 	<-started
 	defer srv.Shutdown()
 
-	resolve := newBootstrapResolver([]string{"udp://" + pc.LocalAddr().String()}, 2*time.Second, nil)
+	resolve, bootstrapCloser := newBootstrapResolver([]string{"udp://" + pc.LocalAddr().String()}, 2*time.Second, nil)
 	if resolve == nil {
 		t.Fatal("expected non-nil bootstrap resolver")
+	}
+	if bootstrapCloser != nil {
+		defer bootstrapCloser.Close()
 	}
 
 	var wg sync.WaitGroup
@@ -708,5 +711,113 @@ func TestDNSUpstream_PutPooledConnAfterClose(t *testing.T) {
 	buf := make([]byte, 1)
 	if _, err := c2.Read(buf); err == nil {
 		t.Fatal("expected connection returned after Close to be closed")
+	}
+}
+
+func TestDNSUpstream_ProactiveIdleEviction(t *testing.T) {
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer rawLn.Close()
+
+	connClosed := make(chan struct{}, 2)
+	go func() {
+		for {
+			c, err := rawLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(raw net.Conn) {
+				dc := &miekgdns.Conn{Conn: raw}
+				defer func() {
+					_ = dc.Close()
+					connClosed <- struct{}{}
+				}()
+				for {
+					req, err := dc.ReadMsg()
+					if err != nil {
+						return
+					}
+					resp := new(miekgdns.Msg)
+					resp.SetReply(req)
+					_ = dc.WriteMsg(resp)
+				}
+			}(c)
+		}
+	}()
+
+	u := &dnsUpstream{
+		addr:        rawLn.Addr().String(),
+		network:     "tcp",
+		timeout:     2 * time.Second,
+		poolIdleTTL: 30 * time.Millisecond,
+	}
+	defer u.Close()
+
+	q := new(miekgdns.Msg)
+	q.SetQuestion("proactive.example.com.", miekgdns.TypeA)
+	q.Id = miekgdns.Id()
+	if _, err := u.Exchange(q); err != nil {
+		t.Fatalf("query failed: %v", err)
+	}
+
+	// Do not issue another query; the idle timer must proactively close the
+	// pooled socket and clear the pool and timer.
+	select {
+	case <-connClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pooled DNS connection was not proactively closed during idle period")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		u.poolMu.Lock()
+		poolLen := len(u.pool)
+		timerNil := u.idleTimer == nil
+		u.poolMu.Unlock()
+		if poolLen == 0 && timerNil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	u.poolMu.Lock()
+	defer u.poolMu.Unlock()
+	t.Fatalf("expected empty pool and nil idleTimer after proactive eviction, got poolLen=%d timerNil=%v", len(u.pool), u.idleTimer == nil)
+}
+
+func TestDNSUpstream_CloseStopsIdleTimer(t *testing.T) {
+	u := &dnsUpstream{
+		addr:        "127.0.0.1:53",
+		network:     "tcp",
+		poolIdleTTL: 10 * time.Second,
+	}
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+
+	u.putPooledConn("127.0.0.1:53", &miekgdns.Conn{Conn: c1})
+
+	u.poolMu.Lock()
+	hasTimer := u.idleTimer != nil
+	u.poolMu.Unlock()
+	if !hasTimer {
+		t.Fatal("expected idleTimer to be armed after putPooledConn")
+	}
+
+	if err := u.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	u.poolMu.Lock()
+	poolLen := len(u.pool)
+	timerNil := u.idleTimer == nil
+	u.poolMu.Unlock()
+	if poolLen != 0 || !timerNil {
+		t.Fatalf("expected empty pool and nil idleTimer after Close, got poolLen=%d timerNil=%v", poolLen, timerNil)
+	}
+
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c2.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected pooled connection to be closed by Close")
 	}
 }

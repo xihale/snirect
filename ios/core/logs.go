@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -40,11 +39,25 @@ type logWriteItem struct {
 	done chan struct{}
 }
 
+type logEntry struct {
+	seq  uint64
+	line string
+}
+
+type logDeltaResponse struct {
+	NextSeq    uint64   `json:"next_seq"`
+	Generation uint64   `json:"generation"`
+	Reset      bool     `json:"reset"`
+	Lines      []string `json:"lines"`
+}
+
 type logSink struct {
 	mu            sync.Mutex
-	lines         []string
+	entries       []logEntry
 	head          int
 	count         int
+	nextSeq       uint64
+	generation    uint64
 	mirrorEnabled bool
 	writerStarted bool
 
@@ -60,7 +73,8 @@ type logSink struct {
 
 func newLogSink() *logSink {
 	return &logSink{
-		lines:      make([]string, maxLogRingSize),
+		entries:    make([]logEntry, maxLogRingSize),
+		generation: 1,
 		writeCh:    make(chan logWriteItem, logWriteQueueSize),
 		flushDelay: logFlushIdleWindow,
 	}
@@ -196,11 +210,16 @@ func (s *logSink) setDataDir(dir string) {
 
 func (s *logSink) appendLine(line string) {
 	s.mu.Lock()
+	s.nextSeq++
+	entry := logEntry{
+		seq:  s.nextSeq,
+		line: line,
+	}
 	if s.count < maxLogRingSize {
-		s.lines[(s.head+s.count)%maxLogRingSize] = line
+		s.entries[(s.head+s.count)%maxLogRingSize] = entry
 		s.count++
 	} else {
-		s.lines[s.head] = line
+		s.entries[s.head] = entry
 		s.head = (s.head + 1) % maxLogRingSize
 	}
 	mirror := s.mirrorEnabled
@@ -224,12 +243,8 @@ func (s *logSink) snapshotLinesLocked(maxLines int) []string {
 	}
 	out := make([]string, n)
 	start := (s.head + s.count - n) % maxLogRingSize
-	first := maxLogRingSize - start
-	if first >= n {
-		copy(out, s.lines[start:start+n])
-	} else {
-		copy(out, s.lines[start:])
-		copy(out[first:], s.lines[:n-first])
+	for i := 0; i < n; i++ {
+		out[i] = s.entries[(start+i)%maxLogRingSize].line
 	}
 	return out
 }
@@ -330,11 +345,60 @@ func (s *logSink) getLogs(maxLines int) string {
 	return strings.Join(lines, "\n")
 }
 
+func (s *logSink) getLogsSince(afterSeq uint64, maxLines int) string {
+	if maxLines <= 0 {
+		maxLines = defaultLogLines
+	}
+	if maxLines > maxLogRingSize {
+		maxLines = maxLogRingSize
+	}
+
+	s.mu.Lock()
+	resp := logDeltaResponse{
+		NextSeq:    s.nextSeq,
+		Generation: s.generation,
+		Lines:      []string{},
+	}
+
+	switch {
+	case afterSeq == 0:
+		resp.Reset = true
+		if lines := s.snapshotLinesLocked(maxLines); len(lines) > 0 {
+			resp.Lines = lines
+		}
+	case afterSeq == s.nextSeq:
+		resp.Reset = false
+	case afterSeq > s.nextSeq || s.count == 0:
+		resp.Reset = true
+		if lines := s.snapshotLinesLocked(maxLines); len(lines) > 0 {
+			resp.Lines = lines
+		}
+	default:
+		oldestSeq := s.entries[s.head].seq
+		unread := s.nextSeq - afterSeq
+		if afterSeq+1 < oldestSeq || unread > uint64(maxLines) {
+			resp.Reset = true
+			if lines := s.snapshotLinesLocked(maxLines); len(lines) > 0 {
+				resp.Lines = lines
+			}
+		} else {
+			resp.Reset = false
+			if lines := s.snapshotLinesLocked(int(unread)); len(lines) > 0 {
+				resp.Lines = lines
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	return mustMarshalJSON(resp)
+}
+
 func (s *logSink) reset() {
 	s.mu.Lock()
-	clear(s.lines)
+	clear(s.entries)
 	s.head = 0
 	s.count = 0
+	s.generation++
 	started := s.writerStarted
 	s.mu.Unlock()
 
@@ -374,9 +438,10 @@ func (s *logSink) flush() {
 
 func (s *logSink) clear() {
 	s.mu.Lock()
-	clear(s.lines)
+	clear(s.entries)
 	s.head = 0
 	s.count = 0
+	s.generation++
 	started := s.writerStarted
 	s.mu.Unlock()
 
@@ -388,104 +453,6 @@ func (s *logSink) clear() {
 	<-done
 }
 
-type iosLogHandler struct {
-	sink   *logSink
-	attrs  []slog.Attr
-	groups []string
-}
-
-func (h *iosLogHandler) Enabled(_ context.Context, _ slog.Level) bool {
-	return true
-}
-
-func (h *iosLogHandler) Handle(_ context.Context, r slog.Record) error {
-	var side, host string
-	var extras []string
-
-	prefix := ""
-	if len(h.groups) > 0 {
-		prefix = strings.Join(h.groups, ".") + "."
-	}
-
-	collect := func(a slog.Attr) {
-		a.Value = a.Value.Resolve()
-		if a.Equal(slog.Attr{}) {
-			return
-		}
-		switch a.Key {
-		case "side":
-			side = a.Value.String()
-		case "host", "target":
-			if host == "" {
-				host = a.Value.String()
-			} else {
-				extras = append(extras, prefix+a.Key+"="+a.Value.String())
-			}
-		default:
-			extras = append(extras, prefix+a.Key+"="+a.Value.String())
-		}
-	}
-
-	for _, a := range h.attrs {
-		collect(a)
-	}
-	r.Attrs(func(a slog.Attr) bool {
-		collect(a)
-		return true
-	})
-
-	var b strings.Builder
-	if !r.Time.IsZero() {
-		b.WriteString(r.Time.Format("15:04:05"))
-		b.WriteByte(' ')
-	}
-	b.WriteByte('[')
-	b.WriteString(r.Level.String())
-	b.WriteString("] ")
-	if side != "" {
-		b.WriteByte('[')
-		b.WriteString(side)
-		b.WriteString("] ")
-	}
-	b.WriteString(r.Message)
-	if host != "" {
-		b.WriteString(" host=")
-		b.WriteString(host)
-	}
-	for _, kv := range extras {
-		b.WriteByte(' ')
-		b.WriteString(kv)
-	}
-
-	h.sink.appendLine(b.String())
-	return nil
-}
-
-func (h *iosLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	merged := make([]slog.Attr, len(h.attrs)+len(attrs))
-	copy(merged, h.attrs)
-	copy(merged[len(h.attrs):], attrs)
-	return &iosLogHandler{
-		sink:   h.sink,
-		attrs:  merged,
-		groups: h.groups,
-	}
-}
-
-func (h *iosLogHandler) WithGroup(name string) slog.Handler {
-	if name == "" {
-		return h
-	}
-	merged := make([]string, len(h.groups)+1)
-	copy(merged, h.groups)
-	merged[len(h.groups)] = name
-	return &iosLogHandler{
-		sink:   h.sink,
-		attrs:  h.attrs,
-		groups: merged,
-	}
-}
-
 var (
 	globalLogSink  = newLogSink()
 	installLogOnce sync.Once
@@ -493,7 +460,14 @@ var (
 
 func installLogSink() {
 	installLogOnce.Do(func() {
-		if logger.InstallSink(&iosLogHandler{sink: globalLogSink}) {
+		sink := logger.NewSinkHandler(logger.SinkOptions{
+			TimeFormat:   "15:04:05",
+			IncludeLevel: true,
+			Emit: func(_ slog.Level, line string) {
+				globalLogSink.appendLine(line)
+			},
+		})
+		if logger.InstallSink(sink) {
 			logger.SetConsoleEnabled(false)
 		} else {
 			globalLogSink.appendLine("[WARN] failed to install iOS log sink")

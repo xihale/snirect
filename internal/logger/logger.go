@@ -303,6 +303,174 @@ var consoleBufPool = sync.Pool{
 	},
 }
 
+type recordAttrs struct {
+	side    string
+	process string
+	host    string
+	attrs   []slog.Attr
+}
+
+func collectRecordAttrs(handlerAttrs []slog.Attr, r slog.Record, dst []slog.Attr, extractProcess bool) recordAttrs {
+	res := recordAttrs{attrs: dst[:0]}
+	collect := func(a slog.Attr) {
+		a.Value = a.Value.Resolve()
+		if a.Equal(slog.Attr{}) {
+			return
+		}
+		switch a.Key {
+		case "side":
+			res.side = a.Value.String()
+			return
+		case "process":
+			if extractProcess {
+				res.process = a.Value.String()
+				return
+			}
+		case "host":
+			res.host = a.Value.String()
+			return
+		case "target":
+			// Some DNS lines use "target" instead of "host".
+			if res.host == "" {
+				res.host = a.Value.String()
+				return
+			}
+		}
+		res.attrs = append(res.attrs, a)
+	}
+
+	for _, a := range handlerAttrs {
+		collect(a)
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		collect(a)
+		return true
+	})
+	return res
+}
+
+// SinkOptions configures a shared slog.Handler created by NewSinkHandler for
+// non-console consumers such as Android and iOS log bridges.
+type SinkOptions struct {
+	// TimeFormat, when non-empty, prefixes each non-zero record timestamp using
+	// the given Go time layout followed by a space (e.g. "15:04:05").
+	TimeFormat string
+	// IncludeLevel, when true, writes "[LEVEL] " before the side/message.
+	IncludeLevel bool
+	// ExtractProcess, when true, promotes the "process" attribute to a
+	// "[process] " prefix instead of leaving it in trailing key=value pairs.
+	ExtractProcess bool
+	// Enabled optionally filters records by level before formatting.
+	// When nil, all levels are enabled.
+	Enabled func(slog.Level) bool
+	// Emit receives the record's level and formatted log line.
+	Emit func(slog.Level, string)
+}
+
+type sinkHandler struct {
+	opts        SinkOptions
+	attrs       []slog.Attr
+	groups      []string
+	groupPrefix string
+}
+
+// NewSinkHandler returns a slog.Handler that formats records using the shared
+// side/process/host extraction rules and delivers them to opts.Emit.
+func NewSinkHandler(opts SinkOptions) slog.Handler {
+	return &sinkHandler{opts: opts}
+}
+
+func (h *sinkHandler) Enabled(_ context.Context, level slog.Level) bool {
+	if h.opts.Enabled != nil {
+		return h.opts.Enabled(level)
+	}
+	return true
+}
+
+func (h *sinkHandler) Handle(_ context.Context, r slog.Record) error {
+	if h.opts.Emit == nil {
+		return nil
+	}
+
+	cb := consoleBufPool.Get().(*consoleBuf)
+	cb.buf = cb.buf[:0]
+	cb.attrs = cb.attrs[:0]
+
+	collected := collectRecordAttrs(h.attrs, r, cb.attrs, h.opts.ExtractProcess)
+	cb.attrs = collected.attrs
+
+	buf := cb.buf
+	if h.opts.TimeFormat != "" && !r.Time.IsZero() {
+		buf = r.Time.AppendFormat(buf, h.opts.TimeFormat)
+		buf = append(buf, ' ')
+	}
+	if h.opts.IncludeLevel {
+		buf = append(buf, '[')
+		buf = append(buf, r.Level.String()...)
+		buf = append(buf, "] "...)
+	}
+	if collected.side != "" {
+		buf = append(buf, '[')
+		buf = append(buf, collected.side...)
+		buf = append(buf, "] "...)
+	}
+	if collected.process != "" {
+		buf = append(buf, '[')
+		buf = append(buf, collected.process...)
+		buf = append(buf, "] "...)
+	}
+	buf = append(buf, r.Message...)
+	if collected.host != "" {
+		buf = append(buf, " host="...)
+		buf = append(buf, collected.host...)
+	}
+	for _, a := range cb.attrs {
+		buf, _ = appendAttr(buf, h.groupPrefix, a, true, false)
+	}
+
+	line := string(buf)
+
+	clear(cb.attrs)
+	cb.attrs = cb.attrs[:0]
+	if cap(buf) <= 64*1024 {
+		cb.buf = buf[:0]
+		consoleBufPool.Put(cb)
+	}
+
+	h.opts.Emit(r.Level, line)
+	return nil
+}
+
+func (h *sinkHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return h
+	}
+	merged := make([]slog.Attr, len(h.attrs)+len(attrs))
+	copy(merged, h.attrs)
+	copy(merged[len(h.attrs):], attrs)
+	return &sinkHandler{
+		opts:        h.opts,
+		attrs:       merged,
+		groups:      h.groups,
+		groupPrefix: h.groupPrefix,
+	}
+}
+
+func (h *sinkHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	merged := make([]string, len(h.groups)+1)
+	copy(merged, h.groups)
+	merged[len(h.groups)] = name
+	return &sinkHandler{
+		opts:        h.opts,
+		attrs:       h.attrs,
+		groups:      merged,
+		groupPrefix: strings.Join(merged, ".") + ".",
+	}
+}
+
 // consoleHandler formats logs for human readability:
 //
 //	[time] [LEVEL] [side] host  message  attr=value …
@@ -327,35 +495,9 @@ func (h *consoleHandler) Handle(ctx context.Context, r slog.Record) error {
 	cb.buf = cb.buf[:0]
 	cb.attrs = cb.attrs[:0]
 
-	var side, process, host string
-	collectAttr := func(a slog.Attr) {
-		switch a.Key {
-		case "side":
-			side = a.Value.String()
-			return
-		case "process":
-			process = a.Value.String()
-			return
-		case "host":
-			host = a.Value.String()
-			return
-		case "target":
-			// Some DNS lines use "target" instead of "host".
-			if host == "" {
-				host = a.Value.String()
-				return
-			}
-		}
-		cb.attrs = append(cb.attrs, a)
-	}
-
-	for _, a := range h.attrs {
-		collectAttr(a)
-	}
-	r.Attrs(func(a slog.Attr) bool {
-		collectAttr(a)
-		return true
-	})
+	collected := collectRecordAttrs(h.attrs, r, cb.attrs, true)
+	cb.attrs = collected.attrs
+	side, process, host := collected.side, collected.process, collected.host
 
 	reset := color.If(color.Reset)
 	timeColor := color.If(color.Gray)
@@ -413,7 +555,7 @@ func (h *consoleHandler) Handle(ctx context.Context, r slog.Record) error {
 	buf = append(buf, r.Message...)
 
 	for _, a := range cb.attrs {
-		buf, _ = appendAttr(buf, h.groupPrefix, a, true)
+		buf, _ = appendAttr(buf, h.groupPrefix, a, true, true)
 	}
 	buf = append(buf, '\n')
 
@@ -441,6 +583,9 @@ func (h *consoleHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 }
 
 func (h *consoleHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
 	clone := *h
 	clone.groups = append(append([]string(nil), h.groups...), name)
 	if len(clone.groups) > 0 {
@@ -458,7 +603,7 @@ func (h *consoleHandler) Write(p []byte) (n int, err error) {
 	return h.w.Write(p)
 }
 
-func appendAttr(buf []byte, groupPrefix string, attr slog.Attr, needSpace bool) ([]byte, bool) {
+func appendAttr(buf []byte, groupPrefix string, attr slog.Attr, needSpace bool, quoteStrings bool) ([]byte, bool) {
 	if attr.Equal(slog.Attr{}) {
 		return buf, false
 	}
@@ -472,7 +617,7 @@ func appendAttr(buf []byte, groupPrefix string, attr slog.Attr, needSpace bool) 
 		wroteAny := false
 		for _, child := range resolved.Group() {
 			var wrote bool
-			buf, wrote = appendAttr(buf, childPrefix, child, needSpace)
+			buf, wrote = appendAttr(buf, childPrefix, child, needSpace, quoteStrings)
 			if wrote {
 				needSpace = true
 				wroteAny = true
@@ -490,7 +635,11 @@ func appendAttr(buf []byte, groupPrefix string, attr slog.Attr, needSpace bool) 
 
 	switch resolved.Kind() {
 	case slog.KindString:
-		buf = strconv.AppendQuote(buf, resolved.String())
+		if quoteStrings {
+			buf = strconv.AppendQuote(buf, resolved.String())
+		} else {
+			buf = append(buf, resolved.String()...)
+		}
 	case slog.KindDuration:
 		buf = append(buf, resolved.Duration().String()...)
 	case slog.KindTime:
