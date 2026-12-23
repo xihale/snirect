@@ -733,17 +733,17 @@ func isSinkholeIP(rawIP string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
-func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAddr, clientSNI, targetSNI string, alpnOffer []string) (*tls.Conn, error) {
+func (s *ProxyServer) dialUpstream(ctx context.Context, host, port, clientAddr string) (net.Conn, string, time.Duration, error) {
 	// Resolve IP
 	clientIP, _, _ := net.SplitHostPort(clientAddr)
 	remoteIP, err := s.Resolver.Resolve(ctx, host, net.ParseIP(clientIP))
 	if err != nil {
 		logger.DNS().Warn("DNS resolution failed", "host", host, "error", err)
-		return nil, fmt.Errorf("DNS resolution failed: %w", err)
+		return nil, "", 0, fmt.Errorf("DNS resolution failed: %w", err)
 	}
 	if isSinkholeIP(remoteIP) {
 		logger.Upstream().Debug("upstream blocked by sinkhole IP", "host", host, "ip", remoteIP)
-		return nil, fmt.Errorf("%w: %s (%s)", errSinkholeIP, host, remoteIP)
+		return nil, "", 0, fmt.Errorf("%w: %s (%s)", errSinkholeIP, host, remoteIP)
 	}
 	remoteAddr := net.JoinHostPort(remoteIP, port)
 
@@ -754,7 +754,16 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 	if err != nil {
 		s.Resolver.Invalidate(host)
 		logger.Upstream().Warn("cannot reach upstream", "host", host, "addr", remoteAddr, "error", err)
-		return nil, fmt.Errorf("dial failed to %s: %w", remoteAddr, err)
+		return nil, "", 0, fmt.Errorf("dial failed to %s: %w", remoteAddr, err)
+	}
+
+	return netConn, remoteAddr, timeout, nil
+}
+
+func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAddr, clientSNI, targetSNI string, alpnOffer []string) (*tls.Conn, error) {
+	netConn, remoteAddr, timeout, err := s.dialUpstream(ctx, host, port, clientAddr)
+	if err != nil {
+		return nil, err
 	}
 
 	// Handshake TLS. ALPN offer is coordinated by the caller: the upstream is
@@ -796,25 +805,8 @@ func (s *ProxyServer) verifyServerCert(conn TLSConnection, hostname, targetSNI s
 }
 
 func (s *ProxyServer) directTunnel(ctx context.Context, clientConn net.Conn, host, port string) {
-	clientIP, _, _ := net.SplitHostPort(clientConn.RemoteAddr().String())
-	remoteIP, err := s.Resolver.Resolve(ctx, host, net.ParseIP(clientIP))
+	remoteConn, _, _, err := s.dialUpstream(ctx, host, port, clientConn.RemoteAddr().String())
 	if err != nil {
-		logger.DNS().Warn("DNS resolution failed", "host", host, "error", err)
-		clientConn.Close()
-		return
-	}
-	if isSinkholeIP(remoteIP) {
-		logger.Upstream().Debug("upstream blocked by sinkhole IP", "host", host, "ip", remoteIP)
-		clientConn.Close()
-		return
-	}
-
-	remoteAddr := net.JoinHostPort(remoteIP, port)
-	timeout := s.dialTimeout()
-	remoteConn, err := s.dialOutbound(ctx, remoteAddr, timeout)
-	if err != nil {
-		s.Resolver.Invalidate(host)
-		logger.Upstream().Warn("cannot reach upstream", "host", host, "addr", remoteAddr, "error", err)
 		clientConn.Close()
 		return
 	}
