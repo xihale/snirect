@@ -67,6 +67,6 @@ fi
 - **CLI**：推送 `v*`（如 `v0.5.0`）→ [release-cli.yml](../.github/workflows/release-cli.yml)：运行测试、交叉编译 6 平台二进制、生成 `checksums.txt` 发布到 GitHub Releases，并同步更新 AUR（`snirect` / `snirect-bin`）。默认关闭 UPX，手动触发 workflow 时可勾选启用。
 - **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：分别构建 `arm64` 与 `x86_64` Release APK（配置了仓库签名 Secrets 时自动签名）并生成校验和挂到 Releases。
 - **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上运行 Go 核心测试与 zero-gVisor 检查，安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 构建未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256` 发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
-- **CI**：[ci.yml](../.github/workflows/ci.yml) 在非 `v*` tag 推送与 PR 时运行 `golangci-lint`、单元测试、交叉编译及 `android/bindings` 编译检查。
+- **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`）、`test`（单元测试）与 `build`（6 平台交叉编译及 `android/bindings` 编译检查）三个 job。
 
 三端分别通过 `scripts/git_version.sh 'v*'`、`scripts/git_version.sh 'android-v*'` 与 `ios-v*` tag（由 `scripts/package_ios_ipa.sh` 解析）推导版本号，互不干扰。
