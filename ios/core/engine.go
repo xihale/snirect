@@ -49,15 +49,34 @@ func applyMemoryTuning() {
 
 // iosConfig is the optional JSON payload passed to SnirectStartProxy.
 type iosConfig struct {
-	Nameservers   []string `json:"nameservers"`
-	BootstrapDNS  []string `json:"bootstrap_dns"`
-	CheckHostname string   `json:"check_hostname"`
-	IPv6          bool     `json:"ipv6"`
-	LogLevel      string   `json:"log_level"`
-	Port          int      `json:"port"`
-	MaxConns      int      `json:"max_connections"`
-	DNSCacheSize  int      `json:"dns_cache_size"`
-	BufferSize    int      `json:"buffer_size"`
+	Nameservers     []string `json:"nameservers"`
+	BootstrapDNS    []string `json:"bootstrap_dns"`
+	CheckHostname   string   `json:"check_hostname"`
+	IPv6            bool     `json:"ipv6"`
+	LogLevel        string   `json:"log_level"`
+	Port            int      `json:"port"`
+	MaxConns        int      `json:"max_connections"`
+	DNSCacheSize    int      `json:"dns_cache_size"`
+	BufferSize      int      `json:"buffer_size"`
+	CustomRulesPath string   `json:"custom_rules_path,omitempty"`
+	CustomRulesJSON string   `json:"custom_rules_json,omitempty"`
+	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
+	RuleUpdateURLs  []string `json:"rule_update_urls,omitempty"`
+}
+
+type iosRuleReloadConfig struct {
+	CustomRulesPath *string  `json:"custom_rules_path,omitempty"`
+	CustomRulesJSON *string  `json:"custom_rules_json,omitempty"`
+	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
+}
+
+type ruleSyncResponse struct {
+	OK         bool   `json:"ok"`
+	SourceURL  string `json:"source_url,omitempty"`
+	HostsCount int    `json:"hosts_count,omitempty"`
+	AlterCount int    `json:"alter_count,omitempty"`
+	Changed    bool   `json:"changed,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 type startProxyResponse struct {
@@ -105,13 +124,20 @@ type coreEngine struct {
 	proxyServer *proxy.ProxyServer
 	resolver    *coredns.Resolver
 	ca          *cert.CertificateManager
+	rules       *rules.Rules
 	serveDone   chan struct{}
+
+	customRulesPath string
+	customRulesJSON string
+	excludeDomains  []string
+	ruleUpdateURLs  []string
 
 	certServer      *http.Server
 	certServerTimer *time.Timer
 	certServerURL   string
 
-	newUpdateClient func() *update.Client // optional override for tests
+	newUpdateClient   func() *update.Client                     // optional override for tests
+	newRuleSyncClient func(*rules.Rules) *update.RuleSyncClient // optional override for tests
 }
 
 var defaultEngine = &coreEngine{}
@@ -238,13 +264,23 @@ func (e *coreEngine) startProxy(configJSON string) string {
 		return fail(err)
 	}
 
+	var parsedIC iosConfig
+	if trimmed := strings.TrimSpace(configJSON); trimmed != "" {
+		_ = json.Unmarshal([]byte(trimmed), &parsedIC)
+	}
+
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fail(fmt.Errorf("create data dir: %w", err))
 	}
 
-	loadedRules, err := rules.LoadRules()
+	ruleOpts := e.buildRuleLoadOptions(dataDir, parsedIC.CustomRulesPath, parsedIC.CustomRulesJSON, parsedIC.ExcludeDomains)
+	loadedRules, err := rules.LoadLayered(ruleOpts)
 	if err != nil {
-		return fail(fmt.Errorf("load built-in rules: %w", err))
+		logger.Control().Warn("iOS layered rules load failed; falling back to built-in rules", "error", err)
+		loadedRules, err = rules.LoadRules()
+		if err != nil {
+			return fail(fmt.Errorf("load built-in rules: %w", err))
+		}
 	}
 
 	resolver := coredns.NewResolver(coreCfg, loadedRules)
@@ -291,6 +327,11 @@ func (e *coreEngine) startProxy(configJSON string) string {
 	e.proxyServer = ps
 	e.resolver = resolver
 	e.ca = ca
+	e.rules = loadedRules
+	e.customRulesPath = parsedIC.CustomRulesPath
+	e.customRulesJSON = parsedIC.CustomRulesJSON
+	e.excludeDomains = append([]string(nil), parsedIC.ExcludeDomains...)
+	e.ruleUpdateURLs = append([]string(nil), parsedIC.RuleUpdateURLs...)
 	e.serveDone = done
 	e.running = true
 	e.port = port
@@ -335,6 +376,7 @@ func (e *coreEngine) stopProxy() string {
 	e.proxyServer = nil
 	e.resolver = nil
 	e.ca = nil
+	e.rules = nil
 	e.serveDone = nil
 	e.running = false
 	e.port = 0
@@ -578,6 +620,139 @@ func (e *coreEngine) stopCertServerInternal(onlyIf *http.Server) {
 func (e *coreEngine) stopCertServer() string {
 	e.stopCertServerInternal(nil)
 	return mustMarshalJSON(simpleResponse{OK: true})
+}
+
+const iosUpstreamCacheFile = "rules_upstream.json"
+
+func (e *coreEngine) resolveRulePath(dataDir, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(dataDir, p)
+}
+
+func (e *coreEngine) buildRuleLoadOptions(dataDir, customPath, customJSON string, excludes []string) rules.LoadOptions {
+	return rules.LoadOptions{
+		UpstreamCachePath: filepath.Join(dataDir, iosUpstreamCacheFile),
+		CustomFilePath:    e.resolveRulePath(dataDir, customPath),
+		CustomJSON:        customJSON,
+		Exclude:           excludes,
+	}
+}
+
+func (e *coreEngine) reloadRules(configJSON string) string {
+	e.mu.Lock()
+	dataDir := e.resolvedDataDirLocked()
+	customPath := e.customRulesPath
+	customJSON := e.customRulesJSON
+	excludes := append([]string(nil), e.excludeDomains...)
+	activeRules := e.rules
+	e.mu.Unlock()
+
+	if trimmed := strings.TrimSpace(configJSON); trimmed != "" {
+		var payload iosRuleReloadConfig
+		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+			return mustMarshalJSON(simpleResponse{OK: false, Error: fmt.Sprintf("invalid reload rules JSON: %v", err)})
+		}
+		if payload.CustomRulesPath != nil {
+			customPath = *payload.CustomRulesPath
+		}
+		if payload.CustomRulesJSON != nil {
+			customJSON = *payload.CustomRulesJSON
+		}
+		if payload.ExcludeDomains != nil {
+			excludes = append([]string(nil), payload.ExcludeDomains...)
+		}
+	}
+
+	opts := e.buildRuleLoadOptions(dataDir, customPath, customJSON, excludes)
+	next, err := rules.LoadLayered(opts)
+	if err != nil {
+		return mustMarshalJSON(simpleResponse{OK: false, Error: err.Error()})
+	}
+
+	if activeRules != nil {
+		activeRules.Reload(next)
+	}
+
+	e.mu.Lock()
+	e.customRulesPath = customPath
+	e.customRulesJSON = customJSON
+	e.excludeDomains = excludes
+	e.mu.Unlock()
+
+	// Release temporary parse buffers promptly to stay well under iOS's 24 MiB cap.
+	next = nil
+	runtime.GC()
+
+	logger.Control().Info("iOS rules reloaded")
+	return mustMarshalJSON(simpleResponse{OK: true})
+}
+
+func (e *coreEngine) syncRules(urlsJSON string) string {
+	var urls []string
+	if trimmed := strings.TrimSpace(urlsJSON); trimmed != "" {
+		if err := json.Unmarshal([]byte(trimmed), &urls); err != nil {
+			return mustMarshalJSON(ruleSyncResponse{OK: false, Error: fmt.Sprintf("invalid rule URLs JSON: %v", err)})
+		}
+	}
+
+	e.mu.Lock()
+	dataDir := e.resolvedDataDirLocked()
+	activeRules := e.rules
+	if len(urls) == 0 {
+		urls = append([]string(nil), e.ruleUpdateURLs...)
+	}
+	clientFactory := e.newRuleSyncClient
+	e.mu.Unlock()
+
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: fmt.Errorf("create data dir: %w", err).Error()})
+	}
+
+	if clientFactory == nil {
+		clientFactory = func(r *rules.Rules) *update.RuleSyncClient {
+			return update.NewRuleSyncClient(r, nil)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	cachePath := filepath.Join(dataDir, iosUpstreamCacheFile)
+	res, err := clientFactory(activeRules).SyncToFile(ctx, urls, cachePath, false)
+	if err != nil {
+		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: err.Error()})
+	}
+
+	// Hot-reload active ruleset in-place if running.
+	if reloadRaw := e.reloadRules(""); strings.Contains(reloadRaw, `"ok":false`) {
+		var sr simpleResponse
+		_ = json.Unmarshal([]byte(reloadRaw), &sr)
+		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: sr.Error})
+	}
+
+	logger.Control().Info("iOS upstream rules synced", "source", res.SourceURL, "hosts", res.HostsCount)
+	return mustMarshalJSON(ruleSyncResponse{
+		OK:         true,
+		SourceURL:  res.SourceURL,
+		HostsCount: res.HostsCount,
+		AlterCount: res.AlterCount,
+		Changed:    res.Changed,
+	})
+}
+
+func (e *coreEngine) resetUpstreamRules() string {
+	e.mu.Lock()
+	dataDir := e.resolvedDataDirLocked()
+	e.mu.Unlock()
+
+	cachePath := filepath.Join(dataDir, iosUpstreamCacheFile)
+	if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
+		return mustMarshalJSON(simpleResponse{OK: false, Error: fmt.Errorf("remove upstream cache: %w", err).Error()})
+	}
+	return e.reloadRules("")
 }
 
 func mustMarshalJSON(v any) string {

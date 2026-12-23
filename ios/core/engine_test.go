@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/xihale/snirect/internal/logger"
+	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/update"
 )
 
@@ -508,6 +509,91 @@ func TestCheckUpdate(t *testing.T) {
 	}
 	if resp.HasUpdate || !strings.Contains(resp.Error, "network unreachable") {
 		t.Fatalf("unexpected error response: %+v", resp)
+	}
+}
+
+func TestIOSLayeredRules_StartReloadSyncAndReset(t *testing.T) {
+	dir := t.TempDir()
+	eng := &coreEngine{}
+	eng.setDataDir(dir)
+
+	startCfg := `{
+		"custom_rules_json": "{\"hosts\":{\"custom.ios.test\":\"10.10.0.1\"},\"alter_hostname\":{\"custom.ios.test\":\"sni.ios\"}}",
+		"exclude_domains": ["excluded.github.com"]
+	}`
+	rawStart := eng.startProxy(startCfg)
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil || !startResp.OK {
+		t.Fatalf("startProxy failed: raw=%s err=%v", rawStart, err)
+	}
+	defer eng.stopProxy()
+
+	eng.mu.Lock()
+	activeRules := eng.rules
+	eng.mu.Unlock()
+	if activeRules == nil {
+		t.Fatal("expected activeRules to be initialized")
+	}
+
+	if ip, ok := activeRules.GetHost("custom.ios.test"); !ok || ip != "10.10.0.1" {
+		t.Fatalf("initial custom host = (%q, %v), want (10.10.0.1, true)", ip, ok)
+	}
+	if _, ok := activeRules.GetHost("excluded.github.com"); ok {
+		t.Fatal("excluded.github.com should return no match")
+	}
+
+	// Malformed reload returns error and preserves active rules.
+	var sr simpleResponse
+	if err := json.Unmarshal([]byte(eng.reloadRules(`{"custom_rules_json":"{bad json"}`)), &sr); err != nil {
+		t.Fatalf("unmarshal bad reload: %v", err)
+	}
+	if sr.OK || sr.Error == "" {
+		t.Fatalf("expected error on bad reload, got %+v", sr)
+	}
+	if ip, ok := activeRules.GetHost("custom.ios.test"); !ok || ip != "10.10.0.1" {
+		t.Fatalf("active rules altered after failed reload: got (%q, %v)", ip, ok)
+	}
+
+	// Valid hot-reload updates rules in-place without restarting proxy.
+	if err := json.Unmarshal([]byte(eng.reloadRules(`{"custom_rules_json":"{\"hosts\":{\"custom.ios.test\":\"10.10.0.2\"}}"}`)), &sr); err != nil || !sr.OK {
+		t.Fatalf("valid reload failed: %+v (err=%v)", sr, err)
+	}
+	if ip, ok := activeRules.GetHost("custom.ios.test"); !ok || ip != "10.10.0.2" {
+		t.Fatalf("hot-reloaded host = (%q, %v), want (10.10.0.2, true)", ip, ok)
+	}
+
+	// Sync upstream rules with mirror fallback.
+	eng.newRuleSyncClient = func(r *rules.Rules) *update.RuleSyncClient {
+		c := update.NewRuleSyncClient(r, nil)
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://primary.ios.test/rules.json" {
+				return nil, errors.New("primary timeout")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`[[["synced.ios.test"], "", "12.34.56.78"]]`)),
+			}, nil
+		}
+		return c
+	}
+
+	var syncResp ruleSyncResponse
+	if err := json.Unmarshal([]byte(eng.syncRules(`["https://primary.ios.test/rules.json", "https://mirror.ios.test/rules.json"]`)), &syncResp); err != nil {
+		t.Fatalf("unmarshal syncRules: %v", err)
+	}
+	if !syncResp.OK || syncResp.SourceURL != "https://mirror.ios.test/rules.json" || !syncResp.Changed {
+		t.Fatalf("unexpected syncRules response: %+v", syncResp)
+	}
+	if ip, ok := activeRules.GetHost("synced.ios.test"); !ok || ip != "12.34.56.78" {
+		t.Fatalf("synced host = (%q, %v), want (12.34.56.78, true)", ip, ok)
+	}
+
+	// Reset upstream cache and verify active ruleset updates in-place.
+	if err := json.Unmarshal([]byte(eng.resetUpstreamRules()), &sr); err != nil || !sr.OK {
+		t.Fatalf("resetUpstreamRules failed: %+v (err=%v)", sr, err)
+	}
+	if _, ok := activeRules.GetHost("synced.ios.test"); ok {
+		t.Fatal("synced.ios.test should be cleared after resetUpstreamRules")
 	}
 }
 

@@ -113,3 +113,46 @@ func TestCheckHostnamePolicy(t *testing.T) {
 		t.Fatalf("allow list should override mode: %+v", p)
 	}
 }
+
+func TestLoadConfig_RulesSectionAndBackwardCompat(t *testing.T) {
+	// Existing config.toml without [rules] keeps defaults with zero breaking changes.
+	cfgDefault, err := LoadConfig(writeTempConfig(t, "ipv6 = true\n"))
+	if err != nil {
+		t.Fatalf("LoadConfig without [rules] error = %v", err)
+	}
+	if cfgDefault.Rules.AutoUpdate {
+		t.Fatal("AutoUpdate should default to false")
+	}
+	if len(cfgDefault.Rules.UpstreamURLs) < 2 {
+		t.Fatalf("expected default primary + mirror UpstreamURLs, got %v", cfgDefault.Rules.UpstreamURLs)
+	}
+
+	// Config with [rules] parses all fields properly.
+	raw := `
+[rules]
+custom_file = "custom_rules.toml"
+cache_file = "/tmp/cache.json"
+exclude = ["broken.example.com", "*.skip.local"]
+upstream_urls = ["https://primary.example/rules.json", "https://mirror.example/rules.json"]
+auto_update = true
+`
+	cfg, err := LoadConfig(writeTempConfig(t, raw))
+	if err != nil {
+		t.Fatalf("LoadConfig with [rules] error = %v", err)
+	}
+	if cfg.Rules.CustomFile != "custom_rules.toml" {
+		t.Errorf("CustomFile = %q", cfg.Rules.CustomFile)
+	}
+	if cfg.Rules.CacheFile != "/tmp/cache.json" {
+		t.Errorf("CacheFile = %q", cfg.Rules.CacheFile)
+	}
+	if !cfg.Rules.AutoUpdate {
+		t.Error("AutoUpdate = false, want true")
+	}
+	if len(cfg.Rules.Exclude) != 2 || cfg.Rules.Exclude[0] != "broken.example.com" {
+		t.Errorf("Exclude = %v", cfg.Rules.Exclude)
+	}
+	if len(cfg.Rules.UpstreamURLs) != 2 || cfg.Rules.UpstreamURLs[1] != "https://mirror.example/rules.json" {
+		t.Errorf("UpstreamURLs = %v", cfg.Rules.UpstreamURLs)
+	}
+}

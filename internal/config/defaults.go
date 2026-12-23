@@ -171,6 +171,32 @@ const SampleConfigTOML = `# Snirect Configuration File
 # PAC 文件中的代理主机名。
 # 如果需要在局域网内共享，请将其设置为本机的局域网 IP。
 # pac_host = "127.0.0.1"
+
+# [Rules Settings]
+# Layered custom rule overlays, domain exclusions, and runtime Cealing-Host sync.
+#
+# 规则设置
+# 分层自定义规则覆盖、域名排除与运行时 Cealing-Host 规则同步。
+[rules]
+# Path to local custom rules file (TOML or JSON). Relative paths resolve under the config dir.
+# 本地自定义规则文件路径 (支持 TOML 或 JSON)，相对路径基于配置目录解析。
+# custom_file = "custom_rules.toml"
+
+# Domains or wildcard patterns excluded from all routing rules (pass through untouched).
+# 排除的域名或通配符模式（跳过所有规则，原样直连）。
+# exclude = []
+
+# Upstream Cealing-Host JSON URLs tried in order (GitHub primary + mirror fallback).
+# 上游 Cealing-Host 规则源列表（按顺序尝试主源和镜像源）。
+# upstream_urls = [
+#     "https://raw.githubusercontent.com/SpaceTimee/Cealing-Host/main/Cealing-Host.json",
+#     "https://gitlab.com/SpaceTimee/Cealing-Host/-/raw/main/Cealing-Host.json",
+#     "https://cdn.jsdelivr.net/gh/SpaceTimee/Cealing-Host@main/Cealing-Host.json"
+# ]
+
+# Opt-in startup rule refresh (default false; use 'snirect rules update' for manual sync).
+# 启动时是否自动检查并更新上游规则（默认关闭，可使用 'snirect rules update' 手动更新）。
+# auto_update = false
 `
 
 // DefaultPAC is the default PAC script template.
@@ -382,6 +408,16 @@ var PreparsedDefaultConfig = Config{
 	},
 	Preference: PreferenceConfig{
 		Mode: "standard",
+	},
+	Rules: RulesConfig{
+		CustomFile: "",
+		UpstreamURLs: []string{
+			"https://raw.githubusercontent.com/SpaceTimee/Cealing-Host/main/Cealing-Host.json",
+			"https://gitlab.com/SpaceTimee/Cealing-Host/-/raw/main/Cealing-Host.json",
+			"https://cdn.jsdelivr.net/gh/SpaceTimee/Cealing-Host@main/Cealing-Host.json",
+		},
+		Exclude:    nil,
+		AutoUpdate: false,
 	},
 	CheckHostname:      "loose",
 	CheckHostnameAllow: nil,

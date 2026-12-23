@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
-	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/service"
 	"github.com/xihale/snirect/internal/sysproxy"
 )
@@ -209,16 +208,15 @@ func logHint(logFile string) string {
 // printConfigAndRules prints the effective config (as TOML) and the built-in
 // routing rules, with ANSI coloring. Reached via `snirect status --show-config`.
 func printConfigAndRules() {
-	cfg, _, err := loadAppConfig()
+	cfg, appDir, err := loadAppConfig()
 	if err != nil {
 		fmt.Printf("config load error: %v\n", err)
 		return
 	}
 
-	r, err := rules.LoadRules()
+	r, err := loadActiveRules(cfg, appDir)
 	if err != nil {
-		fmt.Printf("rules load error: %v\n", err)
-		return
+		fmt.Printf("WARNING: failed to load layered rules, using built-in defaults: %v\n", err)
 	}
 
 	printConfig(cfg)
