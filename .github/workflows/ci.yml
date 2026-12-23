@@ -33,3 +33,36 @@ jobs:
 
       - name: Compile-check mobile bindings (android/arm64)
         run: GOOS=android GOARCH=arm64 go build ./android/bindings/...
+
+  android-unit-tests:
+    name: Android Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses
+        run: |
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -d "$sdk" ]; then echo "Android SDK missing at $sdk" >&2; exit 1; fi
+          bin="$(command -v sdkmanager || true)"
+          if [ -z "$bin" ]; then
+            bin="$(ls "$sdk"/cmdline-tools/latest/bin/sdkmanager "$sdk"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1)"
+          fi
+          if [ -z "$bin" ] || [ ! -x "$bin" ]; then echo "sdkmanager not found under $sdk" >&2; exit 1; fi
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          yes | "$bin" --licenses >/dev/null
+
+      - name: Run Android Unit Tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest

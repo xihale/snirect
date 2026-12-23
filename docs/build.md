@@ -28,6 +28,7 @@ gomobile init
 常用构建目标：
 
 ```bash
+make test-android  # 运行 Android Kotlin 单元测试（./gradlew testDebugUnitTest，无需先编译 core.aar）
 make core          # 编译 Go runtime AAR → android/app/libs/core.aar（默认全 ABI；可用 ARCH=android/arm64 指定单 ABI）
 make app           # 编译 APK（BUILD_TYPE=Debug 默认双 ABI arm64-v8a + x86_64；BUILD_TYPE=Release 默认 arm64-v8a，可用 ABI=x86_64 覆盖）
 make debug         # 一键 Debug：全 ABI core.aar + Debug APK
@@ -36,7 +37,7 @@ make install       # 安装 APK 到连接的设备
 make run           # 安装并启动
 ```
 
-Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 签名配置读取 `android/keystore.properties`（gitignored）；该文件缺失时生成未签名的 Release APK。
+Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 签名配置读取 `android/keystore.properties`（gitignored）；该文件缺失时生成未签名的 Release APK。运行 `make test-android` 时，若本地尚未生成 `android/app/libs/core.aar`，Gradle 会自动使用仅编译期的 `:core-stub` 模块完成编译（不会打入任何 APK）。
 
 ## iOS
 
@@ -65,8 +66,8 @@ fi
 发版只走 **git tag + GitHub Actions**，桌面端 CLI、Android 与 iOS 各自独立：
 
 - **CLI**：推送 `v*`（如 `v0.5.0`）→ [release-cli.yml](../.github/workflows/release-cli.yml)：运行测试、交叉编译 6 平台二进制、生成 `checksums.txt` 发布到 GitHub Releases，并同步更新 AUR（`snirect` / `snirect-bin`）。默认关闭 UPX，手动触发 workflow 时可勾选启用。
-- **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：分别构建 `arm64` 与 `x86_64` Release APK（配置了仓库签名 Secrets 时自动签名）并生成校验和挂到 Releases。
+- **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：先运行 Go 单元测试（`make test`）和 Android 单元测试（`./gradlew testDebugUnitTest`，启用 Gradle 缓存），通过后再分别构建 `arm64` 与 `x86_64` Release APK（配置了仓库签名 Secrets 时自动签名）并生成校验和挂到 Releases。
 - **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上运行 Go 核心测试与 zero-gVisor 检查，安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 构建未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256` 发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
-- **CI**：[ci.yml](../.github/workflows/ci.yml) 在非 `v*` tag 推送与 PR 时运行 `golangci-lint`、单元测试、交叉编译及 `android/bindings` 编译检查。
+- **CI**：[ci.yml](../.github/workflows/ci.yml) 并行运行 `test-and-lint`（`golangci-lint`、Go 单元测试 `make test`、交叉编译 `make crossAll` 及 `android/bindings` 编译检查）与 `android-unit-tests`（启用 Gradle 缓存并运行 `./gradlew testDebugUnitTest`）。
 
 三端分别通过 `scripts/git_version.sh 'v*'`、`scripts/git_version.sh 'android-v*'` 与 `ios-v*` tag（由 `scripts/package_ios_ipa.sh` 解析）推导版本号，互不干扰。

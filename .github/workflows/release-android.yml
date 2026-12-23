@@ -35,6 +35,9 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Accept Android SDK licenses
         # setup-android@v3 已不可用（其内部跑已移除的 `sdkmanager tools`），改为手动
         # 定位镜像预装的 SDK：导出 ANDROID_HOME 与 sdkmanager 进 PATH（后续 NDK
@@ -50,6 +53,10 @@ jobs:
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
           echo "$(dirname "$bin")" >> "$GITHUB_PATH"
           yes | "$bin" --licenses >/dev/null
+
+      - name: Run Android Unit Tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest
 
       - name: Install NDK
         run: |
