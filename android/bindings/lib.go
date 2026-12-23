@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xihale/snirect/internal/cert"
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/proxy"
 )
 
@@ -369,8 +370,9 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	LogInfo("CORE: proxy listening on 127.0.0.1:%d", port)
 
 	// 4. netstack bridge over the VpnService FD. The loopback hop to the proxy
-	//    uses a plain (non-protect) dialer: it never enters the TUN.
-	loopback := &net.Dialer{Timeout: 30 * time.Second}
+	//    uses a plain (non-protect) dialer with keepalive disabled: it never
+	//    enters the TUN.
+	loopback := loopbackDialer()
 	tun, err := newTunFile(fd)
 	if err != nil {
 		LogError("CORE: TUN fd wrap failed: %v", err)
@@ -616,4 +618,10 @@ func cbCertRejected(cb EngineCallbacks, uid int, src, host, reason string) {
 	}
 	defer func() { _ = recover() }()
 	cb.OnCertRejected(string(payload))
+}
+
+// loopbackDialer returns a plain dialer with TCP keepalive disabled for the
+// netstackBridge -> local ProxyServer loopback hop.
+func loopbackDialer() *net.Dialer {
+	return keepalive.NewNoKeepAliveDialer(30 * time.Second)
 }

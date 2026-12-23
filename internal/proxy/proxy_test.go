@@ -1359,6 +1359,314 @@ func TestShutdownWhileSemaphoreSaturated(t *testing.T) {
 	<-serveErr
 }
 
+func TestHandleHTTP_PAC_DynamicFromRules(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	r, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{
+				PACHost: "127.0.0.1",
+				Port:    7654,
+			},
+		},
+		Rules: r,
+		CA:    &mockCertificateManager{},
+	}
+
+	req := httptest.NewRequest("GET", "/pac/?t=1", nil)
+	rr := httptest.NewRecorder()
+	ps.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	if got := rr.Header().Get("Content-Type"); !strings.Contains(got, "application/x-ns-proxy-autoconfig") {
+		t.Errorf("Content-Type = %q, want application/x-ns-proxy-autoconfig", got)
+	}
+
+	body := rr.Body.String()
+	for _, want := range []string{`"bsky.app": 1`, `"twitter.com": 1`, `"x.com": 1`, `"docker.io": 1`, `PROXY 127.0.0.1:7654`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dynamic PAC missing %q", want)
+		}
+	}
+	for _, bad := range []string{`"*`, `"co.jp": 1`, `"co.uk": 1`, `"co.nz": 1`, `"com.tw": 1`} {
+		if strings.Contains(body, bad) {
+			t.Errorf("dynamic PAC unexpectedly contains %q", bad)
+		}
+	}
+
+	// Second request hits the cache and returns identical output.
+	rr2 := httptest.NewRecorder()
+	ps.ServeHTTP(rr2, httptest.NewRequest("GET", "/pac/?t=2", nil))
+	if rr2.Body.String() != body {
+		t.Fatal("cached PAC response differed from first response")
+	}
+	if !ps.pacCached {
+		t.Fatal("expected PAC cache to be populated")
+	}
+}
+
+func TestHandleHTTP_PAC_IgnoresUntouchedLegacyFile(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	appDir := filepath.Join(tmp, "snirect")
+	if err := os.MkdirAll(appDir, 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// Exact untouched legacy DefaultPAC written by earlier versions.
+	legacyPAC := `var domains = {
+  "*audiomack.com": 1,
+  "*google*": 1,
+  "*google.com": 1,
+  "*nicovideo.jp": 1,
+  "*twitch.tv": 1,
+  "android.com": 1,
+  "apkmirror.com": 1,
+  "archive.org": 1,
+  "archiveofourown.org": 1,
+  "audiomack.com": 1,
+  "bamgrid.com": 1,
+  "bbc.com": 1,
+  "behance.net": 1,
+  "bilibili.tv": 1,
+  "blogger.com": 1,
+  "cdn-telegram.org": 1,
+  "character.ai": 1,
+  "claude.ai": 1,
+  "co.jp": 1,
+  "co.nz": 1,
+  "co.uk": 1,
+  "com.tw": 1,
+  "dailymotion.com": 1,
+  "discord.com": 1,
+  "discord.gg": 1,
+  "discordapp.com": 1,
+  "discordapp.net": 1,
+  "disneyplus.com": 1,
+  "docker.com": 1,
+  "dropbox.com": 1,
+  "duckduckgo.com": 1,
+  "e-hentai.org": 1,
+  "ecosia.org": 1,
+  "ehgt.org": 1,
+  "ehtracker.org": 1,
+  "ehwiki.org": 1,
+  "etsy.com": 1,
+  "exhentai.org": 1,
+  "eyny.com": 1,
+  "f-droid.org": 1,
+  "facebook.com": 1,
+  "fanbox.cc": 1,
+  "fbcdn.net": 1,
+  "fdroid.org": 1,
+  "flickr.com": 1,
+  "gelbooru.com": 1,
+  "ggpht.com": 1,
+  "github.com": 1,
+  "githubusercontent.com": 1,
+  "google.com": 1,
+  "googlevideo.com": 1,
+  "gravatar.com": 1,
+  "greasyfork.org": 1,
+  "gstatic.com": 1,
+  "hentaiverse.org": 1,
+  "huggingface.co": 1,
+  "ig.me": 1,
+  "imgur.com": 1,
+  "instagr.am": 1,
+  "instagram.com": 1,
+  "itch.io": 1,
+  "jsdelivr.net": 1,
+  "live.com": 1,
+  "lumalabs.ai": 1,
+  "mediawiki.org": 1,
+  "mega.io": 1,
+  "mega.nz": 1,
+  "mit.edu": 1,
+  "netflix.com": 1,
+  "nicovideo.jp": 1,
+  "nyaa.si": 1,
+  "nyt.com": 1,
+  "nytimes.com": 1,
+  "ok.ru": 1,
+  "okx.com": 1,
+  "patreon.com": 1,
+  "patreonusercontent.com": 1,
+  "pinimg.com": 1,
+  "pinterest.com": 1,
+  "pixeldrain.com": 1,
+  "pixiv.net": 1,
+  "pornhub.com": 1,
+  "prismic.io": 1,
+  "proton.me": 1,
+  "pximg.net": 1,
+  "quora.com": 1,
+  "redd.it": 1,
+  "reddit.com": 1,
+  "redditmedia.com": 1,
+  "redditstatic.com": 1,
+  "rfi.fr": 1,
+  "rumble.com": 1,
+  "rutube.ru": 1,
+  "spotify.com": 1,
+  "startpage.com": 1,
+  "steamcommunity.com": 1,
+  "steampowered.com": 1,
+  "t.me": 1,
+  "telegram.me": 1,
+  "telegram.org": 1,
+  "telesco.pe": 1,
+  "tg.dev": 1,
+  "thetvdb.com": 1,
+  "tumblr.com": 1,
+  "twitch.tv": 1,
+  "v2ex.com": 1,
+  "vercel.app": 1,
+  "vimeo.com": 1,
+  "vrchat.com": 1,
+  "w.wiki": 1,
+  "whatsapp.com": 1,
+  "whatsapp.net": 1,
+  "wikibooks.org": 1,
+  "wikidata.org": 1,
+  "wikifunctions.org": 1,
+  "wikimedia.org": 1,
+  "wikinews.org": 1,
+  "wikipedia.org": 1,
+  "wikiquote.org": 1,
+  "wikisource.org": 1,
+  "wikiversity.org": 1,
+  "wikivoyage.org": 1,
+  "wiktionary.org": 1,
+  "xhamster.com": 1,
+  "xhamster42.desi": 1,
+  "xnxx.com": 1,
+  "xvideos.com": 1,
+  "yahoo.com": 1,
+  "yimg.com": 1,
+  "youtu.be": 1,
+  "youtube-nocookie.com": 1,
+  "youtube.com": 1,
+  "ytimg.com": 1,
+  "z-lib.help": 1,
+  "z-library.sk": 1,
+};
+
+var shexps = {
+  "*://*.bbc.co.uk/*": 1,
+  "*://*.bbci.co.uk/*": 1,
+  "*://*.japantimes.co.jp/*": 1,
+  "*://search.yahoo.co.jp/*": 1,
+  "*://*.cna.com.tw/*": 1,
+  "*://media.discordapp.net/*": 1,
+  "*://i.pximg.net/*": 1,
+  "*://*.pixivsketch.net/*": 1,
+  "*://*.githubassets.com/*": 1,
+  "*://*.githubusercontent.com/*": 1,
+  "*://*.redditstatic.com/*": 1
+};
+
+var proxy = "PROXY {{host}}:{{port}};";
+var direct = 'DIRECT;';
+var hasOwnProperty = Object.hasOwnProperty;
+
+function shExpMatchs(str, shexps) {
+    for (shexp in shexps) {
+        if (shExpMatch(str, shexp)) return true;
+    }
+    return false;
+}
+
+function FindProxyForURL(url, host) {
+    var suffix;
+    var pos = host.lastIndexOf('.');
+    pos = host.lastIndexOf('.', pos - 1);
+    while(1) {
+        if (pos <= 0) {
+            if (hasOwnProperty.call(domains, host)) return proxy;
+            if (shExpMatchs(url, shexps)) return proxy;
+            return direct;
+        }
+        suffix = host.substring(pos + 1);
+        if (hasOwnProperty.call(domains, suffix)) return proxy;
+        pos = host.lastIndexOf('.', pos - 1);
+    }
+}`
+	if err := os.WriteFile(filepath.Join(appDir, "pac"), []byte(legacyPAC), 0644); err != nil {
+		t.Fatalf("write legacy pac: %v", err)
+	}
+
+	r, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{PACHost: "127.0.0.1", Port: 7654},
+		},
+		Rules: r,
+		CA:    &mockCertificateManager{},
+	}
+
+	rr := httptest.NewRecorder()
+	ps.ServeHTTP(rr, httptest.NewRequest("GET", "/pac/", nil))
+
+	body := rr.Body.String()
+	if !strings.Contains(body, `"bsky.app": 1`) || !strings.Contains(body, `"x.com": 1`) {
+		t.Fatalf("expected dynamically generated PAC when untouched legacy pac exists, got:\n%s", body)
+	}
+	if strings.Contains(body, `"*google*"`) {
+		t.Fatal("untouched legacy pac was served instead of dynamic PAC")
+	}
+}
+
+func TestHandleHTTP_PAC_CustomOverridePrecedenceAndPlaceholders(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	appDir := filepath.Join(tmp, "snirect")
+	if err := os.MkdirAll(appDir, 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// Write both legacy pac and pac.custom; pac.custom must win.
+	if err := os.WriteFile(filepath.Join(appDir, "pac"), []byte("legacy-custom"), 0644); err != nil {
+		t.Fatalf("write legacy pac: %v", err)
+	}
+	customOverride := `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; }`
+	if err := os.WriteFile(config.CustomPACPath(appDir), []byte(customOverride), 0644); err != nil {
+		t.Fatalf("write pac.custom: %v", err)
+	}
+
+	r, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{PACHost: "192.168.1.50", Port: 8888},
+		},
+		Rules: r,
+		CA:    &mockCertificateManager{},
+	}
+
+	rr := httptest.NewRecorder()
+	ps.ServeHTTP(rr, httptest.NewRequest("GET", "/pac/", nil))
+
+	want := `function FindProxyForURL(url, host) { return "PROXY 192.168.1.50:8888"; }`
+	if rr.Body.String() != want {
+		t.Fatalf("got %q, want %q", rr.Body.String(), want)
+	}
+}
+
 func TestDialUpstream_RejectsSinkholeIP(t *testing.T) {
 	for _, sinkhole := range []string{"0.0.0.0", "::"} {
 		t.Run(sinkhole, func(t *testing.T) {
