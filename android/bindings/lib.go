@@ -529,6 +529,45 @@ func StopEngine() {
 	LogInfo("CORE: Stopped")
 }
 
+// OnSleep notifies the running engine that the host device is entering sleep.
+// It is a safe no-op when no engine is running.
+func OnSleep() {
+	appState.mu.Lock()
+	ps := appState.engine.proxyServer
+	appState.mu.Unlock()
+	if ps == nil {
+		return
+	}
+	LogDebug("CORE: OnSleep")
+	ps.OnSleep()
+}
+
+// OnWake notifies the running engine that the host device has woken from sleep.
+// It is a safe no-op when no engine is running.
+func OnWake() {
+	appState.mu.Lock()
+	ps := appState.engine.proxyServer
+	appState.mu.Unlock()
+	if ps == nil {
+		return
+	}
+	LogDebug("CORE: OnWake")
+	ps.OnWake()
+}
+
+// OnNetworkChange notifies the running engine that the underlying network changed.
+// It is a safe no-op when no engine is running.
+func OnNetworkChange() {
+	appState.mu.Lock()
+	ps := appState.engine.proxyServer
+	appState.mu.Unlock()
+	if ps == nil {
+		return
+	}
+	LogDebug("CORE: OnNetworkChange")
+	ps.OnNetworkChange()
+}
+
 // GetCACertificate returns the root CA PEM, loading it on demand if the engine
 // isn't running. Used by the app's CA-export/install flow.
 //

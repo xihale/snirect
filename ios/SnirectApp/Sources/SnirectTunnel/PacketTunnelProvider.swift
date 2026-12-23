@@ -5,6 +5,12 @@ import os
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let logger = Logger(subsystem: SnirectConstants.tunnelBundleID, category: "PacketTunnel")
+    private var defaultPathObservation: NSKeyValueObservation?
+
+    deinit {
+        defaultPathObservation?.invalidate()
+        defaultPathObservation = nil
+    }
 
     override func startTunnel(
         options: [String: NSObject]?,
@@ -65,6 +71,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(error)
                 return
             }
+            self?.startObservingDefaultPath()
             self?.logger.info("Snirect tunnel started on 127.0.0.1:\(port)")
             completionHandler(nil)
         }
@@ -75,8 +82,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: @escaping () -> Void
     ) {
         logger.info("Stopping Snirect tunnel (reason: \(reason.rawValue))")
+        stopObservingDefaultPath()
         _ = SnirectCoreBridge.stopProxy()
         completionHandler()
+    }
+
+    override func sleep(completionHandler: @escaping () -> Void) {
+        logger.info("Snirect tunnel entering sleep; quiescing core")
+        SnirectCoreBridge.onSleep()
+        completionHandler()
+    }
+
+    override func wake() {
+        logger.info("Snirect tunnel waking; resetting core state")
+        SnirectCoreBridge.onWake()
+    }
+
+    private func startObservingDefaultPath() {
+        stopObservingDefaultPath()
+        defaultPathObservation = observe(\.defaultPath, options: [.old, .new]) { [weak self] _, change in
+            self?.handleDefaultPathChange(oldPath: change.oldValue ?? nil, newPath: change.newValue ?? nil)
+        }
+    }
+
+    private func stopObservingDefaultPath() {
+        defaultPathObservation?.invalidate()
+        defaultPathObservation = nil
+    }
+
+    private func handleDefaultPathChange(oldPath: NWPath?, newPath: NWPath?) {
+        if let oldPath, let newPath, newPath.isEqual(to: oldPath) {
+            return
+        }
+        if oldPath == nil && newPath == nil {
+            return
+        }
+        let status = newPath?.status.rawValue ?? -1
+        logger.info("Default network path changed (status: \(status)); resetting core")
+        SnirectCoreBridge.onNetworkChange()
     }
 
     override func handleAppMessage(

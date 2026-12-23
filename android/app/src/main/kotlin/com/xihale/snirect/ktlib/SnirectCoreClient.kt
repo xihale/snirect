@@ -104,6 +104,21 @@ class SnirectClient private constructor(
         }
     }
 
+    /** Quiesces idle DNS pools and cancels stalled dials when entering sleep. */
+    suspend fun onSleep() = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.onSleep()
+    }
+
+    /** Resets DNS pools and stalled dials after waking from sleep. */
+    suspend fun onWake() = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.onWake()
+    }
+
+    /** Flushes stale DNS state and cancels stalled dials on network handover. */
+    suspend fun onNetworkChange() = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.onNetworkChange()
+    }
+
     /**
      * Suspends until the engine leaves [EngineState.Starting], i.e. until it is
      * [EngineState.Running], [EngineState.Failed], or [EngineState.Stopped]
@@ -291,6 +306,21 @@ internal object SnirectCoreBridge {
     fun stopEngine() {
         requireInitialized()
         Core.stopEngine()
+    }
+
+    fun onSleep() {
+        requireInitialized()
+        Core.onSleep()
+    }
+
+    fun onWake() {
+        requireInitialized()
+        Core.onWake()
+    }
+
+    fun onNetworkChange() {
+        requireInitialized()
+        Core.onNetworkChange()
     }
 
     fun checkUpdate(current: String): AppUpdate {

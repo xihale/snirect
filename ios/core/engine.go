@@ -382,6 +382,39 @@ func (e *coreEngine) stopProxy() string {
 	return mustMarshalJSON(simpleResponse{OK: true})
 }
 
+func (e *coreEngine) onSleep() {
+	e.mu.Lock()
+	ps := e.proxyServer
+	e.mu.Unlock()
+	if ps == nil {
+		return
+	}
+	logger.Control().Debug("iOS proxy sleep quiesce")
+	ps.OnSleep()
+}
+
+func (e *coreEngine) onWake() {
+	e.mu.Lock()
+	ps := e.proxyServer
+	e.mu.Unlock()
+	if ps == nil {
+		return
+	}
+	logger.Control().Debug("iOS proxy wake reset")
+	ps.OnWake()
+}
+
+func (e *coreEngine) onNetworkChange() {
+	e.mu.Lock()
+	ps := e.proxyServer
+	e.mu.Unlock()
+	if ps == nil {
+		return
+	}
+	logger.Control().Debug("iOS proxy network change reset")
+	ps.OnNetworkChange()
+}
+
 func (e *coreEngine) loadCACertPEM() ([]byte, error) {
 	e.mu.Lock()
 	if e.ca != nil {

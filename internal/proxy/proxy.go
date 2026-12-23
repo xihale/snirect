@@ -97,6 +97,10 @@ type ProxyServer struct {
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelFunc
 
+	dialEpochMu     sync.Mutex
+	dialEpochCtx    context.Context
+	dialEpochCancel context.CancelFunc
+
 	mu            sync.Mutex
 	shuttingDown  bool
 	hijackedConns map[net.Conn]struct{}
@@ -183,6 +187,88 @@ func (s *ProxyServer) serverContext() context.Context {
 	return s.shutdownCtx
 }
 
+func (s *ProxyServer) dialEpochContext() context.Context {
+	base := s.serverContext()
+	s.dialEpochMu.Lock()
+	defer s.dialEpochMu.Unlock()
+	if s.dialEpochCtx == nil {
+		s.dialEpochCtx, s.dialEpochCancel = context.WithCancel(base)
+	}
+	return s.dialEpochCtx
+}
+
+func (s *ProxyServer) resetDialEpoch() {
+	base := s.serverContext()
+	s.dialEpochMu.Lock()
+	prevCancel := s.dialEpochCancel
+	s.dialEpochCtx, s.dialEpochCancel = context.WithCancel(base)
+	s.dialEpochMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
+func (s *ProxyServer) withDialEpoch(ctx context.Context) (context.Context, context.CancelFunc) {
+	epochCtx := s.dialEpochContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(epochCtx, cancel)
+	return dialCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// OnSleep quiesces idle DNS pools and cancels in-flight outbound dials without
+// closing the local proxy listener.
+func (s *ProxyServer) OnSleep() {
+	if s == nil {
+		return
+	}
+	s.resetDialEpoch()
+	if s.Resolver != nil {
+		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+	}
+}
+
+// OnWake resets in-flight outbound dials, drains idle DNS pools, and flushes
+// stale DNS cache entries without closing the local proxy listener.
+func (s *ProxyServer) OnWake() {
+	if s == nil {
+		return
+	}
+	s.resetDialEpoch()
+	if s.Resolver != nil {
+		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+		if f, ok := s.Resolver.(interface{ FlushCache() }); ok {
+			f.FlushCache()
+		}
+	}
+}
+
+// OnNetworkChange resets in-flight outbound dials, drains idle DNS pools, and
+// flushes stale DNS cache entries without closing the local proxy listener.
+func (s *ProxyServer) OnNetworkChange() {
+	if s == nil {
+		return
+	}
+	s.resetDialEpoch()
+	if s.Resolver != nil {
+		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+		if f, ok := s.Resolver.(interface{ FlushCache() }); ok {
+			f.FlushCache()
+		}
+	}
+}
+
 func (s *ProxyServer) dialTimeout() time.Duration {
 	if s.Config != nil && s.Config.Timeout.Dial > 0 {
 		return time.Duration(s.Config.Timeout.Dial) * time.Second
@@ -257,6 +343,9 @@ func (s *ProxyServer) hasValidInternalAuth(r *http.Request) bool {
 // otherwise a fresh net.Dialer with the configured dial timeout. The injected
 // dialer's own Control hook (e.g. VpnService.protect) is preserved.
 func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	dialCtx, cancel := s.withDialEpoch(ctx)
+	defer cancel()
+
 	if s.outboundDialer != nil {
 		// Honor the per-call timeout without clobbering the injected dialer's
 		// Control/KeepAlive config: copy and override Timeout only.
@@ -264,12 +353,12 @@ func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout tim
 		if timeout > 0 {
 			d.Timeout = timeout
 		}
-		return d.DialContext(ctx, "tcp", addr)
+		return d.DialContext(dialCtx, "tcp", addr)
 	}
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
-	return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", addr)
+	return (&net.Dialer{Timeout: timeout}).DialContext(dialCtx, "tcp", addr)
 }
 
 // Listen binds the configured address/port, records the actual port (which
@@ -734,9 +823,12 @@ func isSinkholeIP(rawIP string) bool {
 }
 
 func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAddr, clientSNI, targetSNI string, alpnOffer []string) (*tls.Conn, error) {
+	dialCtx, dialCancel := s.withDialEpoch(ctx)
+	defer dialCancel()
+
 	// Resolve IP
 	clientIP, _, _ := net.SplitHostPort(clientAddr)
-	remoteIP, err := s.Resolver.Resolve(ctx, host, net.ParseIP(clientIP))
+	remoteIP, err := s.Resolver.Resolve(dialCtx, host, net.ParseIP(clientIP))
 	if err != nil {
 		logger.DNS().Warn("DNS resolution failed", "host", host, "error", err)
 		return nil, fmt.Errorf("DNS resolution failed: %w", err)
@@ -750,7 +842,7 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 	// Dial TCP. dialOutbound routes through the injected outbound dialer when
 	// one is present (mobile), else a default net.Dialer (desktop).
 	timeout := s.dialTimeout()
-	netConn, err := s.dialOutbound(ctx, remoteAddr, timeout)
+	netConn, err := s.dialOutbound(dialCtx, remoteAddr, timeout)
 	if err != nil {
 		s.Resolver.Invalidate(host)
 		logger.Upstream().Warn("cannot reach upstream", "host", host, "addr", remoteAddr, "error", err)
@@ -770,7 +862,7 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 		},
 	})
 
-	hsCtx, hsCancel := context.WithTimeout(ctx, timeout)
+	hsCtx, hsCancel := context.WithTimeout(dialCtx, timeout)
 	err = remoteConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
@@ -796,8 +888,11 @@ func (s *ProxyServer) verifyServerCert(conn TLSConnection, hostname, targetSNI s
 }
 
 func (s *ProxyServer) directTunnel(ctx context.Context, clientConn net.Conn, host, port string) {
+	dialCtx, dialCancel := s.withDialEpoch(ctx)
+	defer dialCancel()
+
 	clientIP, _, _ := net.SplitHostPort(clientConn.RemoteAddr().String())
-	remoteIP, err := s.Resolver.Resolve(ctx, host, net.ParseIP(clientIP))
+	remoteIP, err := s.Resolver.Resolve(dialCtx, host, net.ParseIP(clientIP))
 	if err != nil {
 		logger.DNS().Warn("DNS resolution failed", "host", host, "error", err)
 		clientConn.Close()
@@ -811,7 +906,7 @@ func (s *ProxyServer) directTunnel(ctx context.Context, clientConn net.Conn, hos
 
 	remoteAddr := net.JoinHostPort(remoteIP, port)
 	timeout := s.dialTimeout()
-	remoteConn, err := s.dialOutbound(ctx, remoteAddr, timeout)
+	remoteConn, err := s.dialOutbound(dialCtx, remoteAddr, timeout)
 	if err != nil {
 		s.Resolver.Invalidate(host)
 		logger.Upstream().Warn("cannot reach upstream", "host", host, "addr", remoteAddr, "error", err)

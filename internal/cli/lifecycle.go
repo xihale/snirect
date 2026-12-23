@@ -70,6 +70,23 @@ type proxyServer interface {
 	Listen() error
 	Serve() error
 	Shutdown(ctx context.Context) error
+	OnWake()
+	OnNetworkChange()
+}
+
+const (
+	wakeCheckInterval = 5 * time.Second
+	wakeJumpThreshold = 15 * time.Second
+)
+
+// detectWakeJump reports whether the elapsed wall-clock or monotonic time
+// between consecutive periodic ticks exceeds expectedInterval + threshold,
+// indicating the host resumed from sleep/suspend.
+func detectWakeJump(prev, curr time.Time, expectedInterval, threshold time.Duration) bool {
+	wallDelta := curr.Round(0).Sub(prev.Round(0))
+	monoDelta := curr.Sub(prev)
+	limit := expectedInterval + threshold
+	return wallDelta >= limit || monoDelta >= limit
 }
 
 // RunOptions configures RunProxy. Today the only option is OnReady; the type
@@ -143,23 +160,58 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 	proxyErr := make(chan error, 1)
 	go func() { proxyErr <- env.Server.Serve() }()
 
-	// Block until a signal or the proxy fails.
+	// Block until a termination signal or proxy failure, while handling
+	// SIGHUP reloads and wake clock jumps without restarting the listener.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
 
-	var runErr error
-	select {
-	case err := <-proxyErr:
-		runErr = fmt.Errorf("proxy failed: %w", err)
-	case <-sig:
-		logger.Control().Info("shutting down")
-	}
+	reloadSig := make(chan os.Signal, 1)
+	signal.Notify(reloadSig, syscall.SIGHUP)
+	defer signal.Stop(reloadSig)
+
+	wakeTicker := time.NewTicker(wakeCheckInterval)
+	defer wakeTicker.Stop()
+
+	runErr := runProxyLoop(env.Server, proxyErr, sig, reloadSig, wakeTicker.C, wakeCheckInterval, wakeJumpThreshold, time.Now)
 
 	// Centralized teardown. Shutdown is a safe no-op on an already-stopped server.
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer scancel()
 	_ = env.Server.Shutdown(sctx)
 	return runErr
+}
+
+func runProxyLoop(
+	srv proxyServer,
+	proxyErr <-chan error,
+	stopSig <-chan os.Signal,
+	reloadSig <-chan os.Signal,
+	wakeTick <-chan time.Time,
+	expectedInterval time.Duration,
+	jumpThreshold time.Duration,
+	nowFn func() time.Time,
+) error {
+	lastTick := nowFn()
+	for {
+		select {
+		case err := <-proxyErr:
+			return fmt.Errorf("proxy failed: %w", err)
+		case <-stopSig:
+			logger.Control().Info("shutting down")
+			return nil
+		case <-reloadSig:
+			logger.Control().Info("received SIGHUP, resetting DNS pools and in-flight dials")
+			srv.OnNetworkChange()
+			lastTick = nowFn()
+		case now := <-wakeTick:
+			if detectWakeJump(lastTick, now, expectedInterval, jumpThreshold) {
+				logger.Control().Info("detected system wake clock jump, resetting DNS pools and in-flight dials")
+				srv.OnWake()
+			}
+			lastTick = now
+		}
+	}
 }
 
 func setupLogging(cfg *config.Config, cmd *cobra.Command) {

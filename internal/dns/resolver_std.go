@@ -21,6 +21,7 @@ import (
 
 type stdBackend struct {
 	upstreams []stdUpstream
+	bootstrap *stdBackend
 	timeout   time.Duration
 }
 
@@ -137,7 +138,24 @@ func (b *stdBackend) Close() error {
 			_ = c.Close()
 		}
 	}
+	if b.bootstrap != nil {
+		_ = b.bootstrap.Close()
+	}
 	return nil
+}
+
+func (b *stdBackend) CloseIdleConnections() {
+	if b == nil {
+		return
+	}
+	for _, u := range b.upstreams {
+		if c, ok := u.(idleConnCloser); ok {
+			c.CloseIdleConnections()
+		}
+	}
+	if b.bootstrap != nil {
+		b.bootstrap.CloseIdleConnections()
+	}
 }
 
 // nameResolver maps a hostname to an IP literal using bootstrap DNS.
@@ -150,7 +168,7 @@ func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsB
 		timeout = 5 * time.Second
 	}
 
-	resolve := newBootstrapResolver(cfg.DNS.BootstrapDNS, timeout, dialer)
+	resolve, bootstrapBackend := newBootstrapResolverWithBackend(cfg.DNS.BootstrapDNS, timeout, dialer)
 
 	var upstreams []stdUpstream
 	for _, ns := range cfg.DNS.Nameserver {
@@ -163,11 +181,15 @@ func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsB
 	}
 
 	if len(upstreams) == 0 {
+		if bootstrapBackend != nil {
+			_ = bootstrapBackend.Close()
+		}
 		return nil
 	}
 
 	return &stdBackend{
 		upstreams: upstreams,
+		bootstrap: bootstrapBackend,
 		timeout:   timeout,
 	}
 }
@@ -176,6 +198,11 @@ func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsB
 // servers. Hostname-based bootstrap entries are skipped: they would need a
 // resolver of their own (the chicken-and-egg the setting exists to break).
 func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.Dialer) nameResolver {
+	resolve, _ := newBootstrapResolverWithBackend(servers, timeout, dialer)
+	return resolve
+}
+
+func newBootstrapResolverWithBackend(servers []string, timeout time.Duration, dialer *net.Dialer) (nameResolver, *stdBackend) {
 	var upstreams []stdUpstream
 	for _, ns := range servers {
 		if isHostnameEndpoint(ns) {
@@ -190,7 +217,7 @@ func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.D
 		upstreams = append(upstreams, u)
 	}
 	if len(upstreams) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	backend := &stdBackend{upstreams: upstreams, timeout: timeout}
@@ -256,7 +283,7 @@ func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.D
 			return "", err
 		}
 		return v.(string), nil
-	}
+	}, backend
 }
 
 func parseUpstream(addr string, timeout time.Duration, dialer *net.Dialer, resolve nameResolver) (stdUpstream, error) {
@@ -464,6 +491,19 @@ func (u *dnsUpstream) putPooledConn(addr string, conn *dns.Conn) {
 	_ = conn.Close()
 }
 
+func (u *dnsUpstream) CloseIdleConnections() {
+	u.poolMu.Lock()
+	conns := u.pool
+	u.pool = nil
+	u.poolMu.Unlock()
+
+	for _, pc := range conns {
+		if pc.conn != nil {
+			_ = pc.conn.Close()
+		}
+	}
+}
+
 func (u *dnsUpstream) Close() error {
 	u.poolMu.Lock()
 	u.closed = true
@@ -594,10 +634,14 @@ type dohUpstream struct {
 
 func (u *dohUpstream) Address() string { return u.addr }
 
-func (u *dohUpstream) Close() error {
+func (u *dohUpstream) CloseIdleConnections() {
 	if u.client != nil {
 		u.client.CloseIdleConnections()
 	}
+}
+
+func (u *dohUpstream) Close() error {
+	u.CloseIdleConnections()
 	return nil
 }
 
