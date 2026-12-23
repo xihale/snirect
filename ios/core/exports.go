@@ -33,11 +33,6 @@ func SnirectGetCACertPEM() *C.char {
 	return C.CString(defaultEngine.getCACertPEM())
 }
 
-//export SnirectGetMobileConfig
-func SnirectGetMobileConfig() *C.char {
-	return C.CString(defaultEngine.getMobileConfig())
-}
-
 //export SnirectGetStatus
 func SnirectGetStatus() *C.char {
 	return C.CString(defaultEngine.getStatus())
@@ -46,6 +41,11 @@ func SnirectGetStatus() *C.char {
 //export SnirectGetLogs
 func SnirectGetLogs(maxLines C.int) *C.char {
 	return C.CString(defaultEngine.getLogs(int(maxLines)))
+}
+
+//export SnirectGetLogsSince
+func SnirectGetLogsSince(afterSeq C.ulonglong, maxLines C.int) *C.char {
+	return C.CString(defaultEngine.getLogsSince(uint64(afterSeq), int(maxLines)))
 }
 
 //export SnirectClearLogs

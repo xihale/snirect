@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +12,31 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"github.com/xihale/snirect/internal/logger"
 )
+
+const (
+	// CustomPACFileName is the explicit custom PAC override file in the app data directory.
+	CustomPACFileName = "pac.custom"
+	// LegacyPACFileName is the static PAC filename written by earlier versions of Snirect.
+	LegacyPACFileName = "pac"
+
+	// legacyDefaultPACSHA256 is the SHA-256 hex digest of the normalized
+	// (CRLF->LF, trimmed) hardcoded DefaultPAC written by earlier releases.
+	legacyDefaultPACSHA256 = "e2d1e1337ccb8589b9308d8a72c704cf23c713e2bbbef1b33e1f631ff01e1fb6"
+)
+
+// CustomPACPath returns the path to the optional custom PAC override file.
+func CustomPACPath(appDir string) string {
+	return filepath.Join(appDir, CustomPACFileName)
+}
+
+// IsLegacyDefaultPAC reports whether data matches the untouched hardcoded PAC
+// template written by earlier versions of Snirect (ignoring line-ending and
+// leading/trailing whitespace differences).
+func IsLegacyDefaultPAC(data []byte) bool {
+	normalized := strings.TrimSpace(strings.ReplaceAll(string(data), "\r\n", "\n"))
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:]) == legacyDefaultPACSHA256
+}
 
 // LoadConfig loads configuration from a file.
 func LoadConfig(path string) (*Config, error) {
@@ -111,7 +138,10 @@ func validate(cfg *Config) error {
 	return nil
 }
 
-// EnsureConfig ensures default config files exist.
+// EnsureConfig ensures default config files exist. PAC scripts are generated
+// dynamically from active rules unless a custom override (pac.custom) exists.
+// On non-forced startup, any user-modified legacy "pac" file is migrated to
+// "pac.custom", while untouched legacy default "pac" files are ignored.
 func EnsureConfig(force bool) (string, error) {
 	appDir, err := GetAppDataDir()
 	if err != nil {
@@ -124,11 +154,32 @@ func EnsureConfig(force bool) (string, error) {
 	if err := ensureFile(filepath.Join(appDir, "config.toml"), SampleConfigTOML, force); err != nil {
 		return "", err
 	}
-	if err := ensureFile(filepath.Join(appDir, "pac"), DefaultPAC, force); err != nil {
-		return "", err
+	if !force {
+		handleLegacyPAC(appDir)
 	}
 
 	return appDir, nil
+}
+
+func handleLegacyPAC(appDir string) {
+	legacyPath := filepath.Join(appDir, LegacyPACFileName)
+	data, err := os.ReadFile(legacyPath)
+	if err != nil {
+		return
+	}
+	if IsLegacyDefaultPAC(data) {
+		logger.System().Info("ignoring untouched legacy pac file; using dynamically generated PAC", "path", legacyPath)
+		return
+	}
+	customPath := CustomPACPath(appDir)
+	if _, err := os.Stat(customPath); err == nil {
+		return
+	}
+	if err := os.Rename(legacyPath, customPath); err != nil {
+		logger.System().Warn("failed to migrate user-modified legacy pac file; continuing to serve it in place", "from", legacyPath, "to", customPath, "error", err)
+		return
+	}
+	logger.System().Info("migrated user-modified legacy pac file to custom override", "from", legacyPath, "to", customPath)
 }
 
 func ensureFile(path, content string, force bool) error {

@@ -18,14 +18,22 @@ final class VPNManager: ObservableObject {
     @Published private(set) var logsText: String = ""
     @Published private(set) var logEntries: [LogEntry] = []
     @Published private(set) var certServerURL: String?
+    typealias CATrustEvaluator = @Sendable () -> CATrustStatus
+    typealias TunnelStartHandler = @MainActor (_ settings: SnirectSettings, _ isReconnect: Bool) async throws -> Void
+    typealias TunnelStopHandler = @MainActor () async throws -> Void
+
     @Published private(set) var caTrustStatus: CATrustStatus = .unknown
     @Published private(set) var isCheckingCATrust: Bool = false
+    @Published var isShowingCATrustGuard: Bool = false
     @Published var errorMessage: String?
     @Published private(set) var isBusy: Bool = false
     @Published private(set) var isRefreshing: Bool = false
     @Published private(set) var settings: SnirectSettings = SnirectSettings.load()
     @Published private(set) var hasPendingConfigChanges: Bool = false
 
+    private let caTrustEvaluator: CATrustEvaluator
+    private let tunnelStartHandler: TunnelStartHandler?
+    private let tunnelStopHandler: TunnelStopHandler?
     private var appliedSettings: SnirectSettings?
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
@@ -37,6 +45,13 @@ final class VPNManager: ObservableObject {
     private var isLogsVisible: Bool = false
     private var isUserInitiatedDisconnect: Bool = false
     private var isExpectingConnection: Bool = false
+    private var lastLogSeq: UInt64 = 0
+    private var lastLogGeneration: UInt64 = 0
+    private var hasLogCursor: Bool = false
+    private var nextLogEntryID: Int = 0
+
+    private static let maxCachedLogEntries = 500
+    private static let logPollIntervalSeconds: Double = 5.0
 
     static let fallbackShortVersion = "0.1.0"
     static let betaPrereleaseSuffix = "-beta.1"
@@ -56,7 +71,20 @@ final class VPNManager: ObservableObject {
         return "\(currentAppVersion) (\(build))"
     }
 
-    init() {
+    init(
+        initialCATrustStatus: CATrustStatus = .unknown,
+        caTrustEvaluator: @escaping CATrustEvaluator = { CATrustChecker.checkCurrentRootCA() },
+        tunnelStartHandler: TunnelStartHandler? = nil,
+        tunnelStopHandler: TunnelStopHandler? = nil,
+        autoInitialize: Bool = true
+    ) {
+        self.caTrustStatus = initialCATrustStatus
+        self.caTrustEvaluator = caTrustEvaluator
+        self.tunnelStartHandler = tunnelStartHandler
+        self.tunnelStopHandler = tunnelStopHandler
+
+        guard autoInitialize else { return }
+
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
             object: nil,
@@ -168,7 +196,21 @@ final class VPNManager: ObservableObject {
     }
 
     var uptimeText: String {
-        let clamped = max(0, proxyStatus.uptimeSec)
+        uptimeText(at: Date())
+    }
+
+    func uptimeText(at now: Date) -> String {
+        let elapsed: Int64
+        if let startedAt = proxyStatus.startedAt {
+            elapsed = max(0, Int64(now.timeIntervalSince(startedAt)))
+        } else {
+            elapsed = max(0, proxyStatus.uptimeSec)
+        }
+        return Self.formatUptime(elapsed)
+    }
+
+    private static func formatUptime(_ seconds: Int64) -> String {
+        let clamped = max(0, seconds)
         let hours = clamped / 3600
         let minutes = (clamped % 3600) / 60
         let secs = clamped % 60
@@ -199,93 +241,173 @@ final class VPNManager: ObservableObject {
         setVPNEnabled(!isConnectedOrTransitioning)
     }
 
-    func setVPNEnabled(_ enabled: Bool) {
+    func setVPNEnabled(_ enabled: Bool, bypassCATrustCheck: Bool = false) {
         guard !isBusy else { return }
 
         Task {
-            errorMessage = nil
-            isBusy = true
-            defer { isBusy = false }
-
-            do {
-                let activeManager = try await ensureManager()
-                if enabled {
-                    switch activeManager.connection.status {
-                    case .connected, .connecting, .reasserting:
-                        return
-                    default:
-                        triggerWirelessDataPermissionAsync()
-                        isUserInitiatedDisconnect = false
-                        isExpectingConnection = true
-                        lastDisconnectError = nil
-                        hasReceivedProxyStatus = false
-                        settings.save()
-                        let options: [String: NSObject] = [
-                            "configJSON": settings.toConfigJSON() as NSString,
-                        ]
-                        try activeManager.connection.startVPNTunnel(options: options)
-                        appliedSettings = settings
-                        hasPendingConfigChanges = false
-                    }
-                } else {
-                    switch activeManager.connection.status {
-                    case .connected, .connecting, .reasserting:
-                        isUserInitiatedDisconnect = true
-                        isExpectingConnection = false
-                        lastDisconnectError = nil
-                        activeManager.connection.stopVPNTunnel()
-                    default:
-                        return
-                    }
-                }
-            } catch {
-                isExpectingConnection = false
-                lastDisconnectError = error.localizedDescription
-                errorMessage = "VPN 启动失败：\(error.localizedDescription)"
-            }
+            await performSetVPNEnabled(enabled, bypassCATrustCheck: bypassCATrustCheck)
         }
     }
 
-    func reconnect() {
+    func performSetVPNEnabled(_ enabled: Bool, bypassCATrustCheck: Bool = false) async {
+        guard !isBusy else { return }
+
+        errorMessage = nil
+        isBusy = true
+        defer { isBusy = false }
+
+        do {
+            if enabled {
+                guard !isConnectedOrTransitioning else { return }
+                guard await ensureCATrustBeforeConnect(bypass: bypassCATrustCheck) else {
+                    return
+                }
+
+                if let tunnelStartHandler {
+                    isUserInitiatedDisconnect = false
+                    isExpectingConnection = true
+                    lastDisconnectError = nil
+                    hasReceivedProxyStatus = false
+                    settings.save()
+                    try await tunnelStartHandler(settings, false)
+                    appliedSettings = settings
+                    hasPendingConfigChanges = false
+                    return
+                }
+
+                let activeManager = try await ensureManager()
+                switch activeManager.connection.status {
+                case .connected, .connecting, .reasserting:
+                    return
+                default:
+                    triggerWirelessDataPermissionAsync()
+                    isUserInitiatedDisconnect = false
+                    isExpectingConnection = true
+                    lastDisconnectError = nil
+                    hasReceivedProxyStatus = false
+                    settings.save()
+                    let options: [String: NSObject] = [
+                        "configJSON": settings.toConfigJSON() as NSString,
+                    ]
+                    try activeManager.connection.startVPNTunnel(options: options)
+                    appliedSettings = settings
+                    hasPendingConfigChanges = false
+                }
+            } else {
+                if let tunnelStopHandler {
+                    isUserInitiatedDisconnect = true
+                    isExpectingConnection = false
+                    lastDisconnectError = nil
+                    try await tunnelStopHandler()
+                    return
+                }
+
+                let activeManager = try await ensureManager()
+                switch activeManager.connection.status {
+                case .connected, .connecting, .reasserting:
+                    isUserInitiatedDisconnect = true
+                    isExpectingConnection = false
+                    lastDisconnectError = nil
+                    activeManager.connection.stopVPNTunnel()
+                default:
+                    return
+                }
+            }
+        } catch {
+            isExpectingConnection = false
+            lastDisconnectError = error.localizedDescription
+            errorMessage = "VPN 启动失败：\(error.localizedDescription)"
+        }
+    }
+
+    func reconnect(bypassCATrustCheck: Bool = false) {
         guard !isBusy else { return }
 
         Task {
-            errorMessage = nil
-            isBusy = true
-            defer { isBusy = false }
+            await performReconnect(bypassCATrustCheck: bypassCATrustCheck)
+        }
+    }
 
-            do {
-                let activeManager = try await ensureManager()
-                if activeManager.connection.status != .disconnected && activeManager.connection.status != .invalid {
-                    isUserInitiatedDisconnect = true
-                    isExpectingConnection = false
-                    activeManager.connection.stopVPNTunnel()
-                    for _ in 0..<30 {
-                        if activeManager.connection.status == .disconnected || activeManager.connection.status == .invalid {
-                            break
-                        }
-                        try? await Task.sleep(for: .milliseconds(100))
-                    }
-                }
+    func performReconnect(bypassCATrustCheck: Bool = false) async {
+        guard !isBusy else { return }
 
-                triggerWirelessDataPermissionAsync()
+        errorMessage = nil
+        isBusy = true
+        defer { isBusy = false }
+
+        do {
+            guard await ensureCATrustBeforeConnect(bypass: bypassCATrustCheck) else {
+                return
+            }
+
+            if let tunnelStartHandler {
                 isUserInitiatedDisconnect = false
                 isExpectingConnection = true
                 lastDisconnectError = nil
                 hasReceivedProxyStatus = false
                 settings.save()
-                let options: [String: NSObject] = [
-                    "configJSON": settings.toConfigJSON() as NSString,
-                ]
-                try activeManager.connection.startVPNTunnel(options: options)
+                try await tunnelStartHandler(settings, true)
                 appliedSettings = settings
                 hasPendingConfigChanges = false
-            } catch {
-                isExpectingConnection = false
-                lastDisconnectError = error.localizedDescription
-                errorMessage = "重新连接失败：\(error.localizedDescription)"
+                return
             }
+
+            let activeManager = try await ensureManager()
+            if activeManager.connection.status != .disconnected && activeManager.connection.status != .invalid {
+                isUserInitiatedDisconnect = true
+                isExpectingConnection = false
+                activeManager.connection.stopVPNTunnel()
+                for _ in 0..<30 {
+                    if activeManager.connection.status == .disconnected || activeManager.connection.status == .invalid {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
+
+            triggerWirelessDataPermissionAsync()
+            isUserInitiatedDisconnect = false
+            isExpectingConnection = true
+            lastDisconnectError = nil
+            hasReceivedProxyStatus = false
+            settings.save()
+            let options: [String: NSObject] = [
+                "configJSON": settings.toConfigJSON() as NSString,
+            ]
+            try activeManager.connection.startVPNTunnel(options: options)
+            appliedSettings = settings
+            hasPendingConfigChanges = false
+        } catch {
+            isExpectingConnection = false
+            lastDisconnectError = error.localizedDescription
+            errorMessage = "重新连接失败：\(error.localizedDescription)"
         }
+    }
+
+    func dismissCATrustGuard() {
+        isShowingCATrustGuard = false
+    }
+
+    private func ensureCATrustBeforeConnect(bypass: Bool) async -> Bool {
+        if bypass {
+            isShowingCATrustGuard = false
+            return true
+        }
+
+        let resolvedStatus: CATrustStatus
+        if caTrustStatus == .trusted {
+            resolvedStatus = .trusted
+        } else {
+            resolvedStatus = await refreshCATrustStatus()
+        }
+
+        if resolvedStatus.needsSetup {
+            isShowingCATrustGuard = true
+            return false
+        }
+
+        isShowingCATrustGuard = false
+        return true
     }
 
     func clearLogs() async {
@@ -298,8 +420,13 @@ final class VPNManager: ObservableObject {
             SnirectCoreBridge.configureSharedDataDir()
             SnirectCoreBridge.clearLogs()
         }.value
-        logsText = ""
-        logEntries = []
+        resetLogCursor()
+        if !logsText.isEmpty {
+            logsText = ""
+        }
+        if !logEntries.isEmpty {
+            logEntries = []
+        }
     }
 
     func checkForUpdates() async -> UpdateCheckResult {
@@ -314,8 +441,9 @@ final class VPNManager: ObservableObject {
         isCheckingCATrust = true
         defer { isCheckingCATrust = false }
 
+        let evaluator = caTrustEvaluator
         let status = await Task.detached(priority: .userInitiated) {
-            CATrustChecker.checkCurrentRootCA()
+            evaluator()
         }.value
 
         caTrustStatus = status
@@ -413,10 +541,9 @@ final class VPNManager: ObservableObject {
         isSceneActive = active
         if active {
             Task { await refreshCATrustStatus() }
-            if vpnStatus == .connected {
-                startPolling()
-            } else {
-                Task { await refreshStatus(includeLogs: isLogsVisible) }
+            Task { await refreshStatus(includeLogs: isLogsVisible) }
+            if vpnStatus == .connected && isLogsVisible {
+                startPolling(delayFirstTick: true)
             }
         } else {
             stopPolling()
@@ -427,23 +554,38 @@ final class VPNManager: ObservableObject {
         guard isLogsVisible != visible else { return }
         isLogsVisible = visible
         if visible && isSceneActive {
-            Task { await refreshLogs() }
+            if vpnStatus == .connected {
+                startPolling(delayFirstTick: false)
+            } else {
+                Task { await refreshLogs() }
+            }
+        } else {
+            stopPolling()
         }
     }
 
     func refreshStatusAndLogs() async {
-        await refreshStatus(includeLogs: true)
+        await refreshStatus(includeLogs: true, isUserInitiated: true)
     }
 
-    func refreshStatus(includeLogs: Bool) async {
-        isRefreshing = true
-        defer { isRefreshing = false }
+    func refreshStatus(includeLogs: Bool, isUserInitiated: Bool = false) async {
+        if isUserInitiated {
+            isRefreshing = true
+        }
+        defer {
+            if isUserInitiated {
+                isRefreshing = false
+            }
+        }
 
         guard let session = manager?.connection as? NETunnelProviderSession,
               vpnStatus == .connected
         else {
             if vpnStatus != .connected {
-                proxyStatus = ProxyStatus()
+                let emptyStatus = ProxyStatus()
+                if proxyStatus != emptyStatus {
+                    proxyStatus = emptyStatus
+                }
             }
             if includeLogs {
                 await fetchFallbackLogs()
@@ -454,8 +596,12 @@ final class VPNManager: ObservableObject {
         if let statusData = await sendProviderMessage("status", session: session),
            let decoded = try? JSONDecoder().decode(ProxyStatus.self, from: statusData)
         {
-            proxyStatus = decoded
-            hasReceivedProxyStatus = true
+            if proxyStatus != decoded {
+                proxyStatus = decoded
+            }
+            if !hasReceivedProxyStatus {
+                hasReceivedProxyStatus = true
+            }
         }
 
         if includeLogs {
@@ -474,10 +620,19 @@ final class VPNManager: ObservableObject {
     }
 
     private func fetchLogs(session: NETunnelProviderSession) async {
+        let afterSeq = hasLogCursor ? lastLogSeq : 0
+        if let deltaData = await sendProviderMessage("logs:\(afterSeq)", session: session),
+           let delta = try? JSONDecoder().decode(LogDelta.self, from: deltaData)
+        {
+            applyLogDelta(delta)
+            return
+        }
+
         if let logsData = await sendProviderMessage("logs", session: session),
            let text = String(data: logsData, encoding: .utf8),
            !text.isEmpty
         {
+            resetLogCursor()
             updateLogs(text)
         } else {
             await fetchFallbackLogs()
@@ -488,6 +643,7 @@ final class VPNManager: ObservableObject {
         let fallback = await Task.detached(priority: .utility) {
             SnirectCoreBridge.readFallbackTunnelLog(maxLines: 250)
         }.value
+        resetLogCursor()
         updateLogs(fallback)
     }
 
@@ -507,10 +663,63 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    private func resetLogCursor() {
+        lastLogSeq = 0
+        lastLogGeneration = 0
+        hasLogCursor = false
+        nextLogEntryID = 0
+    }
+
+    private func applyLogDelta(_ delta: LogDelta) {
+        let generationChanged = hasLogCursor && delta.generation != lastLogGeneration
+        let shouldReset = !hasLogCursor || delta.reset || generationChanged
+
+        lastLogSeq = delta.nextSeq
+        lastLogGeneration = delta.generation
+        hasLogCursor = true
+
+        if shouldReset {
+            let parsed = LogParser.parseLines(delta.lines, startingID: 0)
+            nextLogEntryID = parsed.count
+            let joined = parsed.map(\.rawLine).joined(separator: "\n")
+            if joined != logsText {
+                logsText = joined
+            }
+            if parsed != logEntries {
+                logEntries = parsed
+            }
+            return
+        }
+
+        guard !delta.lines.isEmpty else { return }
+
+        let appended = LogParser.parseLines(delta.lines, startingID: nextLogEntryID)
+        guard !appended.isEmpty else { return }
+        nextLogEntryID += appended.count
+
+        var combined = logEntries
+        combined.append(contentsOf: appended)
+        if combined.count > Self.maxCachedLogEntries {
+            combined.removeFirst(combined.count - Self.maxCachedLogEntries)
+            logEntries = combined
+            logsText = combined.map(\.rawLine).joined(separator: "\n")
+        } else {
+            logEntries = combined
+            let appendedText = appended.map(\.rawLine).joined(separator: "\n")
+            if logsText.isEmpty {
+                logsText = appendedText
+            } else {
+                logsText += "\n" + appendedText
+            }
+        }
+    }
+
     private func updateLogs(_ raw: String) {
         guard raw != logsText else { return }
+        let parsed = LogParser.parse(raw)
+        nextLogEntryID = parsed.count
         logsText = raw
-        logEntries = LogParser.parse(raw)
+        logEntries = parsed
     }
 
     private func loadManager() async {
@@ -570,7 +779,12 @@ final class VPNManager: ObservableObject {
             if appliedSettings == nil {
                 appliedSettings = settings
             }
-            startPolling()
+            if isSceneActive {
+                Task { await refreshStatus(includeLogs: isLogsVisible) }
+                if isLogsVisible {
+                    startPolling(delayFirstTick: true)
+                }
+            }
         } else {
             if newStatus == .connecting || newStatus == .reasserting {
                 lastDisconnectError = nil
@@ -579,7 +793,11 @@ final class VPNManager: ObservableObject {
                 hasPendingConfigChanges = false
                 appliedSettings = nil
                 hasReceivedProxyStatus = false
-                proxyStatus = ProxyStatus()
+                let emptyStatus = ProxyStatus()
+                if proxyStatus != emptyStatus {
+                    proxyStatus = emptyStatus
+                }
+                resetLogCursor()
 
                 let wasUserInitiated = isUserInitiatedDisconnect
                 let wasExpectingConnection = isExpectingConnection
@@ -619,18 +837,25 @@ final class VPNManager: ObservableObject {
         lastDisconnectError = message
     }
 
-    private func startPolling() {
-        guard isSceneActive, vpnStatus == .connected else {
+    private func startPolling(delayFirstTick: Bool = false) {
+        guard isSceneActive, vpnStatus == .connected, isLogsVisible else {
             stopPolling()
             return
         }
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
+            if delayFirstTick {
+                do {
+                    try await Task.sleep(for: .seconds(Self.logPollIntervalSeconds))
+                } catch {
+                    return
+                }
+            }
             while !Task.isCancelled {
                 guard let self else { return }
-                await self.refreshStatus(includeLogs: self.isLogsVisible)
+                await self.refreshLogs()
                 do {
-                    try await Task.sleep(for: .seconds(2.5))
+                    try await Task.sleep(for: .seconds(Self.logPollIntervalSeconds))
                 } catch {
                     break
                 }
