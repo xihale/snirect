@@ -1,8 +1,11 @@
 package dns
 
 import (
+	"net"
 	"testing"
+	"time"
 
+	miekgdns "github.com/miekg/dns"
 	"github.com/xihale/snirect/internal/config"
 	ruleslib "github.com/xihale/snirect/internal/rules"
 )
@@ -32,25 +35,33 @@ func TestIsHostnameEndpoint(t *testing.T) {
 		"https://dns.google/dns-query",
 		"tls://dns.google",
 		"tls://dns.google:853",
+		"tcp://dns.google",
+		"tcp://dns.google:53",
+		"TCP://dns.google",
+		"udp://dns.google",
+		"udp://dns.google:53",
 		"dns.google",
 	}
 	for _, ns := range hostnames {
-		if !isHostnameEndpoint(ns) {
-			t.Errorf("isHostnameEndpoint(%q) = false, want true", ns)
+		if !IsHostnameEndpoint(ns) {
+			t.Errorf("IsHostnameEndpoint(%q) = false, want true", ns)
 		}
 	}
 	literals := []string{
 		"tls://223.5.5.5",
 		"tls://223.5.5.5:853",
 		"https://1.1.1.1/dns-query",
+		"https://[::1]/dns-query",
 		"https://[2606:4700:4700::1111]/dns-query",
 		"1.1.1.1",
 		"1.1.1.1:53",
+		"tcp://1.1.1.1:53",
+		"TCP://8.8.8.8",
 		"udp://8.8.8.8:53",
 	}
 	for _, ns := range literals {
-		if isHostnameEndpoint(ns) {
-			t.Errorf("isHostnameEndpoint(%q) = true, want false", ns)
+		if IsHostnameEndpoint(ns) {
+			t.Errorf("IsHostnameEndpoint(%q) = true, want false", ns)
 		}
 	}
 }
@@ -101,12 +112,74 @@ func TestNewBackend_HostnameUpstreamWithBootstrap(t *testing.T) {
 
 func TestNewBootstrapResolver_SkipsHostname(t *testing.T) {
 	// A hostname-only bootstrap list cannot resolve itself.
-	resolve := newBootstrapResolver([]string{"https://dns.google/dns-query"}, 5e9, nil)
-	if resolve != nil {
-		t.Fatal("expected nil resolver when every bootstrap entry is a hostname")
+	resolve, closer := newBootstrapResolver([]string{"https://dns.google/dns-query"}, 5e9, nil)
+	if resolve != nil || closer != nil {
+		t.Fatalf("expected nil resolver and closer when every bootstrap entry is a hostname, got resolve=%v closer=%v", resolve != nil, closer)
 	}
-	resolve = newBootstrapResolver([]string{"tls://223.5.5.5"}, 5e9, nil)
-	if resolve == nil {
-		t.Fatal("expected resolver for IP-literal bootstrap")
+	resolve, closer = newBootstrapResolver([]string{"tls://223.5.5.5"}, 5e9, nil)
+	if resolve == nil || closer == nil {
+		t.Fatalf("expected non-nil resolver and closer for IP-literal bootstrap, got resolve=%v closer=%v", resolve != nil, closer)
+	}
+	if err := closer.Close(); err != nil {
+		t.Fatalf("closer.Close: %v", err)
+	}
+}
+
+func TestStdBackend_CloseClosesBootstrap(t *testing.T) {
+	cfg := &config.Config{
+		DNS: config.DNSConfig{
+			Nameserver:   []string{"https://dns.google/dns-query"},
+			BootstrapDNS: []string{"tcp://127.0.0.1:5353"},
+		},
+		Timeout: config.TimeoutConfig{DNS: 5},
+	}
+	b := newBackend(cfg, ruleslib.NewRules(), nil)
+	std, ok := b.(*stdBackend)
+	if !ok {
+		t.Fatalf("expected *stdBackend, got %T", b)
+	}
+	if std.bootstrap == nil {
+		t.Fatal("expected stdBackend.bootstrap to be set")
+	}
+	bootBackend, ok := std.bootstrap.(*stdBackend)
+	if !ok || len(bootBackend.upstreams) != 1 {
+		t.Fatalf("expected bootstrap *stdBackend with 1 upstream, got %T", std.bootstrap)
+	}
+	bootUpstream, ok := bootBackend.upstreams[0].(*dnsUpstream)
+	if !ok {
+		t.Fatalf("expected bootstrap *dnsUpstream, got %T", bootBackend.upstreams[0])
+	}
+
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	bootUpstream.putPooledConn("127.0.0.1:5353", &miekgdns.Conn{Conn: c1})
+
+	if err := std.Close(); err != nil {
+		t.Fatalf("std.Close: %v", err)
+	}
+
+	bootUpstream.poolMu.Lock()
+	closed := bootUpstream.closed
+	poolLen := len(bootUpstream.pool)
+	timerNil := bootUpstream.idleTimer == nil
+	bootUpstream.poolMu.Unlock()
+	if !closed || poolLen != 0 || !timerNil {
+		t.Fatalf("expected bootstrap upstream closed with empty pool and nil timer, got closed=%v poolLen=%d timerNil=%v", closed, poolLen, timerNil)
+	}
+
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c2.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected bootstrap pooled connection to be closed by stdBackend.Close")
+	}
+
+	// Empty nameservers with valid bootstrap should return nil and close bootstrap cleanly.
+	emptyCfg := &config.Config{
+		DNS: config.DNSConfig{
+			BootstrapDNS: []string{"tcp://127.0.0.1:5353"},
+		},
+		Timeout: config.TimeoutConfig{DNS: 5},
+	}
+	if nb := newBackend(emptyCfg, ruleslib.NewRules(), nil); nb != nil {
+		t.Fatalf("expected nil backend when no nameservers are configured, got %T", nb)
 	}
 }

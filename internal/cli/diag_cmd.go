@@ -21,13 +21,13 @@ import (
 )
 
 var (
-	testJSONFlag    bool
-	testTimeoutSec  int
-	testPortFlag    int
-	doctorJSONFlag  bool
-	doctorExport    bool
-	doctorOutput    string
-	doctorTimeout   int
+	testJSONFlag   bool
+	testTimeoutSec int
+	testPortFlag   int
+	doctorJSONFlag bool
+	doctorExport   bool
+	doctorOutput   string
+	doctorTimeout  int
 )
 
 var testCmd = &cobra.Command{

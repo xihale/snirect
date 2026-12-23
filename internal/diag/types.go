@@ -157,24 +157,24 @@ type TrustSummary struct {
 
 // ConfigSummary holds redacted, non-sensitive configuration settings.
 type ConfigSummary struct {
-	ConfigStatus      string   `json:"config_status"`
-	CheckHostname     string   `json:"check_hostname"`
-	CheckHostnameAllow int     `json:"check_hostname_allow_count,omitempty"`
-	IPv6              bool     `json:"ipv6"`
-	ECS               string   `json:"ecs,omitempty"`
-	Nameservers       []string `json:"nameservers"`
-	BootstrapDNS      []string `json:"bootstrap_dns,omitempty"`
-	ServerAddress     string   `json:"server_address,omitempty"`
-	ServerPort        int      `json:"server_port,omitempty"`
-	LogLevel          string   `json:"log_level,omitempty"`
-	TimeoutDialSec    int      `json:"timeout_dial_sec,omitempty"`
-	TimeoutDNSSec     int      `json:"timeout_dns_sec,omitempty"`
-	MaxConns          int      `json:"max_connections,omitempty"`
-	DNSCacheSize      int      `json:"dns_cache_size,omitempty"`
-	PortOccupied      *bool    `json:"port_occupied,omitempty"`
-	PortOwner         string   `json:"port_owner,omitempty"`
-	SystemProxySet    *bool    `json:"system_proxy_set,omitempty"`
-	ServiceStatus     string   `json:"service_status,omitempty"`
+	ConfigStatus       string   `json:"config_status"`
+	CheckHostname      string   `json:"check_hostname"`
+	CheckHostnameAllow int      `json:"check_hostname_allow_count,omitempty"`
+	IPv6               bool     `json:"ipv6"`
+	ECS                string   `json:"ecs,omitempty"`
+	Nameservers        []string `json:"nameservers"`
+	BootstrapDNS       []string `json:"bootstrap_dns,omitempty"`
+	ServerAddress      string   `json:"server_address,omitempty"`
+	ServerPort         int      `json:"server_port,omitempty"`
+	LogLevel           string   `json:"log_level,omitempty"`
+	TimeoutDialSec     int      `json:"timeout_dial_sec,omitempty"`
+	TimeoutDNSSec      int      `json:"timeout_dns_sec,omitempty"`
+	MaxConns           int      `json:"max_connections,omitempty"`
+	DNSCacheSize       int      `json:"dns_cache_size,omitempty"`
+	PortOccupied       *bool    `json:"port_occupied,omitempty"`
+	PortOwner          string   `json:"port_owner,omitempty"`
+	SystemProxySet     *bool    `json:"system_proxy_set,omitempty"`
+	ServiceStatus      string   `json:"service_status,omitempty"`
 }
 
 // DiagnosticReport is a sanitized, shareable troubleshooting snapshot.
