@@ -50,22 +50,14 @@ type EngineCallbacks interface {
 	// after our leaf certificate was delivered (certificate pinning).
 	// payload is a JSON object:
 	// {"uid":10123,"src":"10.0.0.1:38428","host":"20.205.243.168","err":"EOF"}.
-	// uid is the flow attribution (native netlink, or the host's
-	// getConnectionOwnerUid fallback — it only sees ESTABLISHED sockets, so it
-	// wins the race on some flows and misses others); src lets the host retry
-	// the resolution at rejection time, when the socket was certainly
-	// established. Unlike the lifecycle callbacks this is a per-connection
-	// telemetry event: it may fire many times, and it is NOT epoch-guarded —
-	// a rejection observed by a dying engine still happened and is still
-	// worth counting.
+	// uid is lazily attributed via native netlink SOCK_DIAG at rejection time
+	// (0 when unresolvable); src lets the host fall back to
+	// ConnectivityManager.getConnectionOwnerUid at rejection time, when the
+	// socket was established. Unlike the lifecycle callbacks this is a
+	// per-connection telemetry event: it may fire many times, and it is NOT
+	// epoch-guarded — a rejection observed by a dying engine still happened
+	// and is still worth counting.
 	OnCertRejected(payload string)
-	// LookupUID resolves the owning uid of a TCP socket via
-	// ConnectivityManager.getConnectionOwnerUid (a system_server binder call
-	// that works even where the app's own netlink/proc access is
-	// SELinux-denied, e.g. EMUI 10). Returns 0 when unresolvable. Called at
-	// most once per captured :443 flow, only when the native netlink lookup
-	// came up empty.
-	LookupUID(srcIP string, srcPort int32, dstIP string, dstPort int32) int32
 }
 
 // engineParts bundles the resources a running engine owns. Ownership is
@@ -141,22 +133,6 @@ type closeableResolver interface {
 }
 
 var appState = &app{}
-
-// hostLookup holds the current engine's LookupUID callback. Package-level
-// (like lastCb) because relay goroutines may outlive a structured hand-off;
-// a stale engine calling it after StopEngine is harmless (stateless lookup).
-var (
-	hostLookupMu sync.RWMutex
-	hostLookup   EngineCallbacks
-)
-
-func setHostLookup(cb EngineCallbacks) EngineCallbacks {
-	hostLookupMu.Lock()
-	prev := hostLookup
-	hostLookup = cb
-	hostLookupMu.Unlock()
-	return prev
-}
 
 // certRejectUIDLookup is the netlink lookup hook used by resolveCertRejectUID.
 // Overridden only in unit tests to verify tuple parsing without a live socket.
@@ -241,7 +217,6 @@ func StartEngine(fd int, configStr string, cb EngineCallbacks) {
 	cbMutex.Lock()
 	lastCb = cb
 	cbMutex.Unlock()
-	setHostLookup(cb)
 
 	// Synchronous phase: JSON parse only. A malformed config never spawns a
 	// goroutine; the caller learns via OnEngineError on the passed callback.

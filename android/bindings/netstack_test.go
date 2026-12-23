@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -433,35 +432,12 @@ func BenchmarkHandleDNS_StaticHostOverride(b *testing.B) {
 	}
 }
 
-type stubLookupCallbacks struct {
-	delay       time.Duration
-	lookupCalls atomic.Int64
-}
-
-func (s *stubLookupCallbacks) OnStatusChanged(status string) {}
-func (s *stubLookupCallbacks) Protect(fd int) bool           { return true }
-func (s *stubLookupCallbacks) OnEngineStarted()              {}
-func (s *stubLookupCallbacks) OnEngineError(reason string)   {}
-func (s *stubLookupCallbacks) OnEngineStopped(reason string) {}
-func (s *stubLookupCallbacks) OnCertRejected(payload string) {}
-func (s *stubLookupCallbacks) LookupUID(srcIP string, srcPort int32, dstIP string, dstPort int32) int32 {
-	s.lookupCalls.Add(1)
-	if s.delay > 0 {
-		time.Sleep(s.delay)
-	}
-	return 10123
-}
-
 func TestRelayToProxy_Port443SkipsUIDLookup(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	defer ln.Close()
-
-	stub := &stubLookupCallbacks{}
-	prev := setHostLookup(stub)
-	t.Cleanup(func() { setHostLookup(prev) })
 
 	hdrCh := make(chan string, 1)
 	errCh := make(chan error, 1)
@@ -526,9 +502,6 @@ func TestRelayToProxy_Port443SkipsUIDLookup(t *testing.T) {
 	if strings.Contains(gotHdrs, "X-Snirect-Uid:") {
 		t.Fatalf("unexpected X-Snirect-Uid header in port 443 CONNECT: %q", gotHdrs)
 	}
-	if calls := stub.lookupCalls.Load(); calls != 0 {
-		t.Fatalf("expected 0 LookupUID calls during port 443 relayToProxy, got %d", calls)
-	}
 }
 
 func BenchmarkRelayToProxy_Port443Burst32(b *testing.B) {
@@ -570,10 +543,6 @@ func BenchmarkRelayToProxy_Port443Burst32(b *testing.B) {
 		acceptWG.Wait()
 	}()
 
-	stub := &stubLookupCallbacks{delay: 5 * time.Millisecond}
-	prev := setHostLookup(stub)
-	defer setHostLookup(prev)
-
 	bridge := &netstackBridge{
 		localPort:   ln.Addr().(*net.TCPAddr).Port,
 		proxyDialer: &net.Dialer{Timeout: 5 * time.Second},
@@ -613,7 +582,6 @@ func BenchmarkRelayToProxy_Port443Burst32(b *testing.B) {
 		totalHandshakes := float64(b.N * burst)
 		b.ReportMetric(totalHandshakes/elapsed.Seconds(), "handshakes/s")
 	}
-	b.ReportMetric(float64(stub.lookupCalls.Load())/float64(b.N), "lookups/burst")
 }
 
 func TestResolveCertRejectUID(t *testing.T) {

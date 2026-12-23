@@ -18,7 +18,7 @@ Android VPN 捕获的是直连目的 IP 的原始 IP 报文，而非 HTTP 代理
        │                 └─ 其余走共享 dns.Resolver（经 protect() 出站，失败重试一次否则 SERVFAIL）
        │
        └── TCP ──────> [relayToProxy] 合成 "CONNECT <dst-ip>:<port> HTTP/1.1"
-                         │             附带 X-Snirect-Src 与（443 端口）X-Snirect-Uid
+                         │             附带 X-Snirect-Src（用于证书拒绝时延迟归属应用）
                          ▼ (127.0.0.1:<auto> 环回)
                        [proxy.ProxyServer]
                          ├─ ClientHello Peek 提取 SNI 并匹配内置规则
@@ -33,7 +33,7 @@ Android VPN 捕获的是直连目的 IP 的原始 IP 报文，而非 HTTP 代理
 
 - **合成 CONNECT 转发（`netstack.go`）**：TUN 捕获的 TCP 流从 gVisor forwarder 获取原始目的地址后，向本地 `ProxyServer` 发送合成的 `CONNECT <ip>:<port> HTTP/1.1`，复用与桌面端完全一致的 SNI 嗅探、MITM 与证书校验流水线。
 - **套接字逃逸（`platform_android.go`）**：所有由 Go 核心发起的出站 TCP 连接与加密 DNS 查询都使用 `bypassDialer`，在建立连接前调用 `EngineCallbacks.Protect(fd)` 触发 `VpnService.protect(fd)`，避免流量回环进 TUN。
-- **按流应用归属与证书固定检测（`sockdiag_netlink.go` / `lib.go`）**：对 `:443` 流优先通过内核 `NETLINK_SOCK_DIAG` 查询套接字 UID，查不到时回退 `EngineCallbacks.LookupUID`；若客户端在收到叶证书后中止握手，代理通过 `OnCertRejected` 上报 `{uid, src, host, err}` JSON，供 Kotlin 侧自动排除对应应用。
+- **延迟应用归属与证书固定检测（`sockdiag_netlink.go` / `lib.go`）**：普通 `:443` 握手不做每流 UID 查询；仅当客户端在收到叶证书后中止握手时，Go 侧通过 `resolveCertRejectUID` 延迟调用内核 `NETLINK_SOCK_DIAG` 尝试解析套接字 UID，再通过 `OnCertRejected` 上报 `{uid, src, host, err}` JSON；若 `uid` 为 0，Kotlin 侧在开启自动排除时再通过 `ConnectivityManager.getConnectionOwnerUid` 兜底归属并自动排除对应应用。
 - **TUN FD 生命周期安全（`platform_android.go`）**：`newTunFile` 先 `syscall.Dup(fd)` 再交由 `os.NewFile` 接管，保证 Go 与 Kotlin 各自安全关闭互不干扰，避免重连时 double-close 引发崩溃。
 
 ## 3. 导出接口与生命周期契约
@@ -52,6 +52,6 @@ Kotlin 侧通过 `SnirectCoreClient` 调用的导出符号（`lib.go` / `update.
 - `OnEngineError(reason string)`：启动失败（含同步 JSON 解析失败）或运行时致命异常时触发一次并完成资源清理，之后不再触发 `OnEngineStopped`。
 - `OnEngineStopped(reason string)`：显式调用 `StopEngine()` 且确实存在运行/启动中引擎时触发一次。
 - `OnStatusChanged(status string)`：异步日志流回调（覆盖 `core` 与共享 `internal/logger`）。
-- `Protect(fd int) bool` / `LookupUID(...) int32` / `OnCertRejected(payload string)`：出站保护、UID 兜底查询与证书固定遥测。
+- `Protect(fd int) bool` / `OnCertRejected(payload string)`：出站保护与证书固定遥测。
 
 导出边界约束：避免在 `core` 中直接导出复杂业务结构体；与 Kotlin 间的配置及遥测数据通过简单参数或 JSON 字符串传递。

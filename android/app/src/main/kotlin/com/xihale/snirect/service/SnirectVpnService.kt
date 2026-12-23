@@ -634,9 +634,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     @Volatile private var connOwnerUidBroken = false
 
-    override fun lookupUID(srcIP: String, srcPort: Int, dstIP: String, dstPort: Int): Int =
-        resolveUidOwner(srcIP, srcPort, dstIP, dstPort)
-
     /**
      * Resolves the uid owning a TCP socket via the hidden
      * ConnectivityManager.getConnectionOwnerUid. Only meaningful for sockets
