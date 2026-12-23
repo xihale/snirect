@@ -145,6 +145,12 @@ struct SettingsView: View {
             valueRow("代理端口", vpn.settings.port == 0 ? "自动" : String(vpn.settings.port), chevron: true)
         }
 
+        NavigationLink {
+            BypassSettingsView()
+        } label: {
+            valueRow("绕过规则", vpn.settings.bypassSummary)
+        }
+
         Picker("日志级别", selection: Binding(
             get: { vpn.settings.coreLogLevel },
             set: { v in vpn.updateSettings { $0.coreLogLevel = v } }
@@ -693,5 +699,219 @@ private struct SettingsBackupDocument: FileDocument {
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
+    }
+}
+
+// MARK: - Bypass Rules
+
+struct BypassSettingsView: View {
+    private struct EditorRequest: Identifiable {
+        let id = UUID()
+        let index: Int?
+        let initialValue: String
+    }
+
+    @EnvironmentObject private var vpn: VPNManager
+    @State private var editorRequest: EditorRequest?
+
+    var body: some View {
+        List {
+            if vpn.hasPendingConfigChanges && vpn.isConnected {
+                PendingBanner()
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
+            Section {
+                Toggle("绕过局域网", isOn: Binding(
+                    get: { vpn.settings.bypassLAN },
+                    set: { v in vpn.updateSettings { $0.bypassLAN = v } }
+                ))
+            } header: {
+                SectionTitle("本地与局域网")
+            } footer: {
+                Text("开启时，*.local 及私网段（10.0.0.0/8、172.16.0.0/12、192.168.0.0/16）将直连。127.0.0.1 与 localhost 始终绕过以防代理回环。")
+                    .foregroundStyle(Theme.secondary)
+            }
+
+            Section {
+                if vpn.settings.bypassDomains.isEmpty {
+                    Text("暂无自定义规则")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.secondary)
+                } else {
+                    ForEach(Array(vpn.settings.bypassDomains.enumerated()), id: \.offset) { index, entry in
+                        Button {
+                            editorRequest = EditorRequest(index: index, initialValue: entry)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(ruleKind(entry))
+                                    .font(.caption2.weight(.bold).monospaced())
+                                    .foregroundStyle(Theme.secondary)
+                                    .frame(width: 34, alignment: .leading)
+                                Text(entry)
+                                    .font(.footnote.monospaced())
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
+                    .onDelete(perform: handleDeleteBypassDomains)
+                }
+                Button {
+                    editorRequest = EditorRequest(index: nil, initialValue: "")
+                } label: {
+                    Label("添加规则", systemImage: "plus")
+                }
+            } header: {
+                SectionTitle("自定义绕过规则")
+            } footer: {
+                Text("命中的域名或 IP/CIDR 将跳过本地代理直连，适用于证书固定或银行类应用。更改在重新连接后生效。")
+                    .foregroundStyle(Theme.secondary)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Theme.background)
+        .navigationTitle("绕过规则")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !vpn.settings.bypassDomains.isEmpty {
+                EditButton()
+            }
+        }
+        .sheet(item: $editorRequest) { request in
+            BypassDomainEditorSheet(
+                title: request.index == nil ? "添加绕过规则" : "编辑绕过规则",
+                initialValue: request.initialValue,
+                existingDomains: existingDomains(excluding: request.index)
+            ) { value in
+                vpn.updateSettings { s in
+                    if let i = request.index, i < s.bypassDomains.count {
+                        s.bypassDomains[i] = value
+                    } else {
+                        s.bypassDomains.append(value)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    private func existingDomains(excluding index: Int?) -> Set<String> {
+        var result: Set<String> = []
+        for (i, entry) in vpn.settings.bypassDomains.enumerated() where i != index {
+            result.insert(entry.lowercased())
+        }
+        return result
+    }
+
+    private func handleDeleteBypassDomains(at offsets: IndexSet) {
+        vpn.updateSettings { s in
+            for i in offsets.sorted(by: >) where i < s.bypassDomains.count {
+                s.bypassDomains.remove(at: i)
+            }
+        }
+    }
+
+    private func ruleKind(_ entry: String) -> String {
+        if entry.contains("/") { return "CIDR" }
+        if entry.hasPrefix("*.") { return "通配" }
+        if entry.contains(":") || entry.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }) {
+            return "IP"
+        }
+        return "域名"
+    }
+}
+
+private struct BypassDomainEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var isFocused: Bool
+    @State private var draft: String
+
+    let title: String
+    let existingDomains: Set<String>
+    let onSave: (String) -> Void
+
+    init(
+        title: String,
+        initialValue: String,
+        existingDomains: Set<String>,
+        onSave: @escaping (String) -> Void
+    ) {
+        self.title = title
+        self.existingDomains = existingDomains
+        _draft = State(initialValue: initialValue)
+        self.onSave = onSave
+    }
+
+    private var validation: BypassDomainValidationResult {
+        SettingsValidator.validateBypassDomain(draft)
+    }
+
+    private var isDuplicate: Bool {
+        guard let normalized = validation.normalized else { return false }
+        return existingDomains.contains(normalized)
+    }
+
+    private var canSave: Bool {
+        validation.isValid && !isDuplicate
+    }
+
+    private var inlineErrorMessage: String? {
+        if isDuplicate {
+            return "该规则已存在"
+        }
+        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validation.isValid {
+            return validation.errorMessage
+        }
+        return nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("*.example.com", text: $draft)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
+                } header: {
+                    SectionTitle("域名或 IP/CIDR")
+                } footer: {
+                    if let error = inlineErrorMessage {
+                        Text(error)
+                            .foregroundStyle(Theme.danger)
+                    } else {
+                        Text(SettingsValidator.bypassFormatHint)
+                            .foregroundStyle(Theme.secondary)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存", action: commit)
+                        .disabled(!canSave)
+                }
+            }
+            .onAppear { isFocused = true }
+        }
+    }
+
+    private func commit() {
+        guard canSave, let normalized = validation.normalized else { return }
+        onSave(normalized)
+        dismiss()
     }
 }
