@@ -5,12 +5,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
-	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/service"
 	"github.com/xihale/snirect/internal/sysproxy"
 )
@@ -189,19 +187,26 @@ func renderStatusTo(w io.Writer, v statusView) {
 	fmt.Fprintln(w, "  Install service: snirect service install -s")
 	fmt.Fprintln(w, "  Install CA:      snirect cert install")
 	fmt.Fprintln(w, "  Enable proxy:    snirect proxy on")
-	fmt.Fprintf(w, "  Logs:            %s\n", logHint(v.logFile))
+	fmt.Fprintf(w, "  Logs:            %s\n", logHint(v.logFile, v.appDir))
 	fmt.Fprintln(w, "────────────────────────────────────────────")
 }
 
-func logHint(logFile string) string {
-	if logFile == "" {
-		return "snirect (console output)"
+func logHint(logFile, appDir string) string {
+	resolved := config.ResolveLogFile(&config.Config{Log: config.LogConfig{File: logFile}}, appDir)
+	if resolved != "" {
+		return fmt.Sprintf("snirect logs -f  (%s)", resolved)
 	}
-	abs, _ := filepath.Abs(logFile)
-	if runtime.GOOS == "windows" {
-		return fmt.Sprintf(`Get-Content -Wait "%s"`, abs)
+	switch cliGOOS() {
+	case "linux":
+		return "snirect logs -f  (journalctl --user -u snirect)"
+	case "darwin", "windows":
+		if defaultPath, err := defaultServiceLogPathFn(); err == nil && defaultPath != "" {
+			return fmt.Sprintf("snirect logs -f  (%s)", defaultPath)
+		}
+		return "snirect logs -f"
+	default:
+		return "snirect logs -f  (console output)"
 	}
-	return fmt.Sprintf("tail -f %s", abs)
 }
 
 // --- config & rules dump (`snirect status --show-config`) -----------------
@@ -209,16 +214,15 @@ func logHint(logFile string) string {
 // printConfigAndRules prints the effective config (as TOML) and the built-in
 // routing rules, with ANSI coloring. Reached via `snirect status --show-config`.
 func printConfigAndRules() {
-	cfg, _, err := loadAppConfig()
+	cfg, appDir, err := loadAppConfig()
 	if err != nil {
 		fmt.Printf("config load error: %v\n", err)
 		return
 	}
 
-	r, err := rules.LoadRules()
+	r, err := loadActiveRules(cfg, appDir)
 	if err != nil {
-		fmt.Printf("rules load error: %v\n", err)
-		return
+		fmt.Printf("WARNING: failed to load layered rules, using built-in defaults: %v\n", err)
 	}
 
 	printConfig(cfg)

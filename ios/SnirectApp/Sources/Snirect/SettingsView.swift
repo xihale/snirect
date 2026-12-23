@@ -101,6 +101,11 @@ struct SettingsView: View {
         } label: {
             valueRow("主机名校验", vpn.settings.checkHostnameMode.displayName)
         }
+        NavigationLink {
+            DiagnosticsView()
+        } label: {
+            valueRow("网络诊断", "域名测试 · 导出报告")
+        }
     }
 
     @ViewBuilder private var certificate: some View {
@@ -266,32 +271,88 @@ struct DNSSettingsView: View {
 
     @EnvironmentObject private var vpn: VPNManager
 
+    private enum UpstreamProbeState {
+        case running
+        case ok(Int64)
+        case failed(String)
+    }
+
     @State private var bootstrap = ""
     @State private var bootstrapError: String?
     @State private var editorRequest: EditorRequest?
     @State private var showLastUpstreamDialog = false
+    @State private var probeStates: [String: UpstreamProbeState] = [:]
+    @State private var probingAll = false
 
     var body: some View {
         List {
             Section { presets } header: { SectionTitle("预设") }
             Section {
                 ForEach(Array(vpn.settings.nameservers.enumerated()), id: \.offset) { index, server in
-                    Button {
-                        editorRequest = EditorRequest(index: index, initialValue: server)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Text(kind(server))
-                                .font(.caption2.weight(.bold).monospaced())
-                                .foregroundStyle(Theme.secondary)
-                                .frame(width: 30, alignment: .leading)
-                            Text(server)
-                                .font(.footnote.monospaced())
-                                .foregroundStyle(Color.primary)
-                                .lineLimit(1).truncationMode(.middle)
+                    HStack(spacing: 10) {
+                        Button {
+                            editorRequest = EditorRequest(index: index, initialValue: server)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text(kind(server))
+                                        .font(.caption2.weight(.bold).monospaced())
+                                        .foregroundStyle(Theme.secondary)
+                                        .frame(width: 30, alignment: .leading)
+                                    Text(server)
+                                        .font(.footnote.monospaced())
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                if let state = probeStates[server] {
+                                    switch state {
+                                    case .running:
+                                        Text("测速中…")
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.secondary)
+                                    case .ok(let ms):
+                                        Text("\(ms) ms")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(Theme.success)
+                                    case .failed(let msg):
+                                        Text(msg)
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.danger)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
                         }
+                        .buttonStyle(.plain)
+                        Spacer(minLength: 8)
+                        Button {
+                            probeUpstream(server)
+                        } label: {
+                            if case .running = probeStates[server] {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "gauge.with.dots.needle.67percent")
+                                    .foregroundStyle(Theme.accent)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled({
+                            if case .running = probeStates[server] { return true }
+                            return false
+                        }())
                     }
                 }
                 .onDelete(perform: handleDeleteUpstreams)
+                Button {
+                    probeAllUpstreams()
+                } label: {
+                    HStack {
+                        Label("测试全部上游", systemImage: "speedometer")
+                        Spacer()
+                        if probingAll { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(probingAll || vpn.settings.nameservers.isEmpty)
                 Button {
                     editorRequest = EditorRequest(index: nil, initialValue: "")
                 } label: { Label("添加上游", systemImage: "plus") }
@@ -405,6 +466,52 @@ struct DNSSettingsView: View {
         guard validation.isValid else { return }
         vpn.updateSettings {
             $0.bootstrapDNS = validation.entries.isEmpty ? SnirectSettings.defaultBootstrapDNS : validation.entries
+        }
+    }
+
+    private func probeUpstream(_ server: String) {
+        probeStates[server] = .running
+        var probeSettings = vpn.settings
+        probeSettings.nameservers = [server]
+        let configJSON = probeSettings.toConfigJSON()
+        Task.detached(priority: .userInitiated) {
+            let summary = SnirectCoreBridge.probeDNS(configJSON: configJSON)
+            await MainActor.run {
+                if let res = summary.results.first {
+                    if res.ok {
+                        probeStates[server] = .ok(res.durationMs)
+                    } else {
+                        let msg = res.error.isEmpty ? (res.category.isEmpty ? "不可达" : res.category) : res.error
+                        probeStates[server] = .failed(msg)
+                    }
+                } else {
+                    probeStates[server] = .failed(summary.error.isEmpty ? "无响应" : summary.error)
+                }
+            }
+        }
+    }
+
+    private func probeAllUpstreams() {
+        guard !probingAll else { return }
+        probingAll = true
+        let servers = vpn.settings.nameservers
+        for s in servers {
+            probeStates[s] = .running
+        }
+        let configJSON = vpn.settings.toConfigJSON()
+        Task.detached(priority: .userInitiated) {
+            let summary = SnirectCoreBridge.probeDNS(configJSON: configJSON)
+            await MainActor.run {
+                for res in summary.results {
+                    if res.ok {
+                        probeStates[res.upstream] = .ok(res.durationMs)
+                    } else {
+                        let msg = res.error.isEmpty ? (res.category.isEmpty ? "不可达" : res.category) : res.error
+                        probeStates[res.upstream] = .failed(msg)
+                    }
+                }
+                probingAll = false
+            }
         }
     }
 

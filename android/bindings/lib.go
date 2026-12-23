@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/xihale/snirect/internal/cert"
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/proxy"
+	ruleslib "github.com/xihale/snirect/internal/rules"
 )
 
 // EngineCallbacks is the gomobile interface the Kotlin side implements. The
@@ -74,10 +76,12 @@ type EngineCallbacks interface {
 // teardown — never both. CertificateManager.Close and Resolver.Close panic on
 // double close, so ownership must never be ambiguous.
 type engineParts struct {
-	certManager *cert.CertificateManager
-	proxyServer *proxy.ProxyServer
-	bridge      *netstackBridge
-	resolver    closeableResolver
+	certManager  *cert.CertificateManager
+	proxyServer  *proxy.ProxyServer
+	bridge       *netstackBridge
+	resolver     closeableResolver
+	rules        *ruleslib.Rules
+	bypassDialer *net.Dialer
 }
 
 // any reports whether the parts hold anything that needs tearing down.
@@ -132,6 +136,11 @@ type app struct {
 	engine engineParts
 
 	dataDir string
+
+	customRulesPath string
+	customRulesJSON string
+	excludeDomains  []string
+	ruleUpdateURLs  []string
 }
 
 // closeableResolver is the slice of *dns.Resolver StartEngine needs (Close).
@@ -270,6 +279,10 @@ func StartEngine(fd int, configStr string, cb EngineCallbacks) {
 	superseded := appState.engine
 	appState.engine = engineParts{}
 	appState.hasEngine = true
+	appState.customRulesPath = config.CustomRulesPath
+	appState.customRulesJSON = config.CustomRulesJSON
+	appState.excludeDomains = append([]string(nil), config.ExcludeDomains...)
+	appState.ruleUpdateURLs = append([]string(nil), config.RuleUpdateURLs...)
 	appState.mu.Unlock()
 
 	go runEngine(gen, fd, config, cb, superseded)
@@ -337,6 +350,8 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 		return
 	}
 	parts.resolver = resolver
+	parts.rules = ruleSet
+	parts.bypassDialer = bypassDialer
 
 	// 3. Local proxy server. Outbound dials use the protect() bypass dialer so
 	//    the proxy's upstream traffic escapes the TUN. A fresh per-session
@@ -369,8 +384,9 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	LogInfo("CORE: proxy listening on 127.0.0.1:%d", port)
 
 	// 4. netstack bridge over the VpnService FD. The loopback hop to the proxy
-	//    uses a plain (non-protect) dialer: it never enters the TUN.
-	loopback := &net.Dialer{Timeout: 30 * time.Second}
+	//    uses a plain (non-protect) dialer with keepalive disabled: it never
+	//    enters the TUN.
+	loopback := loopbackDialer()
 	tun, err := newTunFile(fd)
 	if err != nil {
 		LogError("CORE: TUN fd wrap failed: %v", err)
@@ -529,6 +545,45 @@ func StopEngine() {
 	LogInfo("CORE: Stopped")
 }
 
+// OnSleep notifies the running engine that the host device is entering sleep.
+// It is a safe no-op when no engine is running.
+func OnSleep() {
+	appState.mu.Lock()
+	ps := appState.engine.proxyServer
+	appState.mu.Unlock()
+	if ps == nil {
+		return
+	}
+	LogDebug("CORE: OnSleep")
+	ps.OnSleep()
+}
+
+// OnWake notifies the running engine that the host device has woken from sleep.
+// It is a safe no-op when no engine is running.
+func OnWake() {
+	appState.mu.Lock()
+	ps := appState.engine.proxyServer
+	appState.mu.Unlock()
+	if ps == nil {
+		return
+	}
+	LogDebug("CORE: OnWake")
+	ps.OnWake()
+}
+
+// OnNetworkChange notifies the running engine that the underlying network changed.
+// It is a safe no-op when no engine is running.
+func OnNetworkChange() {
+	appState.mu.Lock()
+	ps := appState.engine.proxyServer
+	appState.mu.Unlock()
+	if ps == nil {
+		return
+	}
+	LogDebug("CORE: OnNetworkChange")
+	ps.OnNetworkChange()
+}
+
 // GetCACertificate returns the root CA PEM, loading it on demand if the engine
 // isn't running. Used by the app's CA-export/install flow.
 //
@@ -616,4 +671,10 @@ func cbCertRejected(cb EngineCallbacks, uid int, src, host, reason string) {
 	}
 	defer func() { _ = recover() }()
 	cb.OnCertRejected(string(payload))
+}
+
+// loopbackDialer returns a plain dialer with TCP keepalive disabled for the
+// netstackBridge -> local ProxyServer loopback hop.
+func loopbackDialer() *net.Dialer {
+	return keepalive.NewNoKeepAliveDialer(30 * time.Second)
 }

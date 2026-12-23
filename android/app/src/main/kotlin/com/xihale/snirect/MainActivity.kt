@@ -40,6 +40,7 @@ import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ui.screens.AppWhitelistScreen
 import com.xihale.snirect.ui.screens.AutoExcludeScreen
+import com.xihale.snirect.ui.screens.DiagnosticsScreen
 import com.xihale.snirect.ui.screens.DnsScreen
 import com.xihale.snirect.ui.screens.HelpScreen
 import com.xihale.snirect.ui.screens.HomeScreen
@@ -522,6 +523,9 @@ class MainActivity : AppCompatActivity() {
                         }
                         composable("dns") {
                             DnsScreen(navController = navController, repository = repository)
+                        }
+                        composable("diagnostics") {
+                            DiagnosticsScreen(navController = navController, repository = repository)
                         }
                         composable("app_whitelist") {
                             AppWhitelistScreen(navController = navController, repository = repository)

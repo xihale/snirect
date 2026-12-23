@@ -46,6 +46,9 @@ type Config struct {
 
 	// Preference contains DNS IP preference settings.
 	Preference PreferenceConfig `toml:"preference"`
+
+	// Rules contains custom rule overlay, exclusion, and upstream sync settings.
+	Rules RulesConfig `toml:"rules"`
 }
 
 // IPPreferenceMode defines how IP selection works when both IPv6 and IPv4 are available.
@@ -92,6 +95,27 @@ type ServerConfig struct {
 	Port       int    `toml:"port"`        // Listen port
 	PACHost    string `toml:"pac_host"`    // Hostname for PAC file generation
 	BufferSize int    `toml:"buffer_size"` // Tunnel copy buffer size in bytes (default 65536, min 4096, max 1048576)
+}
+
+// RulesConfig contains custom rule overlay, domain exclusion, and upstream sync settings.
+type RulesConfig struct {
+	// CustomFile is the path to a local custom rules overlay file (TOML or JSON).
+	// Relative paths resolve against the Snirect application config directory.
+	CustomFile string `toml:"custom_file"`
+
+	// CacheFile is an optional override for the cached upstream Cealing-Host JSON path.
+	// When empty, defaults to <appDir>/rules_upstream.json.
+	CacheFile string `toml:"cache_file"`
+
+	// UpstreamURLs lists Cealing-Host JSON URLs tried in order (primary + mirror fallback).
+	UpstreamURLs []string `toml:"upstream_urls"`
+
+	// Exclude lists host patterns (exact, *.domain, *domain) that bypass all routing rules.
+	Exclude []string `toml:"exclude"`
+
+	// AutoUpdate enables an opt-in upstream rule sync check during proxy startup.
+	// Defaults to false so background/unsolicited network fetches never happen without consent.
+	AutoUpdate bool `toml:"auto_update"`
 }
 
 // CheckHostnamePolicy returns the certificate verification policy derived
