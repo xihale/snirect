@@ -1,38 +1,85 @@
 # AGENTS.md
 
-This repository is the Snirect monorepo (Desktop Go CLI, Android VPN, and iOS VPN). See `CODEMAP.md` for architecture navigation and `docs/build.md` for full build and release instructions.
+Repository instructions for coding agents working in `xihale/snirect` (Desktop Go CLI, Android VPN, and iOS VPN).
 
-## Local CI Verification
+For repository architecture, module index, and entry points, see `CODEMAP.md`. For full build and release instructions, see `docs/build.md`.
 
-Before opening or updating a pull request, run the same checks executed in `.github/workflows/ci.yml` (`lint`, `test`, and `build` jobs):
+## Local CI Verification Commands
 
-1. **Lint** (`lint` job):
-   ```bash
-   make lint
-   ```
-   - Runs `GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m` using `.golangci.yml` (v2 config, matching CI's `golangci-lint` `v2.12.2`).
-   - **Go toolchain pin note (`Makefile:L122-L128`)**: `make lint` explicitly pins `GOTOOLCHAIN=go1.26.2` because `golangci-lint` 2.12's `staticcheck` (v0.7.0) only supports Go IR up to Go 1.26. On hosts with a newer Go version installed (such as Go 1.27), omitting this pin causes `go/types` or `buildir` failures when loading stdlib. CI uses `actions/setup-go` with `go-version-file: 'go.mod'`, so pinning `GOTOOLCHAIN=go1.26.2` locally keeps local lint results consistent with CI.
+Before committing or opening a pull request, run the relevant local verification checks matching `.github/workflows/ci.yml` (`lint`, `test`, and `build` jobs):
 
-2. **Unit Tests** (`test` job):
-   ```bash
-   make test
-   ```
-   - Runs `go test -v -race ./...`.
+```bash
+# Check Go formatting (must produce empty output)
+gofmt -l .
 
-3. **Cross-Platform CLI Build** (`build` job):
-   ```bash
-   make crossAll
-   ```
-   - Cross-compiles all 6 desktop CLI targets (`linux`/`darwin`/`windows` × `amd64`/`arm64`) into `dist/`. Run `make clean-dist` afterwards if you do not want to leave build artifacts in `dist/`.
+# Format all Go files in place
+gofmt -w .
 
-4. **Android Bindings Compile Check** (`build` job):
-   ```bash
-   GOOS=android GOARCH=arm64 go build ./android/bindings/...
-   ```
-   - Verifies that the Go mobile bindings package compiles cleanly for `android/arm64`.
+# Run static analysis
+go vet ./...
+
+# Run all Go unit tests with the race detector (runs `go test -v -race ./...`)
+make test
+
+# Run golangci-lint (govet, ineffassign, staticcheck, unused, misspell, and gofmt)
+make lint
+
+# Verify ./ios/core has zero gVisor dependencies (required for the 24 MiB iOS memory cap)
+make check-ios-deps
+
+# Cross-compile the desktop CLI for all supported targets
+make crossAll
+
+# Compile-check Android mobile bindings
+GOOS=android GOARCH=arm64 go build ./android/bindings/...
+```
+
+- `make crossAll` cross-compiles all 6 desktop CLI targets (`linux`/`darwin`/`windows` × `amd64`/`arm64`) into `dist/`. Run `make clean-dist` afterwards if you do not want to leave build artifacts in `dist/`.
+- The `build` job also runs `make check-ios-deps` (iOS zero-gVisor dependency check) and the Android bindings compile check above.
+
+For iOS-focused changes, also run the targeted race tests from `.github/workflows/release-ios.yml`:
+
+```bash
+go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
+make check-ios-deps
+```
+
+### Go Toolchain Note (`make lint`)
+
+`make lint` runs:
+
+```bash
+GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
+```
+
+`golangci-lint` v2.12 (`staticcheck` v0.7.0) only supports Go IR up to Go 1.26. On machines with Go 1.27+ installed locally, `go/types` may reject loading stdlib (`file requires newer Go version go1.27`) or `buildir` may panic. Pinning `GOTOOLCHAIN=go1.26.2` keeps local lint runs consistent with CI (`.github/workflows/ci.yml`, which runs `golangci-lint` `v2.12.2` against the Go version in `go.mod`).
+
+## Pre-commit Hooks
+
+This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, and `golangci-lint`) that run automatically on Go file changes without network fetches on each commit.
+
+### Prerequisites
+
+- Go (matching `go.mod`; `GOTOOLCHAIN=go1.26.2` is cached automatically on first lint run)
+- `golangci-lint` v2 (CI uses `v2.12.2`)
+- `pre-commit`
+
+### Setup & Usage
+
+```bash
+# Install the git pre-commit hook locally
+pre-commit install
+
+# Run all configured hooks manually across the repository
+pre-commit run --all-files
+```
 
 ## Guardrails
 
 - Do not weaken linter rules in `.golangci.yml` or remove `-race` from `make test` in `Makefile`.
 - Keep `.github/workflows/ci.yml` free of `paths-ignore` so required branch-protection checks (`Lint`, `Test`, `Build`) always report on pull requests.
 - Keep `AGENTS.md`, `docs/build.md`, and `.github/workflows/ci.yml` aligned whenever CI triggers or checks change.
+
+## Key Invariants
+
+- **Zero-gVisor in `./ios/core`**: `gvisor.dev/gvisor` is declared in `go.mod` for Android TUN bindings (`./android/bindings`), but must never be transitively imported by `./ios/core` due to the iOS Network Extension memory cap (`ios/core/engine.go`). Always run `make check-ios-deps` when modifying shared packages under `internal/` or `ios/core/`.

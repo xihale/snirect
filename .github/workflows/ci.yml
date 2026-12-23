@@ -74,6 +74,9 @@ jobs:
       - name: Install dependencies
         run: go mod download
 
+      - name: Check iOS zero-gVisor deps
+        run: make check-ios-deps
+
       - name: Build Cross CLI
         run: make crossAll
 
