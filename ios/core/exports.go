@@ -33,11 +33,6 @@ func SnirectGetCACertPEM() *C.char {
 	return C.CString(defaultEngine.getCACertPEM())
 }
 
-//export SnirectGetMobileConfig
-func SnirectGetMobileConfig() *C.char {
-	return C.CString(defaultEngine.getMobileConfig())
-}
-
 //export SnirectGetStatus
 func SnirectGetStatus() *C.char {
 	return C.CString(defaultEngine.getStatus())

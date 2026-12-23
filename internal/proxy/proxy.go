@@ -162,8 +162,8 @@ func (s *ProxyServer) certVerifyCache() *certVerifyCache {
 }
 
 // SetIdleTimeout configures the idle timeout for both HTTP keep-alive
-// connections and active CONNECT tunnels. A non-positive value keeps the
-// desktop defaults (no HTTP server idle timeout, 5m tunnel idle).
+// connections and active CONNECT tunnels. A non-positive value uses the
+// defaults (60s HTTP server idle timeout, 5m tunnel idle).
 // Must be called before Listen/Serve.
 func (s *ProxyServer) SetIdleTimeout(d time.Duration) {
 	s.idleTimeout = d
@@ -310,7 +310,7 @@ func (s *ProxyServer) Listen() error {
 	s.server = &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 30 * time.Second,
-		IdleTimeout:       s.idleTimeout,
+		IdleTimeout:       s.effectiveHTTPIdleTimeout(),
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	logger.System().Info("proxy server listening", "addr", ln.Addr().String())
@@ -595,12 +595,7 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 			// the upstream's choice is necessarily something the client can
 			// also speak. Site hooks may pin their own offer.
 			matchedHook = tunnelHookFor(host, clientSNI)
-			offer := upstreamOffer(hello.SupportedProtos)
-			if matchedHook != nil {
-				if pinned := matchedHook.pinALPN(); len(pinned) > 0 {
-					offer = pinned
-				}
-			}
+			offer := upstreamALPNOffer(hello.SupportedProtos, host, clientSNI)
 			rc, err := s.connectToRemote(ctx, host, port, clientAddr, clientSNI, targetSNI, offer)
 			if err != nil {
 				return nil, err // connectToRemote already logged (DNS/dial/handshake)
@@ -898,8 +893,9 @@ func (s *ProxyServer) directTunnel(ctx context.Context, clientConn net.Conn, hos
 // we tear it down. Absolute caps used to kill large GitHub/release downloads
 // that still had data flowing.
 const (
-	tunnelIdle           = 5 * time.Minute
-	defaultTunnelBufSize = 65536
+	defaultHTTPIdleTimeout = 60 * time.Second
+	tunnelIdle             = 5 * time.Minute
+	defaultTunnelBufSize   = 65536
 )
 
 func (s *ProxyServer) tunnelBufferSize() int {
@@ -930,6 +926,15 @@ func (s *ProxyServer) getTunnelBufPool() (*sync.Pool, int) {
 		}
 	})
 	return &s.bufPool, s.bufPoolSize
+}
+
+// effectiveHTTPIdleTimeout returns the configured idle timeout when positive,
+// falling back to defaultHTTPIdleTimeout (60s).
+func (s *ProxyServer) effectiveHTTPIdleTimeout() time.Duration {
+	if s.idleTimeout > 0 {
+		return s.idleTimeout
+	}
+	return defaultHTTPIdleTimeout
 }
 
 // effectiveIdleTimeout returns the configured idle timeout when positive,
@@ -981,6 +986,7 @@ func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
 		}
 
 		var lastDeadlineSet time.Time
+		var lastWriteDeadlineSet time.Time
 		for {
 			now := time.Now()
 			if lastDeadlineSet.IsZero() || now.Sub(lastDeadlineSet) >= refreshInterval {
@@ -989,13 +995,19 @@ func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
 			}
 			n, err := src.Read(buf)
 			if n > 0 {
-				lastActivity.Store(time.Now().UnixNano())
+				writeNow := time.Now()
+				lastActivity.Store(writeNow.UnixNano())
+				if lastWriteDeadlineSet.IsZero() || writeNow.Sub(lastWriteDeadlineSet) >= refreshInterval {
+					_ = dst.SetWriteDeadline(writeNow.Add(idle))
+					lastWriteDeadlineSet = writeNow
+				}
 				if _, werr := dst.Write(buf[:n]); werr != nil {
-					if !errors.Is(werr, net.ErrClosed) {
+					if !errors.Is(werr, net.ErrClosed) && !isTimeout(werr) {
 						logger.Upstream().Debug("tunnel copy error", "error", werr)
 					}
 					return
 				}
+				lastActivity.Store(time.Now().UnixNano())
 			}
 			if err != nil {
 				if isTimeout(err) {
