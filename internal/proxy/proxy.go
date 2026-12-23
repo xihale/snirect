@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/rules"
 )
@@ -278,7 +279,7 @@ func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout tim
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
-	return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", addr)
+	return keepalive.NewOutboundDialer(timeout).DialContext(ctx, "tcp", addr)
 }
 
 // Listen binds the configured address/port, records the actual port (which
@@ -287,7 +288,8 @@ func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout tim
 // know the real port before serving begins. It does not block.
 func (s *ProxyServer) Listen() error {
 	addr := fmt.Sprintf("%s:%d", s.Config.Server.Address, s.Config.Server.Port)
-	ln, err := net.Listen("tcp", addr)
+	lc := keepalive.NewNoKeepAliveListenConfig()
+	ln, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		return err
 	}

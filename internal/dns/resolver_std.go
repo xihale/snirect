@@ -15,6 +15,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/rules"
 	"golang.org/x/sync/singleflight"
@@ -476,7 +477,7 @@ func dialResolved(ctx context.Context, network, address string, dialer *net.Dial
 	}
 	d := dialer
 	if d == nil {
-		d = &net.Dialer{Timeout: timeout}
+		d = keepalive.NewNoKeepAliveDialer(timeout)
 	}
 	return d.DialContext(ctx, network, address)
 }
@@ -721,6 +722,12 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 	}
 	if u.dialer != nil {
 		client.Dialer = u.dialer
+	} else {
+		dialTimeout := u.timeout
+		if dialTimeout <= 0 {
+			dialTimeout = 5 * time.Second
+		}
+		client.Dialer = keepalive.NewNoKeepAliveDialer(dialTimeout)
 	}
 	if u.network == "tcp-tls" {
 		client.TLSConfig = u.ensureTLSConfig(serverName)
