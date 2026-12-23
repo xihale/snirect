@@ -32,25 +32,33 @@ func TestIsHostnameEndpoint(t *testing.T) {
 		"https://dns.google/dns-query",
 		"tls://dns.google",
 		"tls://dns.google:853",
+		"tcp://dns.google",
+		"tcp://dns.google:53",
+		"TCP://dns.google",
+		"udp://dns.google",
+		"udp://dns.google:53",
 		"dns.google",
 	}
 	for _, ns := range hostnames {
-		if !isHostnameEndpoint(ns) {
-			t.Errorf("isHostnameEndpoint(%q) = false, want true", ns)
+		if !IsHostnameEndpoint(ns) {
+			t.Errorf("IsHostnameEndpoint(%q) = false, want true", ns)
 		}
 	}
 	literals := []string{
 		"tls://223.5.5.5",
 		"tls://223.5.5.5:853",
 		"https://1.1.1.1/dns-query",
+		"https://[::1]/dns-query",
 		"https://[2606:4700:4700::1111]/dns-query",
 		"1.1.1.1",
 		"1.1.1.1:53",
+		"tcp://1.1.1.1:53",
+		"TCP://8.8.8.8",
 		"udp://8.8.8.8:53",
 	}
 	for _, ns := range literals {
-		if isHostnameEndpoint(ns) {
-			t.Errorf("isHostnameEndpoint(%q) = true, want false", ns)
+		if IsHostnameEndpoint(ns) {
+			t.Errorf("IsHostnameEndpoint(%q) = true, want false", ns)
 		}
 	}
 }
