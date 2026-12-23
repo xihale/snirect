@@ -745,6 +745,9 @@ func TestExchangeParallel_Single(t *testing.T) {
 
 type parallelTestBackend struct {
 	mu          sync.Mutex
+	cond        *sync.Cond
+	inFlight    int
+	completed   int
 	aaaaDelay   time.Duration
 	aDelay      time.Duration
 	aaaaResp    *miekgdns.Msg
@@ -756,7 +759,28 @@ type parallelTestBackend struct {
 	aaaaStarted chan struct{}
 	aStarted    chan struct{}
 	aaaaDone    chan struct{}
-	wg          sync.WaitGroup
+}
+
+func (b *parallelTestBackend) waitIdle() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cond == nil {
+		b.cond = sync.NewCond(&b.mu)
+	}
+	for b.inFlight > 0 {
+		b.cond.Wait()
+	}
+}
+
+func (b *parallelTestBackend) waitCompleted(n int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cond == nil {
+		b.cond = sync.NewCond(&b.mu)
+	}
+	for b.completed < n || b.inFlight > 0 {
+		b.cond.Wait()
+	}
 }
 
 func (b *parallelTestBackend) Exchange(q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
@@ -764,9 +788,6 @@ func (b *parallelTestBackend) Exchange(q *miekgdns.Msg) (*miekgdns.Msg, string, 
 }
 
 func (b *parallelTestBackend) ExchangeContext(ctx context.Context, q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
-	b.wg.Add(1)
-	defer b.wg.Done()
-
 	qt := q.Question[0].Qtype
 	var (
 		delay   time.Duration
@@ -777,6 +798,7 @@ func (b *parallelTestBackend) ExchangeContext(ctx context.Context, q *miekgdns.M
 	)
 
 	b.mu.Lock()
+	b.inFlight++
 	switch qt {
 	case miekgdns.TypeAAAA:
 		b.aaaaCalls++
@@ -793,6 +815,16 @@ func (b *parallelTestBackend) ExchangeContext(ctx context.Context, q *miekgdns.M
 		started = b.aStarted
 	}
 	b.mu.Unlock()
+
+	defer func() {
+		b.mu.Lock()
+		b.inFlight--
+		b.completed++
+		if b.cond != nil {
+			b.cond.Broadcast()
+		}
+		b.mu.Unlock()
+	}()
 
 	if started != nil {
 		select {
@@ -869,7 +901,7 @@ func TestResolver_Standard_ParallelIPv4OnlyMiss(t *testing.T) {
 	start := time.Now()
 	ip, _, err := r.resolveStandard(context.Background(), "ipv4only.example.com", nil)
 	elapsed := time.Since(start)
-	backend.wg.Wait()
+	backend.waitCompleted(2)
 
 	if err != nil {
 		t.Fatalf("resolveStandard error: %v", err)
@@ -906,7 +938,7 @@ func TestResolver_Standard_DualStack_AAAASlightlySlower(t *testing.T) {
 	}
 
 	ip, _, err := r.resolveStandard(context.Background(), "dualstack.example.com", nil)
-	backend.wg.Wait()
+	backend.waitCompleted(2)
 
 	if err != nil {
 		t.Fatalf("resolveStandard error: %v", err)
@@ -951,7 +983,7 @@ func TestResolver_Standard_StalledAAAA_FallbackAndCachePopulation(t *testing.T) 
 	}
 
 	// Wait for the background AAAA lookup to finish and populate the cache.
-	backend.wg.Wait()
+	backend.waitCompleted(2)
 	deadline := time.Now().Add(200 * time.Millisecond)
 	for {
 		if cachedIP, ok := r.getCache("stalled.example.com", miekgdns.TypeAAAA); ok {
@@ -1066,7 +1098,7 @@ func TestResolver_Standard_ContextCancellationDuringDelay(t *testing.T) {
 	start := time.Now()
 	_, _, err := r.resolveStandard(ctx, "cancel.example.com", nil)
 	elapsed := time.Since(start)
-	backend.wg.Wait()
+	backend.waitIdle()
 
 	if err != context.Canceled {
 		t.Fatalf("expected context.Canceled, got %v", err)
@@ -1092,7 +1124,7 @@ func TestResolver_Standard_AFailsFirst_AAAASucceeds(t *testing.T) {
 	}
 
 	ip, _, err := r.resolveStandard(context.Background(), "ipv6only.example.com", nil)
-	backend.wg.Wait()
+	backend.waitCompleted(2)
 
 	if err != nil {
 		t.Fatalf("resolveStandard error: %v", err)
@@ -1129,7 +1161,7 @@ func TestResolver_Standard_BothFail(t *testing.T) {
 			}
 
 			ip, _, err := r.resolveStandard(context.Background(), tc.name+".example.com", nil)
-			backend.wg.Wait()
+			backend.waitCompleted(2)
 
 			if err == nil {
 				t.Fatalf("expected error when both AAAA and A fail, got ip=%q", ip)
