@@ -67,11 +67,8 @@ android {
         versionName getGitVersionName(project)
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        vectorDrawables {
-            useSupportLibrary true
-        }
 
-        resConfigs "zh", "en"
+        resourceConfigurations += ["zh", "en"]
 
         ndk {
             abiFilters appAbi

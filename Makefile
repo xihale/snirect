@@ -17,7 +17,7 @@ CORE_AAR := $(ANDROID_DIR)/app/libs/core.aar
 
 # Android configs
 ARCH ?= android
-ANDROID_API ?= 21
+ANDROID_API ?= 26
 BUILD_TYPE ?= Debug
 PKG := com.xihale.snirect$(if $(filter Debug,$(BUILD_TYPE)),.debug)
 MAIN := com.xihale.snirect.MainActivity
