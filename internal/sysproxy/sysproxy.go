@@ -70,6 +70,10 @@ func CheckCertStatus(certPath string) (bool, error) {
 	return checkCertStatusPlatform(certPath)
 }
 
+// ErrUnsupportedDesktop is returned when the current desktop environment does
+// not support automatic system proxy configuration.
+var ErrUnsupportedDesktop = errors.New("unsupported desktop environment")
+
 // SetPAC sets the system proxy auto-config URL.
 func SetPAC(pacURL string) error {
 	return setPACPlatform(pacURL)
@@ -78,4 +82,15 @@ func SetPAC(pacURL string) error {
 // ClearPAC removes the system proxy auto-config URL.
 func ClearPAC() error {
 	return clearPACPlatform()
+}
+
+// SetGlobalProxy configures the OS manual HTTP and HTTPS system proxy.
+func SetGlobalProxy(host string, port int) error {
+	return setGlobalProxyPlatform(host, port)
+}
+
+// ClearGlobalProxy disables the OS manual HTTP and HTTPS system proxy if it was
+// configured to point to Snirect.
+func ClearGlobalProxy() error {
+	return clearGlobalProxyPlatform()
 }

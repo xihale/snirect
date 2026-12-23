@@ -31,19 +31,24 @@ type ProxyEnv struct {
 	// client; closed in Cleanup.
 	resolver *dns.Resolver
 	Server   proxyServer
-	// pacSet is true if this process programmed the system PAC. Only the main
-	// goroutine touches it (set before serving, read in Cleanup after serving
-	// ends), so it needs no lock. This fixes the old predicate that gated
-	// cleanup on the --set-proxy flag.
-	pacSet bool
+	// pacSet / globalProxySet record whether this process programmed the system
+	// PAC or global HTTP/HTTPS proxy. Only the main goroutine touches them (set
+	// before serving, read in Cleanup after serving ends), so they need no lock.
+	pacSet         bool
+	globalProxySet bool
 }
 
-// Cleanup clears the system PAC iff this process set it, then closes the
-// resolver and certificate manager.
+// Cleanup clears whichever system proxy (PAC or global) this process set, then
+// closes the resolver and certificate manager.
 func (env *ProxyEnv) Cleanup() {
 	if env.pacSet {
 		if err := clearSystemPAC(); err != nil {
-			logger.Control().Warn("failed to clear system proxy", "error", err)
+			logger.Control().Warn("failed to clear system PAC proxy", "error", err)
+		}
+	}
+	if env.globalProxySet {
+		if err := clearSystemGlobal(); err != nil {
+			logger.Control().Warn("failed to clear system global proxy", "error", err)
 		}
 	}
 	if env.resolver != nil {
@@ -55,12 +60,29 @@ func (env *ProxyEnv) Cleanup() {
 }
 
 func (env *ProxyEnv) enableSystemProxy(cmd *cobra.Command, port int) {
-	if err := setSystemPAC(pacURL("127.0.0.1", port)); err != nil {
-		logger.Control().Warn("failed to set system proxy", "error", err)
-		fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to enable system proxy: %v\n", err)
-		return
+	mode := config.ProxyModePAC
+	if env.Cfg != nil {
+		mode = env.Cfg.Server.EffectiveProxyMode()
 	}
-	env.pacSet = true
+
+	switch mode {
+	case config.ProxyModeNone:
+		return
+	case config.ProxyModeGlobal:
+		if err := setSystemGlobal("127.0.0.1", port); err != nil {
+			logger.Control().Warn("failed to set system global proxy", "error", err)
+			fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to enable system proxy: %v\n", err)
+			return
+		}
+		env.globalProxySet = true
+	default:
+		if err := setSystemPAC(pacURL("127.0.0.1", port)); err != nil {
+			logger.Control().Warn("failed to set system proxy", "error", err)
+			fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to enable system proxy: %v\n", err)
+			return
+		}
+		env.pacSet = true
+	}
 }
 
 // proxyServer is the subset of *proxy.ProxyServer the lifecycle uses. Extracted

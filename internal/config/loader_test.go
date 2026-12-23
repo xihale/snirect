@@ -114,6 +114,101 @@ func TestCheckHostnamePolicy(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_ProxyMode(t *testing.T) {
+	t.Run("default is pac", func(t *testing.T) {
+		cfg, err := LoadConfig(writeTempConfig(t, "[server]\nport = 7654\n"))
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.Server.ProxyMode != ProxyModePAC {
+			t.Fatalf("ProxyMode = %q, want %q", cfg.Server.ProxyMode, ProxyModePAC)
+		}
+		if cfg.Server.EffectiveProxyMode() != ProxyModePAC {
+			t.Fatalf("EffectiveProxyMode = %q, want %q", cfg.Server.EffectiveProxyMode(), ProxyModePAC)
+		}
+	})
+
+	for _, mode := range []ProxyMode{ProxyModePAC, ProxyModeGlobal, ProxyModeNone} {
+		t.Run("valid "+string(mode), func(t *testing.T) {
+			cfg, err := LoadConfig(writeTempConfig(t, "[server]\nproxy_mode = \""+string(mode)+"\"\n"))
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.Server.ProxyMode != mode {
+				t.Fatalf("ProxyMode = %q, want %q", cfg.Server.ProxyMode, mode)
+			}
+		})
+	}
+
+	t.Run("invalid proxy_mode rejected", func(t *testing.T) {
+		_, err := LoadConfig(writeTempConfig(t, "[server]\nproxy_mode = \"tun\"\n"))
+		if err == nil {
+			t.Fatal("expected error for invalid proxy_mode")
+		}
+		if !strings.Contains(err.Error(), "server.proxy_mode") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestLoadConfig_Upstream(t *testing.T) {
+	t.Run("http upstream with embedded credentials", func(t *testing.T) {
+		toml := "[server.upstream]\nurl = \"http://alice:s3cr3t@127.0.0.1:8080\"\n"
+		cfg, err := LoadConfig(writeTempConfig(t, toml))
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if !cfg.Server.Upstream.Enabled() {
+			t.Fatal("expected upstream enabled")
+		}
+		scheme, hostPort, user, pass, err := cfg.Server.Upstream.Parsed()
+		if err != nil {
+			t.Fatalf("Parsed: %v", err)
+		}
+		if scheme != "http" || hostPort != "127.0.0.1:8080" || user != "alice" || pass != "s3cr3t" {
+			t.Fatalf("got (%q, %q, %q, %q)", scheme, hostPort, user, pass)
+		}
+		redacted := cfg.Server.Upstream.RedactedURL()
+		if strings.Contains(redacted, "alice") || strings.Contains(redacted, "s3cr3t") {
+			t.Fatalf("RedactedURL leaked credentials: %q", redacted)
+		}
+		if redacted != "http://***@127.0.0.1:8080" {
+			t.Fatalf("RedactedURL = %q, want http://***@127.0.0.1:8080", redacted)
+		}
+	})
+
+	t.Run("socks5 upstream with explicit scheme and credentials", func(t *testing.T) {
+		toml := "[server.upstream]\nurl = \"127.0.0.1:1080\"\nscheme = \"socks5\"\nusername = \"bob\"\npassword = \"hunter2\"\n"
+		cfg, err := LoadConfig(writeTempConfig(t, toml))
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		scheme, hostPort, user, pass, err := cfg.Server.Upstream.Parsed()
+		if err != nil {
+			t.Fatalf("Parsed: %v", err)
+		}
+		if scheme != "socks5" || hostPort != "127.0.0.1:1080" || user != "bob" || pass != "hunter2" {
+			t.Fatalf("got (%q, %q, %q, %q)", scheme, hostPort, user, pass)
+		}
+	})
+
+	t.Run("rejects unsupported scheme", func(t *testing.T) {
+		toml := "[server.upstream]\nurl = \"socks4://127.0.0.1:1080\"\n"
+		_, err := LoadConfig(writeTempConfig(t, toml))
+		if err == nil {
+			t.Fatal("expected error for unsupported scheme")
+		}
+	})
+
+	t.Run("rejects conflicting explicit scheme", func(t *testing.T) {
+		toml := "[server.upstream]\nurl = \"http://127.0.0.1:8080\"\nscheme = \"socks5\"\n"
+		_, err := LoadConfig(writeTempConfig(t, toml))
+		if err == nil {
+			t.Fatal("expected error for conflicting scheme")
+		}
+	})
+}
+
 func TestLoadConfig_RulesSectionAndBackwardCompat(t *testing.T) {
 	// Existing config.toml without [rules] keeps defaults with zero breaking changes.
 	cfgDefault, err := LoadConfig(writeTempConfig(t, "ipv6 = true\n"))
