@@ -759,7 +759,6 @@ func (e *coreEngine) reloadRules(configJSON string) string {
 	e.mu.Unlock()
 
 	// Release temporary parse buffers promptly to stay well under iOS's 24 MiB cap.
-	next = nil
 	runtime.GC()
 
 	logger.Control().Info("iOS rules reloaded")
