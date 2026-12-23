@@ -3,6 +3,21 @@ import SwiftUI
 
 struct DiagnosticsView: View {
     @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
+
+    private enum ExportError: Equatable {
+        case failed
+        case raw(String)
+
+        func message(locale: Locale) -> String {
+            switch self {
+            case .failed:
+                return L10n.string("diagnostics.export.failed", locale: locale)
+            case .raw(let text):
+                return text
+            }
+        }
+    }
 
     @State private var hostInput = "github.com"
     @State private var isTestingHost = false
@@ -10,7 +25,7 @@ struct DiagnosticsView: View {
 
     @State private var isExporting = false
     @State private var exportedReportText: String?
-    @State private var exportError: String?
+    @State private var exportError: ExportError?
     @State private var copiedReport = false
 
     private let quickDomains = ["github.com", "google.com", "wikipedia.org"]
@@ -42,14 +57,17 @@ struct DiagnosticsView: View {
                     runHostTest(hostInput)
                 } label: {
                     HStack {
-                        Label(isTestingHost ? "测试中…" : "开始连通性测试", systemImage: "network")
+                        Label(
+                            L10n.string(isTestingHost ? "diagnostics.host.testing" : "diagnostics.host.startTest", locale: locale),
+                            systemImage: "network"
+                        )
                         Spacer()
                         if isTestingHost { ProgressView().controlSize(.small) }
                     }
                 }
                 .disabled(isTestingHost || hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             } header: {
-                SectionTitle("域名连通性测试")
+                SectionTitle(L10n.string("diagnostics.section.hostTest", locale: locale))
             }
 
             if let res = hostResult {
@@ -99,7 +117,7 @@ struct DiagnosticsView: View {
                         .padding(.vertical, 2)
                     }
                 } header: {
-                    SectionTitle("测试结果")
+                    SectionTitle(L10n.string("diagnostics.section.results", locale: locale))
                 }
             }
 
@@ -108,7 +126,10 @@ struct DiagnosticsView: View {
                     generateReport()
                 } label: {
                     HStack {
-                        Label(isExporting ? "正在生成脱敏报告…" : "生成脱敏诊断报告", systemImage: "doc.text.magnifyingglass")
+                        Label(
+                            L10n.string(isExporting ? "diagnostics.export.generating" : "diagnostics.export.generate", locale: locale),
+                            systemImage: "doc.text.magnifyingglass"
+                        )
                         Spacer()
                         if isExporting { ProgressView().controlSize(.small) }
                     }
@@ -117,7 +138,7 @@ struct DiagnosticsView: View {
 
                 if let reportText = exportedReportText {
                     ShareLink(item: reportText, subject: Text("Snirect Diagnostic Report")) {
-                        Label("分享诊断报告", systemImage: "square.and.arrow.up")
+                        Label(L10n.string("diagnostics.export.share", locale: locale), systemImage: "square.and.arrow.up")
                     }
                     Button {
                         UIPasteboard.general.string = reportText
@@ -128,7 +149,7 @@ struct DiagnosticsView: View {
                         }
                     } label: {
                         HStack {
-                            Label("复制诊断报告", systemImage: "doc.on.doc")
+                            Label(L10n.string("diagnostics.export.copy", locale: locale), systemImage: "doc.on.doc")
                             Spacer()
                             if copiedReport {
                                 Image(systemName: "checkmark").foregroundStyle(Theme.success)
@@ -138,20 +159,20 @@ struct DiagnosticsView: View {
                 }
 
                 if let exportError {
-                    Text(exportError)
+                    Text(exportError.message(locale: locale))
                         .font(.caption)
                         .foregroundStyle(Theme.danger)
                 }
             } header: {
-                SectionTitle("诊断报告导出")
+                SectionTitle(L10n.string("diagnostics.section.export", locale: locale))
             } footer: {
-                Text("导出内容已自动脱敏，移除私钥、内部令牌、本地路径与浏览记录。")
+                Text(L10n.string("diagnostics.export.footer", locale: locale))
                     .foregroundStyle(Theme.secondary)
             }
         }
         .scrollContentBackground(.hidden)
         .background(Theme.background)
-        .navigationTitle("网络诊断")
+        .navigationTitle(L10n.string("diagnostics.title", locale: locale))
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -175,7 +196,7 @@ struct DiagnosticsView: View {
         isExporting = true
         exportError = nil
         let configJSON = vpn.settings.toConfigJSON()
-        let trustStatus = vpn.caTrustStatus.displayName
+        let trustStatus = vpn.caTrustStatus.displayName(locale: locale)
         let version = VPNManager.displayVersion
         Task.detached(priority: .userInitiated) {
             let result = SnirectCoreBridge.exportDiagnostics(
@@ -187,7 +208,7 @@ struct DiagnosticsView: View {
                 if result.ok && !result.text.isEmpty {
                     exportedReportText = result.text
                 } else {
-                    exportError = result.error.isEmpty ? "生成报告失败" : result.error
+                    exportError = result.error.isEmpty ? .failed : .raw(result.error)
                 }
                 isExporting = false
             }

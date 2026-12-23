@@ -9,6 +9,35 @@ struct TunnelHealthIssue: Equatable {
     let isDegraded: Bool
 }
 
+enum VPNError: Equatable {
+    case startFailed(String)
+    case reconnectFailed(String)
+    case certServerStartFailed
+    case openSafariFailed(String)
+    case caNotGenerated
+    case loadConfigFailed(String)
+    case raw(String)
+
+    func localizedMessage(locale: Locale) -> String {
+        switch self {
+        case .startFailed(let detail):
+            return L10n.format("vpn.error.startFailed", locale: locale, detail)
+        case .reconnectFailed(let detail):
+            return L10n.format("vpn.error.reconnectFailed", locale: locale, detail)
+        case .certServerStartFailed:
+            return L10n.string("vpn.error.certServerStartFailed", locale: locale)
+        case .openSafariFailed(let url):
+            return L10n.format("vpn.error.openSafariFailed", locale: locale, url)
+        case .caNotGenerated:
+            return L10n.string("vpn.error.caNotGenerated", locale: locale)
+        case .loadConfigFailed(let detail):
+            return L10n.format("vpn.error.loadConfigFailed", locale: locale, detail)
+        case .raw(let message):
+            return message
+        }
+    }
+}
+
 @MainActor
 final class VPNManager: ObservableObject {
     @Published private(set) var vpnStatus: NEVPNStatus = .disconnected
@@ -24,8 +53,8 @@ final class VPNManager: ObservableObject {
 
     @Published private(set) var caTrustStatus: CATrustStatus = .unknown
     @Published private(set) var isCheckingCATrust: Bool = false
+    @Published private(set) var activeError: VPNError?
     @Published var isShowingCATrustGuard: Bool = false
-    @Published var errorMessage: String?
     @Published private(set) var isBusy: Bool = false
     @Published private(set) var isRefreshing: Bool = false
     @Published private(set) var settings: SnirectSettings = SnirectSettings.load()
@@ -121,18 +150,30 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Derived State
 
+    var errorMessage: String? {
+        errorMessage(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    func errorMessage(locale: Locale) -> String? {
+        activeError?.localizedMessage(locale: locale)
+    }
+
     var statusLabel: String {
+        statusLabel(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    func statusLabel(locale: Locale) -> String {
         switch vpnStatus {
         case .connected:
-            return isProxyDegraded ? "代理异常" : "已连接"
+            return L10n.string(isProxyDegraded ? "vpn.status.proxyError" : "vpn.status.connected", locale: locale)
         case .connecting, .reasserting:
-            return "连接中"
+            return L10n.string("vpn.status.connecting", locale: locale)
         case .disconnecting:
-            return "断开中"
+            return L10n.string("vpn.status.disconnecting", locale: locale)
         case .disconnected, .invalid:
-            return lastDisconnectError != nil ? "连接失败" : "未连接"
+            return L10n.string(lastDisconnectError != nil ? "vpn.status.failed" : "vpn.status.disconnected", locale: locale)
         @unknown default:
-            return "未连接"
+            return L10n.string("vpn.status.disconnected", locale: locale)
         }
     }
 
@@ -159,17 +200,21 @@ final class VPNManager: ObservableObject {
     }
 
     var tunnelHealthIssue: TunnelHealthIssue? {
+        tunnelHealthIssue(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    func tunnelHealthIssue(locale: Locale) -> TunnelHealthIssue? {
         if isProxyDegraded {
             let detail = proxyStatus.lastError.trimmingCharacters(in: .whitespacesAndNewlines)
             return TunnelHealthIssue(
-                title: "代理服务意外退出",
-                detail: detail.isEmpty ? "本地代理未运行，请重试连接或查看日志" : detail,
+                title: L10n.string("vpn.health.proxyExited.title", locale: locale),
+                detail: detail.isEmpty ? L10n.string("vpn.health.proxyExited.detail", locale: locale) : detail,
                 isDegraded: true
             )
         }
         if let disconnectError = lastDisconnectError, !isConnectedOrTransitioning {
             return TunnelHealthIssue(
-                title: "隧道启动失败",
+                title: L10n.string("vpn.health.tunnelFailed.title", locale: locale),
                 detail: disconnectError,
                 isDegraded: false
             )
@@ -252,7 +297,7 @@ final class VPNManager: ObservableObject {
     func performSetVPNEnabled(_ enabled: Bool, bypassCATrustCheck: Bool = false) async {
         guard !isBusy else { return }
 
-        errorMessage = nil
+        activeError = nil
         isBusy = true
         defer { isBusy = false }
 
@@ -316,7 +361,7 @@ final class VPNManager: ObservableObject {
         } catch {
             isExpectingConnection = false
             lastDisconnectError = error.localizedDescription
-            errorMessage = "VPN 启动失败：\(error.localizedDescription)"
+            activeError = .startFailed(error.localizedDescription)
         }
     }
 
@@ -331,7 +376,7 @@ final class VPNManager: ObservableObject {
     func performReconnect(bypassCATrustCheck: Bool = false) async {
         guard !isBusy else { return }
 
-        errorMessage = nil
+        activeError = nil
         isBusy = true
         defer { isBusy = false }
 
@@ -380,7 +425,7 @@ final class VPNManager: ObservableObject {
         } catch {
             isExpectingConnection = false
             lastDisconnectError = error.localizedDescription
-            errorMessage = "重新连接失败：\(error.localizedDescription)"
+            activeError = .reconnectFailed(error.localizedDescription)
         }
     }
 
@@ -454,7 +499,7 @@ final class VPNManager: ObservableObject {
     }
 
     func installRootCA() {
-        errorMessage = nil
+        activeError = nil
 
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) { () -> CertServerResult in
@@ -464,7 +509,11 @@ final class VPNManager: ObservableObject {
 
             guard let self else { return }
             guard result.ok, let urlString = result.url, let url = URL(string: urlString) else {
-                self.errorMessage = result.error ?? "无法启动本地 CA 证书安装服务"
+                if let err = result.error, !err.isEmpty {
+                    self.activeError = .raw(err)
+                } else {
+                    self.activeError = .certServerStartFailed
+                }
                 return
             }
 
@@ -479,7 +528,7 @@ final class VPNManager: ObservableObject {
             UIApplication.shared.open(url) { [weak self] success in
                 if !success {
                     Task { @MainActor [weak self] in
-                        self?.errorMessage = "无法打开 Safari 访问 \(urlString)"
+                        self?.activeError = .openSafariFailed(urlString)
                     }
                 }
             }
@@ -495,7 +544,7 @@ final class VPNManager: ObservableObject {
         UIApplication.shared.open(url) { [weak self] success in
             if !success {
                 Task { @MainActor [weak self] in
-                    self?.errorMessage = "无法打开 Safari 访问 \(urlString)"
+                    self?.activeError = .openSafariFailed(urlString)
                 }
             }
         }
@@ -519,7 +568,7 @@ final class VPNManager: ObservableObject {
 
         let trimmed = pem.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            errorMessage = "尚未生成 Root CA 证书"
+            activeError = .caNotGenerated
             return false
         }
 
@@ -533,7 +582,7 @@ final class VPNManager: ObservableObject {
     }
 
     func clearError() {
-        errorMessage = nil
+        activeError = nil
     }
 
     func setSceneActive(_ active: Bool) {
@@ -737,7 +786,7 @@ final class VPNManager: ObservableObject {
                 vpnStatus = .disconnected
             }
         } catch {
-            errorMessage = "读取 VPN 配置失败：\(error.localizedDescription)"
+            activeError = .loadConfigFailed(error.localizedDescription)
         }
     }
 
