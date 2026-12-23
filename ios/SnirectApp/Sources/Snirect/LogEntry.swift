@@ -38,12 +38,20 @@ enum LogParser {
     /// Parses Go core log lines formatted like `15:04:05 [INFO] message`.
     static func parse(_ raw: String) -> [LogEntry] {
         guard !raw.isEmpty else { return [] }
-        let lines = raw.split(separator: "\n", omittingEmptySubsequences: true)
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        return parseLines(lines, startingID: 0)
+    }
+
+    static func parseLines(_ lines: [String], startingID: Int = 0) -> [LogEntry] {
+        guard !lines.isEmpty else { return [] }
         var result: [LogEntry] = []
         result.reserveCapacity(lines.count)
 
-        for (index, sub) in lines.enumerated() {
-            result.append(parseLine(String(sub), index: index))
+        var nextID = startingID
+        for line in lines {
+            guard !line.isEmpty else { continue }
+            result.append(parseLine(line, index: nextID))
+            nextID += 1
         }
         return result
     }

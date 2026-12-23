@@ -15,11 +15,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let passedConfig = (options?["configJSON"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let tunnelSettings: SnirectSettings
         let configJSON: String
         if let passedConfig, !passedConfig.isEmpty, passedConfig != "{}" {
             configJSON = passedConfig
+            if let data = passedConfig.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(SnirectSettings.self, from: data)
+            {
+                tunnelSettings = decoded
+            } else {
+                tunnelSettings = SnirectSettings.load()
+            }
         } else {
-            configJSON = SnirectSettings.load().toConfigJSON()
+            tunnelSettings = SnirectSettings.load()
+            configJSON = tunnelSettings.toConfigJSON()
         }
         let result = SnirectCoreBridge.startProxy(configJSON: configJSON)
         guard result.ok, let port = result.port, port > 0 else {
@@ -28,6 +37,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler(makeError(code: 1, message: message))
             return
         }
+
+        let matchDomains = (result.matchDomains ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !matchDomains.isEmpty else {
+            let message = "SnirectStartProxy returned an empty matchDomains list"
+            logger.error("\(message, privacy: .public); aborting tunnel start")
+            _ = SnirectCoreBridge.stopProxy()
+            completionHandler(makeError(code: 2, message: message))
+            return
+        }
+        logger.info("Exported \(matchDomains.count) match domains for tunnel proxy")
 
         // Use a non-loopback RFC 2544 benchmarking IP for tunnelRemoteAddress so iOS
         // does not bind the extension's outbound route to lo0.
@@ -45,16 +66,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxySettings.httpServer = NEProxyServer(address: "127.0.0.1", port: port)
         proxySettings.httpsEnabled = true
         proxySettings.httpsServer = NEProxyServer(address: "127.0.0.1", port: port)
-        proxySettings.matchDomains = [""]
+        proxySettings.matchDomains = matchDomains
         proxySettings.excludeSimpleHostnames = true
-        proxySettings.exceptionList = [
-            "127.0.0.1",
-            "localhost",
-            "*.local",
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-        ]
+        let exceptionList = tunnelSettings.proxyExceptionList
+        proxySettings.exceptionList = exceptionList
+        logger.info("Configured proxy exceptionList with \(exceptionList.count) entries (bypassLAN: \(tunnelSettings.bypassLAN))")
         settings.proxySettings = proxySettings
         settings.mtu = 1500
 
@@ -65,7 +81,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(error)
                 return
             }
-            self?.logger.info("Snirect tunnel started on 127.0.0.1:\(port)")
+            self?.logger.info("Snirect tunnel started on 127.0.0.1:\(port) with \(matchDomains.count) match domains")
             completionHandler(nil)
         }
     }
@@ -87,15 +103,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let response: String
-        switch command {
-        case "status":
+        if command == "status" {
             response = SnirectCoreBridge.getStatusJSON()
-        case "logs":
+        } else if command == "logs" {
             response = SnirectCoreBridge.getLogs(maxLines: 200)
-        case "clearLogs":
+        } else if command.hasPrefix("logs:") {
+            let seqStr = String(command.dropFirst("logs:".count))
+            if let afterSeq = UInt64(seqStr) {
+                response = SnirectCoreBridge.getLogsSinceJSON(afterSeq: afterSeq, maxLines: 200)
+            } else {
+                response = "{\"error\":\"invalid log cursor\"}"
+            }
+        } else if command == "clearLogs" {
             SnirectCoreBridge.clearLogs()
             response = "{\"ok\":true}"
-        default:
+        } else {
             response = "{\"error\":\"unknown command\"}"
         }
         completionHandler?(Data(response.utf8))

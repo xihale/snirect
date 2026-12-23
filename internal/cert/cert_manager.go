@@ -40,14 +40,11 @@ type CertificateManager struct {
 	cacheOrder   *list.List
 	cacheIndex   map[string]*list.Element
 	maxCacheSize int // 0 uses maxCertCacheSize
-	stopChan     chan struct{}
 }
 
 // NewCertificateManager creates a new CertificateManager, loading existing CA files or generating new ones.
 func NewCertificateManager(caCertPath, caKeyPath string) (*CertificateManager, error) {
-	cm := &CertificateManager{
-		stopChan: make(chan struct{}),
-	}
+	cm := &CertificateManager{}
 
 	// Try loading existing CA
 	certPEM, err := os.ReadFile(caCertPath)
@@ -55,7 +52,6 @@ func NewCertificateManager(caCertPath, caKeyPath string) (*CertificateManager, e
 		keyPEM, err := os.ReadFile(caKeyPath)
 		if err == nil {
 			if err := cm.LoadCA(certPEM, keyPEM); err == nil {
-				go cm.cleanupRoutine()
 				return cm, nil
 			}
 		}
@@ -71,13 +67,11 @@ func NewCertificateManager(caCertPath, caKeyPath string) (*CertificateManager, e
 		return nil, err
 	}
 
-	go cm.cleanupRoutine()
 	return cm, nil
 }
 
-// Close stops the background cleanup routine.
+// Close is a safe no-op implementing io.Closer for interface compatibility.
 func (cm *CertificateManager) Close() error {
-	close(cm.stopChan)
 	return nil
 }
 
@@ -362,20 +356,6 @@ func (cm *CertificateManager) deleteCert(host string) {
 		delete(cm.cacheIndex, host)
 	}
 	cm.cacheMu.Unlock()
-}
-
-func (cm *CertificateManager) cleanupRoutine() {
-	ticker := time.NewTicker(1 * time.Hour)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-cm.stopChan:
-			return
-		case <-ticker.C:
-			cm.pruneExpired(time.Now())
-		}
-	}
 }
 
 func (cm *CertificateManager) pruneExpired(now time.Time) {

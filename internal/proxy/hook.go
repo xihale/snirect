@@ -3,6 +3,8 @@ package proxy
 import (
 	"context"
 	"net"
+	"sort"
+	"strings"
 )
 
 // tunnelHook lets site-specific MITM behaviors plug into the CONNECT
@@ -12,6 +14,8 @@ import (
 //
 //   - match: whether this hook applies to the host/SNI pair (called on
 //     every CONNECT, so keep it allocation-free).
+//   - domains: hostnames this hook matches so routing exporters (such as
+//     iOS NEProxySettings.matchDomains) never miss hook-only domains.
 //   - pinALPN: an ALPN list to offer upstream instead of mirroring the
 //     client's offer. Return nil to keep the default behavior.
 //   - interceptsH1: whether the established tunnel is served through an
@@ -22,6 +26,7 @@ import (
 // so letting configuration declare them would widen the trust boundary.
 type tunnelHook interface {
 	match(host, sni string) bool
+	domains() []string
 	pinALPN() []string
 	interceptsH1() bool
 	serveH1(s *ProxyServer, client, remote net.Conn, host, clientAddr string, ctx context.Context)
@@ -30,6 +35,26 @@ type tunnelHook interface {
 // tunnelHooks is the ordered registry of built-in site hooks.
 var tunnelHooks = []tunnelHook{
 	githubHook{},
+}
+
+// HookDomains returns the normalized, deduplicated, sorted list of hostnames
+// declared by all built-in site hooks.
+func HookDomains() []string {
+	seen := make(map[string]struct{})
+	for _, h := range tunnelHooks {
+		for _, raw := range h.domains() {
+			d := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(raw, ".")))
+			if d != "" {
+				seen[d] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for d := range seen {
+		out = append(out, d)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // tunnelHookFor returns the first hook matching host/sni, or nil when
