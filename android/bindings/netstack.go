@@ -472,7 +472,7 @@ func (b *netstackBridge) handleDNS(conn net.Conn) {
 							Name:   msg.Question[0].Name,
 							Rrtype: dns.TypeA,
 							Class:  dns.ClassINET,
-							Ttl:    60,
+							Ttl:    300,
 						},
 						A: ip4,
 					}}
@@ -483,35 +483,74 @@ func (b *netstackBridge) handleDNS(conn net.Conn) {
 		}
 	}
 
-	// Forward to the trusted resolver backend (protect-wrapped upstream).
-	// One retry absorbs transient upstream blips — the fan-out races every
-	// upstream and a single Exchange can still lose all of them for a moment
-	// (observed on-device: one cold query SERVFAIL'd while the next attempt,
-	// 100ms later, resolved in 6ms).
-	for attempt := 0; ; attempt++ {
-		if b.resolver == nil {
-			servfail(msg)
-			return
-		}
-		backend := b.resolver.Backend()
-		if backend == nil {
-			servfail(msg)
-			return
-		}
-		reply, _, err := backend.Exchange(msg)
-		if err == nil {
-			writeDNS(conn, reply)
-			return
-		}
-		if attempt == 0 {
-			LogDebug("netstack: dns exchange failed (%v), retrying once", err)
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		LogWarn("netstack: dns exchange failed twice for %s: %v", qnameOf(msg), err)
+	if b.resolver == nil {
 		servfail(msg)
 		return
 	}
+
+	// Route single-question A and AAAA lookups through the shared Resolver
+	// cache and singleflight group to avoid redundant upstream exchanges.
+	if len(msg.Question) == 1 && (msg.Question[0].Qtype == dns.TypeA || msg.Question[0].Qtype == dns.TypeAAAA) {
+		q := msg.Question[0]
+		qName := strings.TrimSuffix(q.Name, ".")
+		ipStr, ttl, rcode, err := b.resolver.LookupRecord(context.Background(), qName, q.Qtype)
+		if err != nil {
+			LogWarn("netstack: dns lookup failed for %s: %v", qnameOf(msg), err)
+			servfail(msg)
+			return
+		}
+		reply := new(dns.Msg)
+		reply.SetReply(msg)
+		reply.RecursionAvailable = true
+		reply.Rcode = rcode
+		if rcode == dns.RcodeSuccess && ipStr != "" {
+			if ip := net.ParseIP(ipStr); ip != nil {
+				switch q.Qtype {
+				case dns.TypeA:
+					if ip4 := ip.To4(); ip4 != nil {
+						reply.Answer = []dns.RR{&dns.A{
+							Hdr: dns.RR_Header{
+								Name:   q.Name,
+								Rrtype: dns.TypeA,
+								Class:  dns.ClassINET,
+								Ttl:    ttl,
+							},
+							A: ip4,
+						}}
+					}
+				case dns.TypeAAAA:
+					if ip16 := ip.To16(); ip16 != nil && ip.To4() == nil {
+						reply.Answer = []dns.RR{&dns.AAAA{
+							Hdr: dns.RR_Header{
+								Name:   q.Name,
+								Rrtype: dns.TypeAAAA,
+								Class:  dns.ClassINET,
+								Ttl:    ttl,
+							},
+							AAAA: ip16,
+						}}
+					}
+				}
+			}
+		}
+		writeDNS(conn, reply)
+		return
+	}
+
+	// Fall back to direct backend exchange for non-A/AAAA record types.
+	// stdBackend already handles staggered hedging and upstream failover.
+	backend := b.resolver.Backend()
+	if backend == nil {
+		servfail(msg)
+		return
+	}
+	reply, _, err := backend.Exchange(msg)
+	if err != nil {
+		LogWarn("netstack: dns exchange failed for %s: %v", qnameOf(msg), err)
+		servfail(msg)
+		return
+	}
+	writeDNS(conn, reply)
 }
 
 // qnameOf extracts the first question name for logging; safe on any msg.
