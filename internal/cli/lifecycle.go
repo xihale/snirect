@@ -16,7 +16,6 @@ import (
 	"github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/proxy"
-	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/sysproxy"
 
 	"github.com/spf13/cobra"
@@ -115,9 +114,22 @@ func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
 	setupLogging(cfg, cmd)
 	startPprof()
 
-	r, err := rules.LoadRules()
+	if cfg.Rules.AutoUpdate {
+		cachePath := resolveRulePath(appDir, cfg.Rules.CacheFile, defaultUpstreamCacheFile)
+		seedRules, _ := loadActiveRules(cfg, appDir)
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		res, syncErr := newRuleSyncClientFn(seedRules).SyncToFile(syncCtx, cfg.Rules.UpstreamURLs, cachePath, false)
+		syncCancel()
+		if syncErr != nil {
+			logger.Control().Warn("startup upstream rule sync failed; continuing with local rules", "error", syncErr)
+		} else if res.Changed {
+			logger.Control().Info("startup upstream rules updated", "source", res.SourceURL, "hosts", res.HostsCount)
+		}
+	}
+
+	r, err := loadActiveRules(cfg, appDir)
 	if err != nil {
-		logger.Control().Warn("failed to load rules", "error", err)
+		logger.Control().Warn("failed to load layered rules; using built-in defaults", "error", err)
 	}
 
 	cm, err := cert.NewCertificateManager(certPath(appDir), filepath.Join(cd, "root.key"))
