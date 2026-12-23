@@ -1,5 +1,11 @@
 package com.xihale.snirect.ui.screens
 
+import android.content.Context
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -11,19 +17,23 @@ import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Update
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
@@ -33,7 +43,11 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.R
+import com.xihale.snirect.data.repository.BackupImportOptions
+import com.xihale.snirect.data.repository.BackupPreview
+import com.xihale.snirect.data.repository.BackupValidationException
 import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.data.repository.SettingsBackupCodec
 import com.xihale.snirect.ktlib.AppUpdate
 import com.xihale.snirect.ui.components.AppScreenScaffold
 import com.xihale.snirect.ui.components.InlineWarningBanner
@@ -48,7 +62,10 @@ import com.xihale.snirect.ui.components.openInBrowser
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.SettingsValidator
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 
 @Composable
 fun SettingsScreen(
@@ -90,6 +107,64 @@ fun SettingsScreen(
     LaunchedEffect(Unit) { repository.updateCheckInterval.collect { updateCheckInterval = it } }
 
     var showMtuDialog by remember { mutableStateOf(false) }
+    var showResetDialog by remember { mutableStateOf(false) }
+    var pendingImportJson by remember { mutableStateOf<String?>(null) }
+    var pendingImportPreview by remember { mutableStateOf<BackupPreview?>(null) }
+    var importGeneralChecked by remember { mutableStateOf(true) }
+    var importFiltersChecked by remember { mutableStateOf(true) }
+    var importErrorMessage by remember { mutableStateOf<String?>(null) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val backupJson = repository.exportBackupJson()
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                        out.write(backupJson.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: throw IllegalStateException("Could not open output stream")
+                }
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.backup_export_success),
+                    Toast.LENGTH_SHORT
+                ).show()
+            } catch (e: Exception) {
+                AppLogger.e("settings export failed", e)
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.backup_export_failed, e.message ?: e.toString()),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val jsonText = withContext(Dispatchers.IO) {
+                    readBoundedUtf8Text(context, uri, SettingsBackupCodec.MAX_BACKUP_BYTES)
+                }
+                val preview = repository.previewBackupJson(jsonText)
+                pendingImportJson = jsonText
+                pendingImportPreview = preview
+                importGeneralChecked = preview.hasGeneralSettings
+                importFiltersChecked = preview.hasAppFilterLists
+            } catch (e: BackupValidationException) {
+                importErrorMessage = e.message ?: context.getString(R.string.backup_read_failed)
+            } catch (e: Exception) {
+                AppLogger.e("settings import read failed", e)
+                importErrorMessage = e.message ?: context.getString(R.string.backup_read_failed)
+            }
+        }
+    }
 
     AppScreenScaffold(
         title = stringResource(R.string.settings_title),
@@ -308,7 +383,36 @@ fun SettingsScreen(
                 )
             }
 
-            // 6. ABOUT GROUP — version, source, and update checks. The
+            // 6. BACKUP & RESET GROUP
+            SettingsGroup(title = stringResource(R.string.group_backup_reset)) {
+                SettingsTile(
+                    icon = Icons.Outlined.UploadFile,
+                    title = stringResource(R.string.setting_export_settings),
+                    subtitle = stringResource(R.string.setting_export_settings_desc),
+                    onClick = { exportLauncher.launch(SettingsBackupCodec.DEFAULT_BACKUP_FILENAME) }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                SettingsTile(
+                    icon = Icons.Outlined.Download,
+                    title = stringResource(R.string.setting_import_settings),
+                    subtitle = stringResource(R.string.setting_import_settings_desc),
+                    onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                SettingsTile(
+                    icon = Icons.Outlined.RestartAlt,
+                    iconTint = MaterialTheme.colorScheme.error,
+                    title = stringResource(R.string.setting_reset_defaults),
+                    subtitle = stringResource(R.string.setting_reset_defaults_desc),
+                    onClick = { showResetDialog = true }
+                )
+            }
+
+            // 7. ABOUT GROUP — version, source, and update checks. The
             // manual check also refreshes lastUpdateCheck, keeping the
             // next silent auto-check one full interval away.
             SettingsGroup(title = stringResource(R.string.group_about)) {
@@ -457,5 +561,231 @@ fun SettingsScreen(
                 }
             }
         )
+    }
+
+    // Selective Import Preview Dialog
+    val preview = pendingImportPreview
+    val importPayload = pendingImportJson
+    if (preview != null && importPayload != null) {
+        val canConfirmImport = (importGeneralChecked && preview.hasGeneralSettings) ||
+            (importFiltersChecked && preview.hasAppFilterLists)
+        AlertDialog(
+            onDismissRequest = {
+                pendingImportPreview = null
+                pendingImportJson = null
+            },
+            title = { Text(stringResource(R.string.backup_import_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    preview.sourcePlatform?.let { platform ->
+                        Text(
+                            text = stringResource(R.string.backup_import_source, platform.uppercase()),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .alpha(if (preview.hasGeneralSettings) 1f else 0.5f)
+                            .clickable(enabled = preview.hasGeneralSettings) {
+                                importGeneralChecked = !importGeneralChecked
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Checkbox(
+                            checked = importGeneralChecked && preview.hasGeneralSettings,
+                            onCheckedChange = if (preview.hasGeneralSettings) {
+                                { importGeneralChecked = it }
+                            } else {
+                                null
+                            },
+                            enabled = preview.hasGeneralSettings
+                        )
+                        Column {
+                            Text(
+                                text = stringResource(R.string.backup_import_section_general),
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            Text(
+                                text = if (preview.hasGeneralSettings) {
+                                    stringResource(
+                                        R.string.backup_import_section_general_desc,
+                                        preview.nameserverCount
+                                    )
+                                } else {
+                                    stringResource(R.string.backup_import_section_unavailable)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .alpha(if (preview.hasAppFilterLists) 1f else 0.5f)
+                            .clickable(enabled = preview.hasAppFilterLists) {
+                                importFiltersChecked = !importFiltersChecked
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Checkbox(
+                            checked = importFiltersChecked && preview.hasAppFilterLists,
+                            onCheckedChange = if (preview.hasAppFilterLists) {
+                                { importFiltersChecked = it }
+                            } else {
+                                null
+                            },
+                            enabled = preview.hasAppFilterLists
+                        )
+                        Column {
+                            Text(
+                                text = stringResource(R.string.backup_import_section_filters),
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            Text(
+                                text = if (preview.hasAppFilterLists) {
+                                    stringResource(
+                                        R.string.backup_import_section_filters_desc,
+                                        preview.whitelistPackageCount,
+                                        preview.autoExcludedPackageCount
+                                    )
+                                } else {
+                                    stringResource(R.string.backup_import_section_unavailable)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = canConfirmImport,
+                    onClick = {
+                        val payload = importPayload
+                        val options = BackupImportOptions(
+                            importGeneralSettings = importGeneralChecked && preview.hasGeneralSettings,
+                            importAppFilterLists = importFiltersChecked && preview.hasAppFilterLists,
+                        )
+                        pendingImportPreview = null
+                        pendingImportJson = null
+                        scope.launch {
+                            try {
+                                repository.importBackupJson(payload, options)
+                                Toast.makeText(
+                                    context,
+                                    context.getString(R.string.backup_import_success),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } catch (e: Exception) {
+                                AppLogger.e("settings import failed", e)
+                                importErrorMessage = e.message ?: context.getString(R.string.backup_read_failed)
+                            }
+                        }
+                    }
+                ) {
+                    Text(stringResource(R.string.action_import))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        pendingImportPreview = null
+                        pendingImportJson = null
+                    }
+                ) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+
+    // Import Error Dialog
+    importErrorMessage?.let { errorMsg ->
+        AlertDialog(
+            onDismissRequest = { importErrorMessage = null },
+            icon = {
+                Icon(
+                    Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text(stringResource(R.string.backup_import_failed_title)) },
+            text = { Text(errorMsg) },
+            confirmButton = {
+                TextButton(onClick = { importErrorMessage = null }) {
+                    Text(stringResource(R.string.action_ok))
+                }
+            }
+        )
+    }
+
+    // Reset to Defaults Confirmation Dialog
+    if (showResetDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetDialog = false },
+            icon = {
+                Icon(
+                    Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text(stringResource(R.string.reset_defaults_title)) },
+            text = { Text(stringResource(R.string.reset_defaults_msg)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showResetDialog = false
+                        scope.launch {
+                            repository.resetToDefaults()
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.reset_defaults_success),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_reset),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+}
+
+private fun readBoundedUtf8Text(context: Context, uri: Uri, maxBytes: Int): String {
+    val input = context.contentResolver.openInputStream(uri)
+        ?: throw BackupValidationException(context.getString(R.string.backup_read_failed))
+    return input.use { stream ->
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = stream.read(buffer)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) {
+                throw BackupValidationException(context.getString(R.string.backup_file_too_large))
+            }
+            out.write(buffer, 0, read)
+        }
+        out.toString(Charsets.UTF_8.name())
     }
 }

@@ -174,8 +174,9 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         UserDefaults(suiteName: SnirectConstants.appGroupID) ?? .standard
     }
 
-    public static func load() -> SnirectSettings {
-        guard let data = sharedDefaults.data(forKey: storageKey),
+    public static func load(from defaults: UserDefaults? = nil) -> SnirectSettings {
+        let store = defaults ?? sharedDefaults
+        guard let data = store.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode(SnirectSettings.self, from: data)
         else {
             return SnirectSettings()
@@ -183,8 +184,43 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         return decoded
     }
 
-    public func save() {
+    public func save(to defaults: UserDefaults? = nil) {
         guard let data = try? JSONEncoder().encode(self) else { return }
-        Self.sharedDefaults.set(data, forKey: Self.storageKey)
+        (defaults ?? Self.sharedDefaults).set(data, forKey: Self.storageKey)
+    }
+
+    // MARK: - Versioned JSON Backup & Reset
+
+    public func exportBackupData(exportedAt: Date = Date()) throws -> Data {
+        try SettingsBackupCodec.encode(self, exportedAt: exportedAt)
+    }
+
+    public func exportBackupJSON(exportedAt: Date = Date()) throws -> String {
+        let data = try exportBackupData(exportedAt: exportedAt)
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw SettingsBackupError.malformedJSON("无法编码 UTF-8 字符串")
+        }
+        return json
+    }
+
+    public static func previewBackup(
+        from data: Data,
+        mergingInto base: SnirectSettings = SnirectSettings()
+    ) throws -> SettingsBackupImportPreview {
+        try SettingsBackupCodec.previewAndValidate(data: data, mergingInto: base)
+    }
+
+    public static func importBackup(
+        from data: Data,
+        mergingInto base: SnirectSettings = SnirectSettings()
+    ) throws -> SnirectSettings {
+        try previewBackup(from: data, mergingInto: base).settings
+    }
+
+    @discardableResult
+    public static func resetToDefaults(in defaults: UserDefaults? = nil) -> SnirectSettings {
+        let defaultsValue = SnirectSettings()
+        defaultsValue.save(to: defaults)
+        return defaultsValue
     }
 }

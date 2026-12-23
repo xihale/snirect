@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.xihale.snirect.service.VpnStatusManager
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
@@ -250,5 +251,189 @@ class ConfigRepository(
             }
         }
         if (changed) VpnStatusManager.markPendingChanges()
+    }
+
+    /**
+     * Exports all portable user preferences as a versioned (`schema_version: 1`) UTF-8 JSON string.
+     * Excludes device-local runtime metadata (`last_update_check`), CA keys/certificates, and logs.
+     */
+    suspend fun exportBackupJson(): String {
+        val prefs = context.dataStore.data.first()
+        val snapshot = readSnapshot(prefs)
+        return SettingsBackupCodec.encode(snapshot)
+    }
+
+    /**
+     * Parses and validates a backup JSON string without modifying any stored preferences.
+     * Throws [BackupValidationException] if the file is malformed, oversized, unsupported, or invalid.
+     */
+    fun previewBackupJson(jsonText: String): BackupPreview {
+        return SettingsBackupCodec.parseAndValidate(jsonText).toPreview()
+    }
+
+    /**
+     * Validates and atomically imports selected sections from a JSON backup string.
+     * Throws [BackupValidationException] before modifying DataStore if any field is invalid.
+     */
+    suspend fun importBackupJson(
+        jsonText: String,
+        options: BackupImportOptions = BackupImportOptions(),
+    ): BackupImportResult {
+        val validated = SettingsBackupCodec.parseAndValidate(jsonText)
+        if (!options.importGeneralSettings && !options.importAppFilterLists) {
+            throw BackupValidationException("Select at least one section to restore.")
+        }
+
+        val applyGeneral = options.importGeneralSettings && !validated.general.isEmpty
+        val applyAppFilters = options.importAppFilterLists && !validated.appFilters.isEmpty
+        if (!applyGeneral && !applyAppFilters) {
+            throw BackupValidationException("The selected sections are not present in this backup.")
+        }
+
+        var vpnChanged = false
+        context.dataStore.edit { prefs ->
+            val before = readSnapshot(prefs)
+
+            if (applyGeneral) {
+                val g = validated.general
+                g.nameservers?.let { next ->
+                    val serialized = next.joinToString(",")
+                    if (before.nameservers != next) vpnChanged = true
+                    prefs[KEY_NAMESERVERS] = serialized
+                }
+                g.bootstrapDns?.let { next ->
+                    val serialized = next.joinToString(",")
+                    if (before.bootstrapDns != next) vpnChanged = true
+                    prefs[KEY_BOOTSTRAP_DNS] = serialized
+                }
+                g.checkHostname?.let { next ->
+                    if (before.checkHostname != next) vpnChanged = true
+                    prefs[KEY_CHECK_HOSTNAME] = next
+                }
+                g.mtu?.let { next ->
+                    if (before.mtu != next) vpnChanged = true
+                    prefs[KEY_MTU] = next
+                }
+                g.logLevel?.let { next ->
+                    if (before.logLevel != next) vpnChanged = true
+                    prefs[KEY_LOG_LEVEL] = next
+                }
+                g.ipv6Mode?.let { next ->
+                    if (before.ipv6Mode != next) vpnChanged = true
+                    prefs[KEY_IPV6_MODE] = next
+                    prefs -= KEY_BLOCK_IPV6
+                    prefs -= KEY_ENABLE_IPV6
+                }
+                g.bypassLan?.let { next ->
+                    if (before.bypassLan != next) vpnChanged = true
+                    prefs[KEY_BYPASS_LAN] = next
+                }
+                g.activateOnStartup?.let { prefs[KEY_ACTIVATE_ON_STARTUP] = it }
+                g.activateOnBoot?.let { prefs[KEY_ACTIVATE_ON_BOOT] = it }
+                g.skipCertCheck?.let { prefs[KEY_SKIP_CERT_CHECK] = it }
+                g.language?.let { prefs[KEY_LANGUAGE] = it }
+                g.autoUpdateCheck?.let { prefs[KEY_AUTO_UPDATE_CHECK] = it }
+                g.updateCheckInterval?.let { prefs[KEY_UPDATE_CHECK_INTERVAL] = it }
+            }
+
+            if (applyAppFilters) {
+                val f = validated.appFilters
+                f.filterMode?.let { next ->
+                    if (before.filterMode != next) vpnChanged = true
+                    prefs[KEY_FILTER_MODE] = next
+                }
+                f.whitelistPackages?.let { next ->
+                    if (before.whitelistPackages != next) vpnChanged = true
+                    prefs[KEY_WHITELIST_PACKAGES] = next.joinToString(",")
+                }
+                f.autoBlacklistEnabled?.let { prefs[KEY_AUTO_BLACKLIST_ENABLED] = it }
+                f.autoExcludedPackages?.let { next ->
+                    if (before.autoExcludedPackages != next) vpnChanged = true
+                    prefs[KEY_AUTO_EXCLUDED_PACKAGES] = next.joinToString(",")
+                }
+            }
+        }
+
+        if (vpnChanged) VpnStatusManager.markPendingChanges()
+        return BackupImportResult(
+            sourcePlatform = validated.sourcePlatform,
+            restoredGeneralSettings = applyGeneral,
+            restoredAppFilterLists = applyAppFilters,
+            vpnSettingsChanged = vpnChanged,
+        )
+    }
+
+    /**
+     * Restores all user preferences to factory defaults atomically while keeping
+     * the local CA certificate, private key, and runtime metadata untouched.
+     */
+    suspend fun resetToDefaults(): Boolean {
+        val defaultNameservers = DEFAULT_NAMESERVERS.split(",").filter { it.isNotBlank() }
+        val defaultBootstrapDns = DEFAULT_BOOTSTRAP_DNS.split(",").filter { it.isNotBlank() }
+        var vpnChanged = false
+
+        context.dataStore.edit { prefs ->
+            val before = readSnapshot(prefs)
+            vpnChanged = before.nameservers != defaultNameservers ||
+                before.bootstrapDns != defaultBootstrapDns ||
+                before.checkHostname != true ||
+                before.mtu != 1500 ||
+                before.logLevel != "info" ||
+                before.filterMode != FILTER_MODE_NONE ||
+                before.whitelistPackages.isNotEmpty() ||
+                before.autoExcludedPackages.isNotEmpty() ||
+                before.bypassLan != true ||
+                before.ipv6Mode != IPV6_MODE_EXCLUDE_V6
+
+            prefs -= KEY_NAMESERVERS
+            prefs -= KEY_BOOTSTRAP_DNS
+            prefs -= KEY_CHECK_HOSTNAME
+            prefs -= KEY_MTU
+            prefs -= KEY_LOG_LEVEL
+            prefs -= KEY_ACTIVATE_ON_STARTUP
+            prefs -= KEY_ACTIVATE_ON_BOOT
+            prefs -= KEY_SKIP_CERT_CHECK
+            prefs -= KEY_LANGUAGE
+            prefs -= KEY_FILTER_MODE
+            prefs -= KEY_WHITELIST_PACKAGES
+            prefs -= KEY_AUTO_BLACKLIST_ENABLED
+            prefs -= KEY_AUTO_EXCLUDED_PACKAGES
+            prefs -= KEY_BYPASS_LAN
+            prefs -= KEY_IPV6_MODE
+            prefs -= KEY_AUTO_UPDATE_CHECK
+            prefs -= KEY_UPDATE_CHECK_INTERVAL
+            prefs -= KEY_ENABLE_IPV6
+            prefs -= KEY_BLOCK_IPV6
+        }
+
+        if (vpnChanged) VpnStatusManager.markPendingChanges()
+        return vpnChanged
+    }
+
+    private fun readSnapshot(prefs: Preferences): AndroidSettingsSnapshot {
+        val effectiveIpv6Mode = prefs[KEY_IPV6_MODE] ?: when {
+            prefs[KEY_BLOCK_IPV6] == true -> IPV6_MODE_ONLY_V4
+            prefs[KEY_ENABLE_IPV6] == true -> IPV6_MODE_FULL_V6
+            else -> IPV6_MODE_EXCLUDE_V6
+        }
+        return AndroidSettingsSnapshot(
+            nameservers = (prefs[KEY_NAMESERVERS] ?: DEFAULT_NAMESERVERS).split(",").filter { it.isNotBlank() },
+            bootstrapDns = (prefs[KEY_BOOTSTRAP_DNS] ?: DEFAULT_BOOTSTRAP_DNS).split(",").filter { it.isNotBlank() },
+            checkHostname = prefs[KEY_CHECK_HOSTNAME] ?: true,
+            mtu = prefs[KEY_MTU] ?: 1500,
+            logLevel = prefs[KEY_LOG_LEVEL] ?: "info",
+            activateOnStartup = prefs[KEY_ACTIVATE_ON_STARTUP] ?: true,
+            activateOnBoot = prefs[KEY_ACTIVATE_ON_BOOT] ?: false,
+            skipCertCheck = prefs[KEY_SKIP_CERT_CHECK] ?: false,
+            language = prefs[KEY_LANGUAGE] ?: LANGUAGE_SYSTEM,
+            filterMode = prefs[KEY_FILTER_MODE] ?: FILTER_MODE_NONE,
+            whitelistPackages = prefs[KEY_WHITELIST_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet() ?: emptySet(),
+            autoBlacklistEnabled = prefs[KEY_AUTO_BLACKLIST_ENABLED] ?: false,
+            autoExcludedPackages = prefs[KEY_AUTO_EXCLUDED_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet() ?: emptySet(),
+            bypassLan = prefs[KEY_BYPASS_LAN] ?: true,
+            ipv6Mode = effectiveIpv6Mode,
+            autoUpdateCheck = prefs[KEY_AUTO_UPDATE_CHECK] ?: true,
+            updateCheckInterval = prefs[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY,
+        )
     }
 }
