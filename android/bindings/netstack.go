@@ -188,7 +188,6 @@ func (b *netstackBridge) installForwarders() {
 			r.Complete(true)
 			return
 		}
-		tep.SocketOptions().SetKeepAlive(true)
 		tep.SocketOptions().SetDelayOption(false) // disable Nagle (TCP_NODELAY)
 		r.Complete(false)
 		conn := gonet.NewTCPConn(&wq, tep)
