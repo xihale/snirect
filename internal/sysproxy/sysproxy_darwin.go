@@ -166,6 +166,102 @@ func clearPACPlatform() error {
 	return nil
 }
 
+func setGlobalProxyPlatform(host string, port int) error {
+	interfaces, err := getNetworkInterfaces()
+	if err != nil {
+		logger.System().Warn("failed to get network interfaces, cannot set global proxy", "error", err)
+		return fmt.Errorf("failed to list network interfaces via networksetup: %w", err)
+	}
+
+	if len(interfaces) == 0 {
+		logger.System().Warn("no active network interfaces found, cannot set global proxy")
+		return errors.New("no active network interfaces found")
+	}
+
+	var errs []error
+	succeeded := 0
+	for _, iface := range interfaces {
+		logger.System().Info("setting global HTTP/HTTPS proxy for interface", "interface", iface, "host", host, "port", port)
+		ifaceErr := false
+		for _, argv := range macOSGlobalSetCommands(iface, host, port) {
+			cmd := exec.Command(argv[0], argv[1:]...)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				outStr := strings.TrimSpace(string(output))
+				logger.System().Warn("failed to set global proxy for interface", "interface", iface, "args", argv[1:], "error", err, "output", outStr)
+				if outStr != "" {
+					errs = append(errs, fmt.Errorf("%s: %w (%s)", iface, err, outStr))
+				} else {
+					errs = append(errs, fmt.Errorf("%s: %w", iface, err))
+				}
+				ifaceErr = true
+				break
+			}
+		}
+		if !ifaceErr {
+			logger.System().Info("global proxy set for interface", "interface", iface)
+			succeeded++
+		}
+	}
+
+	if succeeded == 0 {
+		return fmt.Errorf("failed to set global proxy on network interfaces: %w", errors.Join(errs...))
+	}
+	return nil
+}
+
+func clearGlobalProxyPlatform() error {
+	interfaces, err := getNetworkInterfaces()
+	if err != nil {
+		logger.System().Warn("failed to get network interfaces", "error", err)
+		return fmt.Errorf("failed to list network interfaces via networksetup: %w", err)
+	}
+
+	if len(interfaces) == 0 {
+		return nil
+	}
+
+	var errs []error
+	succeeded := 0
+	attempted := 0
+	for _, iface := range interfaces {
+		clearHTTP := false
+		if out, err := exec.Command("networksetup", "-getwebproxy", iface).Output(); err == nil {
+			clearHTTP = IsMacOSGlobalProxyEnabled(string(out))
+		}
+		clearHTTPS := false
+		if out, err := exec.Command("networksetup", "-getsecurewebproxy", iface).Output(); err == nil {
+			clearHTTPS = IsMacOSGlobalProxyEnabled(string(out))
+		}
+		cmds := macOSGlobalClearCommands(iface, clearHTTP, clearHTTPS)
+		if len(cmds) == 0 {
+			continue
+		}
+		attempted++
+		ifaceErr := false
+		for _, argv := range cmds {
+			cmd := exec.Command(argv[0], argv[1:]...)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				outStr := strings.TrimSpace(string(output))
+				logger.System().Warn("failed to clear global proxy for interface", "interface", iface, "args", argv[1:], "error", err, "output", outStr)
+				if outStr != "" {
+					errs = append(errs, fmt.Errorf("%s: %w (%s)", iface, err, outStr))
+				} else {
+					errs = append(errs, fmt.Errorf("%s: %w", iface, err))
+				}
+				ifaceErr = true
+			}
+		}
+		if !ifaceErr {
+			succeeded++
+		}
+	}
+
+	if attempted > 0 && succeeded == 0 && len(errs) > 0 {
+		return fmt.Errorf("failed to clear global proxy on network interfaces: %w", errors.Join(errs...))
+	}
+	return nil
+}
+
 func getNetworkInterfaces() ([]string, error) {
 	cmd := exec.Command("networksetup", "-listallnetworkservices")
 	output, err := cmd.Output()

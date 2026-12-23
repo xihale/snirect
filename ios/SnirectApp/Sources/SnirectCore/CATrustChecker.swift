@@ -8,15 +8,19 @@ public enum CATrustStatus: Equatable, Sendable {
     case trusted
 
     public var displayName: String {
+        displayName(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func displayName(locale: Locale) -> String {
         switch self {
         case .unknown:
-            return "检测中"
+            return CoreL10n.string("caTrust.unknown", locale: locale)
         case .notGenerated:
-            return "未生成"
+            return CoreL10n.string("caTrust.notGenerated", locale: locale)
         case .untrusted:
-            return "未信任"
+            return CoreL10n.string("caTrust.untrusted", locale: locale)
         case .trusted:
-            return "已信任"
+            return CoreL10n.string("caTrust.trusted", locale: locale)
         }
     }
 

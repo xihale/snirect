@@ -153,7 +153,8 @@ final class BypassSettingsTests: XCTestCase {
                 "192.168.0.0/16",
             ]
         )
-        XCTAssertEqual(settings.bypassSummary, "局域网")
+        XCTAssertEqual(settings.bypassSummary(locale: Locale(identifier: "en")), "LAN")
+        XCTAssertEqual(settings.bypassSummary(locale: Locale(identifier: "zh-Hans")), "局域网")
     }
 
     func testProxyExceptionListWithBypassLANDisabledKeepsLoopback() {
@@ -170,7 +171,8 @@ final class BypassSettingsTests: XCTestCase {
                 "api.example.com",
             ]
         )
-        XCTAssertEqual(settings.bypassSummary, "2 项")
+        XCTAssertEqual(settings.bypassSummary(locale: Locale(identifier: "en")), "2 rules")
+        XCTAssertEqual(settings.bypassSummary(locale: Locale(identifier: "zh-Hans")), "2 项")
     }
 
     func testProxyExceptionListDeduplicatesLoopbackLANAndUserEntries() {
@@ -199,6 +201,7 @@ final class BypassSettingsTests: XCTestCase {
                 "pinned.example",
             ]
         )
-        XCTAssertEqual(settings.bypassSummary, "局域网 · 6 项")
+        XCTAssertEqual(settings.bypassSummary(locale: Locale(identifier: "en")), "LAN · 6 rules")
+        XCTAssertEqual(settings.bypassSummary(locale: Locale(identifier: "zh-Hans")), "局域网 · 6 项")
     }
 }

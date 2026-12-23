@@ -357,9 +357,9 @@ func setPACPlatform(pacURL string) error {
 	default:
 		logger.System().Warn("auto-proxy setting not supported for desktop environment", "desktop_environment", de)
 		if de == "" {
-			return fmt.Errorf("automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset); configure proxy environment variables with `snirect proxy env`")
+			return fmt.Errorf("%w: automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset); configure proxy environment variables with `snirect proxy env`", ErrUnsupportedDesktop)
 		}
-		return fmt.Errorf("automatic system proxy is not supported for desktop environment %q; configure proxy environment variables with `snirect proxy env`", de)
+		return fmt.Errorf("%w: automatic system proxy is not supported for desktop environment %q; configure proxy environment variables with `snirect proxy env`", ErrUnsupportedDesktop, de)
 	}
 }
 
@@ -382,9 +382,61 @@ func clearPACPlatform() error {
 	default:
 		logger.System().Warn("auto-proxy clearing not supported for desktop environment", "desktop_environment", de)
 		if de == "" {
-			return fmt.Errorf("automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset)")
+			return fmt.Errorf("%w: automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset)", ErrUnsupportedDesktop)
 		}
-		return fmt.Errorf("automatic system proxy is not supported for desktop environment %q", de)
+		return fmt.Errorf("%w: automatic system proxy is not supported for desktop environment %q", ErrUnsupportedDesktop, de)
+	}
+}
+
+func setGlobalProxyPlatform(host string, port int) error {
+	de := getDesktopEnvironment()
+	switch de {
+	case "gnome":
+		if !HasTool("gsettings") {
+			logger.System().Warn("detected GNOME-like environment but gsettings not found, cannot set global proxy")
+			return fmt.Errorf("detected GNOME desktop but gsettings was not found; configure proxy environment variables with `snirect proxy env`")
+		}
+		logger.System().Info("detected GNOME-like environment, setting global proxy via gsettings")
+		return setGnomeGlobalProxy(host, port)
+	case "kde":
+		tool, ok := FindKWriteConfig(exec.LookPath)
+		if !ok {
+			logger.System().Warn("detected KDE but neither kwriteconfig6 nor kwriteconfig5 found, cannot set global proxy")
+			return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; configure proxy environment variables with `snirect proxy env`")
+		}
+		logger.System().Info("detected KDE, setting global proxy", "tool", tool)
+		return setKDEGlobalProxy(tool, host, port)
+	default:
+		logger.System().Warn("global proxy setting not supported for desktop environment", "desktop_environment", de)
+		if de == "" {
+			return fmt.Errorf("%w: automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset); configure proxy environment variables with `snirect proxy env`", ErrUnsupportedDesktop)
+		}
+		return fmt.Errorf("%w: automatic system proxy is not supported for desktop environment %q; configure proxy environment variables with `snirect proxy env`", ErrUnsupportedDesktop, de)
+	}
+}
+
+func clearGlobalProxyPlatform() error {
+	de := getDesktopEnvironment()
+	switch de {
+	case "gnome":
+		if !HasTool("gsettings") {
+			logger.System().Warn("detected GNOME-like environment but gsettings not found, cannot clear global proxy")
+			return fmt.Errorf("detected GNOME desktop but gsettings was not found; clear proxy environment variables manually if set")
+		}
+		return clearGnomeGlobalProxy()
+	case "kde":
+		tool, ok := FindKWriteConfig(exec.LookPath)
+		if !ok {
+			logger.System().Warn("detected KDE but neither kwriteconfig6 nor kwriteconfig5 found, cannot clear global proxy")
+			return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; clear proxy environment variables manually if set")
+		}
+		return clearKDEGlobalProxy(tool)
+	default:
+		logger.System().Warn("global proxy clearing not supported for desktop environment", "desktop_environment", de)
+		if de == "" {
+			return fmt.Errorf("%w: automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset)", ErrUnsupportedDesktop)
+		}
+		return fmt.Errorf("%w: automatic system proxy is not supported for desktop environment %q", ErrUnsupportedDesktop, de)
 	}
 }
 
@@ -438,6 +490,82 @@ func clearKDEProxy(tool string) error {
 	}
 	if err := runCommand(tool, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "Proxy Config Script", ""); err != nil {
 		return err
+	}
+
+	if HasTool("dbus-send") {
+		_ = runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
+	}
+	return nil
+}
+
+func setGnomeGlobalProxy(host string, port int) error {
+	for _, argv := range gnomeGlobalSetCommands(host, port) {
+		if err := runCommand(argv[0], argv[1:]...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func clearGnomeGlobalProxy() error {
+	// Guardrail: only clear GNOME manual proxy settings if manual mode is active
+	// and the configured host is a local loopback host that Snirect could have set.
+	if modeOut, err := exec.Command("gsettings", "get", "org.gnome.system.proxy", "mode").Output(); err == nil {
+		if !IsGnomeManualMode(string(modeOut)) {
+			return nil
+		}
+		if hostOut, hostErr := exec.Command("gsettings", "get", "org.gnome.system.proxy.http", "host").Output(); hostErr == nil {
+			h := strings.Trim(strings.TrimSpace(string(hostOut)), `"'`)
+			if h != "" && !IsLoopbackHost(h) {
+				logger.System().Info("skipping GNOME global proxy clear for non-loopback host", "host", h)
+				return nil
+			}
+		}
+	}
+
+	for _, argv := range gnomeGlobalClearCommands() {
+		if err := runCommand(argv[0], argv[1:]...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func setKDEGlobalProxy(tool, host string, port int) error {
+	for _, argv := range kdeGlobalSetCommands(tool, host, port) {
+		if err := runCommand(argv[0], argv[1:]...); err != nil {
+			return err
+		}
+	}
+
+	if HasTool("dbus-send") {
+		_ = runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
+	}
+	return nil
+}
+
+func clearKDEGlobalProxy(tool string) error {
+	// Guardrail: if kreadconfig is available, only clear KDE manual proxy
+	// settings when ProxyType=1 and httpProxy points to a local loopback proxy.
+	if readTool, ok := FindKReadConfig(exec.LookPath); ok {
+		if typeOut, err := exec.Command(readTool, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType").Output(); err == nil {
+			if strings.TrimSpace(string(typeOut)) != "1" {
+				return nil
+			}
+			if httpOut, httpErr := exec.Command(readTool, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy").Output(); httpErr == nil {
+				val := strings.TrimSpace(string(httpOut))
+				if val != "" && !IsSnirectGlobalProxyAddr(val) {
+					logger.System().Info("skipping KDE global proxy clear for non-loopback proxy", "httpProxy", val)
+					return nil
+				}
+			}
+		}
+	}
+
+	for _, argv := range kdeGlobalClearCommands(tool) {
+		if err := runCommand(argv[0], argv[1:]...); err != nil {
+			return err
+		}
 	}
 
 	if HasTool("dbus-send") {

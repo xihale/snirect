@@ -83,6 +83,21 @@ func SnirectStopCertServer() *C.char {
 	return C.CString(defaultEngine.stopCertServer())
 }
 
+//export SnirectReloadRules
+func SnirectReloadRules(configJSON *C.char) *C.char {
+	return C.CString(defaultEngine.reloadRules(cToGoString(configJSON)))
+}
+
+//export SnirectSyncRules
+func SnirectSyncRules(urlsJSON *C.char) *C.char {
+	return C.CString(defaultEngine.syncRules(cToGoString(urlsJSON)))
+}
+
+//export SnirectResetUpstreamRules
+func SnirectResetUpstreamRules() *C.char {
+	return C.CString(defaultEngine.resetUpstreamRules())
+}
+
 //export SnirectProbeDNS
 func SnirectProbeDNS(configJSON *C.char) *C.char {
 	return C.CString(defaultEngine.probeDNS(cToGoString(configJSON)))

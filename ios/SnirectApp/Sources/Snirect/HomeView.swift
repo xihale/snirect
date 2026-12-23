@@ -3,6 +3,7 @@ import SwiftUI
 
 struct HomeView: View {
     @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
     var onViewLogs: () -> Void = {}
     @State private var showCASetup = false
 
@@ -38,26 +39,27 @@ struct HomeView: View {
         }
         if vpn.isProxyDegraded {
             if !vpn.proxyStatus.addr.isEmpty || vpn.proxyStatus.port > 0 {
-                return "\(vpn.localProxyAddress) · 代理已停止"
+                return L10n.format("home.status.proxyStoppedWithAddr", locale: locale, vpn.localProxyAddress)
             }
-            return "代理已停止"
+            return L10n.string("home.status.proxyStopped", locale: locale)
         }
         if vpn.hasTunnelError {
-            return "隧道已断开"
+            return L10n.string("home.status.tunnelDisconnected", locale: locale)
         }
         if vpn.isConnected {
-            return "正在检查代理状态…"
+            return L10n.string("home.status.checkingProxy", locale: locale)
         }
-        return "未启用"
+        return L10n.string("home.status.disabled", locale: locale)
     }
 
     var body: some View {
+        let healthIssue = vpn.tunnelHealthIssue(locale: locale)
         ScrollView {
             VStack(spacing: 24) {
                 header
                     .padding(.top, 24)
 
-                if let issue = vpn.tunnelHealthIssue {
+                if let issue = healthIssue {
                     TunnelHealthBanner(issue: issue, onViewLogs: onViewLogs)
                 }
 
@@ -67,7 +69,7 @@ struct HomeView: View {
                     }
                 }
 
-                if vpn.tunnelHealthIssue == nil && vpn.hasPendingConfigChanges && vpn.isConnected {
+                if healthIssue == nil && vpn.hasPendingConfigChanges && vpn.isConnected {
                     PendingBanner()
                 }
 
@@ -78,7 +80,10 @@ struct HomeView: View {
                         if vpn.isBusy || vpn.isTransitioning {
                             ProgressView().tint(Theme.buttonText)
                         }
-                        Text(vpn.isConnectedOrTransitioning ? "断开连接" : "连接")
+                        Text(L10n.string(
+                            vpn.isConnectedOrTransitioning ? "action.disconnect" : "action.connect",
+                            locale: locale
+                        ))
                     }
                 }
                 .buttonStyle(PrimaryButtonStyle())
@@ -94,7 +99,7 @@ struct HomeView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sensoryFeedback(.success, trigger: vpn.isProxyHealthy)
         .animation(.default, value: vpn.hasPendingConfigChanges)
-        .animation(.default, value: vpn.tunnelHealthIssue)
+        .animation(.default, value: healthIssue)
         .animation(.default, value: vpn.caTrustStatus)
         .sheet(isPresented: $showCASetup) {
             CASetupSheet()
@@ -114,7 +119,7 @@ struct HomeView: View {
             .accessibilityHidden(true)
 
             VStack(spacing: 6) {
-                Text(vpn.statusLabel)
+                Text(vpn.statusLabel(locale: locale))
                     .font(.largeTitle.weight(.bold))
                     .foregroundStyle(Color.primary)
                 Text(statusSubtitle)
@@ -128,15 +133,15 @@ struct HomeView: View {
 
     private var details: some View {
         VStack(spacing: 0) {
-            row("本地代理", vpn.isProxyHealthy ? vpn.localProxyAddress : "—", mono: true)
+            row(L10n.string("home.detail.localProxy", locale: locale), vpn.isProxyHealthy ? vpn.localProxyAddress : "—", mono: true)
             Divider().padding(.leading, 16)
             uptimeRow
             Divider().padding(.leading, 16)
-            row("上游 DNS", vpn.settings.dnsSummary)
+            row(L10n.string("home.detail.upstreamDNS", locale: locale), vpn.settings.dnsSummary(locale: locale))
             Divider().padding(.leading, 16)
-            row("主机名校验", vpn.settings.checkHostnameMode.displayName)
+            row(L10n.string("home.detail.hostnameCheck", locale: locale), vpn.settings.checkHostnameMode.displayName(locale: locale))
             Divider().padding(.leading, 16)
-            row("IPv6", vpn.settings.ipv6 ? "开启" : "关闭")
+            row("IPv6", L10n.string(vpn.settings.ipv6 ? "common.on" : "common.off", locale: locale))
             Divider().padding(.leading, 16)
             caStatusRow
         }
@@ -145,12 +150,13 @@ struct HomeView: View {
 
     @ViewBuilder
     private var uptimeRow: some View {
+        let label = L10n.string("home.detail.uptime", locale: locale)
         if vpn.isProxyHealthy {
             TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                row("运行时长", vpn.uptimeText(at: context.date), mono: true)
+                row(label, vpn.uptimeText(at: context.date), mono: true)
             }
         } else {
-            row("运行时长", "—", mono: true)
+            row(label, "—", mono: true)
         }
     }
 
@@ -178,7 +184,7 @@ struct HomeView: View {
                     .font(.subheadline)
                     .foregroundStyle(Theme.success)
             }
-            Text(vpn.caTrustStatus.displayName)
+            Text(vpn.caTrustStatus.displayName(locale: locale))
                 .font(.body)
                 .foregroundStyle(caTrustColor)
                 .lineLimit(1)
@@ -217,6 +223,7 @@ struct HomeView: View {
 
 private struct TunnelHealthBanner: View {
     @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
     let issue: TunnelHealthIssue
     let onViewLogs: () -> Void
 
@@ -247,13 +254,13 @@ private struct TunnelHealthBanner: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 10) {
-                    Button("重试连接") {
+                    Button(L10n.string("action.retryConnect", locale: locale)) {
                         vpn.reconnect()
                     }
                     .buttonStyle(SecondaryButtonStyle())
                     .disabled(vpn.isBusy)
 
-                    Button("查看日志") {
+                    Button(L10n.string("action.viewLogs", locale: locale)) {
                         onViewLogs()
                     }
                     .buttonStyle(SecondaryButtonStyle())

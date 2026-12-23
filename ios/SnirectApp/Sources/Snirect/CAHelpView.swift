@@ -3,39 +3,56 @@ import SwiftUI
 
 struct CATroubleshootingFAQItem: Identifiable, Equatable {
     let id: String
-    let question: String
-    let answer: String
+    let questionKey: String
+    let answerKey: String
+
+    var question: String {
+        question(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    var answer: String {
+        answer(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    func question(locale: Locale) -> String {
+        L10n.string(questionKey, locale: locale)
+    }
+
+    func answer(locale: Locale) -> String {
+        L10n.string(answerKey, locale: locale)
+    }
 
     static let all: [CATroubleshootingFAQItem] = [
         CATroubleshootingFAQItem(
             id: "why-root-ca",
-            question: "为什么 Snirect 需要安装 Root CA？",
-            answer: "Snirect 通过本地代理改写 SNI 以恢复受限网站的正常访问，因此需要由本地生成的 Root CA 为目标域名动态签发证书。该根证书仅在你的设备本地生成并保存，不会上传到任何服务器；安装并信任后，Safari 及其他应用才能正常建立 HTTPS 连接。"
+            questionKey: "caHelp.faq.whyRootCA.question",
+            answerKey: "caHelp.faq.whyRootCA.answer"
         ),
         CATroubleshootingFAQItem(
             id: "profile-not-in-settings",
-            question: "下载描述文件后，在系统“设置”里找不到怎么办？",
-            answer: "请确认是通过系统自带的 Safari 打开下载链接（部分第三方浏览器不会触发系统描述文件下载），并在弹出提示时点击“允许”。下载完成后，前往“设置 > 通用 > VPN与设备管理”查看“已下载的描述文件”；如果仍未出现，可返回安装向导点击“下载描述文件”重新触发，或先停止本地安装服务后再重试（服务会在 5 分钟后自动关闭）。"
+            questionKey: "caHelp.faq.profileNotFound.question",
+            answerKey: "caHelp.faq.profileNotFound.answer"
         ),
         CATroubleshootingFAQItem(
             id: "https-fails-without-full-trust",
-            question: "已经安装了描述文件，为什么访问 HTTPS 仍然失败或提示不受信任？",
-            answer: "在 iOS 上安装描述文件只是第一步，系统默认不会自动启用根证书信任。请务必前往“设置 > 通用 > 关于本机 > 证书信任设置”，找到“Snirect Root CA”并手动开启“针对根证书启用完全信任”开关。完成后返回 Snirect 点击“重新检测信任状态”确认变为“已信任”；若曾重复安装过旧证书，建议先在“VPN与设备管理”中移除旧描述文件后重新下载安装。"
+            questionKey: "caHelp.faq.httpsFails.question",
+            answerKey: "caHelp.faq.httpsFails.answer"
         ),
         CATroubleshootingFAQItem(
             id: "certificate-pinned-apps",
-            question: "为什么部分 App 在开启代理后仍无法联网或提示证书错误？",
-            answer: "部分银行、支付或第三方应用启用了证书固定（Certificate Pinning / SSL Pinning），会拒绝除内置证书以外的所有代理证书，这是应用自身的安全机制所致。遇到此类应用时，可在不需要 Snirect 时临时断开连接，或改用 Safari 网页版访问相关服务。"
+            questionKey: "caHelp.faq.pinnedApps.question",
+            answerKey: "caHelp.faq.pinnedApps.answer"
         ),
     ]
 }
 
 struct CATroubleshootingFAQSection: View {
+    @Environment(\.locale) private var locale
     @State private var expandedIDs: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("常见问题")
+            Text(L10n.string("caHelp.faq.title", locale: locale))
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(Theme.secondary)
                 .padding(.horizontal, 4)
@@ -55,7 +72,7 @@ struct CATroubleshootingFAQSection: View {
                             }
                         } label: {
                             HStack(alignment: .center, spacing: 12) {
-                                Text(item.question)
+                                Text(item.question(locale: locale))
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(Color.primary)
                                     .multilineTextAlignment(.leading)
@@ -74,7 +91,7 @@ struct CATroubleshootingFAQSection: View {
                         .accessibilityAddTraits(isExpanded ? .isSelected : [])
 
                         if isExpanded {
-                            Text(item.answer)
+                            Text(item.answer(locale: locale))
                                 .font(.footnote)
                                 .foregroundStyle(Theme.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -100,6 +117,7 @@ struct CATroubleshootingFAQSection: View {
 
 struct CertificateHelpView: View {
     @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
     @State private var showCASetup = false
 
     private var statusColor: Color {
@@ -121,7 +139,7 @@ struct CertificateHelpView: View {
             .padding(.bottom, 28)
         }
         .background(Theme.background)
-        .navigationTitle("证书帮助")
+        .navigationTitle(L10n.string("caHelp.title", locale: locale))
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showCASetup) {
             CASetupSheet()
@@ -141,12 +159,13 @@ struct CertificateHelpView: View {
                     .foregroundStyle(statusColor)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Root CA 状态：\(vpn.caTrustStatus.displayName)")
+                    Text(L10n.format("caHelp.status.title", locale: locale, vpn.caTrustStatus.displayName(locale: locale)))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Color.primary)
-                    Text(vpn.caTrustStatus == .trusted
-                         ? "根证书已安装并开启完全信任。"
-                         : "请按安装向导完成描述文件安装并开启完全信任。")
+                    Text(L10n.string(
+                        vpn.caTrustStatus == .trusted ? "caHelp.status.trusted" : "caHelp.status.needsSetup",
+                        locale: locale
+                    ))
                         .font(.footnote)
                         .foregroundStyle(Theme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -155,7 +174,7 @@ struct CertificateHelpView: View {
             }
 
             HStack(spacing: 10) {
-                Button("安装向导") {
+                Button(L10n.string("caHelp.action.setupWizard", locale: locale)) {
                     showCASetup = true
                 }
                 .buttonStyle(SecondaryButtonStyle())
@@ -168,7 +187,10 @@ struct CertificateHelpView: View {
                             ProgressView()
                                 .controlSize(.mini)
                         }
-                        Text(vpn.isCheckingCATrust ? "正在检测…" : "重新检测信任状态")
+                        Text(L10n.string(
+                            vpn.isCheckingCATrust ? "caSetup.bottom.checking" : "caSetup.bottom.recheck",
+                            locale: locale
+                        ))
                     }
                 }
                 .buttonStyle(SecondaryButtonStyle())
