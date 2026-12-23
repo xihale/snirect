@@ -65,7 +65,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Install tools
-        run: pacman -Sy --noconfirm git openssh
+        run: pacman -Syu --noconfirm --needed git openssh
 
       - name: Checkout code
         uses: actions/checkout@v4
