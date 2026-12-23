@@ -59,5 +59,10 @@ let package = Package(
             dependencies: ["SnirectCore"],
             path: "Tests/SnirectCoreTests"
         ),
+        .testTarget(
+            name: "SnirectTests",
+            dependencies: ["Snirect", "SnirectCore"],
+            path: "Tests/SnirectTests"
+        ),
     ]
 )

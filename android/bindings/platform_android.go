@@ -6,6 +6,8 @@ import (
 	"os"
 	"syscall"
 	"time"
+
+	"github.com/xihale/snirect/internal/keepalive"
 )
 
 // newTunFile wraps a VpnService.establish() file descriptor for the gVisor
@@ -39,38 +41,17 @@ func newTunFile(fd int) (tunFile, error) {
 	return f, nil
 }
 
-// bypassDialer returns a *net.Dialer whose outbound sockets are routed through
-// VpnService.protect(fd) so they escape the VPN's own TUN (the Android analog
-// of desktop Linux's SO_MARK + fwmark policy routing). Without this, the
-// proxy's upstream dials and the resolver's DNS queries would be captured by
-// the TUN default route and loop back on themselves.
-//
-// The single returned dialer is shared by the resolver (DNS upstreams) and
-// injected into proxy.ProxyServer (upstream TCP dials).
+// bypassDialer returns a *net.Dialer whose outbound proxy sockets are routed
+// through VpnService.protect(fd) so they escape the VPN's own TUN, using the
+// long-idle keepalive profile to avoid frequent radio wakeups while keeping
+// dead-peer detection on long-lived tunnels.
 func bypassDialer(cb EngineCallbacks) *net.Dialer {
-	return &net.Dialer{
-		Timeout: 30 * time.Second,
-		Control: func(network, address string, c syscall.RawConn) error {
-			// Guard nil callbacks: calling Protect on a nil interface would
-			// panic inside the dial path and take down the process.
-			if cb == nil {
-				return fmt.Errorf("no engine callbacks: cannot protect socket out of the VPN")
-			}
-			var protectErr error
-			controlErr := c.Control(func(fd uintptr) {
-				if !cb.Protect(int(fd)) {
-					protectErr = fmt.Errorf("VpnService.protect failed for fd %d", fd)
-					return
-				}
-				// Through LogDebug, not log.Printf: stdout writes are
-				// invisible on Android, and this fires on every outbound
-				// socket (audit L3).
-				LogDebug("VPN: protected socket fd %d", fd)
-			})
-			if controlErr != nil {
-				return controlErr
-			}
-			return protectErr
-		},
-	}
+	return newProtectedDialer(cb, keepalive.NewOutboundDialer(30*time.Second))
+}
+
+// dnsBypassDialer returns a *net.Dialer whose DNS upstream sockets are routed
+// through VpnService.protect(fd) with TCP keepalive disabled so pooled idle
+// DNS sockets do not wake the radio.
+func dnsBypassDialer(cb EngineCallbacks) *net.Dialer {
+	return newProtectedDialer(cb, keepalive.NewNoKeepAliveDialer(30*time.Second))
 }

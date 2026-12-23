@@ -17,6 +17,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -57,6 +58,7 @@ fun DnsScreen(
     val testStates = remember { mutableStateMapOf<String, DnsTestResult>() }
 
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     LaunchedEffect(Unit) { repository.nameservers.collect { nameservers = it } }
     LaunchedEffect(Unit) {
@@ -269,7 +271,7 @@ fun DnsScreen(
                                 onClick = {
                                     scope.launch {
                                         testStates[server] = DnsTestResult.Running
-                                        testStates[server] = DnsProbe.test(server).fold(
+                                        testStates[server] = DnsProbe.test(context, server, savedBootstrapList).fold(
                                             onSuccess = { DnsTestResult.Ok(it) },
                                             onFailure = { DnsTestResult.Failed(it.message?.takeIf { msg -> msg.isNotBlank() }) }
                                         )

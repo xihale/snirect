@@ -124,6 +124,14 @@ struct SettingsView: View {
                 vpn.settings.checkHostnameMode.displayName(locale: locale)
             )
         }
+        NavigationLink {
+            DiagnosticsView()
+        } label: {
+            valueRow(
+                L10n.string("settings.diagnostics.title", locale: locale),
+                L10n.string("settings.diagnostics.subtitle", locale: locale)
+            )
+        }
     }
 
     @ViewBuilder private var certificate: some View {
@@ -161,6 +169,12 @@ struct SettingsView: View {
         }
         Button { vpn.openSystemSettings() } label: {
             Label(L10n.string("settings.certificate.openAppSettings", locale: locale), systemImage: "gear")
+        }
+        NavigationLink {
+            CertificateHelpView()
+        } label: {
+            Label(L10n.string("settings.certificate.help", locale: locale), systemImage: "questionmark.circle")
+                .foregroundStyle(Color.primary)
         }
     }
 
@@ -293,32 +307,105 @@ struct DNSSettingsView: View {
     @EnvironmentObject private var vpn: VPNManager
     @Environment(\.locale) private var locale
 
+    private enum UpstreamProbeFailure {
+        case unreachable
+        case noResponse
+        case raw(String)
+
+        func message(locale: Locale) -> String {
+            switch self {
+            case .unreachable:
+                return L10n.string("dns.probe.unreachable", locale: locale)
+            case .noResponse:
+                return L10n.string("dns.probe.noResponse", locale: locale)
+            case .raw(let text):
+                return text
+            }
+        }
+    }
+
+    private enum UpstreamProbeState {
+        case running
+        case ok(Int64)
+        case failed(UpstreamProbeFailure)
+    }
+
     @State private var bootstrap = ""
     @State private var bootstrapError: String?
     @State private var editorRequest: EditorRequest?
     @State private var showLastUpstreamDialog = false
+    @State private var probeStates: [String: UpstreamProbeState] = [:]
+    @State private var probingAll = false
 
     var body: some View {
         List {
             Section { presets } header: { SectionTitle(L10n.string("dns.section.presets", locale: locale)) }
             Section {
                 ForEach(Array(vpn.settings.nameservers.enumerated()), id: \.offset) { index, server in
-                    Button {
-                        editorRequest = EditorRequest(index: index, initialValue: server)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Text(kind(server))
-                                .font(.caption2.weight(.bold).monospaced())
-                                .foregroundStyle(Theme.secondary)
-                                .frame(width: 30, alignment: .leading)
-                            Text(server)
-                                .font(.footnote.monospaced())
-                                .foregroundStyle(Color.primary)
-                                .lineLimit(1).truncationMode(.middle)
+                    HStack(spacing: 10) {
+                        Button {
+                            editorRequest = EditorRequest(index: index, initialValue: server)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text(kind(server))
+                                        .font(.caption2.weight(.bold).monospaced())
+                                        .foregroundStyle(Theme.secondary)
+                                        .frame(width: 30, alignment: .leading)
+                                    Text(server)
+                                        .font(.footnote.monospaced())
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                if let state = probeStates[server] {
+                                    switch state {
+                                    case .running:
+                                        Text(L10n.string("dns.probe.running", locale: locale))
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.secondary)
+                                    case .ok(let ms):
+                                        Text("\(ms) ms")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(Theme.success)
+                                    case .failed(let failure):
+                                        Text(failure.message(locale: locale))
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.danger)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
                         }
+                        .buttonStyle(.plain)
+                        Spacer(minLength: 8)
+                        Button {
+                            probeUpstream(server)
+                        } label: {
+                            if case .running = probeStates[server] {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "gauge.with.dots.needle.67percent")
+                                    .foregroundStyle(Theme.accent)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled({
+                            if case .running = probeStates[server] { return true }
+                            return false
+                        }())
                     }
                 }
                 .onDelete(perform: handleDeleteUpstreams)
+                Button {
+                    probeAllUpstreams()
+                } label: {
+                    HStack {
+                        Label(L10n.string("dns.action.probeAll", locale: locale), systemImage: "speedometer")
+                        Spacer()
+                        if probingAll { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(probingAll || vpn.settings.nameservers.isEmpty)
                 Button {
                     editorRequest = EditorRequest(index: nil, initialValue: "")
                 } label: { Label(L10n.string("dns.action.addUpstream", locale: locale), systemImage: "plus") }
@@ -444,6 +531,52 @@ struct DNSSettingsView: View {
         guard validation.isValid else { return }
         vpn.updateSettings {
             $0.bootstrapDNS = validation.entries.isEmpty ? SnirectSettings.defaultBootstrapDNS : validation.entries
+        }
+    }
+
+    private func probeUpstream(_ server: String) {
+        probeStates[server] = .running
+        var probeSettings = vpn.settings
+        probeSettings.nameservers = [server]
+        let configJSON = probeSettings.toConfigJSON()
+        Task.detached(priority: .userInitiated) {
+            let summary = SnirectCoreBridge.probeDNS(configJSON: configJSON)
+            await MainActor.run {
+                if let res = summary.results.first {
+                    if res.ok {
+                        probeStates[server] = .ok(res.durationMs)
+                    } else {
+                        let rawMsg = res.error.isEmpty ? res.category : res.error
+                        probeStates[server] = .failed(rawMsg.isEmpty ? .unreachable : .raw(rawMsg))
+                    }
+                } else {
+                    probeStates[server] = .failed(summary.error.isEmpty ? .noResponse : .raw(summary.error))
+                }
+            }
+        }
+    }
+
+    private func probeAllUpstreams() {
+        guard !probingAll else { return }
+        probingAll = true
+        let servers = vpn.settings.nameservers
+        for s in servers {
+            probeStates[s] = .running
+        }
+        let configJSON = vpn.settings.toConfigJSON()
+        Task.detached(priority: .userInitiated) {
+            let summary = SnirectCoreBridge.probeDNS(configJSON: configJSON)
+            await MainActor.run {
+                for res in summary.results {
+                    if res.ok {
+                        probeStates[res.upstream] = .ok(res.durationMs)
+                    } else {
+                        let rawMsg = res.error.isEmpty ? res.category : res.error
+                        probeStates[res.upstream] = .failed(rawMsg.isEmpty ? .unreachable : .raw(rawMsg))
+                    }
+                }
+                probingAll = false
+            }
         }
     }
 

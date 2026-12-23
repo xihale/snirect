@@ -21,10 +21,10 @@ snirect update --check      # 检查新版本
 | `snirect cert status` | 查看系统与 Firefox 证书信任状态 |
 | `snirect proxy on \| off \| status` | 手动开/关系统 PAC 代理，或查看代理状态 |
 | `snirect proxy env` | 输出当前终端代理环境变量（Linux/macOS：`eval $(snirect proxy env)`；Windows CMD：`FOR /F %i IN ('snirect proxy env') DO %i`） |
-| `snirect config show \| path \| reset` | 查看生效配置、打印 `config.toml` 路径、重置默认配置与 `pac`（保留证书） |
+| `snirect config show \| path \| reset` | 查看生效配置、打印 `config.toml` 路径、重置默认 `config.toml`（PAC 动态生成；保留自定义 `pac.custom` 与证书） |
 | `snirect rules list` | 打印内置规则表 |
 | `snirect rules match <host>` | 测试单个域名命中的 IP、SNI 改写与证书策略 |
-| `snirect rules export dae \| clash [--policy NAME]` | 导出内置域名列表给 `dae` 或 `clash`，默认策略名 `snirect` |
+| `snirect rules export dae \| clash \| pac` | 导出内置域名列表给 `dae` / `clash`（`--policy NAME`，默认 `snirect`）或输出 PAC 脚本（`--host` / `--port`） |
 | `snirect update [--check]` | 检查或原地更新当前二进制 |
 | `snirect completion <bash\|zsh\|fish\|powershell> [-i]` | 输出或安装 Shell 自动补全脚本 |
 | `snirect version` | 打印版本号（或 `snirect --version`） |

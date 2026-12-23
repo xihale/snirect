@@ -113,3 +113,352 @@ func TestCheckHostnamePolicy(t *testing.T) {
 		t.Fatalf("allow list should override mode: %+v", p)
 	}
 }
+
+func TestDefaultServiceLogPathFor(t *testing.T) {
+	homeFn := func() (string, error) { return "/Users/tester", nil }
+
+	t.Run("darwin uses ~/Library/Logs/snirect/snirect.log", func(t *testing.T) {
+		got, err := defaultServiceLogPathFor("darwin", homeFn, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := filepath.Join("/Users/tester", "Library", "Logs", "snirect", "snirect.log")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("windows uses LOCALAPPDATA when set", func(t *testing.T) {
+		got, err := defaultServiceLogPathFor("windows", homeFn, func(k string) string {
+			if k == "LOCALAPPDATA" {
+				return `C:\Users\tester\AppData\Local`
+			}
+			return ""
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := filepath.Join(`C:\Users\tester\AppData\Local`, "snirect", "Logs", "snirect.log")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("windows falls back to home AppData/Local when LOCALAPPDATA unset", func(t *testing.T) {
+		got, err := defaultServiceLogPathFor("windows", homeFn, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := filepath.Join("/Users/tester", "AppData", "Local", "snirect", "Logs", "snirect.log")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("linux returns empty path (uses journald)", func(t *testing.T) {
+		got, err := defaultServiceLogPathFor("linux", homeFn, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "" {
+			t.Fatalf("got %q, want empty string", got)
+		}
+	})
+}
+
+func TestResolveLogFile(t *testing.T) {
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	absPath := filepath.Join(t.TempDir(), "custom.log")
+
+	tests := []struct {
+		name   string
+		cfg    *Config
+		appDir string
+		want   string
+	}{
+		{name: "nil config", cfg: nil, appDir: appDir, want: ""},
+		{name: "empty logfile", cfg: &Config{}, appDir: appDir, want: ""},
+		{name: "whitespace logfile", cfg: &Config{Log: LogConfig{File: "   "}}, appDir: appDir, want: ""},
+		{name: "relative logfile resolved against appDir", cfg: &Config{Log: LogConfig{File: "logs/proxy.log"}}, appDir: appDir, want: filepath.Join(appDir, "logs", "proxy.log")},
+		{name: "absolute logfile kept as-is", cfg: &Config{Log: LogConfig{File: absPath}}, appDir: appDir, want: filepath.Clean(absPath)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveLogFile(tc.cfg, tc.appDir); got != tc.want {
+				t.Fatalf("ResolveLogFile() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+const legacyDefaultPACFixture = `var domains = {
+  "*audiomack.com": 1,
+  "*google*": 1,
+  "*google.com": 1,
+  "*nicovideo.jp": 1,
+  "*twitch.tv": 1,
+  "android.com": 1,
+  "apkmirror.com": 1,
+  "archive.org": 1,
+  "archiveofourown.org": 1,
+  "audiomack.com": 1,
+  "bamgrid.com": 1,
+  "bbc.com": 1,
+  "behance.net": 1,
+  "bilibili.tv": 1,
+  "blogger.com": 1,
+  "cdn-telegram.org": 1,
+  "character.ai": 1,
+  "claude.ai": 1,
+  "co.jp": 1,
+  "co.nz": 1,
+  "co.uk": 1,
+  "com.tw": 1,
+  "dailymotion.com": 1,
+  "discord.com": 1,
+  "discord.gg": 1,
+  "discordapp.com": 1,
+  "discordapp.net": 1,
+  "disneyplus.com": 1,
+  "docker.com": 1,
+  "dropbox.com": 1,
+  "duckduckgo.com": 1,
+  "e-hentai.org": 1,
+  "ecosia.org": 1,
+  "ehgt.org": 1,
+  "ehtracker.org": 1,
+  "ehwiki.org": 1,
+  "etsy.com": 1,
+  "exhentai.org": 1,
+  "eyny.com": 1,
+  "f-droid.org": 1,
+  "facebook.com": 1,
+  "fanbox.cc": 1,
+  "fbcdn.net": 1,
+  "fdroid.org": 1,
+  "flickr.com": 1,
+  "gelbooru.com": 1,
+  "ggpht.com": 1,
+  "github.com": 1,
+  "githubusercontent.com": 1,
+  "google.com": 1,
+  "googlevideo.com": 1,
+  "gravatar.com": 1,
+  "greasyfork.org": 1,
+  "gstatic.com": 1,
+  "hentaiverse.org": 1,
+  "huggingface.co": 1,
+  "ig.me": 1,
+  "imgur.com": 1,
+  "instagr.am": 1,
+  "instagram.com": 1,
+  "itch.io": 1,
+  "jsdelivr.net": 1,
+  "live.com": 1,
+  "lumalabs.ai": 1,
+  "mediawiki.org": 1,
+  "mega.io": 1,
+  "mega.nz": 1,
+  "mit.edu": 1,
+  "netflix.com": 1,
+  "nicovideo.jp": 1,
+  "nyaa.si": 1,
+  "nyt.com": 1,
+  "nytimes.com": 1,
+  "ok.ru": 1,
+  "okx.com": 1,
+  "patreon.com": 1,
+  "patreonusercontent.com": 1,
+  "pinimg.com": 1,
+  "pinterest.com": 1,
+  "pixeldrain.com": 1,
+  "pixiv.net": 1,
+  "pornhub.com": 1,
+  "prismic.io": 1,
+  "proton.me": 1,
+  "pximg.net": 1,
+  "quora.com": 1,
+  "redd.it": 1,
+  "reddit.com": 1,
+  "redditmedia.com": 1,
+  "redditstatic.com": 1,
+  "rfi.fr": 1,
+  "rumble.com": 1,
+  "rutube.ru": 1,
+  "spotify.com": 1,
+  "startpage.com": 1,
+  "steamcommunity.com": 1,
+  "steampowered.com": 1,
+  "t.me": 1,
+  "telegram.me": 1,
+  "telegram.org": 1,
+  "telesco.pe": 1,
+  "tg.dev": 1,
+  "thetvdb.com": 1,
+  "tumblr.com": 1,
+  "twitch.tv": 1,
+  "v2ex.com": 1,
+  "vercel.app": 1,
+  "vimeo.com": 1,
+  "vrchat.com": 1,
+  "w.wiki": 1,
+  "whatsapp.com": 1,
+  "whatsapp.net": 1,
+  "wikibooks.org": 1,
+  "wikidata.org": 1,
+  "wikifunctions.org": 1,
+  "wikimedia.org": 1,
+  "wikinews.org": 1,
+  "wikipedia.org": 1,
+  "wikiquote.org": 1,
+  "wikisource.org": 1,
+  "wikiversity.org": 1,
+  "wikivoyage.org": 1,
+  "wiktionary.org": 1,
+  "xhamster.com": 1,
+  "xhamster42.desi": 1,
+  "xnxx.com": 1,
+  "xvideos.com": 1,
+  "yahoo.com": 1,
+  "yimg.com": 1,
+  "youtu.be": 1,
+  "youtube-nocookie.com": 1,
+  "youtube.com": 1,
+  "ytimg.com": 1,
+  "z-lib.help": 1,
+  "z-library.sk": 1,
+};
+
+var shexps = {
+  "*://*.bbc.co.uk/*": 1,
+  "*://*.bbci.co.uk/*": 1,
+  "*://*.japantimes.co.jp/*": 1,
+  "*://search.yahoo.co.jp/*": 1,
+  "*://*.cna.com.tw/*": 1,
+  "*://media.discordapp.net/*": 1,
+  "*://i.pximg.net/*": 1,
+  "*://*.pixivsketch.net/*": 1,
+  "*://*.githubassets.com/*": 1,
+  "*://*.githubusercontent.com/*": 1,
+  "*://*.redditstatic.com/*": 1
+};
+
+var proxy = "PROXY {{host}}:{{port}};";
+var direct = 'DIRECT;';
+var hasOwnProperty = Object.hasOwnProperty;
+
+function shExpMatchs(str, shexps) {
+    for (shexp in shexps) {
+        if (shExpMatch(str, shexp)) return true;
+    }
+    return false;
+}
+
+function FindProxyForURL(url, host) {
+    var suffix;
+    var pos = host.lastIndexOf('.');
+    pos = host.lastIndexOf('.', pos - 1);
+    while(1) {
+        if (pos <= 0) {
+            if (hasOwnProperty.call(domains, host)) return proxy;
+            if (shExpMatchs(url, shexps)) return proxy;
+            return direct;
+        }
+        suffix = host.substring(pos + 1);
+        if (hasOwnProperty.call(domains, suffix)) return proxy;
+        pos = host.lastIndexOf('.', pos - 1);
+    }
+}`
+
+func TestIsLegacyDefaultPAC(t *testing.T) {
+	if !IsLegacyDefaultPAC([]byte(legacyDefaultPACFixture)) {
+		t.Fatal("expected exact legacy DefaultPAC to match")
+	}
+	crlf := strings.ReplaceAll(legacyDefaultPACFixture, "\n", "\r\n") + "\r\n"
+	if !IsLegacyDefaultPAC([]byte(crlf)) {
+		t.Fatal("expected CRLF legacy DefaultPAC to match")
+	}
+	modified := legacyDefaultPACFixture + "\n// user edit\n"
+	if IsLegacyDefaultPAC([]byte(modified)) {
+		t.Fatal("expected user-modified PAC not to match legacy default")
+	}
+}
+
+func TestEnsureConfig_NoDefaultPACWritten(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	appDir, err := EnsureConfig(false)
+	if err != nil {
+		t.Fatalf("EnsureConfig(false): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(appDir, "config.toml")); err != nil {
+		t.Fatalf("expected config.toml to exist: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(appDir, LegacyPACFileName)); !os.IsNotExist(err) {
+		t.Fatalf("expected no legacy pac file to be created, got err=%v", err)
+	}
+	if _, err := os.Stat(CustomPACPath(appDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected no pac.custom file to be created, got err=%v", err)
+	}
+}
+
+func TestEnsureConfig_IgnoresUntouchedLegacyPAC(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	appDir := filepath.Join(tmp, "snirect")
+	if err := os.MkdirAll(appDir, 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	legacyPath := filepath.Join(appDir, LegacyPACFileName)
+	if err := os.WriteFile(legacyPath, []byte(legacyDefaultPACFixture), 0644); err != nil {
+		t.Fatalf("write legacy pac: %v", err)
+	}
+
+	if _, err := EnsureConfig(false); err != nil {
+		t.Fatalf("EnsureConfig(false): %v", err)
+	}
+	if _, err := os.Stat(CustomPACPath(appDir)); !os.IsNotExist(err) {
+		t.Fatalf("untouched legacy pac must not be migrated to pac.custom, err=%v", err)
+	}
+}
+
+func TestEnsureConfig_MigratesUserModifiedLegacyPAC(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	appDir := filepath.Join(tmp, "snirect")
+	if err := os.MkdirAll(appDir, 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	legacyPath := filepath.Join(appDir, LegacyPACFileName)
+	customContent := `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; }`
+	if err := os.WriteFile(legacyPath, []byte(customContent), 0644); err != nil {
+		t.Fatalf("write legacy pac: %v", err)
+	}
+
+	if _, err := EnsureConfig(false); err != nil {
+		t.Fatalf("EnsureConfig(false): %v", err)
+	}
+
+	migrated, err := os.ReadFile(CustomPACPath(appDir))
+	if err != nil {
+		t.Fatalf("expected migrated pac.custom to exist: %v", err)
+	}
+	if string(migrated) != customContent {
+		t.Fatalf("migrated content = %q, want %q", string(migrated), customContent)
+	}
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy pac to be moved to pac.custom, err=%v", err)
+	}
+
+	// EnsureConfig(true) (config reset) must preserve pac.custom.
+	if _, err := EnsureConfig(true); err != nil {
+		t.Fatalf("EnsureConfig(true): %v", err)
+	}
+	afterReset, err := os.ReadFile(CustomPACPath(appDir))
+	if err != nil || string(afterReset) != customContent {
+		t.Fatalf("EnsureConfig(true) should preserve pac.custom, got %q (err=%v)", string(afterReset), err)
+	}
+}

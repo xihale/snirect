@@ -6,6 +6,8 @@ struct CASetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
 
+    var isBlockedConnect: Bool = false
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -14,11 +16,14 @@ struct CASetupSheet: View {
 
                     if vpn.caTrustStatus == .trusted {
                         trustedBanner
+                    } else if isBlockedConnect {
+                        blockedConnectNotice
                     }
 
                     step1Card
                     step2Card
                     step3Card
+                    CATroubleshootingFAQSection()
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 4)
@@ -114,7 +119,10 @@ struct CASetupSheet: View {
                 Text(L10n.string("caSetup.trusted.title", locale: locale))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.primary)
-                Text(L10n.string("caSetup.trusted.subtitle", locale: locale))
+                Text(L10n.string(
+                    isBlockedConnect ? "caSetup.trusted.subtitleBlocked" : "caSetup.trusted.subtitle",
+                    locale: locale
+                ))
                     .font(.footnote)
                     .foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -126,6 +134,32 @@ struct CASetupSheet: View {
         .overlay(
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                 .strokeBorder(Theme.success.opacity(0.4), lineWidth: 1)
+        )
+    }
+
+    private var blockedConnectNotice: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(Theme.warning)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n.string("caSetup.blocked.title", locale: locale))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                Text(L10n.string("caSetup.blocked.subtitle", locale: locale))
+                    .font(.footnote)
+                    .foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.warning.opacity(0.4), lineWidth: 1)
         )
     }
 
@@ -272,35 +306,59 @@ struct CASetupSheet: View {
 
     private var bottomBar: some View {
         VStack(spacing: 8) {
-            Button {
-                Task { await vpn.refreshCATrustStatus() }
-            } label: {
-                HStack(spacing: 6) {
-                    if vpn.isCheckingCATrust {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
+            if isBlockedConnect && vpn.caTrustStatus == .trusted {
+                Button {
+                    continueConnect(bypassCATrustCheck: false)
+                } label: {
+                    Text(L10n.string("caSetup.bottom.connectNow", locale: locale))
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .disabled(vpn.isBusy)
+            } else {
+                Button {
+                    Task { await vpn.refreshCATrustStatus() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if vpn.isCheckingCATrust {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Text(L10n.string(
+                            vpn.isCheckingCATrust ? "caSetup.bottom.checking" : "caSetup.bottom.recheck",
+                            locale: locale
+                        ))
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text(L10n.string(
-                        vpn.isCheckingCATrust ? "caSetup.bottom.checking" : "caSetup.bottom.recheck",
-                        locale: locale
-                    ))
-                        .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Theme.card, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color(uiColor: .separator), lineWidth: 0.75))
                 }
-                .foregroundStyle(Color.primary)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(Theme.card, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color(uiColor: .separator), lineWidth: 0.75))
-            }
-            .buttonStyle(.plain)
-            .disabled(vpn.isCheckingCATrust)
+                .buttonStyle(.plain)
+                .disabled(vpn.isCheckingCATrust)
 
-            Text(L10n.string("caSetup.bottom.autoCheckHint", locale: locale))
-                .font(.caption)
-                .foregroundStyle(Theme.secondary)
-                .multilineTextAlignment(.center)
+                if isBlockedConnect {
+                    Button {
+                        continueConnect(bypassCATrustCheck: true)
+                    } label: {
+                        Text(L10n.string("caSetup.bottom.connectAnyway", locale: locale))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vpn.isBusy)
+                }
+
+                Text(L10n.string("caSetup.bottom.autoCheckHint", locale: locale))
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondary)
+                    .multilineTextAlignment(.center)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
@@ -308,6 +366,16 @@ struct CASetupSheet: View {
         .background(Theme.background)
         .overlay(alignment: .top) {
             Divider()
+        }
+    }
+
+    private func continueConnect(bypassCATrustCheck: Bool) {
+        vpn.dismissCATrustGuard()
+        dismiss()
+        if vpn.isConnectedOrTransitioning {
+            vpn.reconnect(bypassCATrustCheck: bypassCATrustCheck)
+        } else {
+            vpn.setVPNEnabled(true, bypassCATrustCheck: bypassCATrustCheck)
         }
     }
 }

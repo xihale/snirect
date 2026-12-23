@@ -1,5 +1,6 @@
 package com.xihale.snirect.service
 
+import android.os.SystemClock
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
 import kotlinx.coroutines.CoroutineScope
@@ -43,8 +44,19 @@ object VpnStatusManager {
     private val _hasPendingChanges = MutableStateFlow(false)
     val hasPendingChanges = _hasPendingChanges.asStateFlow()
 
+    private val _sessionStartElapsedMs = MutableStateFlow<Long?>(null)
+    val sessionStartElapsedMs: StateFlow<Long?> = _sessionStartElapsedMs.asStateFlow()
+
+    internal var elapsedRealtimeProvider: () -> Long = ::defaultElapsedRealtime
+
     private val scope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     private var attached = false
+
+    private fun defaultElapsedRealtime(): Long = try {
+        SystemClock.elapsedRealtime()
+    } catch (_: RuntimeException) {
+        System.nanoTime() / 1_000_000L
+    }
 
     /**
      * Starts mirroring [client]'s engine state. Idempotent; call from any
@@ -81,7 +93,10 @@ object VpnStatusManager {
                         else -> VpnUiState.Disconnected
                     }
                 }
-                if (_uiState.value == VpnUiState.Disconnected) clearPendingChanges()
+                if (_uiState.value == VpnUiState.Disconnected) {
+                    clearPendingChanges()
+                    _sessionStartElapsedMs.value = null
+                }
             }
         }
     }
@@ -98,15 +113,20 @@ object VpnStatusManager {
 
     fun onStarting() {
         clearPendingChanges()
+        _sessionStartElapsedMs.value = null
         _uiState.value = VpnUiState.Starting
     }
 
     fun onRunning() {
+        if (_uiState.value != VpnUiState.Running || _sessionStartElapsedMs.value == null) {
+            _sessionStartElapsedMs.value = elapsedRealtimeProvider()
+        }
         _uiState.value = VpnUiState.Running
     }
 
     fun onStopping() {
         clearPendingChanges()
+        _sessionStartElapsedMs.value = null
         _uiState.update { current ->
             if (current is VpnUiState.Failed) current else VpnUiState.Stopping
         }
@@ -114,6 +134,7 @@ object VpnStatusManager {
 
     fun onDisconnected() {
         clearPendingChanges()
+        _sessionStartElapsedMs.value = null
         _uiState.update { current ->
             if (current is VpnUiState.Failed) current else VpnUiState.Disconnected
         }
@@ -121,6 +142,7 @@ object VpnStatusManager {
 
     fun onFailed(reason: String) {
         clearPendingChanges()
+        _sessionStartElapsedMs.value = null
         _uiState.value = VpnUiState.Failed(reason)
     }
 
@@ -137,5 +159,7 @@ object VpnStatusManager {
         }
         _uiState.value = VpnUiState.Disconnected
         _hasPendingChanges.value = false
+        _sessionStartElapsedMs.value = null
+        elapsedRealtimeProvider = ::defaultElapsedRealtime
     }
 }

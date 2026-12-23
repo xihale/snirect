@@ -135,7 +135,7 @@ struct HomeView: View {
         VStack(spacing: 0) {
             row(L10n.string("home.detail.localProxy", locale: locale), vpn.isProxyHealthy ? vpn.localProxyAddress : "—", mono: true)
             Divider().padding(.leading, 16)
-            row(L10n.string("home.detail.uptime", locale: locale), vpn.isProxyHealthy ? vpn.uptimeText : "—", mono: true)
+            uptimeRow
             Divider().padding(.leading, 16)
             row(L10n.string("home.detail.upstreamDNS", locale: locale), vpn.settings.dnsSummary(locale: locale))
             Divider().padding(.leading, 16)
@@ -146,6 +146,18 @@ struct HomeView: View {
             caStatusRow
         }
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var uptimeRow: some View {
+        let label = L10n.string("home.detail.uptime", locale: locale)
+        if vpn.isProxyHealthy {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                row(label, vpn.uptimeText(at: context.date), mono: true)
+            }
+        } else {
+            row(label, "—", mono: true)
+        }
     }
 
     @ViewBuilder

@@ -1,11 +1,8 @@
 package core
 
 import (
-	"context"
-	"strings"
-	"sync"
-
 	"log/slog"
+	"sync"
 
 	"github.com/xihale/snirect/internal/logger"
 )
@@ -16,10 +13,10 @@ import (
 // log page saw nothing, so the symptom "logs look fine but no traffic" was
 // actually "logs were invisible, so the real error was never shown".
 //
-// installMobileSink registers a slog.Handler that formats each record
-// ("[upstream] dial failed host=example.com error=...") and forwards it through
-// the existing logChan → OnStatusChanged path, so core errors appear in the
-// same log page as the "CORE: Starting..." lines.
+// installMobileSink registers a shared logger.NewSinkHandler that formats each
+// record ("[upstream] dial failed host=example.com error=...") and forwards it
+// through the existing logChan → OnStatusChanged path, so core errors appear in
+// the same log page as the "CORE: Starting..." lines.
 
 var installOnce sync.Once
 
@@ -29,92 +26,34 @@ var installOnce sync.Once
 // below currentLogLevel before they reach logChan.
 func installMobileSink() {
 	installOnce.Do(func() {
-		logger.InstallSink(&mobileHandler{})
+		logger.InstallSink(newMobileSinkHandler())
 	})
 }
 
-// mobileHandler is a slog.Handler that formats core records and routes them
-// through the existing LogInfo/LogWarn/LogError/LogDebug funnel. We split on
-// level so the mobile UI's [ERROR]/[WARN] highlighting (which keys off the
-// prefix) still works.
-type mobileHandler struct{}
-
-func (h *mobileHandler) Enabled(_ context.Context, lvl slog.Level) bool {
-	// Map the slog level onto the mobile LogLevel enum (Debug=0..Error=3) and
-	// let logf() re-check; this just skips formatting cost for dropped levels.
-	// The level read goes through levelEnabled's lock (audit L3 data race).
-	var mobileLevel LogLevel
+func slogToMobileLevel(lvl slog.Level) LogLevel {
 	switch {
 	case lvl >= slog.LevelError:
-		mobileLevel = LevelError
+		return LevelError
 	case lvl >= slog.LevelWarn:
-		mobileLevel = LevelWarn
+		return LevelWarn
 	case lvl >= slog.LevelInfo:
-		mobileLevel = LevelInfo
+		return LevelInfo
 	default:
-		mobileLevel = LevelDebug
+		return LevelDebug
 	}
-	return levelEnabled(mobileLevel)
 }
 
-func (h *mobileHandler) Handle(_ context.Context, r slog.Record) error {
-	// Pull side + host out of the attrs for a readable prefix, matching the
-	// console handler's "[side] host message" style.
-	var side, host, process string
-	var attrs []string
-	r.Attrs(func(a slog.Attr) bool {
-		switch a.Key {
-		case "side":
-			side = a.Value.String()
-		case "host", "target":
-			if host == "" {
-				host = a.Value.String()
-			} else {
-				attrs = append(attrs, a.Key+"="+a.Value.String())
-			}
-		case "process":
-			process = a.Value.String()
-		default:
-			attrs = append(attrs, a.Key+"="+a.Value.String())
-		}
-		return true
+func newMobileSinkHandler() slog.Handler {
+	return logger.NewSinkHandler(logger.SinkOptions{
+		ExtractProcess: true,
+		Enabled: func(lvl slog.Level) bool {
+			// Map the slog level onto the mobile LogLevel enum (Debug=0..Error=3)
+			// and let logf() re-check; this skips formatting cost for dropped levels.
+			return levelEnabled(slogToMobileLevel(lvl))
+		},
+		Emit: func(lvl slog.Level, msg string) {
+			// Route by level so the Kotlin side's prefix-based coloring works.
+			logf(slogToMobileLevel(lvl), "%s", msg)
+		},
 	})
-
-	var b strings.Builder
-	if side != "" {
-		b.WriteByte('[')
-		b.WriteString(side)
-		b.WriteString("] ")
-	}
-	if process != "" {
-		b.WriteByte('[')
-		b.WriteString(process)
-		b.WriteString("] ")
-	}
-	b.WriteString(r.Message)
-	if host != "" {
-		b.WriteString(" host=")
-		b.WriteString(host)
-	}
-	for _, a := range attrs {
-		b.WriteByte(' ')
-		b.WriteString(a)
-	}
-	msg := b.String()
-
-	// Route by level so the Kotlin side's prefix-based coloring works.
-	switch {
-	case r.Level >= slog.LevelError:
-		logf(LevelError, "%s", msg)
-	case r.Level >= slog.LevelWarn:
-		logf(LevelWarn, "%s", msg)
-	case r.Level >= slog.LevelInfo:
-		logf(LevelInfo, "%s", msg)
-	default:
-		logf(LevelDebug, "%s", msg)
-	}
-	return nil
 }
-
-func (h *mobileHandler) WithAttrs(attrs []slog.Attr) slog.Handler { return h }
-func (h *mobileHandler) WithGroup(name string) slog.Handler       { return h }
