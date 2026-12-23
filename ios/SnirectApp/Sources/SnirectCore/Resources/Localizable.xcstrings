@@ -1,6 +1,91 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "bypass.summary.count.one" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld rule"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 项"
+          }
+        }
+      }
+    },
+    "bypass.summary.count.other" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld rules"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 项"
+          }
+        }
+      }
+    },
+    "bypass.summary.lanAndCount.one" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LAN · %lld rule"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "局域网 · %lld 项"
+          }
+        }
+      }
+    },
+    "bypass.summary.lanAndCount.other" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LAN · %lld rules"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "局域网 · %lld 项"
+          }
+        }
+      }
+    },
+    "bypass.summary.lanOnly" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LAN"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "局域网"
+          }
+        }
+      }
+    },
     "caTrust.notGenerated" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -388,6 +473,244 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "检查更新失败"
+          }
+        }
+      }
+    },
+    "validator.bypass.domainNoPath" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Domain rules cannot contain a path"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "域名规则不能包含路径"
+          }
+        }
+      }
+    },
+    "validator.bypass.empty" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter a domain or IP/CIDR to bypass"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入要绕过的域名或 IP/CIDR"
+          }
+        }
+      }
+    },
+    "validator.bypass.formatHint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supports exact domains (example.com), wildcard subdomains (*.example.com), or IP / CIDR (192.168.1.1, 10.0.0.0/8, fd00::/8)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "支持精确域名（example.com）、通配符子域名（*.example.com）或 IP / CIDR（192.168.1.1、10.0.0.0/8、fd00::/8）"
+          }
+        }
+      }
+    },
+    "validator.bypass.invalidCIDR" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid CIDR format. %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CIDR 格式无效。%@"
+          }
+        }
+      }
+    },
+    "validator.bypass.invalidFormat" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid format. %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "格式无效。%@"
+          }
+        }
+      }
+    },
+    "validator.bypass.ipv4PrefixRange" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IPv4 CIDR prefix length must be between 0 and 32"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IPv4 CIDR 前缀长度必须在 0–32 之间"
+          }
+        }
+      }
+    },
+    "validator.bypass.ipv6PrefixRange" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IPv6 CIDR prefix length must be between 0 and 128"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "IPv6 CIDR 前缀长度必须在 0–128 之间"
+          }
+        }
+      }
+    },
+    "validator.bypass.noPathSingleSlash" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rule cannot contain a path; CIDR supports only a single slash (e.g. 10.0.0.0/8)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "规则不能包含路径；CIDR 仅支持单个斜杠（如 10.0.0.0/8）"
+          }
+        }
+      }
+    },
+    "validator.bypass.noPort" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ports are not supported; enter only a domain or IP/CIDR"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不支持指定端口，请仅填写域名或 IP/CIDR"
+          }
+        }
+      }
+    },
+    "validator.bypass.noQueryOrFragment" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rule cannot contain query parameters or fragments"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "规则不能包含查询参数或锚点"
+          }
+        }
+      }
+    },
+    "validator.bypass.noScheme" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Do not include a protocol prefix (such as https://); enter only a domain or IP/CIDR"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请勿包含协议前缀（如 https://），仅填写域名或 IP/CIDR"
+          }
+        }
+      }
+    },
+    "validator.bypass.whitespaceOrControl" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rule cannot contain spaces or control characters"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "规则不能包含空格或控制字符"
+          }
+        }
+      }
+    },
+    "validator.bypass.wildcardFormat" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wildcards only support the *.example.com format"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通配符仅支持 *.example.com 格式"
+          }
+        }
+      }
+    },
+    "validator.bypass.wildcardInvalidDomain" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid wildcard domain format (e.g. *.example.com)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通配符域名格式无效，示例：*.example.com"
           }
         }
       }

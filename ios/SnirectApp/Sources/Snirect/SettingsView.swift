@@ -92,6 +92,15 @@ struct SettingsView: View {
             )
         }
 
+        NavigationLink {
+            BypassSettingsView()
+        } label: {
+            valueRow(
+                L10n.string("settings.bypassRules", locale: locale),
+                vpn.settings.bypassSummary(locale: locale)
+            )
+        }
+
         Picker(L10n.string("settings.logLevel", locale: locale), selection: Binding(
             get: { vpn.settings.coreLogLevel },
             set: { v in vpn.updateSettings { $0.coreLogLevel = v } }
@@ -577,6 +586,225 @@ private struct DNSUpstreamEditorSheet: View {
 
     private func commit() {
         guard let normalized = validation.normalized else { return }
+        onSave(normalized)
+        dismiss()
+    }
+}
+
+// MARK: - Bypass Rules
+
+struct BypassSettingsView: View {
+    private struct EditorRequest: Identifiable {
+        let id = UUID()
+        let index: Int?
+        let initialValue: String
+    }
+
+    @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
+    @State private var editorRequest: EditorRequest?
+
+    var body: some View {
+        List {
+            if vpn.hasPendingConfigChanges && vpn.isConnected {
+                PendingBanner()
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
+            Section {
+                Toggle(L10n.string("bypass.lan.toggle", locale: locale), isOn: Binding(
+                    get: { vpn.settings.bypassLAN },
+                    set: { v in vpn.updateSettings { $0.bypassLAN = v } }
+                ))
+            } header: {
+                SectionTitle(L10n.string("bypass.section.localAndLAN", locale: locale))
+            } footer: {
+                Text(L10n.string("bypass.lan.footer", locale: locale))
+                    .foregroundStyle(Theme.secondary)
+            }
+
+            Section {
+                if vpn.settings.bypassDomains.isEmpty {
+                    Text(L10n.string("bypass.custom.empty", locale: locale))
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.secondary)
+                } else {
+                    ForEach(Array(vpn.settings.bypassDomains.enumerated()), id: \.offset) { index, entry in
+                        Button {
+                            editorRequest = EditorRequest(index: index, initialValue: entry)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(ruleKind(entry))
+                                    .font(.caption2.weight(.bold).monospaced())
+                                    .foregroundStyle(Theme.secondary)
+                                    .frame(width: 38, alignment: .leading)
+                                Text(entry)
+                                    .font(.footnote.monospaced())
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
+                    .onDelete(perform: handleDeleteBypassDomains)
+                }
+                Button {
+                    editorRequest = EditorRequest(index: nil, initialValue: "")
+                } label: {
+                    Label(L10n.string("bypass.action.addRule", locale: locale), systemImage: "plus")
+                }
+            } header: {
+                SectionTitle(L10n.string("bypass.section.custom", locale: locale))
+            } footer: {
+                Text(L10n.string("bypass.custom.footer", locale: locale))
+                    .foregroundStyle(Theme.secondary)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Theme.background)
+        .navigationTitle(L10n.string("settings.bypassRules", locale: locale))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !vpn.settings.bypassDomains.isEmpty {
+                EditButton()
+            }
+        }
+        .sheet(item: $editorRequest) { request in
+            BypassDomainEditorSheet(
+                title: L10n.string(
+                    request.index == nil ? "bypass.action.addBypassRule" : "bypass.action.editBypassRule",
+                    locale: locale
+                ),
+                initialValue: request.initialValue,
+                existingDomains: existingDomains(excluding: request.index)
+            ) { value in
+                vpn.updateSettings { s in
+                    if let i = request.index, i < s.bypassDomains.count {
+                        s.bypassDomains[i] = value
+                    } else {
+                        s.bypassDomains.append(value)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    private func existingDomains(excluding index: Int?) -> Set<String> {
+        var result: Set<String> = []
+        for (i, entry) in vpn.settings.bypassDomains.enumerated() where i != index {
+            result.insert(entry.lowercased())
+        }
+        return result
+    }
+
+    private func handleDeleteBypassDomains(at offsets: IndexSet) {
+        vpn.updateSettings { s in
+            for i in offsets.sorted(by: >) where i < s.bypassDomains.count {
+                s.bypassDomains.remove(at: i)
+            }
+        }
+    }
+
+    private func ruleKind(_ entry: String) -> String {
+        if entry.contains("/") { return "CIDR" }
+        if entry.hasPrefix("*.") { return L10n.string("bypass.kind.wildcard", locale: locale) }
+        if entry.contains(":") || entry.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }) {
+            return "IP"
+        }
+        return L10n.string("bypass.kind.domain", locale: locale)
+    }
+}
+
+private struct BypassDomainEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
+    @FocusState private var isFocused: Bool
+    @State private var draft: String
+
+    let title: String
+    let existingDomains: Set<String>
+    let onSave: (String) -> Void
+
+    init(
+        title: String,
+        initialValue: String,
+        existingDomains: Set<String>,
+        onSave: @escaping (String) -> Void
+    ) {
+        self.title = title
+        self.existingDomains = existingDomains
+        _draft = State(initialValue: initialValue)
+        self.onSave = onSave
+    }
+
+    private var validation: BypassDomainValidationResult {
+        SettingsValidator.validateBypassDomain(draft, locale: locale)
+    }
+
+    private var isDuplicate: Bool {
+        guard let normalized = validation.normalized else { return false }
+        return existingDomains.contains(normalized)
+    }
+
+    private var canSave: Bool {
+        validation.isValid && !isDuplicate
+    }
+
+    private var inlineErrorMessage: String? {
+        if isDuplicate {
+            return L10n.string("bypass.error.duplicate", locale: locale)
+        }
+        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validation.isValid {
+            return validation.errorMessage
+        }
+        return nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("*.example.com", text: $draft)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
+                } header: {
+                    SectionTitle(L10n.string("bypassEditor.sectionHeader", locale: locale))
+                } footer: {
+                    if let error = inlineErrorMessage {
+                        Text(error)
+                            .foregroundStyle(Theme.danger)
+                    } else {
+                        Text(SettingsValidator.bypassFormatHint(locale: locale))
+                            .foregroundStyle(Theme.secondary)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.string("action.save", locale: locale), action: commit)
+                        .disabled(!canSave)
+                }
+            }
+            .onAppear { isFocused = true }
+        }
+    }
+
+    private func commit() {
+        guard canSave, let normalized = validation.normalized else { return }
         onSave(normalized)
         dismiss()
     }

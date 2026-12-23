@@ -87,6 +87,9 @@ type githubHook struct{}
 func (githubHook) match(host, sni string) bool {
 	return isGitHubHTTPHost(host) || isGitHubHTTPHost(sni)
 }
+func (githubHook) domains() []string {
+	return []string{"github.com", "www.github.com", "codeload.github.com"}
+}
 func (githubHook) pinALPN() []string  { return []string{"http/1.1"} }
 func (githubHook) interceptsH1() bool { return true }
 
