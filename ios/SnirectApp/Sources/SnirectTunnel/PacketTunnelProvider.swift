@@ -38,6 +38,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
+        let matchDomains = (result.matchDomains ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !matchDomains.isEmpty else {
+            let message = "SnirectStartProxy returned an empty matchDomains list"
+            logger.error("\(message, privacy: .public); aborting tunnel start")
+            _ = SnirectCoreBridge.stopProxy()
+            completionHandler(makeError(code: 2, message: message))
+            return
+        }
+        logger.info("Exported \(matchDomains.count) match domains for tunnel proxy")
+
         // Use a non-loopback RFC 2544 benchmarking IP for tunnelRemoteAddress so iOS
         // does not bind the extension's outbound route to lo0.
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.18.0.2")
@@ -54,7 +66,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxySettings.httpServer = NEProxyServer(address: "127.0.0.1", port: port)
         proxySettings.httpsEnabled = true
         proxySettings.httpsServer = NEProxyServer(address: "127.0.0.1", port: port)
-        proxySettings.matchDomains = [""]
+        proxySettings.matchDomains = matchDomains
         proxySettings.excludeSimpleHostnames = true
         let exceptionList = tunnelSettings.proxyExceptionList
         proxySettings.exceptionList = exceptionList
@@ -69,7 +81,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(error)
                 return
             }
-            self?.logger.info("Snirect tunnel started on 127.0.0.1:\(port)")
+            self?.logger.info("Snirect tunnel started on 127.0.0.1:\(port) with \(matchDomains.count) match domains")
             completionHandler(nil)
         }
     }

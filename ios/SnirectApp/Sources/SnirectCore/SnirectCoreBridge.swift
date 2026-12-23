@@ -13,7 +13,30 @@ public struct StartProxyResult: Codable, Sendable {
     public let ok: Bool
     public let port: Int?
     public let addr: String?
+    public let matchDomains: [String]?
     public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case port
+        case addr
+        case matchDomains = "match_domains"
+        case error
+    }
+
+    public init(
+        ok: Bool,
+        port: Int? = nil,
+        addr: String? = nil,
+        matchDomains: [String]? = nil,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.port = port
+        self.addr = addr
+        self.matchDomains = matchDomains
+        self.error = error
+    }
 }
 
 public struct StopResult: Codable, Sendable {
@@ -128,7 +151,7 @@ public enum SnirectCoreBridge {
             takeCString(SnirectStartProxy(cJSON))
         }
         return decode(StartProxyResult.self, from: raw)
-            ?? StartProxyResult(ok: false, port: nil, addr: nil, error: "Invalid core response: \(raw)")
+            ?? StartProxyResult(ok: false, port: nil, addr: nil, matchDomains: nil, error: "Invalid core response: \(raw)")
     }
 
     public static func stopProxy() -> StopResult {
