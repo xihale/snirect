@@ -30,6 +30,10 @@ type dnsContextBackend interface {
 	ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, string, error)
 }
 
+type idleConnCloser interface {
+	CloseIdleConnections()
+}
+
 type dnsCacheKey struct {
 	host  string
 	qType uint16
@@ -64,11 +68,15 @@ type Resolver struct {
 	Rules   *rules.Rules
 	backend dnsBackend
 
-	cache   map[dnsCacheKey]*cacheEntry
-	cacheMu sync.RWMutex
+	cache      map[dnsCacheKey]*cacheEntry
+	cacheMu    sync.RWMutex
+	cacheEpoch atomic.Uint64
 
-	lookupSF singleflight.Group
-	systemSF singleflight.Group
+	lookupSF       singleflight.Group
+	systemSF       singleflight.Group
+	sfMu           sync.Mutex
+	activeLookupSF map[string]int
+	activeSystemSF map[string]int
 
 	staticECSOnce sync.Once
 	staticECSNet  *net.IPNet
@@ -227,6 +235,10 @@ func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (stri
 	}
 
 	ch := r.systemSF.DoChan(target, func() (any, error) {
+		r.trackSystemSF(target)
+		defer r.untrackSystemSF(target)
+
+		epoch := r.cacheEpoch.Load()
 		if ip, ok := r.getCache(target, 0); ok {
 			return ip, nil
 		}
@@ -249,7 +261,9 @@ func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (stri
 		}
 		logger.DNS().Debug("dns system resolved", "host", host, "ip", selectedIP)
 		// System resolver doesn't expose TTL, use a conservative default (5m)
-		r.setCache(target, selectedIP, 0, 300)
+		if r.cacheEpoch.Load() == epoch {
+			r.setCache(target, selectedIP, 0, 300)
+		}
 		return selectedIP, nil
 	})
 
@@ -540,6 +554,10 @@ func (r *Resolver) lookupTypeEntry(ctx context.Context, target string, qType uin
 
 	sfKey := sfLookupKey(target, qType)
 	ch := r.lookupSF.DoChan(sfKey, func() (any, error) {
+		r.trackLookupSF(sfKey)
+		defer r.untrackLookupSF(sfKey)
+
+		epoch := r.cacheEpoch.Load()
 		if ip, ttl, neg, rcode, ok := r.getCacheEntryWithTTL(target, qType); ok {
 			return lookupResult{ip: ip, ttl: ttl, negative: neg, rcode: rcode}, nil
 		}
@@ -552,7 +570,9 @@ func (r *Resolver) lookupTypeEntry(ctx context.Context, target string, qType uin
 		if err != nil {
 			var negErr *negativeDNSError
 			if errors.As(err, &negErr) {
-				r.setNegativeCacheWithRcode(target, qType, negErr.ttl, negErr.rcode)
+				if r.cacheEpoch.Load() == epoch {
+					r.setNegativeCacheWithRcode(target, qType, negErr.ttl, negErr.rcode)
+				}
 				return lookupResult{negative: true, rcode: negErr.rcode, negErr: negErr}, nil
 			}
 			return nil, err
@@ -560,7 +580,9 @@ func (r *Resolver) lookupTypeEntry(ctx context.Context, target string, qType uin
 		first := records[0]
 		ttl := normalizeCacheTTL(first.ttl)
 		logger.DNS().Debug("dns query resolved", "target", target, "ip", first.ip, "type", dns.TypeToString[qType], "ttl", ttl, "upstream", addr)
-		r.setCache(target, first.ip, qType, ttl)
+		if r.cacheEpoch.Load() == epoch {
+			r.setCache(target, first.ip, qType, ttl)
+		}
 		return lookupResult{ip: first.ip, ttl: ttl, rcode: dns.RcodeSuccess}, nil
 	})
 
@@ -789,6 +811,44 @@ func (r *Resolver) evictSampledLocked(now time.Time, limit int) {
 	}
 }
 
+func (r *Resolver) trackLookupSF(key string) {
+	r.sfMu.Lock()
+	if r.activeLookupSF == nil {
+		r.activeLookupSF = make(map[string]int)
+	}
+	r.activeLookupSF[key]++
+	r.sfMu.Unlock()
+}
+
+func (r *Resolver) untrackLookupSF(key string) {
+	r.sfMu.Lock()
+	if n := r.activeLookupSF[key]; n <= 1 {
+		delete(r.activeLookupSF, key)
+	} else {
+		r.activeLookupSF[key] = n - 1
+	}
+	r.sfMu.Unlock()
+}
+
+func (r *Resolver) trackSystemSF(key string) {
+	r.sfMu.Lock()
+	if r.activeSystemSF == nil {
+		r.activeSystemSF = make(map[string]int)
+	}
+	r.activeSystemSF[key]++
+	r.sfMu.Unlock()
+}
+
+func (r *Resolver) untrackSystemSF(key string) {
+	r.sfMu.Lock()
+	if n := r.activeSystemSF[key]; n <= 1 {
+		delete(r.activeSystemSF, key)
+	} else {
+		r.activeSystemSF[key] = n - 1
+	}
+	r.sfMu.Unlock()
+}
+
 func (r *Resolver) Invalidate(host string) {
 	r.cacheMu.Lock()
 	delete(r.cache, dnsCacheKey{host: host, qType: dns.TypeA})
@@ -801,6 +861,55 @@ func (r *Resolver) Invalidate(host string) {
 	r.systemSF.Forget(host)
 
 	logger.DNS().Debug("dns cache invalidated", "host", host)
+}
+
+// FlushCache clears all cached positive, negative, system, and auto-ECS entries
+// and forgets active singleflight keys.
+func (r *Resolver) FlushCache() {
+	if r == nil {
+		return
+	}
+	r.cacheEpoch.Add(1)
+
+	r.cacheMu.Lock()
+	clear(r.cache)
+	r.cacheMu.Unlock()
+
+	r.autoECSNetMu.Lock()
+	r.autoECSNet4 = nil
+	r.autoECSNet6 = nil
+	r.autoECSNetMu.Unlock()
+
+	r.sfMu.Lock()
+	lookupKeys := make([]string, 0, len(r.activeLookupSF))
+	for k := range r.activeLookupSF {
+		lookupKeys = append(lookupKeys, k)
+	}
+	systemKeys := make([]string, 0, len(r.activeSystemSF))
+	for k := range r.activeSystemSF {
+		systemKeys = append(systemKeys, k)
+	}
+	r.sfMu.Unlock()
+
+	for _, k := range lookupKeys {
+		r.lookupSF.Forget(k)
+	}
+	for _, k := range systemKeys {
+		r.systemSF.Forget(k)
+	}
+
+	logger.DNS().Debug("dns cache flushed")
+}
+
+// CloseIdleConnections drains idle pooled connections across all DNS upstreams
+// while keeping the resolver usable for subsequent lookups.
+func (r *Resolver) CloseIdleConnections() {
+	if r == nil {
+		return
+	}
+	if c, ok := r.backend.(idleConnCloser); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 // Close gracefully shuts down the resolver and closes its underlying backend if applicable.

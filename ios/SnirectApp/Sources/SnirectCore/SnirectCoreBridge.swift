@@ -220,6 +220,18 @@ public enum SnirectCoreBridge {
             ?? StopResult(ok: false, error: "Invalid core response: \(raw)")
     }
 
+    public static func onSleep() {
+        SnirectOnSleep()
+    }
+
+    public static func onWake() {
+        SnirectOnWake()
+    }
+
+    public static func onNetworkChange() {
+        SnirectOnNetworkChange()
+    }
+
     public static func getCACertPEM() -> String {
         takeCString(SnirectGetCACertPEM())
     }

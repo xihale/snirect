@@ -257,6 +257,20 @@ func (b *stdBackend) Close() error {
 	return nil
 }
 
+func (b *stdBackend) CloseIdleConnections() {
+	if b == nil {
+		return
+	}
+	for _, u := range b.upstreams {
+		if c, ok := u.(idleConnCloser); ok {
+			c.CloseIdleConnections()
+		}
+	}
+	if c, ok := b.bootstrap.(idleConnCloser); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 // nameResolver maps a hostname to an IP literal using bootstrap DNS.
 // It is nil when no usable bootstrap servers are configured.
 type nameResolver func(host string) (string, error)
@@ -665,6 +679,24 @@ func (u *dnsUpstream) putPooledConn(addr string, conn *dns.Conn) {
 	_ = conn.Close()
 }
 
+func (u *dnsUpstream) CloseIdleConnections() {
+	u.poolMu.Lock()
+	if u.idleTimer != nil {
+		u.idleTimer.Stop()
+		u.idleTimer = nil
+	}
+	u.idleTimerGen++
+	conns := u.pool
+	u.pool = nil
+	u.poolMu.Unlock()
+
+	for _, pc := range conns {
+		if pc.conn != nil {
+			_ = pc.conn.Close()
+		}
+	}
+}
+
 func (u *dnsUpstream) Close() error {
 	u.poolMu.Lock()
 	u.closed = true
@@ -806,10 +838,14 @@ type dohUpstream struct {
 
 func (u *dohUpstream) Address() string { return u.addr }
 
-func (u *dohUpstream) Close() error {
+func (u *dohUpstream) CloseIdleConnections() {
 	if u.client != nil {
 		u.client.CloseIdleConnections()
 	}
+}
+
+func (u *dohUpstream) Close() error {
+	u.CloseIdleConnections()
 	return nil
 }
 
