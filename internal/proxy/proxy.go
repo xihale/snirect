@@ -527,12 +527,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 			// the upstream's choice is necessarily something the client can
 			// also speak. Site hooks may pin their own offer.
 			matchedHook = tunnelHookFor(host, clientSNI)
-			offer := upstreamOffer(hello.SupportedProtos)
-			if matchedHook != nil {
-				if pinned := matchedHook.pinALPN(); len(pinned) > 0 {
-					offer = pinned
-				}
-			}
+			offer := upstreamALPNOffer(hello.SupportedProtos, host, clientSNI)
 			rc, err := s.connectToRemote(r.Context(), host, port, r.RemoteAddr, clientSNI, targetSNI, offer)
 			if err != nil {
 				return nil, err // connectToRemote already logged (DNS/dial/handshake)
