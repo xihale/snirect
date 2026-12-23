@@ -61,7 +61,7 @@ Platform details:
 	RunE: func(cmd *cobra.Command, args []string) error {
 		out := cmd.OutOrStdout()
 
-		if err := setupCAFn(false); err != nil {
+		if err := setupCAFn(); err != nil {
 			return fmt.Errorf("initialize CA failed: %w", err)
 		}
 

@@ -892,6 +892,3 @@ func TestHandleDNS_FailureReturnsServfailWithoutRetry(t *testing.T) {
 		t.Fatalf("expected 1 upstream attempt without blind retry, got %d", got)
 	}
 }
-
-
-

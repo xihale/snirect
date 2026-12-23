@@ -1,0 +1,25 @@
+repos:
+  - repo: local
+    hooks:
+      - id: gofmt
+        name: gofmt
+        description: Check Go formatting with gofmt
+        entry: bash -c 'set -euo pipefail; out=$(gofmt -l "$@"); if [ -n "$out" ]; then printf "Unformatted Go files (run gofmt -w):\n%s\n" "$out"; exit 1; fi' --
+        language: system
+        types: [go]
+
+      - id: go-vet
+        name: go vet
+        description: Run go vet across Go packages
+        entry: go vet ./...
+        language: system
+        types: [go]
+        pass_filenames: false
+
+      - id: golangci-lint
+        name: golangci-lint
+        description: Run golangci-lint with the repository toolchain pin
+        entry: env GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
+        language: system
+        types: [go]
+        pass_filenames: false
