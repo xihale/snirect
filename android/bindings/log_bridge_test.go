@@ -14,12 +14,12 @@ type recordingCallbacks struct {
 	ch chan string
 }
 
-func (c *recordingCallbacks) OnStatusChanged(status string)               { c.ch <- status }
-func (c *recordingCallbacks) Protect(int) bool                            { return true }
-func (c *recordingCallbacks) OnEngineStarted()                            {}
-func (c *recordingCallbacks) OnEngineError(string)                        {}
-func (c *recordingCallbacks) OnEngineStopped(string)                      {}
-func (c *recordingCallbacks) OnCertRejected(string)                       {}
+func (c *recordingCallbacks) OnStatusChanged(status string)                { c.ch <- status }
+func (c *recordingCallbacks) Protect(int) bool                             { return true }
+func (c *recordingCallbacks) OnEngineStarted()                             {}
+func (c *recordingCallbacks) OnEngineError(string)                         {}
+func (c *recordingCallbacks) OnEngineStopped(string)                       {}
+func (c *recordingCallbacks) OnCertRejected(string)                        {}
 func (c *recordingCallbacks) LookupUID(string, int32, string, int32) int32 { return 0 }
 
 func TestMobileSink_DeliversPerSideTags(t *testing.T) {
