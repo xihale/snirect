@@ -39,7 +39,7 @@ func startIOSTestDNS(t *testing.T, answerIP string) string {
 
 func TestIOSDiagBridgeContracts(t *testing.T) {
 	eng := &coreEngine{}
-	eng.setDataDir(t.TempDir())
+	setTestDataDir(t, eng)
 
 	dnsAddr := startIOSTestDNS(t, "93.184.216.34")
 	cfgJSON := `{"nameservers":["udp://` + dnsAddr + `"],"check_hostname":"loose","ipv6":false}`

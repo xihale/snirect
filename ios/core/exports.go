@@ -68,6 +68,11 @@ func SnirectClearLogs() {
 	defaultEngine.clearLogs()
 }
 
+//export SnirectFlushLogs
+func SnirectFlushLogs() {
+	defaultEngine.flushLogs()
+}
+
 //export SnirectCheckUpdate
 func SnirectCheckUpdate(currentVersion *C.char) *C.char {
 	return C.CString(defaultEngine.checkUpdate(cToGoString(currentVersion)))

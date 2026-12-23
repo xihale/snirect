@@ -134,4 +134,86 @@ class LogBufferTest {
         assertEquals(LogLevel.INFO to "started", BatchedLogBuffer.parseRawLog("[INFO] started"))
         assertEquals(LogLevel.INFO to "plain message", BatchedLogBuffer.parseRawLog("plain message"))
     }
+
+    @Test
+    fun inactiveBufferSchedulesZeroFlushesAndPublishesCatchUpOnActivation() {
+        val publishedHistory = mutableListOf<LogSnapshot>()
+        var scheduleCount = 0
+        var cancelCount = 0
+        val buffer = BatchedLogBuffer(
+            maxEntries = BatchedLogBuffer.MAX_LOG_ENTRIES,
+            scheduleFlush = { scheduleCount++ },
+            cancelScheduledFlush = { cancelCount++ },
+            publishSnapshot = { publishedHistory.add(it) },
+            initialActive = false,
+        )
+
+        buffer.append("[INFO] background-1")
+        buffer.append("[WARN] background-2")
+        buffer.append("[ERROR] background-3")
+
+        assertEquals("Inactive buffer must not schedule UI flushes", 0, scheduleCount)
+        assertTrue("Inactive buffer must not publish snapshots", publishedHistory.isEmpty())
+
+        buffer.setActive(true)
+
+        assertEquals("Activation when dirty must publish one immediate catch-up snapshot", 1, publishedHistory.size)
+        assertEquals("Catch-up publish should not schedule a deferred flush", 0, scheduleCount)
+        val snap = publishedHistory.single()
+        assertEquals(3, snap.entries.size)
+        assertEquals("background-1", snap.entries[0].message)
+        assertEquals("background-3", snap.entries[2].message)
+        assertEquals(
+            mapOf(LogLevel.INFO to 1, LogLevel.WARN to 1, LogLevel.ERROR to 1),
+            snap.countsByLevel
+        )
+
+        // Deactivating and re-activating while clean should not publish again.
+        buffer.setActive(false)
+        buffer.setActive(true)
+        assertEquals(1, publishedHistory.size)
+        assertEquals(0, cancelCount)
+    }
+
+    @Test
+    fun deactivatingCancelsPendingFlushAndIgnoresStaleCallback() {
+        val publishedHistory = mutableListOf<LogSnapshot>()
+        var scheduleCount = 0
+        var cancelCount = 0
+        var pendingFlush: (() -> Unit)? = null
+        val buffer = BatchedLogBuffer(
+            maxEntries = BatchedLogBuffer.MAX_LOG_ENTRIES,
+            scheduleFlush = {
+                scheduleCount++
+                pendingFlush = it
+            },
+            cancelScheduledFlush = {
+                cancelCount++
+                pendingFlush = null
+            },
+            publishSnapshot = { publishedHistory.add(it) },
+            initialActive = true,
+        )
+
+        buffer.append("[INFO] foreground-1")
+        assertEquals(1, scheduleCount)
+        val staleCallback = pendingFlush
+
+        buffer.setActive(false)
+        assertEquals(1, cancelCount)
+
+        // Even if a stale runnable runs after deactivation, it must not publish.
+        staleCallback?.invoke()
+        assertTrue(publishedHistory.isEmpty())
+
+        // Appending more entries while inactive does not schedule; re-activating publishes all.
+        buffer.append("[WARN] background-2")
+        assertEquals(1, scheduleCount)
+
+        buffer.setActive(true)
+        assertEquals(1, publishedHistory.size)
+        assertEquals(2, publishedHistory.single().entries.size)
+        assertEquals("foreground-1", publishedHistory.single().entries[0].message)
+        assertEquals("background-2", publishedHistory.single().entries[1].message)
+    }
 }

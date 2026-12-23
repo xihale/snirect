@@ -618,6 +618,10 @@ func (e *coreEngine) clearLogs() {
 	globalLogSink.clear()
 }
 
+func (e *coreEngine) flushLogs() {
+	globalLogSink.flush()
+}
+
 func (e *coreEngine) checkUpdate(currentVersion string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

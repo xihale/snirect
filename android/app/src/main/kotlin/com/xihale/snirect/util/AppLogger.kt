@@ -11,12 +11,16 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 object AppLogger {
     private const val TAG = "Snirect"
     internal const val LOG_FILE_NAME = "snirect.log"
     internal const val LOG_FILE_MAX_BYTES = 256 * 1024L
+    internal const val FLUSH_IDLE_DELAY_MS = 3_000L
+    internal const val FLUSH_BYTE_THRESHOLD = 4 * 1024
 
     // Privacy boundary: destinations stay visible wherever the log remains on
     // the device (in-app Logs screen, filesDir/snirect.log — the traffic itself
@@ -55,14 +59,13 @@ object AppLogger {
     private var appContext: Context? = null
 
     /** Single background writer so persistence never runs on the calling thread. */
-    private val logWriter = Executors.newSingleThreadExecutor { r ->
+    private val logWriter: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "snirect-log-writer").apply { isDaemon = true }
     }
 
     // Only touched from the single logWriter thread.
     private val fileDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
-    private var fileWriter: RotatingLogFileWriter? = null
-    private val pendingWrites = AtomicInteger(0)
+    private var coalescingWriter: CoalescingLogWriter? = null
 
     /**
      * Enables best-effort persistence to `<filesDir>/snirect.log` (ring file,
@@ -82,11 +85,34 @@ object AppLogger {
     /** Scrubs destinations for the channels where logs can leave the device
      *  (logcat, share). Public so the Logs screen share button can pass its
      *  in-memory buffer through the same funnel. */
-    fun sanitize(message: String): String = message
-        .replace(hostPattern) { "${it.groupValues[1]}=<redacted>" }
-        .replace(fdPattern) { "${it.groupValues[1]}=<redacted>" }
-        .replace(ipv4Pattern, "<ip>")
-        .replace(ipv6Pattern, "<ip>")
+    fun sanitize(message: String): String {
+        var hasEq = false
+        var hasDot = false
+        var hasBracket = false
+        for (i in 0 until message.length) {
+            when (message[i]) {
+                '=' -> hasEq = true
+                '.' -> hasDot = true
+                '[' -> hasBracket = true
+            }
+            if (hasEq && hasDot && hasBracket) break
+        }
+        if (!hasEq && !hasDot && !hasBracket) return message
+
+        var result = message
+        if (hasEq) {
+            result = result
+                .replace(hostPattern) { "${it.groupValues[1]}=<redacted>" }
+                .replace(fdPattern) { "${it.groupValues[1]}=<redacted>" }
+        }
+        if (hasDot) {
+            result = result.replace(ipv4Pattern, "<ip>")
+        }
+        if (hasBracket) {
+            result = result.replace(ipv6Pattern, "<ip>")
+        }
+        return result
+    }
 
     fun d(message: String) {
         if (minLevel > LEVEL_DEBUG) return
@@ -116,11 +142,21 @@ object AppLogger {
         persist("ERROR", message, throwable)
     }
 
+    /** Flushes any buffered non-error log lines to disk on the writer thread. */
+    fun flush() {
+        if (appContext == null) return
+        logWriter.execute {
+            try {
+                coalescingWriter?.flush()
+            } catch (_: Exception) {
+                coalescingWriter?.closeQuietly()
+            }
+        }
+    }
+
     private fun persist(level: String, message: String, throwable: Throwable? = null) {
         val context = appContext ?: return
-        pendingWrites.incrementAndGet()
         logWriter.execute {
-            val remaining = pendingWrites.decrementAndGet()
             try {
                 // Line building (and fileDateFormat) stays on this single
                 // writer thread — SimpleDateFormat is not thread-safe.
@@ -132,17 +168,67 @@ object AppLogger {
                     }
                     append('\n')
                 }
-                val writer = fileWriter ?: RotatingLogFileWriter(
-                    dir = context.filesDir,
-                    fileName = LOG_FILE_NAME,
-                    maxBytes = LOG_FILE_MAX_BYTES,
-                ).also { fileWriter = it }
-                writer.write(line, flush = (remaining == 0 || level == "ERROR"))
+                val writer = coalescingWriter ?: CoalescingLogWriter(
+                    writer = RotatingLogFileWriter(
+                        dir = context.filesDir,
+                        fileName = LOG_FILE_NAME,
+                        maxBytes = LOG_FILE_MAX_BYTES,
+                    ),
+                    scheduleIdleFlush = { delayMs, task ->
+                        logWriter.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+                    },
+                ).also { coalescingWriter = it }
+                writer.write(line, immediate = (level == "ERROR"))
             } catch (_: Exception) {
                 // Logging must never take the app down.
-                fileWriter?.closeQuietly()
+                coalescingWriter?.closeQuietly()
             }
         }
+    }
+}
+
+internal class CoalescingLogWriter(
+    private val writer: RotatingLogFileWriter,
+    private val scheduleIdleFlush: (Long, Runnable) -> ScheduledFuture<*>,
+    private val idleDelayMs: Long = AppLogger.FLUSH_IDLE_DELAY_MS,
+    private val byteThreshold: Int = AppLogger.FLUSH_BYTE_THRESHOLD,
+) {
+    private var pendingFlush: ScheduledFuture<*>? = null
+
+    fun write(line: String, immediate: Boolean) {
+        val shouldFlushNow = immediate ||
+            (writer.unflushedBytes + RotatingLogFileWriter.utf8ByteLength(line) >= byteThreshold)
+        if (shouldFlushNow) {
+            cancelScheduledFlush()
+            writer.write(line, flush = true)
+            return
+        }
+
+        writer.write(line, flush = false)
+        if (writer.unflushedBytes >= byteThreshold) {
+            cancelScheduledFlush()
+            writer.flush()
+        } else if (writer.unflushedBytes > 0 && pendingFlush == null) {
+            pendingFlush = scheduleIdleFlush(idleDelayMs, Runnable {
+                pendingFlush = null
+                writer.flush()
+            })
+        }
+    }
+
+    fun flush() {
+        cancelScheduledFlush()
+        writer.flush()
+    }
+
+    fun closeQuietly() {
+        cancelScheduledFlush()
+        writer.closeQuietly()
+    }
+
+    private fun cancelScheduledFlush() {
+        pendingFlush?.cancel(false)
+        pendingFlush = null
     }
 }
 
@@ -154,6 +240,9 @@ internal class RotatingLogFileWriter(
     private var writer: BufferedWriter? = null
     private var currentFileBytes: Long = 0L
     private var checkExistsOnNextWrite: Boolean = false
+
+    var unflushedBytes: Int = 0
+        private set
 
     var openCount: Int = 0
         private set
@@ -183,14 +272,27 @@ internal class RotatingLogFileWriter(
             }
 
             val activeWriter = writer ?: return
+            val lineBytes = utf8ByteLength(line)
             activeWriter.write(line)
-            currentFileBytes += utf8ByteLength(line)
+            currentFileBytes += lineBytes
+            unflushedBytes += lineBytes
 
             if (flush) {
-                activeWriter.flush()
-                flushCount++
-                checkExistsOnNextWrite = true
+                flush()
             }
+        } catch (_: Exception) {
+            closeQuietly()
+        }
+    }
+
+    fun flush() {
+        val activeWriter = writer ?: return
+        if (unflushedBytes == 0) return
+        try {
+            activeWriter.flush()
+            flushCount++
+            unflushedBytes = 0
+            checkExistsOnNextWrite = true
         } catch (_: Exception) {
             closeQuietly()
         }
@@ -203,6 +305,7 @@ internal class RotatingLogFileWriter(
         } finally {
             writer = null
             currentFileBytes = 0L
+            unflushedBytes = 0
             checkExistsOnNextWrite = false
         }
     }
@@ -210,6 +313,7 @@ internal class RotatingLogFileWriter(
     private fun openWriter(file: File) {
         dir.mkdirs()
         currentFileBytes = if (file.exists()) file.length() else 0L
+        unflushedBytes = 0
         writer = BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), Charsets.UTF_8))
         openCount++
         checkExistsOnNextWrite = false
@@ -225,23 +329,25 @@ internal class RotatingLogFileWriter(
         }
     }
 
-    private fun utf8ByteLength(s: String): Int {
-        var count = 0
-        var i = 0
-        val len = s.length
-        while (i < len) {
-            val c = s[i]
-            when {
-                c.code < 0x80 -> count += 1
-                c.code < 0x800 -> count += 2
-                Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s[i + 1]) -> {
-                    count += 4
-                    i++
+    companion object {
+        internal fun utf8ByteLength(s: String): Int {
+            var count = 0
+            var i = 0
+            val len = s.length
+            while (i < len) {
+                val c = s[i]
+                when {
+                    c.code < 0x80 -> count += 1
+                    c.code < 0x800 -> count += 2
+                    Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s[i + 1]) -> {
+                        count += 4
+                        i++
+                    }
+                    else -> count += 3
                 }
-                else -> count += 3
+                i++
             }
-            i++
+            return count
         }
-        return count
     }
 }

@@ -2,7 +2,6 @@ package core
 
 import (
 	"fmt"
-	"log"
 	"strconv"
 	"sync"
 	"time"
@@ -100,7 +99,6 @@ func logf(level LogLevel, format string, args ...interface{}) {
 	}
 
 	msg := prefix + fmt.Sprintf(format, args...)
-	log.Println(msg)
 
 	enqueueLog(msg)
 }
@@ -131,7 +129,6 @@ func enqueueLog(msg string) {
 
 	if report {
 		warn := "[WARN] mobile log queue overflow: dropped " + strconv.Itoa(n) + " message(s)"
-		log.Println(warn)
 		select {
 		case logChan <- warn:
 		default:

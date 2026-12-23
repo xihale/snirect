@@ -106,6 +106,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func sleep(completionHandler: @escaping () -> Void) {
         logger.info("Snirect tunnel entering sleep; quiescing core")
         SnirectCoreBridge.onSleep()
+        SnirectCoreBridge.flushLogs()
         completionHandler()
     }
 

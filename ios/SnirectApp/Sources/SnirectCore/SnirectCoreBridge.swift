@@ -418,6 +418,10 @@ public enum SnirectCoreBridge {
         SnirectClearLogs()
     }
 
+    public static func flushLogs() {
+        SnirectFlushLogs()
+    }
+
     public static func checkUpdate(currentVersion: String) -> UpdateCheckResult {
         let raw = withMutableCString(currentVersion) { cVersion in
             takeCString(SnirectCheckUpdate(cVersion))
