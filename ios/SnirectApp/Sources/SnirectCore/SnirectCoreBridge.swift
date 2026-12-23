@@ -168,7 +168,7 @@ public enum SnirectCoreBridge {
             takeCString(SnirectCheckUpdate(cVersion))
         }
         return decode(UpdateCheckResult.self, from: raw)
-            ?? UpdateCheckResult(error: raw.isEmpty ? "检查更新失败" : raw)
+            ?? UpdateCheckResult(error: raw.isEmpty ? CoreL10n.string("update.error.checkFailed") : raw)
     }
 
     public static func startCertServer() -> CertServerResult {

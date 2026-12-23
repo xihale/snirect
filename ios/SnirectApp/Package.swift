@@ -11,6 +11,7 @@ let releaseDeadStripSettings: [LinkerSetting] = [
 
 let package = Package(
     name: "SnirectApp",
+    defaultLocalization: "en",
     platforms: [
         .iOS(.v17),
     ],
@@ -27,6 +28,9 @@ let package = Package(
             name: "SnirectCore",
             dependencies: ["SnirectCoreGo"],
             path: "Sources/SnirectCore",
+            resources: [
+                .process("Resources"),
+            ],
             swiftSettings: releaseSwiftSettings,
             linkerSettings: [
                 .linkedFramework("NetworkExtension"),
@@ -37,6 +41,9 @@ let package = Package(
             name: "Snirect",
             dependencies: ["SnirectCore"],
             path: "Sources/Snirect",
+            resources: [
+                .process("Resources"),
+            ],
             swiftSettings: releaseSwiftSettings,
             linkerSettings: releaseDeadStripSettings
         ),

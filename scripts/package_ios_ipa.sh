@@ -167,6 +167,21 @@ if [[ -e "$DUP_FW" ]]; then
   exit 1
 fi
 
+echo "==> Verifying localization resource bundles (en, zh-Hans)..."
+for target_bundle in SnirectApp_Snirect.bundle SnirectApp_SnirectCore.bundle; do
+  bundle_dir="$(find "$PAYLOAD_APP" -maxdepth 2 -type d -name "$target_bundle" | head -n 1)"
+  if [[ -z "$bundle_dir" ]]; then
+    echo "error: missing localization resource bundle '$target_bundle' in $PAYLOAD_APP" >&2
+    exit 1
+  fi
+  for lang in en zh-Hans; do
+    if [[ ! -f "$bundle_dir/${lang}.lproj/Localizable.strings" ]]; then
+      echo "error: missing compiled localization table '${lang}.lproj/Localizable.strings' in $bundle_dir" >&2
+      exit 1
+    fi
+  done
+done
+
 if [[ "$HOST_OS" == "Darwin" ]] && command -v otool >/dev/null 2>&1 && command -v install_name_tool >/dev/null 2>&1; then
   if ! otool -l "$TUNNEL_BIN" | grep -Fq "@executable_path/../../Frameworks"; then
     echo "==> Adding LC_RPATH @executable_path/../../Frameworks to SnirectTunnel..."

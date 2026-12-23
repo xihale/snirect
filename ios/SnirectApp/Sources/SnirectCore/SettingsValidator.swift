@@ -30,9 +30,18 @@ public struct DNSValidationResult: Equatable, Sendable {
 }
 
 public enum SettingsValidator {
-    public static let dnsFormatHint = "支持 https://、tls://、quic://、tcp://、udp:// 或 IP/域名（如 https://dns.alidns.com/dns-query、tls://223.5.5.5、1.1.1.1）"
+    public static var dnsFormatHint: String {
+        dnsFormatHint(locale: AppLanguagePreference.resolvedLocale)
+    }
 
-    public static func validatePort(_ raw: String) -> PortValidationResult {
+    public static func dnsFormatHint(locale: Locale) -> String {
+        CoreL10n.string("validator.dns.formatHint", locale: locale)
+    }
+
+    public static func validatePort(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> PortValidationResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return .valid(0)
@@ -41,23 +50,28 @@ public enum SettingsValidator {
               let value = Int(trimmed),
               (0...65535).contains(value)
         else {
-            return .invalid("端口必须为 0 或 1–65535 之间的整数")
+            return .invalid(CoreL10n.string("validator.port.invalid", locale: locale))
         }
         return .valid(value)
     }
 
     /// Validates a DNS upstream entry in alignment with `coredns.NewResolver` (`parseUpstream`),
     /// accepting `https://` (DoH), `tls://` (DoT), `quic://` (DoQ), `tcp://`, `udp://`, or bare IP/host[:port].
-    public static func validateDNSUpstream(_ raw: String) -> DNSValidationResult {
+    public static func validateDNSUpstream(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> DNSValidationResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return .invalid("请输入上游 DNS 地址")
+            return .invalid(CoreL10n.string("validator.dns.empty", locale: locale))
         }
         if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
             || trimmed.rangeOfCharacter(from: .controlCharacters) != nil
         {
-            return .invalid("地址不能包含空格或控制字符")
+            return .invalid(CoreL10n.string("validator.dns.whitespaceOrControl", locale: locale))
         }
+
+        let hint = dnsFormatHint(locale: locale)
 
         if let schemeRange = trimmed.range(of: "://") {
             let scheme = String(trimmed[..<schemeRange.lowerBound]).lowercased()
@@ -65,34 +79,37 @@ public enum SettingsValidator {
 
             switch scheme {
             case "https":
-                return validateDoHURL(trimmed)
+                return validateDoHURL(trimmed, locale: locale)
             case "tls", "quic", "tcp", "udp":
                 guard !remainder.isEmpty else {
-                    return .invalid("缺少服务器主机或 IP 地址")
+                    return .invalid(CoreL10n.string("validator.dns.missingHost", locale: locale))
                 }
                 if remainder.contains("/") || remainder.contains("?") || remainder.contains("#") {
-                    return .invalid("\(scheme):// 地址不能包含路径，请仅填写主机或 IP（可选端口）")
+                    return .invalid(CoreL10n.format("validator.dns.schemeNoPath", locale: locale, scheme))
                 }
                 guard isValidHostOrHostPort(remainder) else {
-                    return .invalid("主机或端口格式无效。\(dnsFormatHint)")
+                    return .invalid(CoreL10n.format("validator.dns.invalidHostOrPort", locale: locale, hint))
                 }
                 return .valid(trimmed)
             default:
-                return .invalid("不支持的协议「\(scheme)://」。\(dnsFormatHint)")
+                return .invalid(CoreL10n.format("validator.dns.unsupportedScheme", locale: locale, scheme, hint))
             }
         }
 
         if trimmed.contains("/") || trimmed.contains("?") || trimmed.contains("#") {
-            return .invalid("裸主机地址不能包含路径；若使用 DoH 请以 https:// 开头")
+            return .invalid(CoreL10n.string("validator.dns.bareHostNoPath", locale: locale))
         }
 
         guard isValidHostOrHostPort(trimmed) else {
-            return .invalid("格式无效。\(dnsFormatHint)")
+            return .invalid(CoreL10n.format("validator.dns.invalidFormat", locale: locale, hint))
         }
         return .valid(trimmed)
     }
 
-    public static func validateBootstrapDNSList(_ raw: String) -> (isValid: Bool, entries: [String], errorMessage: String?) {
+    public static func validateBootstrapDNSList(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> (isValid: Bool, entries: [String], errorMessage: String?) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return (true, [], nil)
@@ -102,9 +119,14 @@ public enum SettingsValidator {
             .filter { !$0.isEmpty }
 
         for entry in parts {
-            let result = validateDNSUpstream(entry)
+            let result = validateDNSUpstream(entry, locale: locale)
             if !result.isValid {
-                return (false, [], "引导 DNS「\(entry)」无效：\(result.errorMessage ?? "格式错误")")
+                let reason = result.errorMessage ?? CoreL10n.string("validator.dns.genericFormatError", locale: locale)
+                return (
+                    false,
+                    [],
+                    CoreL10n.format("validator.dns.bootstrapInvalid", locale: locale, entry, reason)
+                )
             }
         }
         return (true, parts, nil)
@@ -112,20 +134,20 @@ public enum SettingsValidator {
 
     // MARK: - Private Helpers
 
-    private static func validateDoHURL(_ raw: String) -> DNSValidationResult {
+    private static func validateDoHURL(_ raw: String, locale: Locale) -> DNSValidationResult {
         guard let components = URLComponents(string: raw),
               components.scheme?.lowercased() == "https",
               let host = components.host,
               !host.isEmpty
         else {
-            return .invalid("DoH 地址格式无效，示例：https://dns.alidns.com/dns-query")
+            return .invalid(CoreL10n.string("validator.dns.dohInvalidURL", locale: locale))
         }
         if let port = components.port, !(1...65535).contains(port) {
-            return .invalid("端口必须在 1–65535 之间")
+            return .invalid(CoreL10n.string("validator.dns.portRange", locale: locale))
         }
         let bareHost = stripIPv6Brackets(host)
         guard isValidIPv4(bareHost) || isValidIPv6(bareHost) || isValidDomain(bareHost) else {
-            return .invalid("DoH 主机名无效，示例：https://dns.alidns.com/dns-query")
+            return .invalid(CoreL10n.string("validator.dns.dohInvalidHost", locale: locale))
         }
         return .valid(raw)
     }

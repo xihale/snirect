@@ -4,6 +4,7 @@ import SwiftUI
 struct CASetupSheet: View {
     @EnvironmentObject private var vpn: VPNManager
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
 
     var body: some View {
         NavigationStack {
@@ -29,7 +30,7 @@ struct CASetupSheet: View {
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    Button(L10n.string("action.done", locale: locale)) { dismiss() }
                         .fontWeight(.semibold)
                 }
             }
@@ -49,7 +50,7 @@ struct CASetupSheet: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("安装并信任 Root CA")
+            Text(L10n.string("caSetup.title", locale: locale))
                 .font(.title2.weight(.bold))
                 .foregroundStyle(Color.primary)
 
@@ -64,17 +65,17 @@ struct CASetupSheet: View {
             case .trusted:
                 Image(systemName: "checkmark.seal.fill")
                     .font(.caption.weight(.semibold))
-                Text("已信任")
+                Text(vpn.caTrustStatus.displayName(locale: locale))
                     .font(.caption.weight(.semibold))
             case .untrusted, .notGenerated:
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.semibold))
-                Text(vpn.caTrustStatus.displayName)
+                Text(vpn.caTrustStatus.displayName(locale: locale))
                     .font(.caption.weight(.semibold))
             case .unknown:
                 ProgressView()
                     .controlSize(.mini)
-                Text("正在检测")
+                Text(L10n.string("caSetup.status.checking", locale: locale))
                     .font(.caption.weight(.semibold))
             }
         }
@@ -110,10 +111,10 @@ struct CASetupSheet: View {
                 .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Root CA 已受信任")
+                Text(L10n.string("caSetup.trusted.title", locale: locale))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.primary)
-                Text("HTTPS 代理证书已配置完成，现在可以返回概览连接并正常浏览网页。")
+                Text(L10n.string("caSetup.trusted.subtitle", locale: locale))
                     .font(.footnote)
                     .foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -133,11 +134,11 @@ struct CASetupSheet: View {
     private var step1Card: some View {
         stepCard {
             VStack(alignment: .leading, spacing: 10) {
-                Text("1. 下载配置描述文件")
+                Text(L10n.string("caSetup.step1.title", locale: locale))
                     .font(.headline)
                     .foregroundStyle(Color.primary)
 
-                Text("点击下方按钮，将通过 Safari 下载 Snirect Root CA 配置描述文件。")
+                Text(L10n.string("caSetup.step1.description", locale: locale))
                     .font(.subheadline)
                     .foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -145,7 +146,7 @@ struct CASetupSheet: View {
                 Button {
                     vpn.installRootCA()
                 } label: {
-                    Label("下载描述文件", systemImage: "arrow.down.circle")
+                    Label(L10n.string("caSetup.step1.download", locale: locale), systemImage: "arrow.down.circle")
                 }
                 .buttonStyle(PrimaryButtonStyle())
                 .padding(.top, 2)
@@ -178,7 +179,7 @@ struct CASetupSheet: View {
                 Button {
                     vpn.openCertServerURL()
                 } label: {
-                    Label("重新打开 Safari", systemImage: "safari")
+                    Label(L10n.string("caSetup.server.reopenSafari", locale: locale), systemImage: "safari")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.accent)
                         .padding(.horizontal, 10)
@@ -192,7 +193,7 @@ struct CASetupSheet: View {
                 Button {
                     vpn.stopCertServer()
                 } label: {
-                    Text("停止服务")
+                    Text(L10n.string("caSetup.server.stop", locale: locale))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.danger)
                         .padding(.horizontal, 10)
@@ -202,7 +203,7 @@ struct CASetupSheet: View {
                 .buttonStyle(.plain)
             }
 
-            Text("本地安装服务将在 5 分钟后自动停止")
+            Text(L10n.string("caSetup.server.autoStop", locale: locale))
                 .font(.caption2)
                 .foregroundStyle(Theme.secondary)
         }
@@ -211,7 +212,7 @@ struct CASetupSheet: View {
     private var step2Card: some View {
         stepCard {
             VStack(alignment: .leading, spacing: 8) {
-                Text("2. 安装描述文件")
+                Text(L10n.string("caSetup.step2.title", locale: locale))
                     .font(.headline)
                     .foregroundStyle(Color.primary)
 
@@ -224,18 +225,18 @@ struct CASetupSheet: View {
     }
 
     private var step2Description: Text {
-        let prefix = Text("打开系统设置，前往 ")
-        let path: Text = Text("设置 > 通用 > VPN与设备管理 > Snirect Root CA")
+        let prefix = Text(L10n.string("caSetup.step2.prefix", locale: locale))
+        let path: Text = Text(L10n.string("caSetup.step2.path", locale: locale))
             .fontWeight(.semibold)
             .foregroundStyle(Color.primary)
-        let suffix = Text(" 并点击右上角“安装”。")
+        let suffix = Text(L10n.string("caSetup.step2.suffix", locale: locale))
         return prefix + path + suffix
     }
 
     private var step3Card: some View {
         stepCard {
             VStack(alignment: .leading, spacing: 8) {
-                Text("3. 开启完全信任")
+                Text(L10n.string("caSetup.step3.title", locale: locale))
                     .font(.headline)
                     .foregroundStyle(Color.primary)
 
@@ -248,11 +249,11 @@ struct CASetupSheet: View {
     }
 
     private var step3Description: Text {
-        let prefix = Text("前往 ")
-        let path: Text = Text("设置 > 通用 > 关于本机 > 证书信任设置")
+        let prefix = Text(L10n.string("caSetup.step3.prefix", locale: locale))
+        let path: Text = Text(L10n.string("caSetup.step3.path", locale: locale))
             .fontWeight(.semibold)
             .foregroundStyle(Color.primary)
-        let suffix = Text("，找到 Snirect Root CA 并开启完全信任开关。")
+        let suffix = Text(L10n.string("caSetup.step3.suffix", locale: locale))
         return prefix + path + suffix
     }
 
@@ -282,7 +283,10 @@ struct CASetupSheet: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text(vpn.isCheckingCATrust ? "正在检测…" : "重新检测信任状态")
+                    Text(L10n.string(
+                        vpn.isCheckingCATrust ? "caSetup.bottom.checking" : "caSetup.bottom.recheck",
+                        locale: locale
+                    ))
                         .font(.subheadline.weight(.semibold))
                 }
                 .foregroundStyle(Color.primary)
@@ -293,7 +297,7 @@ struct CASetupSheet: View {
             .buttonStyle(.plain)
             .disabled(vpn.isCheckingCATrust)
 
-            Text("返回应用时将自动检测证书状态")
+            Text(L10n.string("caSetup.bottom.autoCheckHint", locale: locale))
                 .font(.caption)
                 .foregroundStyle(Theme.secondary)
                 .multilineTextAlignment(.center)
