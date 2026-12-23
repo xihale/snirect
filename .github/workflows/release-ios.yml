@@ -13,13 +13,17 @@ on:
         default: "ios-v0.1.0-beta.1"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-release:
     name: Build and Release
     runs-on: macos-15
     timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -57,6 +61,12 @@ jobs:
           name: snirect-ios-ipa
           path: dist/*
           retention-days: 7
+
+      - name: Attest Build Provenance
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
