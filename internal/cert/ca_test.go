@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -270,19 +272,38 @@ func TestGetCertificate_ExpiredCacheEntry(t *testing.T) {
 	}
 }
 
-// TestCertificateManager_Close tests that Close stops the cleanup routine without panic.
+// TestCertificateManager_Close tests that NewCertificateManager starts no background
+// cleanup goroutine (on both generate and load paths) and Close is safe to call repeatedly.
 func TestCertificateManager_Close(t *testing.T) {
 	tmpDir := t.TempDir()
 	caCertPath := tmpDir + "/root.crt"
 	caKeyPath := tmpDir + "/root.key"
 
-	cm, err := NewCertificateManager(caCertPath, caKeyPath)
+	// Generate new CA path
+	cm1, err := NewCertificateManager(caCertPath, caKeyPath)
 	if err != nil {
-		t.Fatalf("NewCertificateManager failed: %v", err)
+		t.Fatalf("NewCertificateManager (generate) failed: %v", err)
 	}
-	// Close should not panic
-	if err := cm.Close(); err != nil {
-		t.Error("Close returned error:", err)
+	// Load existing CA path
+	cm2, err := NewCertificateManager(caCertPath, caKeyPath)
+	if err != nil {
+		t.Fatalf("NewCertificateManager (load) failed: %v", err)
+	}
+
+	buf := make([]byte, 1<<16)
+	n := runtime.Stack(buf, true)
+	if strings.Contains(string(buf[:n]), "cleanupRoutine") {
+		t.Fatalf("unexpected cleanupRoutine goroutine found in stack dump")
+	}
+
+	// Repeated Close calls should return nil without panicking.
+	for i := 0; i < 2; i++ {
+		if err := cm1.Close(); err != nil {
+			t.Errorf("cm1.Close call %d returned error: %v", i+1, err)
+		}
+		if err := cm2.Close(); err != nil {
+			t.Errorf("cm2.Close call %d returned error: %v", i+1, err)
+		}
 	}
 }
 

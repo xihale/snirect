@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -80,10 +81,11 @@ type ruleSyncResponse struct {
 }
 
 type startProxyResponse struct {
-	OK    bool   `json:"ok"`
-	Port  int    `json:"port,omitempty"`
-	Addr  string `json:"addr,omitempty"`
-	Error string `json:"error,omitempty"`
+	OK           bool     `json:"ok"`
+	Port         int      `json:"port,omitempty"`
+	Addr         string   `json:"addr,omitempty"`
+	MatchDomains []string `json:"match_domains,omitempty"`
+	Error        string   `json:"error,omitempty"`
 }
 
 type simpleResponse struct {
@@ -113,13 +115,14 @@ type checkUpdateResponse struct {
 }
 
 type coreEngine struct {
-	mu        sync.Mutex
-	dataDir   string
-	running   bool
-	port      int
-	addr      string
-	startedAt time.Time
-	lastError string
+	mu           sync.Mutex
+	dataDir      string
+	running      bool
+	port         int
+	addr         string
+	matchDomains []string
+	startedAt    time.Time
+	lastError    string
 
 	proxyServer *proxy.ProxyServer
 	resolver    *coredns.Resolver
@@ -138,6 +141,8 @@ type coreEngine struct {
 
 	newUpdateClient   func() *update.Client                     // optional override for tests
 	newRuleSyncClient func(*rules.Rules) *update.RuleSyncClient // optional override for tests
+	loadRules         func() (*rules.Rules, error)              // optional override for tests
+	hookDomains       func() []string                           // optional override for tests
 }
 
 var defaultEngine = &coreEngine{}
@@ -232,6 +237,69 @@ func (e *coreEngine) buildCoreConfig(rawJSON string) (*config.Config, error) {
 	}, nil
 }
 
+// buildMatchDomains combines the minimized suffix and exact host lists from
+// Rules.ExportDomains with any built-in site hook domains not already covered
+// by a rule suffix. Empty entries and bare IP literals are excluded because
+// NEProxySettings.matchDomains matches domain suffixes.
+func buildMatchDomains(loadedRules *rules.Rules, hookDomains []string) []string {
+	normalizeDomain := func(raw string) string {
+		d := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(raw, ".")))
+		switch {
+		case strings.HasPrefix(d, "*."):
+			d = d[2:]
+		case strings.HasPrefix(d, "*"):
+			d = d[1:]
+		}
+		if d == "" || net.ParseIP(d) != nil {
+			return ""
+		}
+		return d
+	}
+
+	var suffixes, exacts []string
+	if loadedRules != nil {
+		suffixes, exacts = loadedRules.ExportDomains()
+	}
+
+	domainSet := make(map[string]struct{}, len(suffixes)+len(exacts)+len(hookDomains))
+	suffixSet := make(map[string]struct{}, len(suffixes))
+
+	for _, raw := range suffixes {
+		if d := normalizeDomain(raw); d != "" {
+			suffixSet[d] = struct{}{}
+			domainSet[d] = struct{}{}
+		}
+	}
+	for _, raw := range exacts {
+		if d := normalizeDomain(raw); d != "" {
+			domainSet[d] = struct{}{}
+		}
+	}
+	for _, raw := range hookDomains {
+		d := normalizeDomain(raw)
+		if d == "" {
+			continue
+		}
+		covered := false
+		for s := range suffixSet {
+			if d == s || strings.HasSuffix(d, "."+s) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			domainSet[d] = struct{}{}
+		}
+	}
+
+	out := make([]string, 0, len(domainSet))
+	for d := range domainSet {
+		out = append(out, d)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (e *coreEngine) startProxy(configJSON string) string {
 	installLogSink()
 	applyMemoryTuning()
@@ -240,11 +308,13 @@ func (e *coreEngine) startProxy(configJSON string) string {
 	if e.running {
 		port := e.port
 		addr := e.addr
+		matchDomains := append([]string(nil), e.matchDomains...)
 		e.mu.Unlock()
 		return mustMarshalJSON(startProxyResponse{
-			OK:   true,
-			Port: port,
-			Addr: addr,
+			OK:           true,
+			Port:         port,
+			Addr:         addr,
+			MatchDomains: matchDomains,
 		})
 	}
 	dataDir := e.resolvedDataDirLocked()
@@ -273,14 +343,31 @@ func (e *coreEngine) startProxy(configJSON string) string {
 		return fail(fmt.Errorf("create data dir: %w", err))
 	}
 
-	ruleOpts := e.buildRuleLoadOptions(dataDir, parsedIC.CustomRulesPath, parsedIC.CustomRulesJSON, parsedIC.ExcludeDomains)
-	loadedRules, err := rules.LoadLayered(ruleOpts)
-	if err != nil {
-		logger.Control().Warn("iOS layered rules load failed; falling back to built-in rules", "error", err)
-		loadedRules, err = rules.LoadRules()
+	var loadedRules *rules.Rules
+	if e.loadRules != nil {
+		loadedRules, err = e.loadRules()
 		if err != nil {
-			return fail(fmt.Errorf("load built-in rules: %w", err))
+			return fail(fmt.Errorf("load rules: %w", err))
 		}
+	} else {
+		ruleOpts := e.buildRuleLoadOptions(dataDir, parsedIC.CustomRulesPath, parsedIC.CustomRulesJSON, parsedIC.ExcludeDomains)
+		loadedRules, err = rules.LoadLayered(ruleOpts)
+		if err != nil {
+			logger.Control().Warn("iOS layered rules load failed; falling back to built-in rules", "error", err)
+			loadedRules, err = rules.LoadRules()
+			if err != nil {
+				return fail(fmt.Errorf("load built-in rules: %w", err))
+			}
+		}
+	}
+
+	hookDomainsFn := e.hookDomains
+	if hookDomainsFn == nil {
+		hookDomainsFn = proxy.HookDomains
+	}
+	matchDomains := buildMatchDomains(loadedRules, hookDomainsFn())
+	if len(matchDomains) == 0 {
+		return fail(errors.New("exported match domain list is empty"))
 	}
 
 	resolver := coredns.NewResolver(coreCfg, loadedRules)
@@ -316,13 +403,19 @@ func (e *coreEngine) startProxy(configJSON string) string {
 		// Another concurrent caller won the race; tear down our newly bound instance.
 		existingPort := e.port
 		existingAddr := e.addr
+		existingDomains := append([]string(nil), e.matchDomains...)
 		e.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = ps.Shutdown(ctx)
 		cancel()
 		_ = ca.Close()
 		_ = resolver.Close()
-		return mustMarshalJSON(startProxyResponse{OK: true, Port: existingPort, Addr: existingAddr})
+		return mustMarshalJSON(startProxyResponse{
+			OK:           true,
+			Port:         existingPort,
+			Addr:         existingAddr,
+			MatchDomains: existingDomains,
+		})
 	}
 	e.proxyServer = ps
 	e.resolver = resolver
@@ -336,11 +429,12 @@ func (e *coreEngine) startProxy(configJSON string) string {
 	e.running = true
 	e.port = port
 	e.addr = addr
+	e.matchDomains = append([]string(nil), matchDomains...)
 	e.startedAt = time.Now()
 	e.lastError = ""
 	e.mu.Unlock()
 
-	logger.Control().Info("iOS proxy started", "addr", addr)
+	logger.Control().Info("iOS proxy started", "addr", addr, "match_domains", len(matchDomains))
 
 	go func() {
 		defer close(done)
@@ -357,9 +451,10 @@ func (e *coreEngine) startProxy(configJSON string) string {
 	}()
 
 	return mustMarshalJSON(startProxyResponse{
-		OK:   true,
-		Port: port,
-		Addr: addr,
+		OK:           true,
+		Port:         port,
+		Addr:         addr,
+		MatchDomains: matchDomains,
 	})
 }
 
@@ -381,6 +476,7 @@ func (e *coreEngine) stopProxy() string {
 	e.running = false
 	e.port = 0
 	e.addr = ""
+	e.matchDomains = nil
 	e.startedAt = time.Time{}
 	e.mu.Unlock()
 
@@ -458,26 +554,6 @@ func (e *coreEngine) getCACertPEM() string {
 		return ""
 	}
 	return string(pemBytes)
-}
-
-func (e *coreEngine) getMobileConfig() string {
-	pemBytes, err := e.loadCACertPEM()
-	if err != nil {
-		e.mu.Lock()
-		e.lastError = err.Error()
-		e.mu.Unlock()
-		logger.System().Error("load CA for mobileconfig failed", "error", err)
-		return ""
-	}
-	xmlStr, err := buildMobileConfig(pemBytes)
-	if err != nil {
-		e.mu.Lock()
-		e.lastError = err.Error()
-		e.mu.Unlock()
-		logger.System().Error("build mobileconfig failed", "error", err)
-		return ""
-	}
-	return xmlStr
 }
 
 func (e *coreEngine) getStatus() string {

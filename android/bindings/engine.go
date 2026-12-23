@@ -49,7 +49,7 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 	// without a usable bootstrap — otherwise the warning was a lie.
 	hasHostname := false
 	for _, ns := range config.NameServers {
-		if isHostnameUpstream(ns) {
+		if strings.TrimSpace(ns) != "" && coredns.IsHostnameEndpoint(ns) {
 			hasHostname = true
 			break
 		}
@@ -88,38 +88,9 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 	return coreCfg, resolver, rules, bypass, nil
 }
 
-// isHostnameUpstream reports whether a nameserver entry is an http(s)/tls
-// upstream whose host is a name rather than an IP literal. Plain UDP/TCP
-// entries default to IP literals in practice and are not warned about here.
-func isHostnameUpstream(ns string) bool {
-	lower := strings.ToLower(ns)
-	var rest string
-	switch {
-	case strings.HasPrefix(lower, "https://"):
-		rest = ns[len("https://"):]
-	case strings.HasPrefix(lower, "http://"):
-		rest = ns[len("http://"):]
-	case strings.HasPrefix(lower, "tls://"):
-		rest = ns[len("tls://"):]
-	default:
-		return false
-	}
-	if i := strings.IndexAny(rest, "/"); i >= 0 {
-		rest = rest[:i] // strip the DoH path
-	}
-	if host, _, err := net.SplitHostPort(rest); err == nil {
-		rest = host // strip :853 etc.
-	} else {
-		// A bracketed IPv6 literal without a port ("https://[::1]/dns-query")
-		// fails SplitHostPort; trim the brackets so it is not miswarned.
-		rest = strings.Trim(rest, "[]")
-	}
-	return net.ParseIP(strings.TrimSpace(rest)) == nil
-}
-
 func hasIPLiteralBootstrap(servers []string) bool {
 	for _, ns := range servers {
-		if strings.TrimSpace(ns) != "" && !isHostnameUpstream(ns) {
+		if strings.TrimSpace(ns) != "" && !coredns.IsHostnameEndpoint(ns) {
 			return true
 		}
 	}

@@ -86,3 +86,19 @@ func TestGithubHookContract(t *testing.T) {
 		t.Error("interceptsH1() = false, want true")
 	}
 }
+
+func TestHookDomains(t *testing.T) {
+	domains := HookDomains()
+	want := []string{"codeload.github.com", "github.com", "www.github.com"}
+	if len(domains) != len(want) {
+		t.Fatalf("HookDomains() = %v, want %v", domains, want)
+	}
+	for i, d := range domains {
+		if d != want[i] {
+			t.Errorf("HookDomains()[%d] = %q, want %q", i, d, want[i])
+		}
+		if tunnelHookFor(d, "") == nil {
+			t.Errorf("HookDomains() returned %q which is not matched by tunnelHookFor", d)
+		}
+	}
+}
