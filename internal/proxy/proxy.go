@@ -67,6 +67,10 @@ type ProxyServer struct {
 	// looping back into the capture route.
 	outboundDialer *net.Dialer
 
+	// dialOutboundOverride is an optional test-only hook to redirect upstream
+	// dials (e.g., port 443 MITM tests without CAP_NET_BIND_SERVICE).
+	dialOutboundOverride func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error)
+
 	// internalAuthToken, when non-empty (mobile only), is a per-session secret
 	// required on the X-Snirect-Token header of incoming CONNECT requests.
 	// Requests missing or presenting a non-matching token are rejected with
@@ -127,6 +131,14 @@ func (s *ProxyServer) SetSessionCacheSize(n int) {
 	s.sessionCacheSize = n
 }
 
+// SessionCacheSize returns the effective upstream TLS session cache capacity.
+func (s *ProxyServer) SessionCacheSize() int {
+	if s.sessionCacheSize > 0 {
+		return s.sessionCacheSize
+	}
+	return defaultSessionCacheSize
+}
+
 // SetCertVerifyCacheSize sets the LRU capacity for the upstream certificate
 // verification cache. A non-positive value uses the default (1024).
 // Must be called before Listen/Serve.
@@ -134,13 +146,17 @@ func (s *ProxyServer) SetCertVerifyCacheSize(n int) {
 	s.certCacheSize = n
 }
 
+// CertVerifyCacheSize returns the effective upstream certificate verification cache capacity.
+func (s *ProxyServer) CertVerifyCacheSize() int {
+	if s.certCacheSize > 0 {
+		return s.certCacheSize
+	}
+	return defaultCertVerifyCacheSize
+}
+
 func (s *ProxyServer) certVerifyCache() *certVerifyCache {
 	s.certCacheOnce.Do(func() {
-		size := s.certCacheSize
-		if size <= 0 {
-			size = defaultCertVerifyCacheSize
-		}
-		s.certCache = newCertVerifyCache(size, defaultCertVerifyCacheTTL)
+		s.certCache = newCertVerifyCache(s.CertVerifyCacheSize(), defaultCertVerifyCacheTTL)
 	})
 	return s.certCache
 }
@@ -153,13 +169,14 @@ func (s *ProxyServer) SetIdleTimeout(d time.Duration) {
 	s.idleTimeout = d
 }
 
+// IdleTimeout returns the effective tunnel idle timeout.
+func (s *ProxyServer) IdleTimeout() time.Duration {
+	return s.effectiveIdleTimeout()
+}
+
 func (s *ProxyServer) clientSessionCache() tls.ClientSessionCache {
 	s.upstreamCacheOnce.Do(func() {
-		size := s.sessionCacheSize
-		if size <= 0 {
-			size = defaultSessionCacheSize
-		}
-		s.upstreamCache = tls.NewLRUClientSessionCache(size)
+		s.upstreamCache = tls.NewLRUClientSessionCache(s.SessionCacheSize())
 	})
 	return s.upstreamCache
 }
@@ -257,6 +274,9 @@ func (s *ProxyServer) hasValidInternalAuth(r *http.Request) bool {
 // otherwise a fresh net.Dialer with the configured dial timeout. The injected
 // dialer's own Control hook (e.g. VpnService.protect) is preserved.
 func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	if s.dialOutboundOverride != nil {
+		return s.dialOutboundOverride(ctx, addr, timeout)
+	}
 	if s.outboundDialer != nil {
 		// Honor the per-call timeout without clobbering the injected dialer's
 		// Control/KeepAlive config: copy and override Timeout only.
@@ -464,10 +484,64 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var uid int
+	var src string
+	if s.hasValidInternalAuth(r) {
+		uid = clientUID(r)
+		src = r.Header.Get("X-Snirect-Src")
+	}
+
+	s.handleConn(r.Context(), clientConn, host, port, r.RemoteAddr, uid, src)
+}
+
+// HandleTransparentConn handles an in-process raw TCP connection (such as a
+// TUN flow accepted by gVisor netstack) directly through the proxy's SNI
+// peeking, MITM, and direct-tunnel pipeline without an HTTP CONNECT hop.
+// It takes ownership of clientConn and always closes it before returning.
+// dstHost and dstPort identify the original destination; src is the optional
+// client source "ip:port" tuple and uid is the optional owning app UID for
+// OnClientCertReject attribution.
+func (s *ProxyServer) HandleTransparentConn(clientConn net.Conn, dstHost, dstPort, src string, uid int) {
+	if clientConn == nil {
+		return
+	}
+	ctx := s.serverContext()
+
+	if s.semaphore != nil {
+		select {
+		case s.semaphore <- struct{}{}:
+			defer func() { <-s.semaphore }()
+		case <-ctx.Done():
+			_ = clientConn.Close()
+			return
+		}
+	}
+
+	if !s.trackHijackedConn(clientConn) {
+		_ = clientConn.Close()
+		return
+	}
+	defer s.untrackHijackedConn(clientConn)
+
+	if dstPort == "" {
+		dstPort = "443"
+	}
+	clientAddr := src
+	if clientAddr == "" && clientConn.RemoteAddr() != nil {
+		clientAddr = clientConn.RemoteAddr().String()
+	}
+
+	s.handleConn(ctx, clientConn, dstHost, dstPort, clientAddr, uid, src)
+}
+
+// handleConn runs the shared post-hijack SNI peeking, MITM/ALPN, site-hook,
+// and direct-tunnel pipeline for both HTTP CONNECT and in-process transparent
+// connections. It always closes clientConn before returning.
+func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host, port, clientAddr string, uid int, src string) {
 	// 3. Determine if we should intercept (MITM). Transparent flows carry a
-	//    bare address (tun2socks CONNECT synthesis), so the hostname rules are
-	//    keyed on the ClientHello SNI: peek it first and route by it. The
-	//    replay conn keeps the stream intact whichever branch runs.
+	//    bare address, so the hostname rules are keyed on the ClientHello SNI:
+	//    peek it first and route by it. The replay conn keeps the stream
+	//    intact whichever branch runs.
 	if net.ParseIP(host) != nil && port == "443" {
 		_ = clientConn.SetReadDeadline(time.Now().Add(s.dialTimeout()))
 		replay, sni, perr := peekClientHelloSNI(clientConn)
@@ -481,15 +555,15 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 			}
 			// Not a TLS ClientHello — splice through untouched (desktop
 			// direct-tunnel semantics for rule-less hosts).
-			s.directTunnel(r.Context(), replay, host, port)
+			s.directTunnel(ctx, replay, host, port)
 			return
 		}
 		if !s.shouldIntercept(sni, port) {
-			s.directTunnel(r.Context(), replay, host, port)
+			s.directTunnel(ctx, replay, host, port)
 			return
 		}
 	} else if !s.shouldIntercept(host, port) {
-		s.directTunnel(r.Context(), clientConn, host, port)
+		s.directTunnel(ctx, clientConn, host, port)
 		return
 	}
 
@@ -507,12 +581,6 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// handshake abort after this is the client rejecting our cert (pinning),
 	// not a broken upstream.
 	servedCert := false
-	var uid int
-	var src string
-	if s.hasValidInternalAuth(r) {
-		uid = clientUID(r)
-		src = r.Header.Get("X-Snirect-Src")
-	}
 	ticketKeys := s.sessionTicketKeys()
 
 	clientTLS := &tls.Config{
@@ -533,7 +601,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 					offer = pinned
 				}
 			}
-			rc, err := s.connectToRemote(r.Context(), host, port, r.RemoteAddr, clientSNI, targetSNI, offer)
+			rc, err := s.connectToRemote(ctx, host, port, clientAddr, clientSNI, targetSNI, offer)
 			if err != nil {
 				return nil, err // connectToRemote already logged (DNS/dial/handshake)
 			}
@@ -590,8 +658,8 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// upstream connect + cert verification; on its failure the handshake
 	// aborts and we clean up any half-opened upstream connection.
 	tlsClientConn := tls.Server(clientConn, clientTLS)
-	hsCtx, hsCancel := context.WithTimeout(r.Context(), s.dialTimeout())
-	err = tlsClientConn.HandshakeContext(hsCtx)
+	hsCtx, hsCancel := context.WithTimeout(ctx, s.dialTimeout())
+	err := tlsClientConn.HandshakeContext(hsCtx)
 	hsCancel()
 	if err != nil {
 		// A pinned client rejects our leaf cert and hangs up (EOF/ECONNRESET/EPIPE),
@@ -624,7 +692,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		clientSNI = host
 	}
 	if matchedHook != nil && matchedHook.interceptsH1() {
-		matchedHook.serveH1(s, tlsClientConn, remoteConn, clientSNI, r.RemoteAddr, r.Context())
+		matchedHook.serveH1(s, tlsClientConn, remoteConn, clientSNI, clientAddr, ctx)
 		return
 	}
 	s.tunnel(tlsClientConn, remoteConn)
@@ -796,7 +864,10 @@ func (s *ProxyServer) verifyServerCert(conn TLSConnection, hostname, targetSNI s
 }
 
 func (s *ProxyServer) directTunnel(ctx context.Context, clientConn net.Conn, host, port string) {
-	clientIP, _, _ := net.SplitHostPort(clientConn.RemoteAddr().String())
+	var clientIP string
+	if ra := clientConn.RemoteAddr(); ra != nil {
+		clientIP, _, _ = net.SplitHostPort(ra.String())
+	}
 	remoteIP, err := s.Resolver.Resolve(ctx, host, net.ParseIP(clientIP))
 	if err != nil {
 		logger.DNS().Warn("DNS resolution failed", "host", host, "error", err)

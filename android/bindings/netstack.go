@@ -1,32 +1,25 @@
 package core
 
 // This file is the only mobile-specific networking code. It is a deliberately
-// thin tun2socks bridge: a gVisor netstack that terminates the TUN FD's IP
-// flows and relays every TCP stream into the local proxy.ProxyServer
-// (127.0.0.1:<port>), where the real SNI-rewrite + MITM + cert-verify pipeline
-// runs — identical to desktop.
+// thin netstack bridge: a gVisor netstack that terminates the TUN FD's IP
+// flows and hands every TCP stream directly in process to proxy.ProxyServer
+// (HandleTransparentConn), where the real SNI-rewrite + MITM + cert-verify
+// pipeline runs — identical to desktop, with zero loopback TCP hop.
 //
 // Why not MITM inside the netstack (the old core/tun design)?
-//   core deleted tun/ entirely (HTTP-proxy mode is now the sole capture path).
-//   Re-implementing MITM here would fork the network stack away from core,
-//   which violates the workspace boundary rule. Relaying to the in-process
-//   proxy keeps one source of truth for the SNI/cert path.
+//   Re-implementing MITM here would fork the network stack away from core.
+//   Handing each accepted gonet.TCPConn directly to ProxyServer keeps one
+//   source of truth for the SNI/cert path while avoiding loopback sockets,
+//   synthesized HTTP CONNECT framing, and redundant copy goroutines/buffers.
 //
-// CONNECT synthesis (audit B1): TUN-captured apps speak raw TCP to the original
-// destination — they never issue an HTTP CONNECT, so a blind byte pipe into the
-// proxy's http.Server could never work (the TLS ClientHello was parsed as a
-// request line and 400'd). The relay therefore captures the original
-// destination from the forwarder request (r.ID().LocalAddress/LocalPort),
-// dials the local proxy, and opens the flow with a synthesized
-// "CONNECT <ip>:<port> HTTP/1.1". From there the app's bytes flow through the
-// proxy's handleConnect exactly like a desktop browser's CONNECT — SNI is read
-// from the ClientHello, so hostname rules keep working untouched.
-//
-// DNS: captured :53 UDP packets are forwarded to the shared resolver's backend
-// (which already dials upstream over the protect() bypass dialer), so
+// DNS & QUIC: captured :53 UDP packets are forwarded to the shared resolver's
+// backend (which already dials upstream over the protect() bypass dialer), so
 // TUN-captured apps get unpolluted resolution. Failures answer SERVFAIL so
-// clients retry/fallback instead of hanging on a black hole (audit B2). This
-// mirrors the deleted core/tun/dns.go behavior.
+// clients retry/fallback instead of hanging on a black hole (audit B2).
+// Captured :443 UDP packets (QUIC) trigger a rate-limited ICMPv4/ICMPv6 Port
+// Unreachable reply so mobile browsers and apps immediately fall back to TCP
+// instead of waiting on QUIC retransmission timeouts. Other non-53 UDP packets
+// are silently dropped.
 //
 // Fatal errors: a TUN read/write error means the engine is dead (interface
 // torn down, oversized packet against a smaller VpnService MTU, ...). The
@@ -35,7 +28,6 @@ package core
 // (audit B3 — the old code returned nil and the UI kept showing ACTIVE).
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -47,6 +39,7 @@ import (
 
 	coreconfig "github.com/xihale/snirect/internal/config"
 	coredns "github.com/xihale/snirect/internal/dns"
+	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
 
 	"github.com/miekg/dns"
@@ -73,20 +66,68 @@ type tunFile interface {
 	io.Closer
 }
 
-// netstackBridge pumps packets between a TUN file and a gVisor stack, relaying
-// TCP flows into the local proxy via synthesized CONNECT requests and
-// answering DNS via the shared resolver.
+const (
+	quicRejectRatePerSec = 50
+	quicRejectBurst      = 20
+)
+
+// icmpRateLimiter is a lightweight token bucket that caps ICMP Port Unreachable
+// replies generated for QUIC (UDP :443) so UDP floods cannot cause CPU spikes
+// or TUN write saturation.
+type icmpRateLimiter struct {
+	mu         sync.Mutex
+	ratePerSec float64
+	burst      float64
+	tokens     float64
+	last       time.Time
+	now        func() time.Time
+}
+
+func newICMPRateLimiter(ratePerSec, burst float64, now func() time.Time) *icmpRateLimiter {
+	if now == nil {
+		now = time.Now
+	}
+	return &icmpRateLimiter{
+		ratePerSec: ratePerSec,
+		burst:      burst,
+		tokens:     burst,
+		last:       now(),
+		now:        now,
+	}
+}
+
+func (l *icmpRateLimiter) Allow() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if elapsed := now.Sub(l.last).Seconds(); elapsed > 0 {
+		l.tokens += elapsed * l.ratePerSec
+		if l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+		l.last = now
+	}
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+// netstackBridge pumps packets between a TUN file and a gVisor stack, handing
+// TCP flows directly into ProxyServer in process, answering DNS via the shared
+// resolver, and fast-rejecting QUIC UDP :443 with rate-limited ICMP Port
+// Unreachable replies.
 type netstackBridge struct {
-	f         tunFile
-	localPort int // the proxy.ProxyServer's listening port
-	resolver  *coredns.Resolver
-	rules     *rules.Rules
-	cfg       *coreconfig.Config
+	f           tunFile
+	proxyServer *proxy.ProxyServer
+	resolver    *coredns.Resolver
+	rules       *rules.Rules
+	cfg         *coreconfig.Config
 
 	stk               *stack.Stack
 	ep                *channel.Endpoint
-	proxyDialer       *net.Dialer // dials 127.0.0.1:localPort (loopback, NOT protect-wrapped)
-	internalAuthToken string      // per-session secret sent in X-Snirect-Token to local proxy
+	quicRejectLimiter *icmpRateLimiter
 
 	mu sync.Mutex
 	// closed is set by Close (external stop or our own fatal path);
@@ -101,9 +142,8 @@ type netstackBridge struct {
 // /24 as Android's VpnService (which assigns the kernel 10.0.0.1/24). gVisor
 // refuses packets addressed outside its NIC's subnet, so the addresses must
 // match. mtu comes from the mobile Config (Kotlin sets it from the VpnService
-// builder); zero or negative falls back to 1500. proxyDialer is used only for
-// the loopback hop to the local proxy.
-func newNetstackBridge(f tunFile, localPort int, mtu int, cfg *coreconfig.Config, resolver *coredns.Resolver, ruleSet *rules.Rules, proxyDialer *net.Dialer, internalAuthToken string) (*netstackBridge, error) {
+// builder); zero or negative falls back to 1500.
+func newNetstackBridge(f tunFile, proxyServer *proxy.ProxyServer, mtu int, cfg *coreconfig.Config, resolver *coredns.Resolver, ruleSet *rules.Rules) (*netstackBridge, error) {
 	if mtu <= 0 {
 		mtu = 1500
 	}
@@ -141,14 +181,13 @@ func newNetstackBridge(f tunFile, localPort int, mtu int, cfg *coreconfig.Config
 
 	b := &netstackBridge{
 		f:                 f,
-		localPort:         localPort,
+		proxyServer:       proxyServer,
 		resolver:          resolver,
 		rules:             ruleSet,
 		cfg:               cfg,
 		stk:               s,
 		ep:                ep,
-		proxyDialer:       proxyDialer,
-		internalAuthToken: internalAuthToken,
+		quicRejectLimiter: newICMPRateLimiter(quicRejectRatePerSec, quicRejectBurst, nil),
 		done:              make(chan struct{}),
 	}
 
@@ -156,12 +195,10 @@ func newNetstackBridge(f tunFile, localPort int, mtu int, cfg *coreconfig.Config
 	return b, nil
 }
 
-// installForwarders wires TCP (→ local proxy, via CONNECT synthesis) and
-// UDP :53 (→ resolver backend).
+// installForwarders wires TCP (→ in-process ProxyServer.HandleTransparentConn),
+// UDP :53 (→ resolver backend), and UDP :443 (→ rate-limited ICMP Port Unreachable).
 func (b *netstackBridge) installForwarders() {
-	// TCP: every flow is relayed to 127.0.0.1:localPort behind a synthesized
-	// CONNECT naming the flow's original destination. The proxy then runs the
-	// real MITM/SNI work; we just pipe bytes after the CONNECT handshake.
+	// TCP: every flow is handed directly in process to ProxyServer.
 	tcpFwd := tcp.NewForwarder(b.stk, 0, 10000, func(r *tcp.ForwarderRequest) {
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -170,7 +207,7 @@ func (b *netstackBridge) installForwarders() {
 		}()
 		// Capture the original destination NOW: r.ID() (and the Address slice
 		// inside it) is only guaranteed valid inside this callback, and the
-		// relay runs on its own goroutine. String() copies the bytes out.
+		// handler runs on its own goroutine.
 		// LocalAddress/LocalPort are the flow's destination (what the app
 		// dialed); RemoteAddress/RemotePort are the app socket's TUN-side
 		// address:port — the source tuple needed for uid attribution.
@@ -192,29 +229,58 @@ func (b *netstackBridge) installForwarders() {
 		tep.SocketOptions().SetDelayOption(false) // disable Nagle (TCP_NODELAY)
 		r.Complete(false)
 		conn := gonet.NewTCPConn(&wq, tep)
-		go b.relayToProxy(conn, flow)
+		go b.handleTCPFlow(conn, flow)
 	})
 	b.stk.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
-	// UDP :53: DNS hijack. Other UDP is dropped (no relay target).
+	// UDP :53: DNS hijack. UDP :443 (QUIC): rate-limited ICMP Port Unreachable
+	// so apps fall back to TCP immediately. Other UDP is silently dropped.
 	udpFwd := udp.NewForwarder(b.stk, func(r *udp.ForwarderRequest) bool {
 		defer func() {
 			if rec := recover(); rec != nil {
 				LogError("netstack: udp forwarder panic: %v", rec)
 			}
 		}()
-		if r.ID().LocalPort != 53 {
-			return false
+		switch r.ID().LocalPort {
+		case 53:
+			var wq waiter.Queue
+			uep, err := r.CreateEndpoint(&wq)
+			if err != nil {
+				return true
+			}
+			go b.handleDNS(gonet.NewUDPConn(&wq, uep))
+			return true
+		case 443:
+			// Returning false tells gVisor the UDP port is unhandled, which
+			// triggers an RFC-compliant ICMPv4 (Type 3, Code 3) or ICMPv6
+			// (Type 1, Code 4) Port Unreachable reply back to the TUN client.
+			// When rate-limited, returning true silently drops the packet.
+			return !b.allowQUICReject()
+		default:
+			return true
 		}
-		var wq waiter.Queue
-		uep, err := r.CreateEndpoint(&wq)
-		if err != nil {
-			return false
-		}
-		go b.handleDNS(gonet.NewUDPConn(&wq, uep))
-		return true
 	})
 	b.stk.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+}
+
+func (b *netstackBridge) allowQUICReject() bool {
+	if b.quicRejectLimiter == nil {
+		return true
+	}
+	return b.quicRejectLimiter.Allow()
+}
+
+// handleTCPFlow hands an accepted TUN TCP connection directly to ProxyServer
+// in process, bypassing loopback sockets and HTTP CONNECT framing.
+func (b *netstackBridge) handleTCPFlow(client net.Conn, flow flowTuple) {
+	if b.proxyServer == nil {
+		_ = client.Close()
+		return
+	}
+	dstHost := flow.dstIP.String()
+	dstPort := strconv.Itoa(int(flow.dstPort))
+	src := net.JoinHostPort(flow.srcIP.String(), strconv.Itoa(int(flow.srcPort)))
+	b.proxyServer.HandleTransparentConn(client, dstHost, dstPort, src, 0)
 }
 
 type flowTuple struct {
@@ -237,176 +303,11 @@ func tcpipAddrToIP(addr tcpip.Address) net.IP {
 	}
 }
 
-var (
-	relayBufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 64*1024)
-			return &buf
-		},
-	}
-	dnsBufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 2048)
-			return &buf
-		},
-	}
-	connectReaderPool = sync.Pool{
-		New: func() any {
-			return bufio.NewReaderSize(nil, 1024)
-		},
-	}
-)
-
-// relayToProxy pipes a TUN-terminated TCP flow to the local proxy listener and
-// back. The flow is opened with a synthesized CONNECT for dst ("ip:port" — the
-// original destination the captured app dialed), so the proxy's handleConnect
-// takes over: SNI-rewrite/MITM for :443, direct tunnel otherwise, upstream
-// dials through its protect()-wrapped outbound dialer.
-//
-// src is the flow's TUN-side source ("ip:port"). It rides along in an
-// X-Snirect-Src header so the proxy can attribute a client-side certificate
-// rejection (pinning) lazily at rejection time without blocking connection setup.
-func (b *netstackBridge) relayToProxy(client net.Conn, flow flowTuple) {
-	defer client.Close()
-	proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(b.localPort))
-	upstream, err := b.proxyDialer.Dial("tcp", proxyAddr)
-	if err != nil {
-		LogWarn("netstack: dial local proxy failed: %v", err)
-		return
-	}
-	defer upstream.Close()
-
-	dst := net.JoinHostPort(flow.dstIP.String(), strconv.Itoa(int(flow.dstPort)))
-	src := net.JoinHostPort(flow.srcIP.String(), strconv.Itoa(int(flow.srcPort)))
-
-	// Synthesize the proxy handshake (audit B1). Without this the proxy's
-	// http.Server would parse the app's TLS ClientHello as a request line and
-	// reject the flow; with it, the flow enters handleConnect like any
-	// desktop CONNECT. X-Snirect-Src always carries the flow's source tuple so
-	// UID attribution can happen lazily on MITM certificate rejection while
-	// the rejected socket is still alive, avoiding per-connection netlink and
-	// Binder IPC stalls on normal handshakes. X-Snirect-Token authenticates
-	// the loopback hop to the local proxy when configured.
-	var reqBuf [512]byte
-	req := reqBuf[:0]
-	req = append(req, "CONNECT "...)
-	req = append(req, dst...)
-	req = append(req, " HTTP/1.1\r\nHost: "...)
-	req = append(req, dst...)
-	req = append(req, "\r\nX-Snirect-Src: "...)
-	req = append(req, src...)
-	req = append(req, "\r\n"...)
-	if b.internalAuthToken != "" {
-		req = append(req, "X-Snirect-Token: "...)
-		req = append(req, b.internalAuthToken...)
-		req = append(req, "\r\n"...)
-	}
-	req = append(req, "\r\n"...)
-	if _, err := upstream.Write(req); err != nil {
-		LogWarn("netstack: send CONNECT %s failed: %v", dst, err)
-		return
-	}
-
-	// Read the proxy's response through a bufio.Reader so any bytes it
-	// buffered past the response headers (e.g. the first server flight of a
-	// TLS handshake) are preserved for the relay below.
-	br := connectReaderPool.Get().(*bufio.Reader)
-	br.Reset(upstream)
-	statusLine, err := br.ReadString('\n')
-	if err != nil {
-		br.Reset(nil)
-		connectReaderPool.Put(br)
-		LogWarn("netstack: read CONNECT %s response failed: %v", dst, err)
-		return
-	}
-	if !strings.HasPrefix(statusLine, "HTTP/1.1 200") && !strings.HasPrefix(statusLine, "HTTP/1.0 200") {
-		br.Reset(nil)
-		connectReaderPool.Put(br)
-		LogWarn("netstack: proxy refused CONNECT %s: %s", dst, strings.TrimSpace(statusLine))
-		return
-	}
-	// Drain the remaining response headers up to the empty line.
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			br.Reset(nil)
-			connectReaderPool.Put(br)
-			LogWarn("netstack: truncated CONNECT %s response headers: %v", dst, err)
-			return
-		}
-		if strings.TrimSpace(line) == "" {
-			break
-		}
-	}
-
-	LogDebug("netstack: CONNECT %s established", dst)
-	if br.Buffered() == 0 {
-		br.Reset(nil)
-		connectReaderPool.Put(br)
-		br = nil
-	}
-	pipe(client, br, upstream, dst)
-}
-
-func drainBuffered(dst io.Writer, br *bufio.Reader) (int64, error) {
-	if br == nil {
-		return 0, nil
-	}
-	buffered := br.Buffered()
-	if buffered <= 0 {
-		return 0, nil
-	}
-	peeked, err := br.Peek(buffered)
-	if err != nil && len(peeked) == 0 {
-		return 0, err
-	}
-	if len(peeked) == 0 {
-		return 0, nil
-	}
-	n, werr := dst.Write(peeked)
-	if n > 0 {
-		_, _ = br.Discard(n)
-	}
-	return int64(n), werr
-}
-
-// pipe is a bidirectional byte copy between the TUN-side conn and the proxy
-// upstream. If br has over-read bytes buffered past the CONNECT response, they
-// are drained once before copying directly from upstream using pooled 64 KiB
-// buffers (avoiding bufio.Reader.WriteTo's 4 KiB chunks). Returns when either
-// direction finishes; the deferred Closes in relayToProxy then tear both ends.
-// label names the flow in per-direction byte-count logs (debug level).
-func pipe(client net.Conn, br *bufio.Reader, upstream net.Conn, label string) {
-	done := make(chan struct{}, 2)
-	go func() {
-		bufPtr := relayBufPool.Get().(*[]byte)
-		defer relayBufPool.Put(bufPtr)
-
-		var total int64
-		drained, err := drainBuffered(client, br)
-		total += drained
-		if err == nil {
-			n, _ := io.CopyBuffer(client, upstream, *bufPtr)
-			total += n
-		}
-		LogDebug("netstack: %s: proxy->client direction ended after %d bytes", label, total)
-		if cw, ok := client.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-		done <- struct{}{}
-	}()
-	go func() {
-		bufPtr := relayBufPool.Get().(*[]byte)
-		defer relayBufPool.Put(bufPtr)
-
-		n, _ := io.CopyBuffer(upstream, client, *bufPtr)
-		LogDebug("netstack: %s: client->proxy direction ended after %d bytes", label, n)
-		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-		done <- struct{}{}
-	}()
-	<-done
+var dnsBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 2048)
+		return &buf
+	},
 }
 
 // handleDNS answers a captured :53 UDP query using the shared resolver's

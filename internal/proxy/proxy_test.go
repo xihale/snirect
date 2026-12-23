@@ -1356,3 +1356,304 @@ func TestShutdownWhileSemaphoreSaturated(t *testing.T) {
 	}
 	<-serveErr
 }
+
+func TestHandleTransparentConn_DirectTunnelAndSNIPeek(t *testing.T) {
+	// Upstream TLS server for a non-intercepted SNI: must receive the client's
+	// untouched ClientHello and complete TLS directly (client sees upstream cert).
+	caCert, caPriv, err := generateCA()
+	if err != nil {
+		t.Fatalf("generateCA: %v", err)
+	}
+	leaf, leafPriv, err := generateLeaf(caCert, caPriv)
+	if err != nil {
+		t.Fatalf("generateLeaf: %v", err)
+	}
+	upstreamCert := tls.Certificate{
+		Certificate: [][]byte{leaf.Raw, caCert.Raw},
+		PrivateKey:  leafPriv,
+	}
+	var gotUpstreamSNI string
+	upLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{upstreamCert},
+		NextProtos:   []string{"http/1.1"},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			gotUpstreamSNI = hello.ServerName
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer upLn.Close()
+	go func() {
+		c, err := upLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		tc := c.(*tls.Conn)
+		if err := tc.Handshake(); err == nil {
+			_, _ = tc.Write([]byte("DIRECT-OK"))
+		}
+	}()
+
+	rls := rules.NewRules()
+	// No rule for direct.example -> bare IP :443 peeks SNI and direct-tunnels.
+	cfg := &config.Config{
+		Timeout: config.TimeoutConfig{Dial: 5},
+		Server:  config.ServerConfig{BufferSize: 16384},
+	}
+	srv := NewProxyServer(cfg, rls, &mockCertificateManager{}, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return host, nil
+		},
+	})
+	srv.dialOutboundOverride = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		return net.DialTimeout("tcp", upLn.Addr().String(), timeout)
+	}
+
+	clientSide, serverSide := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.HandleTransparentConn(serverSide, "1.2.3.4", "443", "10.0.0.1:40000", 0)
+	}()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	tc := tls.Client(clientSide, &tls.Config{
+		ServerName: "leaf.example.com",
+		RootCAs:    roots,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("direct tunnel TLS handshake failed: %v", err)
+	}
+	body, err := io.ReadAll(tc)
+	if err != nil {
+		t.Fatalf("read direct body: %v", err)
+	}
+	_ = tc.Close()
+	<-done
+
+	if string(body) != "DIRECT-OK" {
+		t.Fatalf("direct body = %q, want %q", string(body), "DIRECT-OK")
+	}
+	if gotUpstreamSNI != "leaf.example.com" {
+		t.Fatalf("upstream saw SNI %q, want %q", gotUpstreamSNI, "leaf.example.com")
+	}
+}
+
+func TestHandleTransparentConn_MITM_SNIRewrite_ALPN_And_CertReject(t *testing.T) {
+	tmpDir := t.TempDir()
+	certMgr, err := cert.NewCertificateManager(filepath.Join(tmpDir, "root.crt"), filepath.Join(tmpDir, "root.key"))
+	if err != nil {
+		t.Fatalf("NewCertificateManager: %v", err)
+	}
+	defer certMgr.Close()
+
+	caCert, caPriv, err := generateCA()
+	if err != nil {
+		t.Fatalf("generateCA: %v", err)
+	}
+	leaf, leafPriv, err := generateLeaf(caCert, caPriv)
+	if err != nil {
+		t.Fatalf("generateLeaf: %v", err)
+	}
+	upstreamCert := tls.Certificate{
+		Certificate: [][]byte{leaf.Raw, caCert.Raw},
+		PrivateKey:  leafPriv,
+	}
+
+	seenSNIs := make(chan string, 4)
+	upLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{upstreamCert},
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			seenSNIs <- hello.ServerName
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer upLn.Close()
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				tc := conn.(*tls.Conn)
+				if err := tc.Handshake(); err == nil {
+					_, _ = tc.Write([]byte("MITM-OK:" + tc.ConnectionState().NegotiatedProtocol))
+				}
+			}(c)
+		}
+	}()
+
+	rls := rules.NewRules()
+	rls.AlterHostname["target.example"] = "rewritten.example"
+	cfg := &config.Config{
+		CheckHostname: "off",
+		Timeout:       config.TimeoutConfig{Dial: 5},
+		Server:        config.ServerConfig{BufferSize: 16384},
+	}
+	srv := NewProxyServer(cfg, rls, certMgr, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return host, nil
+		},
+	})
+	srv.dialOutboundOverride = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		return net.DialTimeout("tcp", upLn.Addr().String(), timeout)
+	}
+
+	rejectEvents := make(chan struct {
+		uid    int
+		src    string
+		host   string
+		reason string
+	}, 2)
+	srv.OnClientCertReject = func(uid int, src, host, reason string) {
+		rejectEvents <- struct {
+			uid    int
+			src    string
+			host   string
+			reason string
+		}{uid, src, host, reason}
+	}
+
+	// 1. MITM with bare-IP :443, SNI rewrite, and h2 ALPN negotiation.
+	mitmRoots := x509.NewCertPool()
+	mitmRoots.AppendCertsFromPEM(certMgr.GetRootCACertPEM())
+
+	client1, server1 := net.Pipe()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		srv.HandleTransparentConn(server1, "20.205.243.168", "443", "10.0.0.1:41001", 10123)
+	}()
+
+	tc1 := tls.Client(client1, &tls.Config{
+		ServerName: "target.example",
+		RootCAs:    mitmRoots,
+		NextProtos: []string{"h2", "http/1.1"},
+	})
+	if err := tc1.Handshake(); err != nil {
+		t.Fatalf("MITM TLS handshake failed: %v", err)
+	}
+	if proto := tc1.ConnectionState().NegotiatedProtocol; proto != "h2" {
+		t.Fatalf("negotiated ALPN = %q, want %q", proto, "h2")
+	}
+	body1, err := io.ReadAll(tc1)
+	if err != nil {
+		t.Fatalf("read MITM body: %v", err)
+	}
+	_ = tc1.Close()
+	<-done1
+
+	if string(body1) != "MITM-OK:h2" {
+		t.Fatalf("MITM body = %q, want %q", string(body1), "MITM-OK:h2")
+	}
+	if sni := <-seenSNIs; sni != "rewritten.example" {
+		t.Fatalf("upstream saw SNI %q, want %q", sni, "rewritten.example")
+	}
+
+	// 2. Pinning client rejects our leaf cert -> OnClientCertReject fires with uid, src, host.
+	client2, server2 := net.Pipe()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		srv.HandleTransparentConn(server2, "20.205.243.168", "443", "10.0.0.1:41002", 10456)
+	}()
+
+	tc2 := tls.Client(client2, &tls.Config{
+		ServerName: "target.example",
+		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+			return errors.New("pinning: untrusted leaf")
+		},
+	})
+	if err := tc2.Handshake(); err == nil {
+		t.Fatal("expected pinning client handshake to fail")
+	}
+	_ = tc2.Close()
+	<-done2
+	<-seenSNIs
+
+	select {
+	case ev := <-rejectEvents:
+		if ev.uid != 10456 || ev.src != "10.0.0.1:41002" || ev.host != "20.205.243.168" || ev.reason == "" {
+			t.Fatalf("unexpected OnClientCertReject event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnClientCertReject did not fire for transparent pinning client")
+	}
+}
+
+func TestHandleTransparentConn_ShutdownAndSemaphore(t *testing.T) {
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("upstream listen: %v", err)
+	}
+	defer upLn.Close()
+	upAccepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := upLn.Accept()
+		if err == nil {
+			upAccepted <- c
+		}
+	}()
+
+	cfg := &config.Config{
+		Limit:   config.LimitConfig{MaxConns: 1},
+		Timeout: config.TimeoutConfig{Dial: 5},
+		Server:  config.ServerConfig{BufferSize: 16384},
+	}
+	srv := NewProxyServer(cfg, rules.NewRules(), &mockCertificateManager{}, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return "127.0.0.1", nil
+		},
+	})
+	_, upPort, _ := net.SplitHostPort(upLn.Addr().String())
+
+	// 1. First transparent flow holds the single semaphore slot (no Listen/Serve).
+	c1Client, c1Proxy := net.Pipe()
+	defer c1Client.Close()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		srv.HandleTransparentConn(c1Proxy, "127.0.0.1", upPort, "10.0.0.1:50001", 0)
+	}()
+	upConn := <-upAccepted
+	defer upConn.Close()
+
+	// 2. Second transparent flow blocks on semaphore.
+	c2Client, c2Proxy := net.Pipe()
+	defer c2Client.Close()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		srv.HandleTransparentConn(c2Proxy, "127.0.0.1", upPort, "10.0.0.1:50002", 0)
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// 3. Shutdown must cancel ctx (unblocking c2), close active c1, and drain cleanly.
+	sdCtx, sdCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer sdCancel()
+	if err := srv.Shutdown(sdCtx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	select {
+	case <-done1:
+	case <-time.After(time.Second):
+		t.Fatal("active transparent flow did not exit on Shutdown")
+	}
+	select {
+	case <-done2:
+	case <-time.After(time.Second):
+		t.Fatal("semaphore-blocked transparent flow did not exit on Shutdown")
+	}
+}
