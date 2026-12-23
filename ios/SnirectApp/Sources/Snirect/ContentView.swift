@@ -36,6 +36,9 @@ struct ContentView: View {
         } message: {
             Text(vpn.errorMessage ?? "")
         }
+        .sheet(isPresented: $vpn.isShowingCATrustGuard) {
+            CASetupSheet(isBlockedConnect: true)
+        }
     }
 
     private func openLogs() {

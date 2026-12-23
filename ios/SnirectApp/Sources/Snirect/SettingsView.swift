@@ -209,6 +209,12 @@ struct SettingsView: View {
         Button { vpn.openSystemSettings() } label: {
             Label("打开应用权限设置", systemImage: "gear")
         }
+        NavigationLink {
+            CertificateHelpView()
+        } label: {
+            Label("证书帮助与常见问题", systemImage: "questionmark.circle")
+                .foregroundStyle(Color.primary)
+        }
     }
 
     private var caTrustColor: Color {
