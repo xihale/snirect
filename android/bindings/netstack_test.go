@@ -132,10 +132,6 @@ func TestHandleTCPFlow_DirectInProcessHandoffAndTeardown(t *testing.T) {
 	coreCfg := buildCoreConfig(&Config{NameServers: []string{"1.1.1.1:53"}})
 	srv := newAndroidProxyServer(coreCfg, rules.NewRules(), nil, &staticProxyResolver{ip: "127.0.0.1"}, &net.Dialer{Timeout: 5 * time.Second}, nil)
 
-	stub := &stubLookupCallbacks{}
-	prev := setHostLookup(stub)
-	t.Cleanup(func() { setHostLookup(prev) })
-
 	b, err := newNetstackBridge(newNoopTunFile(), srv, 1500, coreCfg, nil, rules.NewRules())
 	if err != nil {
 		t.Fatalf("newNetstackBridge: %v", err)
@@ -179,10 +175,6 @@ func TestHandleTCPFlow_DirectInProcessHandoffAndTeardown(t *testing.T) {
 	}
 	if string(reply) != "PONG:"+msg {
 		t.Fatalf("client received %q, want %q", string(reply), "PONG:"+msg)
-	}
-
-	if calls := stub.lookupCalls.Load(); calls != 0 {
-		t.Fatalf("expected 0 LookupUID calls during normal TCP flow, got %d", calls)
 	}
 
 	// Teardown (Close bridge + Shutdown proxyServer) must close the active
@@ -611,25 +603,6 @@ func BenchmarkHandleDNS_StaticHostOverride(b *testing.B) {
 		conn.read = false
 		bridge.handleDNS(conn)
 	}
-}
-
-type stubLookupCallbacks struct {
-	delay       time.Duration
-	lookupCalls atomic.Int64
-}
-
-func (s *stubLookupCallbacks) OnStatusChanged(status string) {}
-func (s *stubLookupCallbacks) Protect(fd int) bool           { return true }
-func (s *stubLookupCallbacks) OnEngineStarted()              {}
-func (s *stubLookupCallbacks) OnEngineError(reason string)   {}
-func (s *stubLookupCallbacks) OnEngineStopped(reason string) {}
-func (s *stubLookupCallbacks) OnCertRejected(payload string) {}
-func (s *stubLookupCallbacks) LookupUID(srcIP string, srcPort int32, dstIP string, dstPort int32) int32 {
-	s.lookupCalls.Add(1)
-	if s.delay > 0 {
-		time.Sleep(s.delay)
-	}
-	return 10123
 }
 
 func TestResolveCertRejectUID(t *testing.T) {

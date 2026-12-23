@@ -11,5 +11,4 @@ public interface EngineCallbacks {
     void onEngineError(String reason);
     void onEngineStopped(String reason);
     void onCertRejected(String payload);
-    int lookupUID(String srcIP, int srcPort, String dstIP, int dstPort);
 }

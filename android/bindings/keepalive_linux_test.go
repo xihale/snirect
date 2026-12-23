@@ -25,11 +25,10 @@ func (f *fakeEngineCallbacks) Protect(fd int) bool {
 	f.lastFD.Store(int64(fd))
 	return f.protectResult
 }
-func (f *fakeEngineCallbacks) OnEngineStarted()                             {}
-func (f *fakeEngineCallbacks) OnEngineError(string)                         {}
-func (f *fakeEngineCallbacks) OnEngineStopped(string)                       {}
-func (f *fakeEngineCallbacks) OnCertRejected(string)                        {}
-func (f *fakeEngineCallbacks) LookupUID(string, int32, string, int32) int32 { return 0 }
+func (f *fakeEngineCallbacks) OnEngineStarted()       {}
+func (f *fakeEngineCallbacks) OnEngineError(string)   {}
+func (f *fakeEngineCallbacks) OnEngineStopped(string) {}
+func (f *fakeEngineCallbacks) OnCertRejected(string)  {}
 
 type androidKeepAliveOpts struct {
 	enabled  int
