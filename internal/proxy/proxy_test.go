@@ -1488,3 +1488,83 @@ func TestDialUpstream_Success(t *testing.T) {
 	}
 }
 
+func TestTunnel_StalledWriteTimesOut(t *testing.T) {
+	c1Client, c1Proxy := net.Pipe()
+	c2Proxy, c2Server := net.Pipe()
+	defer c1Client.Close()
+	defer c2Server.Close()
+
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{BufferSize: 65536},
+		},
+	}
+
+	const idle = 80 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		ps.tunnelWithIdle(c1Proxy, c2Proxy, idle)
+		close(done)
+	}()
+
+	// Write from c1Client while c2Server never reads. Because net.Pipe is
+	// unbuffered, c2Proxy.Write blocks until the write deadline expires.
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c1Client.Write([]byte("stalled payload"))
+		writeDone <- err
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tunnelWithIdle did not exit when dst.Write stalled")
+	}
+
+	// Both sides should be closed after write timeout tears down the tunnel.
+	select {
+	case <-writeDone:
+	case <-time.After(time.Second):
+		t.Fatal("client write did not unblock after tunnel teardown")
+	}
+
+	_ = c1Client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c1Client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected c1Proxy to be closed on stalled write timeout")
+	}
+	_ = c2Server.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c2Server.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected c2Proxy to be closed on stalled write timeout")
+	}
+}
+
+func TestProxyServer_DefaultHTTPIdleTimeout(t *testing.T) {
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0},
+		Timeout: config.TimeoutConfig{Dial: 5},
+	}
+	srv := NewProxyServer(cfg, rules.NewRules(), &mockCertificateManager{}, &mockResolver{})
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer srv.listener.Close()
+
+	if srv.server.IdleTimeout != defaultHTTPIdleTimeout || srv.server.IdleTimeout <= 0 {
+		t.Fatalf("default http.Server.IdleTimeout = %v, want %v (> 0)", srv.server.IdleTimeout, defaultHTTPIdleTimeout)
+	}
+
+	cfg2 := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0},
+		Timeout: config.TimeoutConfig{Dial: 5},
+	}
+	srv2 := NewProxyServer(cfg2, rules.NewRules(), &mockCertificateManager{}, &mockResolver{})
+	srv2.SetIdleTimeout(15 * time.Second)
+	if err := srv2.Listen(); err != nil {
+		t.Fatalf("Listen override: %v", err)
+	}
+	defer srv2.listener.Close()
+
+	if srv2.server.IdleTimeout != 15*time.Second {
+		t.Fatalf("override http.Server.IdleTimeout = %v, want 15s", srv2.server.IdleTimeout)
+	}
+}
