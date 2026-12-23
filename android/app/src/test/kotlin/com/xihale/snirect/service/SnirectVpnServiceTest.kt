@@ -72,26 +72,28 @@ class SnirectVpnServiceTest {
         val wifi = mock(Network::class.java)
         val cellular = mock(Network::class.java)
 
+        val cb = registeredCb!!
+
         // Initial network available updates underlying networks and notifies core.
-        registeredCb!!.onAvailable(wifi)
+        cb.onAvailable(wifi)
         assertEquals(listOf(wifi), underlyingUpdates.last())
         assertEquals(1, networkChangeCount)
 
         // Duplicate onAvailable for same network does not re-trigger onNetworkChange.
-        registeredCb!!.onAvailable(wifi)
+        cb.onAvailable(wifi)
         assertEquals(1, networkChangeCount)
 
         // Handover to cellular updates underlying networks and notifies core.
-        registeredCb!!.onAvailable(cellular)
+        cb.onAvailable(cellular)
         assertEquals(listOf(cellular), underlyingUpdates.last())
         assertEquals(2, networkChangeCount)
 
         // Losing the old wifi network (no longer active) is ignored.
-        registeredCb!!.onLost(wifi)
+        cb.onLost(wifi)
         assertEquals(2, networkChangeCount)
 
         // Losing the active cellular network clears underlying networks and notifies core.
-        registeredCb!!.onLost(cellular)
+        cb.onLost(cellular)
         assertNull(underlyingUpdates.last())
         assertEquals(3, networkChangeCount)
 
@@ -103,7 +105,7 @@ class SnirectVpnServiceTest {
         assertEquals(1, unregisterCount)
 
         // Late callback after unregister is ignored.
-        registeredCb!!.onAvailable(wifi)
+        cb.onAvailable(wifi)
         assertEquals(3, networkChangeCount)
     }
 
