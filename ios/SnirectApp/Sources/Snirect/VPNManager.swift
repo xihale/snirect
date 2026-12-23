@@ -18,14 +18,22 @@ final class VPNManager: ObservableObject {
     @Published private(set) var logsText: String = ""
     @Published private(set) var logEntries: [LogEntry] = []
     @Published private(set) var certServerURL: String?
+    typealias CATrustEvaluator = @Sendable () -> CATrustStatus
+    typealias TunnelStartHandler = @MainActor (_ settings: SnirectSettings, _ isReconnect: Bool) async throws -> Void
+    typealias TunnelStopHandler = @MainActor () async throws -> Void
+
     @Published private(set) var caTrustStatus: CATrustStatus = .unknown
     @Published private(set) var isCheckingCATrust: Bool = false
+    @Published var isShowingCATrustGuard: Bool = false
     @Published var errorMessage: String?
     @Published private(set) var isBusy: Bool = false
     @Published private(set) var isRefreshing: Bool = false
     @Published private(set) var settings: SnirectSettings = SnirectSettings.load()
     @Published private(set) var hasPendingConfigChanges: Bool = false
 
+    private let caTrustEvaluator: CATrustEvaluator
+    private let tunnelStartHandler: TunnelStartHandler?
+    private let tunnelStopHandler: TunnelStopHandler?
     private var appliedSettings: SnirectSettings?
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
@@ -56,7 +64,20 @@ final class VPNManager: ObservableObject {
         return "\(currentAppVersion) (\(build))"
     }
 
-    init() {
+    init(
+        initialCATrustStatus: CATrustStatus = .unknown,
+        caTrustEvaluator: @escaping CATrustEvaluator = { CATrustChecker.checkCurrentRootCA() },
+        tunnelStartHandler: TunnelStartHandler? = nil,
+        tunnelStopHandler: TunnelStopHandler? = nil,
+        autoInitialize: Bool = true
+    ) {
+        self.caTrustStatus = initialCATrustStatus
+        self.caTrustEvaluator = caTrustEvaluator
+        self.tunnelStartHandler = tunnelStartHandler
+        self.tunnelStopHandler = tunnelStopHandler
+
+        guard autoInitialize else { return }
+
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
             object: nil,
@@ -199,93 +220,173 @@ final class VPNManager: ObservableObject {
         setVPNEnabled(!isConnectedOrTransitioning)
     }
 
-    func setVPNEnabled(_ enabled: Bool) {
+    func setVPNEnabled(_ enabled: Bool, bypassCATrustCheck: Bool = false) {
         guard !isBusy else { return }
 
         Task {
-            errorMessage = nil
-            isBusy = true
-            defer { isBusy = false }
-
-            do {
-                let activeManager = try await ensureManager()
-                if enabled {
-                    switch activeManager.connection.status {
-                    case .connected, .connecting, .reasserting:
-                        return
-                    default:
-                        triggerWirelessDataPermissionAsync()
-                        isUserInitiatedDisconnect = false
-                        isExpectingConnection = true
-                        lastDisconnectError = nil
-                        hasReceivedProxyStatus = false
-                        settings.save()
-                        let options: [String: NSObject] = [
-                            "configJSON": settings.toConfigJSON() as NSString,
-                        ]
-                        try activeManager.connection.startVPNTunnel(options: options)
-                        appliedSettings = settings
-                        hasPendingConfigChanges = false
-                    }
-                } else {
-                    switch activeManager.connection.status {
-                    case .connected, .connecting, .reasserting:
-                        isUserInitiatedDisconnect = true
-                        isExpectingConnection = false
-                        lastDisconnectError = nil
-                        activeManager.connection.stopVPNTunnel()
-                    default:
-                        return
-                    }
-                }
-            } catch {
-                isExpectingConnection = false
-                lastDisconnectError = error.localizedDescription
-                errorMessage = "VPN 启动失败：\(error.localizedDescription)"
-            }
+            await performSetVPNEnabled(enabled, bypassCATrustCheck: bypassCATrustCheck)
         }
     }
 
-    func reconnect() {
+    func performSetVPNEnabled(_ enabled: Bool, bypassCATrustCheck: Bool = false) async {
+        guard !isBusy else { return }
+
+        errorMessage = nil
+        isBusy = true
+        defer { isBusy = false }
+
+        do {
+            if enabled {
+                guard !isConnectedOrTransitioning else { return }
+                guard await ensureCATrustBeforeConnect(bypass: bypassCATrustCheck) else {
+                    return
+                }
+
+                if let tunnelStartHandler {
+                    isUserInitiatedDisconnect = false
+                    isExpectingConnection = true
+                    lastDisconnectError = nil
+                    hasReceivedProxyStatus = false
+                    settings.save()
+                    try await tunnelStartHandler(settings, false)
+                    appliedSettings = settings
+                    hasPendingConfigChanges = false
+                    return
+                }
+
+                let activeManager = try await ensureManager()
+                switch activeManager.connection.status {
+                case .connected, .connecting, .reasserting:
+                    return
+                default:
+                    triggerWirelessDataPermissionAsync()
+                    isUserInitiatedDisconnect = false
+                    isExpectingConnection = true
+                    lastDisconnectError = nil
+                    hasReceivedProxyStatus = false
+                    settings.save()
+                    let options: [String: NSObject] = [
+                        "configJSON": settings.toConfigJSON() as NSString,
+                    ]
+                    try activeManager.connection.startVPNTunnel(options: options)
+                    appliedSettings = settings
+                    hasPendingConfigChanges = false
+                }
+            } else {
+                if let tunnelStopHandler {
+                    isUserInitiatedDisconnect = true
+                    isExpectingConnection = false
+                    lastDisconnectError = nil
+                    try await tunnelStopHandler()
+                    return
+                }
+
+                let activeManager = try await ensureManager()
+                switch activeManager.connection.status {
+                case .connected, .connecting, .reasserting:
+                    isUserInitiatedDisconnect = true
+                    isExpectingConnection = false
+                    lastDisconnectError = nil
+                    activeManager.connection.stopVPNTunnel()
+                default:
+                    return
+                }
+            }
+        } catch {
+            isExpectingConnection = false
+            lastDisconnectError = error.localizedDescription
+            errorMessage = "VPN 启动失败：\(error.localizedDescription)"
+        }
+    }
+
+    func reconnect(bypassCATrustCheck: Bool = false) {
         guard !isBusy else { return }
 
         Task {
-            errorMessage = nil
-            isBusy = true
-            defer { isBusy = false }
+            await performReconnect(bypassCATrustCheck: bypassCATrustCheck)
+        }
+    }
 
-            do {
-                let activeManager = try await ensureManager()
-                if activeManager.connection.status != .disconnected && activeManager.connection.status != .invalid {
-                    isUserInitiatedDisconnect = true
-                    isExpectingConnection = false
-                    activeManager.connection.stopVPNTunnel()
-                    for _ in 0..<30 {
-                        if activeManager.connection.status == .disconnected || activeManager.connection.status == .invalid {
-                            break
-                        }
-                        try? await Task.sleep(for: .milliseconds(100))
-                    }
-                }
+    func performReconnect(bypassCATrustCheck: Bool = false) async {
+        guard !isBusy else { return }
 
-                triggerWirelessDataPermissionAsync()
+        errorMessage = nil
+        isBusy = true
+        defer { isBusy = false }
+
+        do {
+            guard await ensureCATrustBeforeConnect(bypass: bypassCATrustCheck) else {
+                return
+            }
+
+            if let tunnelStartHandler {
                 isUserInitiatedDisconnect = false
                 isExpectingConnection = true
                 lastDisconnectError = nil
                 hasReceivedProxyStatus = false
                 settings.save()
-                let options: [String: NSObject] = [
-                    "configJSON": settings.toConfigJSON() as NSString,
-                ]
-                try activeManager.connection.startVPNTunnel(options: options)
+                try await tunnelStartHandler(settings, true)
                 appliedSettings = settings
                 hasPendingConfigChanges = false
-            } catch {
-                isExpectingConnection = false
-                lastDisconnectError = error.localizedDescription
-                errorMessage = "重新连接失败：\(error.localizedDescription)"
+                return
             }
+
+            let activeManager = try await ensureManager()
+            if activeManager.connection.status != .disconnected && activeManager.connection.status != .invalid {
+                isUserInitiatedDisconnect = true
+                isExpectingConnection = false
+                activeManager.connection.stopVPNTunnel()
+                for _ in 0..<30 {
+                    if activeManager.connection.status == .disconnected || activeManager.connection.status == .invalid {
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
+
+            triggerWirelessDataPermissionAsync()
+            isUserInitiatedDisconnect = false
+            isExpectingConnection = true
+            lastDisconnectError = nil
+            hasReceivedProxyStatus = false
+            settings.save()
+            let options: [String: NSObject] = [
+                "configJSON": settings.toConfigJSON() as NSString,
+            ]
+            try activeManager.connection.startVPNTunnel(options: options)
+            appliedSettings = settings
+            hasPendingConfigChanges = false
+        } catch {
+            isExpectingConnection = false
+            lastDisconnectError = error.localizedDescription
+            errorMessage = "重新连接失败：\(error.localizedDescription)"
         }
+    }
+
+    func dismissCATrustGuard() {
+        isShowingCATrustGuard = false
+    }
+
+    private func ensureCATrustBeforeConnect(bypass: Bool) async -> Bool {
+        if bypass {
+            isShowingCATrustGuard = false
+            return true
+        }
+
+        let resolvedStatus: CATrustStatus
+        if caTrustStatus == .trusted {
+            resolvedStatus = .trusted
+        } else {
+            resolvedStatus = await refreshCATrustStatus()
+        }
+
+        if resolvedStatus.needsSetup {
+            isShowingCATrustGuard = true
+            return false
+        }
+
+        isShowingCATrustGuard = false
+        return true
     }
 
     func clearLogs() async {
@@ -314,8 +415,9 @@ final class VPNManager: ObservableObject {
         isCheckingCATrust = true
         defer { isCheckingCATrust = false }
 
+        let evaluator = caTrustEvaluator
         let status = await Task.detached(priority: .userInitiated) {
-            CATrustChecker.checkCurrentRootCA()
+            evaluator()
         }.value
 
         caTrustStatus = status
