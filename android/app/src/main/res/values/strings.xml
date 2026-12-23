@@ -265,4 +265,18 @@
     <string name="empty_logs_search_hint">No logs match your search. Try a different keyword.</string>
     <string name="empty_logs_filter_hint">No logs recorded at this level yet. Switch to All to view other logs.</string>
     <string name="empty_logs_hint">Logs will appear here once the VPN service starts.</string>
+
+    <!-- Diagnostics -->
+    <string name="diagnostics_title">Diagnostics</string>
+    <string name="diagnostics_subtitle">Test domains, DNS latency, and export report</string>
+    <string name="diag_group_domain_test">Domain Connectivity Test</string>
+    <string name="diag_host_label">Target Domain</string>
+    <string name="diag_run_test">Run Test</string>
+    <string name="diag_running">Testing…</string>
+    <string name="diag_group_dns_probe">DNS Upstream Probe</string>
+    <string name="diag_probe_dns">Test All DNS Upstreams</string>
+    <string name="diag_group_export">Diagnostic Report</string>
+    <string name="diag_export_desc">Export a sanitized troubleshooting report with versions, config summary, CA trust status, DNS latency, and redacted logs.</string>
+    <string name="diag_export_share">Export &amp; Share Report</string>
+    <string name="diag_exporting">Generating Report…</string>
 </resources>

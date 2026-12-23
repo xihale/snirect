@@ -152,6 +152,26 @@ class SnirectClient private constructor(
         SnirectCoreBridge.checkUpdate(current)
     }
 
+    /** Probes all configured DNS upstreams through the shared Go diagnostic engine. */
+    suspend fun probeDns(config: SnirectEngineConfig): DnsProbeSummary = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.probeDns(config)
+    }
+
+    /** Runs the 4-stage per-host connectivity test (rules, DNS, SNI/TLS, cert). */
+    suspend fun testHost(host: String, config: SnirectEngineConfig): HostTestResult = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.testHost(host, config)
+    }
+
+    /** Generates a sanitized diagnostic report (text + structured summary). */
+    suspend fun exportDiagnostics(
+        config: SnirectEngineConfig,
+        caInstalled: Boolean,
+        appVersion: String,
+        recentLogs: String,
+    ): DiagnosticExportResult = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.exportDiagnostics(config, caInstalled, appVersion, recentLogs)
+    }
+
     /** Entry point for the gomobile adapter; called on Go runtime threads. */
     internal fun handleEngineEvent(event: EngineEvent) {
         callbackScope.launch {
@@ -303,6 +323,43 @@ internal object SnirectCoreBridge {
             url = info.url.orEmpty(),
             notes = info.notes.orEmpty(),
         )
+    }
+
+    fun probeDns(config: SnirectEngineConfig): DnsProbeSummary {
+        requireInitialized()
+        val raw = Core.probeDNS(json.encodeToString(config.toCoreConfig())).orEmpty()
+        if (raw.isBlank()) {
+            return DnsProbeSummary(ok = false, error = "empty response from core")
+        }
+        return json.decodeFromString(DnsProbeSummary.serializer(), raw)
+    }
+
+    fun testHost(host: String, config: SnirectEngineConfig): HostTestResult {
+        requireInitialized()
+        val raw = Core.testHost(host, json.encodeToString(config.toCoreConfig())).orEmpty()
+        if (raw.isBlank()) {
+            return HostTestResult(host = host, ok = false)
+        }
+        return json.decodeFromString(HostTestResult.serializer(), raw)
+    }
+
+    fun exportDiagnostics(
+        config: SnirectEngineConfig,
+        caInstalled: Boolean,
+        appVersion: String,
+        recentLogs: String,
+    ): DiagnosticExportResult {
+        requireInitialized()
+        val raw = Core.exportDiagnostics(
+            json.encodeToString(config.toCoreConfig()),
+            caInstalled,
+            appVersion,
+            recentLogs,
+        ).orEmpty()
+        if (raw.isBlank()) {
+            return DiagnosticExportResult(ok = false, error = "empty response from core")
+        }
+        return json.decodeFromString(DiagnosticExportResult.serializer(), raw)
     }
 
     private fun requireInitialized() {

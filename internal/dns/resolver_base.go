@@ -784,3 +784,26 @@ func (r *Resolver) Close() error {
 func (r *Resolver) Backend() dnsBackend {
 	return r.backend
 }
+
+// ResolveUpstreamOnly resolves host strictly through configured DNS upstreams
+// without consulting cache or falling back to OS system DNS. It returns the
+// resolved IP addresses, the responding upstream address, and any error.
+func (r *Resolver) ResolveUpstreamOnly(ctx context.Context, host string) ([]string, string, error) {
+	if r.backend == nil {
+		return nil, "", errors.New("no DNS upstreams configured")
+	}
+	records, addr, err := r.queryDNS(ctx, host, dns.TypeA, nil)
+	if err != nil && r.Config != nil && r.Config.IPv6 {
+		if v6Records, v6Addr, v6Err := r.queryDNS(ctx, host, dns.TypeAAAA, nil); v6Err == nil {
+			records, addr, err = v6Records, v6Addr, nil
+		}
+	}
+	if err != nil {
+		return nil, addr, err
+	}
+	ips := make([]string, 0, len(records))
+	for _, rec := range records {
+		ips = append(ips, rec.ip)
+	}
+	return ips, addr, nil
+}

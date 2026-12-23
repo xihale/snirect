@@ -1,5 +1,8 @@
 package com.xihale.snirect.ktlib
 
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
 /**
  * Kotlin-side engine state — the single source of truth for the UI.
  *
@@ -79,3 +82,58 @@ data class SnirectEngineConfig(
         )
     }
 }
+
+@Serializable
+data class DnsProbeResult(
+    @SerialName("upstream") val upstream: String = "",
+    @SerialName("scheme") val scheme: String = "",
+    @SerialName("ok") val ok: Boolean = false,
+    @SerialName("duration_ms") val durationMs: Long = 0,
+    @SerialName("addresses") val addresses: List<String> = emptyList(),
+    @SerialName("category") val category: String = "",
+    @SerialName("error") val error: String = "",
+    @SerialName("hint") val hint: String = "",
+)
+
+@Serializable
+data class DnsProbeSummary(
+    @SerialName("probe_host") val probeHost: String = "",
+    @SerialName("ok") val ok: Boolean = false,
+    @SerialName("results") val results: List<DnsProbeResult> = emptyList(),
+    @SerialName("error") val error: String = "",
+)
+
+@Serializable
+data class DiagnosticStageResult(
+    @SerialName("name") val name: String = "",
+    @SerialName("ok") val ok: Boolean = false,
+    @SerialName("skipped") val skipped: Boolean = false,
+    @SerialName("duration_ms") val durationMs: Long = 0,
+    @SerialName("category") val category: String = "",
+    @SerialName("detail") val detail: String = "",
+    @SerialName("error") val error: String = "",
+    @SerialName("hint") val hint: String = "",
+)
+
+@Serializable
+data class HostTestResult(
+    @SerialName("host") val host: String = "",
+    @SerialName("port") val port: String = "443",
+    @SerialName("ok") val ok: Boolean = false,
+    @SerialName("sni_action") val sniAction: String = "",
+    @SerialName("effective_sni") val effectiveSni: String = "",
+    @SerialName("cert_policy") val certPolicy: String = "",
+    @SerialName("resolved_ip") val resolvedIp: String = "",
+    @SerialName("dns_source") val dnsSource: String = "",
+    @SerialName("tls_version") val tlsVersion: String = "",
+    @SerialName("alpn") val alpn: String = "",
+    @SerialName("total_duration_ms") val totalDurationMs: Long = 0,
+    @SerialName("stages") val stages: List<DiagnosticStageResult> = emptyList(),
+)
+
+@Serializable
+data class DiagnosticExportResult(
+    @SerialName("ok") val ok: Boolean = false,
+    @SerialName("text") val text: String = "",
+    @SerialName("error") val error: String = "",
+)

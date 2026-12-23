@@ -91,6 +91,167 @@ public struct ProxyStatus: Codable, Sendable {
     }
 }
 
+public struct DNSProbeResult: Codable, Sendable, Identifiable {
+    public var id: String { upstream }
+    public let upstream: String
+    public let scheme: String
+    public let ok: Bool
+    public let durationMs: Int64
+    public let addresses: [String]
+    public let category: String
+    public let error: String
+    public let hint: String
+
+    enum CodingKeys: String, CodingKey {
+        case upstream, scheme, ok, addresses, category, error, hint
+        case durationMs = "duration_ms"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        upstream = try c.decodeIfPresent(String.self, forKey: .upstream) ?? ""
+        scheme = try c.decodeIfPresent(String.self, forKey: .scheme) ?? ""
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
+        addresses = try c.decodeIfPresent([String].self, forKey: .addresses) ?? []
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        hint = try c.decodeIfPresent(String.self, forKey: .hint) ?? ""
+    }
+}
+
+public struct DNSProbeSummary: Codable, Sendable {
+    public let probeHost: String
+    public let ok: Bool
+    public let results: [DNSProbeResult]
+    public let error: String
+
+    enum CodingKeys: String, CodingKey {
+        case probeHost = "probe_host"
+        case ok, results, error
+    }
+
+    public init(probeHost: String = "", ok: Bool = false, results: [DNSProbeResult] = [], error: String = "") {
+        self.probeHost = probeHost
+        self.ok = ok
+        self.results = results
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        probeHost = try c.decodeIfPresent(String.self, forKey: .probeHost) ?? ""
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        results = try c.decodeIfPresent([DNSProbeResult].self, forKey: .results) ?? []
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+}
+
+public struct DiagnosticStageResult: Codable, Sendable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let ok: Bool
+    public let skipped: Bool
+    public let durationMs: Int64
+    public let category: String
+    public let detail: String
+    public let error: String
+    public let hint: String
+
+    enum CodingKeys: String, CodingKey {
+        case name, ok, skipped, category, detail, error, hint
+        case durationMs = "duration_ms"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        skipped = try c.decodeIfPresent(Bool.self, forKey: .skipped) ?? false
+        durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        hint = try c.decodeIfPresent(String.self, forKey: .hint) ?? ""
+    }
+}
+
+public struct HostTestResult: Codable, Sendable {
+    public let host: String
+    public let port: String
+    public let ok: Bool
+    public let sniAction: String
+    public let effectiveSNI: String
+    public let certPolicy: String
+    public let resolvedIP: String
+    public let dnsSource: String
+    public let tlsVersion: String
+    public let alpn: String
+    public let totalDurationMs: Int64
+    public let stages: [DiagnosticStageResult]
+
+    enum CodingKeys: String, CodingKey {
+        case host, port, ok, alpn, stages
+        case sniAction = "sni_action"
+        case effectiveSNI = "effective_sni"
+        case certPolicy = "cert_policy"
+        case resolvedIP = "resolved_ip"
+        case dnsSource = "dns_source"
+        case tlsVersion = "tls_version"
+        case totalDurationMs = "total_duration_ms"
+    }
+
+    public init(host: String = "", port: String = "443", ok: Bool = false, stages: [DiagnosticStageResult] = []) {
+        self.host = host
+        self.port = port
+        self.ok = ok
+        self.sniAction = ""
+        self.effectiveSNI = ""
+        self.certPolicy = ""
+        self.resolvedIP = ""
+        self.dnsSource = ""
+        self.tlsVersion = ""
+        self.alpn = ""
+        self.totalDurationMs = 0
+        self.stages = stages
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        port = try c.decodeIfPresent(String.self, forKey: .port) ?? "443"
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        sniAction = try c.decodeIfPresent(String.self, forKey: .sniAction) ?? ""
+        effectiveSNI = try c.decodeIfPresent(String.self, forKey: .effectiveSNI) ?? ""
+        certPolicy = try c.decodeIfPresent(String.self, forKey: .certPolicy) ?? ""
+        resolvedIP = try c.decodeIfPresent(String.self, forKey: .resolvedIP) ?? ""
+        dnsSource = try c.decodeIfPresent(String.self, forKey: .dnsSource) ?? ""
+        tlsVersion = try c.decodeIfPresent(String.self, forKey: .tlsVersion) ?? ""
+        alpn = try c.decodeIfPresent(String.self, forKey: .alpn) ?? ""
+        totalDurationMs = try c.decodeIfPresent(Int64.self, forKey: .totalDurationMs) ?? 0
+        stages = try c.decodeIfPresent([DiagnosticStageResult].self, forKey: .stages) ?? []
+    }
+}
+
+public struct DiagnosticExportResult: Codable, Sendable {
+    public let ok: Bool
+    public let text: String
+    public let error: String
+
+    public init(ok: Bool = false, text: String = "", error: String = "") {
+        self.ok = ok
+        self.text = text
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+}
+
 public enum SnirectCoreBridge {
     private static let logger = Logger(subsystem: SnirectConstants.appBundleID, category: "CoreBridge")
 
@@ -181,6 +342,40 @@ public enum SnirectCoreBridge {
         let raw = takeCString(SnirectStopCertServer())
         return decode(StopResult.self, from: raw)
             ?? StopResult(ok: false, error: "Invalid core response: \(raw)")
+    }
+
+    public static func probeDNS(configJSON: String) -> DNSProbeSummary {
+        let raw = withMutableCString(configJSON) { cJSON in
+            takeCString(SnirectProbeDNS(cJSON))
+        }
+        return decode(DNSProbeSummary.self, from: raw)
+            ?? DNSProbeSummary(ok: false, error: raw.isEmpty ? "DNS 测速失败" : raw)
+    }
+
+    public static func testHost(_ host: String, configJSON: String) -> HostTestResult {
+        let raw = withMutableCString(host) { cHost in
+            withMutableCString(configJSON) { cJSON in
+                takeCString(SnirectTestHost(cHost, cJSON))
+            }
+        }
+        return decode(HostTestResult.self, from: raw)
+            ?? HostTestResult(host: host, ok: false)
+    }
+
+    public static func exportDiagnostics(
+        configJSON: String,
+        caTrustStatus: String,
+        appVersion: String
+    ) -> DiagnosticExportResult {
+        let raw = withMutableCString(configJSON) { cJSON in
+            withMutableCString(caTrustStatus) { cTrust in
+                withMutableCString(appVersion) { cVersion in
+                    takeCString(SnirectExportDiagnostics(cJSON, cTrust, cVersion))
+                }
+            }
+        }
+        return decode(DiagnosticExportResult.self, from: raw)
+            ?? DiagnosticExportResult(ok: false, error: raw.isEmpty ? "导出诊断报告失败" : raw)
     }
 
     /// Reads the last `maxLines` lines from the shared `<dataDir>/tunnel.log` fallback file.

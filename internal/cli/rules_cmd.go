@@ -1,19 +1,24 @@
 package cli
 
 import (
+	"context"
 	"fmt"
-	"net"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
+	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/diag"
+	coredns "github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/rules"
 )
 
 var (
 	rulesDAEPolicy   string
 	rulesClashPolicy string
+	rulesMatchProbe  bool
 )
 
 var rulesCmd = &cobra.Command{
@@ -45,50 +50,90 @@ var rulesMatchCmd = &cobra.Command{
 			return fmt.Errorf("failed to load builtin rules: %w", err)
 		}
 
-		var hostTarget string
-		if ip, ok := r.GetHost(host); ok {
-			hostTarget = ip
-		} else if ips, err := net.LookupHost(host); err == nil && len(ips) > 0 {
-			hostTarget = fmt.Sprintf("%s (dns)", ips[0])
+		cfg, _, cfgErr := loadAppConfig()
+		if cfgErr != nil || cfg == nil {
+			cfgCopy := config.PreparsedDefaultConfig
+			cfg = &cfgCopy
+		}
+
+		return runRulesMatch(cmd.Context(), cmd.OutOrStdout(), host, cfg, r, rulesMatchProbe)
+	},
+}
+
+func runRulesMatch(ctx context.Context, w interface{ Write([]byte) (int, error) }, host string, cfg *config.Config, r *rules.Rules, probe bool) error {
+	cleanHost, _, parseErr := diag.ParseHostTarget(host, "443")
+	if parseErr != nil {
+		cleanHost = host
+	}
+
+	var hostTarget string
+	if ip, ok := r.GetHost(cleanHost); ok {
+		hostTarget = ip
+	} else {
+		resolver := coredns.NewResolver(cfg, r)
+		defer func() { _ = resolver.Close() }()
+
+		resolveCtx, cancel := context.WithTimeout(ctx, diag.DefaultDNSTimeout)
+		if resolver.Backend() != nil {
+			if ips, upstream, err := resolver.ResolveUpstreamOnly(resolveCtx, cleanHost); err == nil && len(ips) > 0 {
+				hostTarget = fmt.Sprintf("%s (dns: %s)", ips[0], upstream)
+			} else {
+				hostTarget = "<unresolved>"
+			}
+		} else if ip, err := resolver.Resolve(resolveCtx, cleanHost, nil); err == nil && ip != "" {
+			hostTarget = fmt.Sprintf("%s (system dns)", ip)
 		} else {
 			hostTarget = "<unresolved>"
 		}
+		cancel()
+	}
 
-		var sniTarget string
-		if alt, ok := r.GetAlterHostname(host); ok {
-			if alt == "" {
-				sniTarget = "<stripped>"
-			} else {
-				sniTarget = alt
-			}
+	var sniTarget string
+	if alt, ok := r.GetAlterHostname(cleanHost); ok {
+		if alt == "" {
+			sniTarget = "<stripped>"
 		} else {
-			sniTarget = "<unchanged>"
+			sniTarget = alt
 		}
+	} else {
+		sniTarget = "<unchanged>"
+	}
 
-		var certVerifyTarget string
-		if pol, ok := r.GetCertVerify(host); ok {
-			switch {
-			case pol.Strict:
-				certVerifyTarget = "strict"
-			case len(pol.Allowed) > 0:
-				certVerifyTarget = strings.Join(pol.Allowed, ", ")
-			case pol.Enabled:
-				certVerifyTarget = "true"
-			default:
-				certVerifyTarget = "false"
-			}
-		} else {
-			certVerifyTarget = "default (true)"
+	var certVerifyTarget string
+	if pol, ok := r.GetCertVerify(cleanHost); ok {
+		switch {
+		case pol.Strict:
+			certVerifyTarget = "strict"
+		case len(pol.Allowed) > 0:
+			certVerifyTarget = strings.Join(pol.Allowed, ", ")
+		case pol.Enabled:
+			certVerifyTarget = "true"
+		default:
+			certVerifyTarget = "false"
 		}
+	} else {
+		certVerifyTarget = "default (true)"
+	}
 
-		ignoreExpiry := r.GetIgnoreExpiry(host)
+	ignoreExpiry := r.GetIgnoreExpiry(cleanHost)
 
-		fmt.Printf("Host:         %s\n", hostTarget)
-		fmt.Printf("SNI:          %s\n", sniTarget)
-		fmt.Printf("CertVerify:   %s\n", certVerifyTarget)
-		fmt.Printf("IgnoreExpiry: %v\n", ignoreExpiry)
-		return nil
-	},
+	fmt.Fprintf(w, "Host:         %s\n", hostTarget)
+	fmt.Fprintf(w, "SNI:          %s\n", sniTarget)
+	fmt.Fprintf(w, "CertVerify:   %s\n", certVerifyTarget)
+	fmt.Fprintf(w, "IgnoreExpiry: %v\n", ignoreExpiry)
+
+	if probe {
+		res := diag.TestHost(ctx, host, cfg, r, diag.Options{
+			DNSTimeout:  5 * time.Second,
+			DialTimeout: 5 * time.Second,
+			TLSTimeout:  5 * time.Second,
+		})
+		renderHostTestResult(w, res)
+		if !res.OK {
+			return failedStageError(res)
+		}
+	}
+	return nil
 }
 
 var rulesExportCmd = &cobra.Command{
@@ -181,6 +226,7 @@ func printRules(r *rules.Rules) {
 }
 
 func init() {
+	rulesMatchCmd.Flags().BoolVar(&rulesMatchProbe, "probe", false, "Run live TCP/TLS SNI and certificate verification probe")
 	exportDAECmd.Flags().StringVar(&rulesDAEPolicy, "policy", "snirect", "dae group the rules point to")
 	rulesDAECmd.Flags().StringVar(&rulesDAEPolicy, "policy", "snirect", "dae group the rules point to")
 	exportClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")

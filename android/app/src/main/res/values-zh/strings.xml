@@ -265,4 +265,18 @@
     <string name="empty_logs_search_hint">没有匹配的日志，请尝试其他关键词。</string>
     <string name="empty_logs_filter_hint">当前级别暂无日志，请切换到「全部」查看其他日志。</string>
     <string name="empty_logs_hint">启动 VPN 服务后，日志将显示在这里。</string>
+
+    <!-- 网络诊断 -->
+    <string name="diagnostics_title">网络诊断</string>
+    <string name="diagnostics_subtitle">域名连通性测试、DNS 测速与诊断报告导出</string>
+    <string name="diag_group_domain_test">域名连通性测试</string>
+    <string name="diag_host_label">目标域名</string>
+    <string name="diag_run_test">开始测试</string>
+    <string name="diag_running">测试中…</string>
+    <string name="diag_group_dns_probe">DNS 上游测速</string>
+    <string name="diag_probe_dns">测试全部 DNS 上游</string>
+    <string name="diag_group_export">诊断报告</string>
+    <string name="diag_export_desc">生成已脱敏的诊断报告，包含版本信息、配置摘要、CA 信任状态、DNS 延迟与脱敏日志。</string>
+    <string name="diag_export_share">导出并分享诊断报告</string>
+    <string name="diag_exporting">正在生成报告…</string>
 </resources>
