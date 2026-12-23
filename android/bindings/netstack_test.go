@@ -689,5 +689,3 @@ func TestResolveCertRejectUID(t *testing.T) {
 		t.Fatalf("expected 0 lookups for invalid inputs, got %+v", gotCalls)
 	}
 }
-
-
