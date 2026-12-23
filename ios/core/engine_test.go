@@ -13,12 +13,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/xihale/snirect/internal/logger"
+	"github.com/xihale/snirect/internal/proxy"
+	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/update"
 )
 
@@ -53,7 +56,10 @@ func TestCAAndMobileConfigGeneration(t *testing.T) {
 		t.Fatalf("expected persisted CA PEM to remain identical across calls")
 	}
 
-	mc1 := eng.getMobileConfig()
+	mc1, err := buildMobileConfig([]byte(pemStr))
+	if err != nil {
+		t.Fatalf("buildMobileConfig failed: %v", err)
+	}
 	if mc1 == "" {
 		t.Fatalf("expected non-empty .mobileconfig")
 	}
@@ -70,7 +76,10 @@ func TestCAAndMobileConfigGeneration(t *testing.T) {
 	}
 
 	// Deterministic UUIDs for the same CA.
-	mc2 := eng.getMobileConfig()
+	mc2, err := buildMobileConfig([]byte(pemStr))
+	if err != nil {
+		t.Fatalf("second buildMobileConfig failed: %v", err)
+	}
 	if mc1 != mc2 {
 		t.Fatalf("expected deterministic .mobileconfig output")
 	}
@@ -161,6 +170,132 @@ func TestStartProxyInvalidConfigJSON(t *testing.T) {
 	}
 	if resp.OK || resp.Error == "" {
 		t.Fatalf("expected ok=false with error, got %+v", resp)
+	}
+}
+
+func TestStartProxyExportsMatchDomains(t *testing.T) {
+	dir := t.TempDir()
+	eng := &coreEngine{}
+	eng.setDataDir(dir)
+
+	loadedRules, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules() failed: %v", err)
+	}
+	suffixes, exacts := loadedRules.ExportDomains()
+
+	rawStart := eng.startProxy("{}")
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil {
+		t.Fatalf("unmarshal start response: %v (raw=%s)", err, rawStart)
+	}
+	if !startResp.OK {
+		t.Fatalf("expected start ok=true, got %+v", startResp)
+	}
+	defer eng.stopProxy()
+
+	domains := startResp.MatchDomains
+	if len(domains) == 0 {
+		t.Fatalf("expected non-empty match_domains")
+	}
+	if !slices.IsSorted(domains) {
+		t.Fatalf("expected match_domains to be sorted")
+	}
+
+	seen := make(map[string]struct{}, len(domains))
+	for _, d := range domains {
+		if d == "" || strings.TrimSpace(d) != d {
+			t.Errorf("invalid empty or untrimmed match_domain %q", d)
+		}
+		if net.ParseIP(d) != nil {
+			t.Errorf("bare IP literal %q must not appear in match_domains", d)
+		}
+		if _, dup := seen[d]; dup {
+			t.Errorf("duplicate match_domain %q", d)
+		}
+		seen[d] = struct{}{}
+	}
+
+	for _, s := range suffixes {
+		if _, ok := seen[s]; !ok {
+			t.Errorf("exported suffix %q missing from match_domains", s)
+		}
+	}
+	for _, e := range exacts {
+		if _, ok := seen[e]; !ok {
+			t.Errorf("exported exact host %q missing from match_domains", e)
+		}
+	}
+	for _, h := range proxy.HookDomains() {
+		covered := false
+		for _, d := range domains {
+			if h == d || strings.HasSuffix(h, "."+d) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			t.Errorf("hook domain %q is not covered by match_domains", h)
+		}
+	}
+
+	// Idempotent second start must also return the same match_domains.
+	rawStart2 := eng.startProxy("{}")
+	var startResp2 startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart2), &startResp2); err != nil {
+		t.Fatalf("unmarshal second start response: %v", err)
+	}
+	if !slices.Equal(startResp2.MatchDomains, domains) {
+		t.Fatalf("idempotent startProxy returned different match_domains: got %d, want %d", len(startResp2.MatchDomains), len(domains))
+	}
+}
+
+func TestBuildMatchDomainsMergesHooksAndFiltersIPs(t *testing.T) {
+	r := rules.NewRules()
+	r.AlterHostname = map[string]string{
+		"*github.com": "",
+		"1.2.3.4":     "",
+	}
+	r.Hosts = map[string]string{
+		"docker.io":            "1.2.3.4",
+		"registry-1.docker.io": "1.2.3.4",
+		"2001:db8::1":          "2001:db8::1",
+	}
+	r.Init()
+
+	got := buildMatchDomains(r, []string{
+		"github.com",
+		"www.github.com",        // covered by suffix github.com
+		"codeload.github.com",   // covered by suffix github.com
+		"HookOnly.Example.COM.", // uncovered hook-only domain
+		"127.0.0.1",             // bare IP literal must be excluded
+		"   ",                   // blank entry must be excluded
+	})
+
+	want := []string{"docker.io", "github.com", "hookonly.example.com", "registry-1.docker.io"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("buildMatchDomains() = %v, want %v", got, want)
+	}
+}
+
+func TestStartProxyAbortsWhenMatchDomainsEmpty(t *testing.T) {
+	eng := &coreEngine{
+		loadRules: func() (*rules.Rules, error) {
+			r := rules.NewRules()
+			r.Init()
+			return r, nil
+		},
+		hookDomains: func() []string { return nil },
+	}
+	eng.setDataDir(t.TempDir())
+
+	raw := eng.startProxy("{}")
+	var resp startProxyResponse
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v (raw=%s)", err, raw)
+	}
+	if resp.OK || !strings.Contains(resp.Error, "empty") {
+		t.Fatalf("expected ok=false with empty domain list error, got %+v", resp)
 	}
 }
 

@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1355,4 +1357,214 @@ func TestShutdownWhileSemaphoreSaturated(t *testing.T) {
 		t.Fatalf("Shutdown deadlocked or failed: %v", err)
 	}
 	<-serveErr
+}
+
+func TestDialUpstream_RejectsSinkholeIP(t *testing.T) {
+	for _, sinkhole := range []string{"0.0.0.0", "::"} {
+		t.Run(sinkhole, func(t *testing.T) {
+			var dialCount atomic.Int32
+			var invalidated atomic.Bool
+			mock := &mockResolver{
+				resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+					return sinkhole, nil
+				},
+				invalidateFunc: func(host string) {
+					invalidated.Store(true)
+				},
+			}
+			ps := &ProxyServer{
+				Config:   &config.Config{},
+				Rules:    rules.NewRules(),
+				Resolver: mock,
+				outboundDialer: &net.Dialer{
+					Timeout: 2 * time.Second,
+					Control: func(network, address string, c syscall.RawConn) error {
+						dialCount.Add(1)
+						return nil
+					},
+				},
+			}
+
+			conn, remoteAddr, timeout, err := ps.dialUpstream(context.Background(), "ads.example.com", "443", "127.0.0.1:54321")
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatalf("expected nil conn for sinkhole IP %s", sinkhole)
+			}
+			if remoteAddr != "" || timeout != 0 {
+				t.Fatalf("expected zero remoteAddr and timeout on error, got %q and %v", remoteAddr, timeout)
+			}
+			if !errors.Is(err, errSinkholeIP) {
+				t.Fatalf("expected errSinkholeIP for %s, got: %v", sinkhole, err)
+			}
+			if dialCount.Load() != 0 {
+				t.Fatalf("expected 0 dial attempts for sinkhole IP %s, got %d", sinkhole, dialCount.Load())
+			}
+			if invalidated.Load() {
+				t.Fatalf("expected no DNS invalidation for sinkhole IP %s", sinkhole)
+			}
+		})
+	}
+}
+
+func TestDialUpstream_InvalidatesDNSOnDialFailure(t *testing.T) {
+	var invalidated string
+	mock := &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return "127.0.0.1", nil
+		},
+		invalidateFunc: func(host string) {
+			invalidated = host
+		},
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Timeout: config.TimeoutConfig{Dial: 1},
+		},
+		Resolver: mock,
+	}
+
+	conn, remoteAddr, timeout, err := ps.dialUpstream(context.Background(), "bad.example", "9", "192.168.1.10:12345")
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatal("expected nil conn on dial failure")
+	}
+	if remoteAddr != "" || timeout != 0 {
+		t.Fatalf("expected zero remoteAddr and timeout on error, got %q and %v", remoteAddr, timeout)
+	}
+	if err == nil || !strings.Contains(err.Error(), "dial failed to 127.0.0.1:9:") {
+		t.Fatalf("expected wrapped dial failure error, got: %v", err)
+	}
+	if invalidated != "bad.example" {
+		t.Fatalf("expected DNS invalidation for bad.example, got %q", invalidated)
+	}
+}
+
+func TestDialUpstream_Success(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			_ = c.Close()
+		}
+	}()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split listener addr: %v", err)
+	}
+
+	var gotClientIP net.IP
+	mock := &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			gotClientIP = clientIP
+			return "127.0.0.1", nil
+		},
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Timeout: config.TimeoutConfig{Dial: 2},
+		},
+		Resolver: mock,
+	}
+
+	conn, remoteAddr, timeout, err := ps.dialUpstream(context.Background(), "ok.example", port, "192.0.2.42:55555")
+	if err != nil {
+		t.Fatalf("dialUpstream failed: %v", err)
+	}
+	defer conn.Close()
+
+	if gotClientIP == nil || gotClientIP.String() != "192.0.2.42" {
+		t.Fatalf("expected clientIP 192.0.2.42, got %v", gotClientIP)
+	}
+	wantAddr := net.JoinHostPort("127.0.0.1", port)
+	if remoteAddr != wantAddr {
+		t.Fatalf("expected remoteAddr %q, got %q", wantAddr, remoteAddr)
+	}
+	if timeout != 2*time.Second {
+		t.Fatalf("expected timeout 2s, got %v", timeout)
+	}
+}
+
+func TestTunnel_StalledWriteTimesOut(t *testing.T) {
+	c1Client, c1Proxy := net.Pipe()
+	c2Proxy, c2Server := net.Pipe()
+	defer c1Client.Close()
+	defer c2Server.Close()
+
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{BufferSize: 65536},
+		},
+	}
+
+	const idle = 80 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		ps.tunnelWithIdle(c1Proxy, c2Proxy, idle)
+		close(done)
+	}()
+
+	// Write from c1Client while c2Server never reads. Because net.Pipe is
+	// unbuffered, c2Proxy.Write blocks until the write deadline expires.
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c1Client.Write([]byte("stalled payload"))
+		writeDone <- err
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tunnelWithIdle did not exit when dst.Write stalled")
+	}
+
+	// Both sides should be closed after write timeout tears down the tunnel.
+	select {
+	case <-writeDone:
+	case <-time.After(time.Second):
+		t.Fatal("client write did not unblock after tunnel teardown")
+	}
+
+	_ = c1Client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c1Client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected c1Proxy to be closed on stalled write timeout")
+	}
+	_ = c2Server.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c2Server.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected c2Proxy to be closed on stalled write timeout")
+	}
+}
+
+func TestProxyServer_DefaultHTTPIdleTimeout(t *testing.T) {
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0},
+		Timeout: config.TimeoutConfig{Dial: 5},
+	}
+	srv := NewProxyServer(cfg, rules.NewRules(), &mockCertificateManager{}, &mockResolver{})
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer srv.listener.Close()
+
+	if srv.server.IdleTimeout != defaultHTTPIdleTimeout || srv.server.IdleTimeout <= 0 {
+		t.Fatalf("default http.Server.IdleTimeout = %v, want %v (> 0)", srv.server.IdleTimeout, defaultHTTPIdleTimeout)
+	}
+
+	cfg2 := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0},
+		Timeout: config.TimeoutConfig{Dial: 5},
+	}
+	srv2 := NewProxyServer(cfg2, rules.NewRules(), &mockCertificateManager{}, &mockResolver{})
+	srv2.SetIdleTimeout(15 * time.Second)
+	if err := srv2.Listen(); err != nil {
+		t.Fatalf("Listen override: %v", err)
+	}
+	defer srv2.listener.Close()
+
+	if srv2.server.IdleTimeout != 15*time.Second {
+		t.Fatalf("override http.Server.IdleTimeout = %v, want 15s", srv2.server.IdleTimeout)
+	}
 }

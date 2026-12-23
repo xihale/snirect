@@ -103,4 +103,3 @@ func BenchmarkCertManager_GetCertificate_MixedHotCold(b *testing.B) {
 		}
 	}
 }
-
