@@ -70,6 +70,8 @@ func init() {
 		configCmd,
 		rulesCmd,
 		statusCmd,
+		testCmd,
+		doctorCmd,
 		versionCmd,
 		updateCmd,
 		completionCmd,

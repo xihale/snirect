@@ -83,6 +83,25 @@ func SnirectStopCertServer() *C.char {
 	return C.CString(defaultEngine.stopCertServer())
 }
 
+//export SnirectProbeDNS
+func SnirectProbeDNS(configJSON *C.char) *C.char {
+	return C.CString(defaultEngine.probeDNS(cToGoString(configJSON)))
+}
+
+//export SnirectTestHost
+func SnirectTestHost(host *C.char, configJSON *C.char) *C.char {
+	return C.CString(defaultEngine.testHost(cToGoString(host), cToGoString(configJSON)))
+}
+
+//export SnirectExportDiagnostics
+func SnirectExportDiagnostics(configJSON *C.char, caTrustStatus *C.char, appVersion *C.char) *C.char {
+	return C.CString(defaultEngine.exportDiagnostics(
+		cToGoString(configJSON),
+		cToGoString(caTrustStatus),
+		cToGoString(appVersion),
+	))
+}
+
 //export SnirectFreeString
 func SnirectFreeString(s *C.char) {
 	if s != nil {
