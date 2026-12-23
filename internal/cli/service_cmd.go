@@ -172,5 +172,6 @@ func init() {
 		serviceStopCmd,
 		serviceRestartCmd,
 		serviceStatusCmd,
+		serviceLogsCmd,
 	)
 }

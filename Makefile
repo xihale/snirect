@@ -11,6 +11,7 @@ BUILD_DIR := dist
 BINARY_NAME := snirect
 CMD_PATH := ./cmd/snirect
 MOBILE_PKG := ./android/bindings
+IOS_CORE_PKG ?= ./ios/core
 ANDROID_DIR := android
 CORE_AAR := $(ANDROID_DIR)/app/libs/core.aar
 
@@ -32,7 +33,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test lint core app debug release install run clean help
+        test test-android lint check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -48,8 +49,10 @@ help:
 	@echo "  make release-cli     - 完整发布流程: 清理 -> 交叉编译 -> 生成校验和 (UPX=1 才压缩)"
 	@echo "  make test            - 运行全部 Go 单元测试"
 	@echo "  make lint            - 运行 golangci-lint 代码检查"
+	@echo "  make check-ios-deps  - 检查 ./ios/core 是否意外引入 gVisor 依赖"
 	@echo ""
 	@echo "Android 指令:"
+	@echo "  make test-android    - 运行 Android Kotlin 单元测试 (./gradlew testDebugUnitTest)"
 	@echo "  make core            - 编译 Go runtime AAR (当前 ARCH=$(ARCH))"
 	@echo "  make app             - 编译 Android APK (当前 BUILD_TYPE=$(BUILD_TYPE), 可选 ABI=x86_64 覆盖默认 arm64)"
 	@echo "  make debug           - 一键编译 Debug 版 (全 ABI core.aar + Debug APK)"
@@ -119,6 +122,10 @@ test:
 	@echo ">>> 运行单元测试..."
 	go test -v -race ./...
 
+test-android:
+	@echo ">>> 运行 Android 单元测试..."
+	@cd $(ANDROID_DIR) && $(GRADLE) testDebugUnitTest
+
 # golangci-lint 2.12 的 staticcheck(v0.7.0) 只认到 Go 1.26 的 IR：本机装了
 # go 1.27（Arch extra 2:1.27.0）时 go/types 会拒绝加载 stdlib（"file requires
 # newer Go version go1.27"），或者 buildir 直接 panic。CI 用 setup-go 装
@@ -126,6 +133,16 @@ test:
 lint:
 	@echo ">>> 运行 golangci-lint..."
 	GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
+
+check-ios-deps:
+	@echo ">>> 检查 $(IOS_CORE_PKG) zero-gVisor 依赖约束..."
+	@deps=$$(go list -deps $(IOS_CORE_PKG)) || exit 1; \
+	if matches=$$(printf '%s\n' "$$deps" | grep -i gvisor); then \
+		echo "ERROR: gVisor dependency leaked into $(IOS_CORE_PKG):" >&2; \
+		printf '%s\n' "$$matches" >&2; \
+		exit 1; \
+	fi; \
+	echo ">>> $(IOS_CORE_PKG) 依赖检查通过 (0 gVisor 依赖)"
 
 # --- Android 构建 ---
 

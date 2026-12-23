@@ -144,11 +144,19 @@ const SampleConfigTOML = `# Snirect Configuration File
 # 日志级别: "DEBUG", "INFO", "WARN", "ERROR"。
 # loglevel = "INFO"
 
-# 日志文件路径。
-# 如果留空，将使用以下默认系统路径：
-#   Linux:   ~/.local/state/snirect/snirect.log
+# Path to log file. Relative paths are resolved against the Snirect config directory.
+# When left empty, foreground runs log to stdout, and background services log to:
+#   Linux:   systemd journald (unit: snirect)
 #   macOS:   ~/Library/Logs/snirect/snirect.log
 #   Windows: %LOCALAPPDATA%\snirect\Logs\snirect.log
+# View service logs with: snirect logs -f
+#
+# 日志文件路径（相对路径会基于 Snirect 配置目录解析）。
+# 如果留空，前台运行输出到标准输出 (stdout)，后台服务日志位置如下：
+#   Linux:   systemd journald (服务名: snirect)
+#   macOS:   ~/Library/Logs/snirect/snirect.log
+#   Windows: %LOCALAPPDATA%\snirect\Logs\snirect.log
+# 可使用 snirect logs -f 查看日志。
 # logfile = ""
 
 # [Server Settings]
@@ -171,187 +179,46 @@ const SampleConfigTOML = `# Snirect Configuration File
 # PAC 文件中的代理主机名。
 # 如果需要在局域网内共享，请将其设置为本机的局域网 IP。
 # pac_host = "127.0.0.1"
+
+# System proxy mode: "pac" (default), "global" (OS manual HTTP/HTTPS proxy), or "none".
+# 系统代理模式: "pac" (默认), "global" (全局 HTTP/HTTPS 代理), 或 "none" (不自动配置)。
+# proxy_mode = "pac"
+
+# [Upstream Proxy]
+# Optional upstream HTTP CONNECT or SOCKS5 proxy for chaining outbound connections.
+# 可选的上游代理配置，支持 HTTP CONNECT 或 SOCKS5 代理链。
+# [server.upstream]
+# url = "http://127.0.0.1:8080"   # or "socks5://127.0.0.1:1080"
+# scheme = "http"                 # optional: "http" or "socks5" (if omitted from url)
+# username = ""
+# password = ""
+
+# [Rules Settings]
+# Layered custom rule overlays, domain exclusions, and runtime Cealing-Host sync.
+#
+# 规则设置
+# 分层自定义规则覆盖、域名排除与运行时 Cealing-Host 规则同步。
+[rules]
+# Path to local custom rules file (TOML or JSON). Relative paths resolve under the config dir.
+# 本地自定义规则文件路径 (支持 TOML 或 JSON)，相对路径基于配置目录解析。
+# custom_file = "custom_rules.toml"
+
+# Domains or wildcard patterns excluded from all routing rules (pass through untouched).
+# 排除的域名或通配符模式（跳过所有规则，原样直连）。
+# exclude = []
+
+# Upstream Cealing-Host JSON URLs tried in order (GitHub primary + mirror fallback).
+# 上游 Cealing-Host 规则源列表（按顺序尝试主源和镜像源）。
+# upstream_urls = [
+#     "https://raw.githubusercontent.com/SpaceTimee/Cealing-Host/main/Cealing-Host.json",
+#     "https://gitlab.com/SpaceTimee/Cealing-Host/-/raw/main/Cealing-Host.json",
+#     "https://cdn.jsdelivr.net/gh/SpaceTimee/Cealing-Host@main/Cealing-Host.json"
+# ]
+
+# Opt-in startup rule refresh (default false; use 'snirect rules update' for manual sync).
+# 启动时是否自动检查并更新上游规则（默认关闭，可使用 'snirect rules update' 手动更新）。
+# auto_update = false
 `
-
-// DefaultPAC is the default PAC script template.
-const DefaultPAC = `var domains = {
-  "*audiomack.com": 1,
-  "*google*": 1,
-  "*google.com": 1,
-  "*nicovideo.jp": 1,
-  "*twitch.tv": 1,
-  "android.com": 1,
-  "apkmirror.com": 1,
-  "archive.org": 1,
-  "archiveofourown.org": 1,
-  "audiomack.com": 1,
-  "bamgrid.com": 1,
-  "bbc.com": 1,
-  "behance.net": 1,
-  "bilibili.tv": 1,
-  "blogger.com": 1,
-  "cdn-telegram.org": 1,
-  "character.ai": 1,
-  "claude.ai": 1,
-  "co.jp": 1,
-  "co.nz": 1,
-  "co.uk": 1,
-  "com.tw": 1,
-  "dailymotion.com": 1,
-  "discord.com": 1,
-  "discord.gg": 1,
-  "discordapp.com": 1,
-  "discordapp.net": 1,
-  "disneyplus.com": 1,
-  "docker.com": 1,
-  "dropbox.com": 1,
-  "duckduckgo.com": 1,
-  "e-hentai.org": 1,
-  "ecosia.org": 1,
-  "ehgt.org": 1,
-  "ehtracker.org": 1,
-  "ehwiki.org": 1,
-  "etsy.com": 1,
-  "exhentai.org": 1,
-  "eyny.com": 1,
-  "f-droid.org": 1,
-  "facebook.com": 1,
-  "fanbox.cc": 1,
-  "fbcdn.net": 1,
-  "fdroid.org": 1,
-  "flickr.com": 1,
-  "gelbooru.com": 1,
-  "ggpht.com": 1,
-  "github.com": 1,
-  "githubusercontent.com": 1,
-  "google.com": 1,
-  "googlevideo.com": 1,
-  "gravatar.com": 1,
-  "greasyfork.org": 1,
-  "gstatic.com": 1,
-  "hentaiverse.org": 1,
-  "huggingface.co": 1,
-  "ig.me": 1,
-  "imgur.com": 1,
-  "instagr.am": 1,
-  "instagram.com": 1,
-  "itch.io": 1,
-  "jsdelivr.net": 1,
-  "live.com": 1,
-  "lumalabs.ai": 1,
-  "mediawiki.org": 1,
-  "mega.io": 1,
-  "mega.nz": 1,
-  "mit.edu": 1,
-  "netflix.com": 1,
-  "nicovideo.jp": 1,
-  "nyaa.si": 1,
-  "nyt.com": 1,
-  "nytimes.com": 1,
-  "ok.ru": 1,
-  "okx.com": 1,
-  "patreon.com": 1,
-  "patreonusercontent.com": 1,
-  "pinimg.com": 1,
-  "pinterest.com": 1,
-  "pixeldrain.com": 1,
-  "pixiv.net": 1,
-  "pornhub.com": 1,
-  "prismic.io": 1,
-  "proton.me": 1,
-  "pximg.net": 1,
-  "quora.com": 1,
-  "redd.it": 1,
-  "reddit.com": 1,
-  "redditmedia.com": 1,
-  "redditstatic.com": 1,
-  "rfi.fr": 1,
-  "rumble.com": 1,
-  "rutube.ru": 1,
-  "spotify.com": 1,
-  "startpage.com": 1,
-  "steamcommunity.com": 1,
-  "steampowered.com": 1,
-  "t.me": 1,
-  "telegram.me": 1,
-  "telegram.org": 1,
-  "telesco.pe": 1,
-  "tg.dev": 1,
-  "thetvdb.com": 1,
-  "tumblr.com": 1,
-  "twitch.tv": 1,
-  "v2ex.com": 1,
-  "vercel.app": 1,
-  "vimeo.com": 1,
-  "vrchat.com": 1,
-  "w.wiki": 1,
-  "whatsapp.com": 1,
-  "whatsapp.net": 1,
-  "wikibooks.org": 1,
-  "wikidata.org": 1,
-  "wikifunctions.org": 1,
-  "wikimedia.org": 1,
-  "wikinews.org": 1,
-  "wikipedia.org": 1,
-  "wikiquote.org": 1,
-  "wikisource.org": 1,
-  "wikiversity.org": 1,
-  "wikivoyage.org": 1,
-  "wiktionary.org": 1,
-  "xhamster.com": 1,
-  "xhamster42.desi": 1,
-  "xnxx.com": 1,
-  "xvideos.com": 1,
-  "yahoo.com": 1,
-  "yimg.com": 1,
-  "youtu.be": 1,
-  "youtube-nocookie.com": 1,
-  "youtube.com": 1,
-  "ytimg.com": 1,
-  "z-lib.help": 1,
-  "z-library.sk": 1,
-};
-
-var shexps = {
-  "*://*.bbc.co.uk/*": 1,
-  "*://*.bbci.co.uk/*": 1,
-  "*://*.japantimes.co.jp/*": 1,
-  "*://search.yahoo.co.jp/*": 1,
-  "*://*.cna.com.tw/*": 1,
-  "*://media.discordapp.net/*": 1,
-  "*://i.pximg.net/*": 1,
-  "*://*.pixivsketch.net/*": 1,
-  "*://*.githubassets.com/*": 1,
-  "*://*.githubusercontent.com/*": 1,
-  "*://*.redditstatic.com/*": 1
-};
-
-var proxy = "PROXY {{host}}:{{port}};";
-var direct = 'DIRECT;';
-var hasOwnProperty = Object.hasOwnProperty;
-
-function shExpMatchs(str, shexps) {
-    for (shexp in shexps) {
-        if (shExpMatch(str, shexp)) return true;
-    }
-    return false;
-}
-
-function FindProxyForURL(url, host) {
-    var suffix;
-    var pos = host.lastIndexOf('.');
-    pos = host.lastIndexOf('.', pos - 1);
-    while(1) {
-        if (pos <= 0) {
-            if (hasOwnProperty.call(domains, host)) return proxy;
-            if (shExpMatchs(url, shexps)) return proxy;
-            return direct;
-        }
-        suffix = host.substring(pos + 1);
-        if (hasOwnProperty.call(domains, suffix)) return proxy;
-        pos = host.lastIndexOf('.', pos - 1);
-    }
-}`
 
 // Hand-maintained compile-time defaults. Keep commented examples in
 // config.toml aligned with this struct.
@@ -376,12 +243,23 @@ var PreparsedDefaultConfig = Config{
 		Level: "INFO",
 	},
 	Server: ServerConfig{
-		Address: "127.0.0.1",
-		Port:    7654,
-		PACHost: "127.0.0.1",
+		Address:   "127.0.0.1",
+		Port:      7654,
+		PACHost:   "127.0.0.1",
+		ProxyMode: ProxyModePAC,
 	},
 	Preference: PreferenceConfig{
 		Mode: "standard",
+	},
+	Rules: RulesConfig{
+		CustomFile: "",
+		UpstreamURLs: []string{
+			"https://raw.githubusercontent.com/SpaceTimee/Cealing-Host/main/Cealing-Host.json",
+			"https://gitlab.com/SpaceTimee/Cealing-Host/-/raw/main/Cealing-Host.json",
+			"https://cdn.jsdelivr.net/gh/SpaceTimee/Cealing-Host@main/Cealing-Host.json",
+		},
+		Exclude:    nil,
+		AutoUpdate: false,
 	},
 	CheckHostname:      "loose",
 	CheckHostnameAllow: nil,

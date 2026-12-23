@@ -1,5 +1,6 @@
 package com.xihale.snirect.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -31,8 +32,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.xihale.snirect.BuildConfig
@@ -40,6 +43,7 @@ import com.xihale.snirect.MainViewModel
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ktlib.AppUpdate
+import com.xihale.snirect.service.VpnStatusManager
 import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ui.components.UpdateCheckDialogs
 import com.xihale.snirect.ui.components.checkForUpdate
@@ -47,7 +51,9 @@ import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.ui.theme.pressScale
 import com.xihale.snirect.util.AppLogger
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -203,6 +209,24 @@ fun HomeScreen(
             verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large)
         ) {
             val vpnUiState = viewModel.vpnUiState
+            val sessionStartElapsedMs by VpnStatusManager.sessionStartElapsedMs.collectAsState()
+            val filterMode by repository.filterMode.collectAsState(initial = ConfigRepository.FILTER_MODE_NONE)
+            val whitelistPackages by repository.whitelistPackages.collectAsState(initial = emptySet())
+            val autoExcludedPackages by repository.autoExcludedPackages.collectAsState(initial = emptySet())
+            var uptimeElapsedMs by remember { mutableStateOf<Long?>(null) }
+
+            LaunchedEffect(vpnUiState, sessionStartElapsedMs) {
+                val startMs = sessionStartElapsedMs
+                if (vpnUiState is VpnUiState.Running && startMs != null) {
+                    while (true) {
+                        uptimeElapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                        delay(1_000L)
+                    }
+                } else {
+                    uptimeElapsedMs = null
+                }
+            }
+
             val failedReason = (vpnUiState as? VpnUiState.Failed)?.reason
             var lastFailedReason by remember { mutableStateOf("") }
             if (failedReason != null) {
@@ -236,6 +260,14 @@ fun HomeScreen(
                     onDismiss = { viewModel.dismissVpnError() }
                 )
             }
+
+            // 1c. Compact status summary card: live uptime & active filter mode
+            HomeStatusSummaryCard(
+                uptimeElapsedMs = uptimeElapsedMs,
+                filterMode = filterMode,
+                whitelistPackages = whitelistPackages,
+                autoExcludedPackages = autoExcludedPackages
+            )
 
             // 2. Secondary Card: CA Certificate Status
             CaCertificateCard(
@@ -556,6 +588,108 @@ private fun CaCertificateCard(
         }
     }
 }
+
+@Composable
+private fun HomeStatusSummaryCard(
+    uptimeElapsedMs: Long?,
+    filterMode: Int,
+    whitelistPackages: Set<String>,
+    autoExcludedPackages: Set<String>
+) {
+    val uptimeText = uptimeElapsedMs?.let(::formatSessionUptime) ?: "—"
+    val baseFilterSummary = when (filterMode) {
+        ConfigRepository.FILTER_MODE_WHITELIST -> stringResource(
+            R.string.home_filter_summary_whitelist,
+            effectiveWhitelistCount(whitelistPackages, autoExcludedPackages)
+        )
+        ConfigRepository.FILTER_MODE_BLACKLIST -> stringResource(
+            R.string.home_filter_summary_blacklist,
+            whitelistPackages.size
+        )
+        else -> stringResource(R.string.option_filter_none)
+    }
+    val filterSummary = if (autoExcludedPackages.isNotEmpty()) {
+        baseFilterSummary + stringResource(R.string.home_filter_auto_excluded_suffix, autoExcludedPackages.size)
+    } else {
+        baseFilterSummary
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = stringResource(R.string.home_status_uptime),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = uptimeText,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    fontWeight = FontWeight.Medium,
+                    color = if (uptimeElapsedMs != null) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.home_status_filter_mode),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = filterSummary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+internal fun formatSessionUptime(elapsedMs: Long): String {
+    val totalSeconds = elapsedMs.coerceAtLeast(0L) / 1_000L
+    val hours = totalSeconds / 3_600L
+    val minutes = (totalSeconds % 3_600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
+}
+
+internal fun effectiveWhitelistCount(
+    whitelistPackages: Set<String>,
+    autoExcludedPackages: Set<String>
+): Int = (whitelistPackages - autoExcludedPackages).size
 
 internal fun shouldAutoStartVpn(
     activateOnStartup: Boolean,

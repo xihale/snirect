@@ -104,6 +104,21 @@ class SnirectClient private constructor(
         }
     }
 
+    /** Quiesces idle DNS pools and cancels stalled dials when entering sleep. */
+    suspend fun onSleep() = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.onSleep()
+    }
+
+    /** Resets DNS pools and stalled dials after waking from sleep. */
+    suspend fun onWake() = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.onWake()
+    }
+
+    /** Flushes stale DNS state and cancels stalled dials on network handover. */
+    suspend fun onNetworkChange() = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.onNetworkChange()
+    }
+
     /**
      * Suspends until the engine leaves [EngineState.Starting], i.e. until it is
      * [EngineState.Running], [EngineState.Failed], or [EngineState.Stopped]
@@ -150,6 +165,26 @@ class SnirectClient private constructor(
     /** Looks up the latest GitHub release. Does not download or install. */
     suspend fun checkUpdate(current: String): AppUpdate = withContext(Dispatchers.IO) {
         SnirectCoreBridge.checkUpdate(current)
+    }
+
+    /** Probes all configured DNS upstreams through the shared Go diagnostic engine. */
+    suspend fun probeDns(config: SnirectEngineConfig): DnsProbeSummary = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.probeDns(config)
+    }
+
+    /** Runs the 4-stage per-host connectivity test (rules, DNS, SNI/TLS, cert). */
+    suspend fun testHost(host: String, config: SnirectEngineConfig): HostTestResult = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.testHost(host, config)
+    }
+
+    /** Generates a sanitized diagnostic report (text + structured summary). */
+    suspend fun exportDiagnostics(
+        config: SnirectEngineConfig,
+        caInstalled: Boolean,
+        appVersion: String,
+        recentLogs: String,
+    ): DiagnosticExportResult = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.exportDiagnostics(config, caInstalled, appVersion, recentLogs)
     }
 
     /** Entry point for the gomobile adapter; called on Go runtime threads. */
@@ -293,6 +328,21 @@ internal object SnirectCoreBridge {
         Core.stopEngine()
     }
 
+    fun onSleep() {
+        requireInitialized()
+        Core.onSleep()
+    }
+
+    fun onWake() {
+        requireInitialized()
+        Core.onWake()
+    }
+
+    fun onNetworkChange() {
+        requireInitialized()
+        Core.onNetworkChange()
+    }
+
     fun checkUpdate(current: String): AppUpdate {
         val info = Core.checkUpdate(current)
             ?: throw IllegalStateException("core returned null update info")
@@ -303,6 +353,43 @@ internal object SnirectCoreBridge {
             url = info.url.orEmpty(),
             notes = info.notes.orEmpty(),
         )
+    }
+
+    fun probeDns(config: SnirectEngineConfig): DnsProbeSummary {
+        requireInitialized()
+        val raw = Core.probeDNS(json.encodeToString(config.toCoreConfig())).orEmpty()
+        if (raw.isBlank()) {
+            return DnsProbeSummary(ok = false, error = "empty response from core")
+        }
+        return json.decodeFromString(DnsProbeSummary.serializer(), raw)
+    }
+
+    fun testHost(host: String, config: SnirectEngineConfig): HostTestResult {
+        requireInitialized()
+        val raw = Core.testHost(host, json.encodeToString(config.toCoreConfig())).orEmpty()
+        if (raw.isBlank()) {
+            return HostTestResult(host = host, ok = false)
+        }
+        return json.decodeFromString(HostTestResult.serializer(), raw)
+    }
+
+    fun exportDiagnostics(
+        config: SnirectEngineConfig,
+        caInstalled: Boolean,
+        appVersion: String,
+        recentLogs: String,
+    ): DiagnosticExportResult {
+        requireInitialized()
+        val raw = Core.exportDiagnostics(
+            json.encodeToString(config.toCoreConfig()),
+            caInstalled,
+            appVersion,
+            recentLogs,
+        ).orEmpty()
+        if (raw.isBlank()) {
+            return DiagnosticExportResult(ok = false, error = "empty response from core")
+        }
+        return json.decodeFromString(DiagnosticExportResult.serializer(), raw)
     }
 
     private fun requireInitialized() {

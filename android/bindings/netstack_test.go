@@ -1,212 +1,439 @@
 package core
 
 import (
-	"bufio"
 	"bytes"
+	"context"
+	"encoding/binary"
 	"io"
 	"net"
-	"strconv"
-	"strings"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	coreconfig "github.com/xihale/snirect/internal/config"
+	coredns "github.com/xihale/snirect/internal/dns"
+	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-func TestRelayToProxy_PreservesBufferedBytes(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+type noopTunFile struct {
+	mu     sync.Mutex
+	closed bool
+	ch     chan struct{}
+}
+
+func newNoopTunFile() *noopTunFile {
+	return &noopTunFile{ch: make(chan struct{})}
+}
+
+func (f *noopTunFile) Read(p []byte) (int, error) {
+	<-f.ch
+	return 0, io.EOF
+}
+
+func (f *noopTunFile) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func (f *noopTunFile) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.closed {
+		f.closed = true
+		close(f.ch)
+	}
+	return nil
+}
+
+type staticProxyResolver struct {
+	ip string
+}
+
+func (r *staticProxyResolver) Resolve(ctx context.Context, host string, clientIP net.IP) (string, error) {
+	if r.ip != "" {
+		return r.ip, nil
+	}
+	return host, nil
+}
+func (r *staticProxyResolver) Invalidate(host string) {}
+func (r *staticProxyResolver) Close() error           { return nil }
+
+func TestBuildCoreConfig_MobileSizing(t *testing.T) {
+	cfg := buildCoreConfig(&Config{
+		NameServers: []string{"1.1.1.1:53"},
+		CheckHN:     true,
+		EnableIPv6:  false,
+	})
+	if cfg.Limit.DNSCacheSize != androidDNSCacheSize {
+		t.Fatalf("DNSCacheSize = %d, want %d", cfg.Limit.DNSCacheSize, androidDNSCacheSize)
+	}
+	if cfg.Server.BufferSize != androidBufferSize {
+		t.Fatalf("Server.BufferSize = %d, want %d", cfg.Server.BufferSize, androidBufferSize)
+	}
+	if cfg.Server.BufferSize != 16384 {
+		t.Fatalf("Server.BufferSize = %d, want 16384", cfg.Server.BufferSize)
+	}
+}
+
+func TestNewAndroidProxyServer_MobileSizingAndCallbacks(t *testing.T) {
+	cfg := buildCoreConfig(&Config{NameServers: []string{"1.1.1.1:53"}})
+	srv := newAndroidProxyServer(cfg, rules.NewRules(), nil, &staticProxyResolver{}, &net.Dialer{Timeout: 5 * time.Second}, nil)
+
+	if got := srv.SessionCacheSize(); got != androidSessionCacheSize {
+		t.Fatalf("SessionCacheSize = %d, want %d", got, androidSessionCacheSize)
+	}
+	if got := srv.CertVerifyCacheSize(); got != androidCertCacheSize {
+		t.Fatalf("CertVerifyCacheSize = %d, want %d", got, androidCertCacheSize)
+	}
+	if got := srv.IdleTimeout(); got != androidIdleTimeout {
+		t.Fatalf("IdleTimeout = %v, want %v", got, androidIdleTimeout)
+	}
+	if srv.OnClientCertReject == nil {
+		t.Fatal("expected OnClientCertReject callback to be wired")
+	}
+}
+
+func TestHandleTCPFlow_DirectInProcessHandoffAndTeardown(t *testing.T) {
+	// Start an echo upstream server. The ProxyServer has NO local listener
+	// (Listen/Serve are never called), proving traffic flows directly in process
+	// without dialing 127.0.0.1 or writing an HTTP CONNECT request.
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen: %v", err)
+		t.Fatalf("listen upstream: %v", err)
 	}
-	defer ln.Close()
+	defer upLn.Close()
 
-	port := ln.Addr().(*net.TCPAddr).Port
-	const earlyFlight = "EARLY-SERVER-FLIGHT-BYTES"
-	const laterFlight = "-AND-STREAMED-PAYLOAD"
-	const clientPayload = "CLIENT-HELLO-BYTES"
-
-	proxyErrCh := make(chan error, 1)
-	receivedFromClient := make(chan string, 1)
+	received := make(chan []byte, 1)
 	go func() {
-		conn, err := ln.Accept()
+		c, err := upLn.Accept()
 		if err != nil {
-			proxyErrCh <- err
 			return
 		}
-		defer conn.Close()
-
-		br := bufio.NewReader(conn)
-		var hdrs strings.Builder
-		for {
-			line, err := br.ReadString('\n')
-			if err != nil {
-				proxyErrCh <- err
-				return
-			}
-			hdrs.WriteString(line)
-			if line == "\r\n" {
-				break
-			}
+		defer c.Close()
+		buf := make([]byte, 64)
+		n, err := c.Read(buf)
+		if err == nil && n > 0 {
+			received <- append([]byte(nil), buf[:n]...)
+			_, _ = c.Write([]byte("PONG:" + string(buf[:n])))
 		}
-		if !strings.Contains(hdrs.String(), "CONNECT 1.2.3.4:8443 HTTP/1.1\r\n") {
-			proxyErrCh <- io.ErrUnexpectedEOF
-			return
-		}
-		if !strings.Contains(hdrs.String(), "X-Snirect-Src: 10.0.0.2:12345\r\n") {
-			proxyErrCh <- io.ErrUnexpectedEOF
-			return
-		}
-
-		// Write CONNECT response AND early server flight in a single Write so
-		// relayToProxy's bufio.Reader buffers earlyFlight past the headers.
-		resp := "HTTP/1.1 200 Connection Established\r\nX-Proxy: test\r\n\r\n" + earlyFlight
-		if _, err := conn.Write([]byte(resp)); err != nil {
-			proxyErrCh <- err
-			return
-		}
-		if _, err := conn.Write([]byte(laterFlight)); err != nil {
-			proxyErrCh <- err
-			return
-		}
-
-		buf := make([]byte, len(clientPayload))
-		if _, err := io.ReadFull(br, buf); err != nil {
-			proxyErrCh <- err
-			return
-		}
-		receivedFromClient <- string(buf)
-		proxyErrCh <- nil
+		// Keep connection open until peer/Shutdown closes it.
+		_, _ = io.Copy(io.Discard, c)
 	}()
 
-	clientSide, relayClient := net.Pipe()
-	b := &netstackBridge{
-		localPort:   port,
-		proxyDialer: &net.Dialer{Timeout: 5 * time.Second},
+	upAddr := upLn.Addr().(*net.TCPAddr)
+	coreCfg := buildCoreConfig(&Config{NameServers: []string{"1.1.1.1:53"}})
+	srv := newAndroidProxyServer(coreCfg, rules.NewRules(), nil, &staticProxyResolver{ip: "127.0.0.1"}, &net.Dialer{Timeout: 5 * time.Second}, nil)
+
+	b, err := newNetstackBridge(newNoopTunFile(), srv, 1500, coreCfg, nil, rules.NewRules())
+	if err != nil {
+		t.Fatalf("newNetstackBridge: %v", err)
 	}
+
+	beforeG := runtime.NumGoroutine()
+
+	clientSide, bridgeSide := net.Pipe()
+	defer clientSide.Close()
+
 	flow := flowTuple{
-		srcIP:   net.IPv4(10, 0, 0, 2).To4(),
-		dstIP:   net.IPv4(1, 2, 3, 4).To4(),
-		srcPort: 12345,
-		dstPort: 8443,
+		srcIP:   net.IPv4(10, 0, 0, 1).To4(),
+		dstIP:   net.IPv4(127, 0, 0, 1).To4(),
+		srcPort: 45678,
+		dstPort: uint16(upAddr.Port),
 	}
 
-	relayDone := make(chan struct{})
+	flowDone := make(chan struct{})
 	go func() {
-		defer close(relayDone)
-		b.relayToProxy(relayClient, flow)
+		defer close(flowDone)
+		b.handleTCPFlow(bridgeSide, flow)
 	}()
 
-	if _, err := clientSide.Write([]byte(clientPayload)); err != nil {
+	const msg = "RAW-CLIENT-PAYLOAD"
+	if _, err := clientSide.Write([]byte(msg)); err != nil {
 		t.Fatalf("client write: %v", err)
 	}
-	wantServer := earlyFlight + laterFlight
-	gotServer, err := io.ReadAll(clientSide)
-	if err != nil {
-		t.Fatalf("client read: %v", err)
-	}
-	_ = clientSide.Close()
-	<-relayDone
 
-	if err := <-proxyErrCh; err != nil {
-		t.Fatalf("mock proxy error: %v", err)
+	select {
+	case got := <-received:
+		if string(got) != msg {
+			t.Fatalf("upstream received %q, want %q (must not contain CONNECT framing)", string(got), msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive payload")
 	}
-	if gotClient := <-receivedFromClient; gotClient != clientPayload {
-		t.Fatalf("proxy received %q, want %q", gotClient, clientPayload)
+
+	reply := make([]byte, len("PONG:"+msg))
+	if _, err := io.ReadFull(clientSide, reply); err != nil {
+		t.Fatalf("client read reply: %v", err)
 	}
-	if string(gotServer) != wantServer {
-		t.Fatalf("client received %q, want %q (port=%s)", string(gotServer), wantServer, strconv.Itoa(port))
+	if string(reply) != "PONG:"+msg {
+		t.Fatalf("client received %q, want %q", string(reply), "PONG:"+msg)
+	}
+
+	// Teardown (Close bridge + Shutdown proxyServer) must close the active
+	// in-process flow promptly without hanging or leaking goroutines.
+	_ = b.Close()
+	sdCtx, sdCancel := context.WithTimeout(context.Background(), time.Second)
+	defer sdCancel()
+	if err := srv.Shutdown(sdCtx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	select {
+	case <-flowDone:
+	case <-time.After(time.Second):
+		t.Fatal("in-process TCP flow did not exit after Shutdown")
+	}
+
+	// Give runtime a brief moment to reap finished goroutines.
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() > beforeG+4 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if afterG := runtime.NumGoroutine(); afterG > beforeG+4 {
+		t.Fatalf("possible goroutine leak after teardown: before=%d, after=%d", beforeG, afterG)
 	}
 }
 
-func TestRelayToProxy_SendsInternalAuthToken(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer ln.Close()
+// buildIPv4UDPPacket constructs a valid IPv4+UDP packet with correct checksums.
+func buildIPv4UDPPacket(srcIP, dstIP [4]byte, srcPort, dstPort uint16, payload []byte) []byte {
+	udpLen := header.UDPMinimumSize + len(payload)
+	totalLen := header.IPv4MinimumSize + udpLen
+	pkt := make([]byte, totalLen)
 
-	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	hdrCh := make(chan string, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			errCh <- err
-			return
-		}
-		defer conn.Close()
+	ip := header.IPv4(pkt[:header.IPv4MinimumSize])
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(totalLen),
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(srcIP),
+		DstAddr:     tcpip.AddrFrom4(dstIP),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
 
-		br := bufio.NewReader(conn)
-		var hdrs strings.Builder
-		for {
-			line, err := br.ReadString('\n')
-			if err != nil {
-				errCh <- err
-				return
-			}
-			hdrs.WriteString(line)
-			if line == "\r\n" {
-				break
-			}
-		}
-		hdrCh <- hdrs.String()
-		_, err = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-		errCh <- err
-	}()
-
-	clientSide, relayClient := net.Pipe()
-	b := &netstackBridge{
-		localPort:         ln.Addr().(*net.TCPAddr).Port,
-		proxyDialer:       &net.Dialer{Timeout: 5 * time.Second},
-		internalAuthToken: token,
-	}
-	flow := flowTuple{
-		srcIP:   net.IPv4(10, 0, 0, 2).To4(),
-		dstIP:   net.IPv4(1, 2, 3, 4).To4(),
-		srcPort: 54321,
-		dstPort: 8443,
-	}
-
-	relayDone := make(chan struct{})
-	go func() {
-		defer close(relayDone)
-		b.relayToProxy(relayClient, flow)
-	}()
-
-	_ = clientSide.Close()
-	<-relayDone
-
-	if err := <-errCh; err != nil {
-		t.Fatalf("mock proxy error: %v", err)
-	}
-	gotHdrs := <-hdrCh
-	wantTokenLine := "X-Snirect-Token: " + token + "\r\n"
-	if !strings.Contains(gotHdrs, wantTokenLine) {
-		t.Fatalf("CONNECT headers missing %q:\n%s", wantTokenLine, gotHdrs)
-	}
-	if !strings.Contains(gotHdrs, "X-Snirect-Src: 10.0.0.2:54321\r\n") {
-		t.Fatalf("CONNECT headers missing X-Snirect-Src:\n%s", gotHdrs)
-	}
+	u := header.UDP(pkt[header.IPv4MinimumSize:])
+	u.Encode(&header.UDPFields{
+		SrcPort: srcPort,
+		DstPort: dstPort,
+		Length:  uint16(udpLen),
+	})
+	copy(pkt[header.IPv4MinimumSize+header.UDPMinimumSize:], payload)
+	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(udpLen))
+	xsum = checksum.Checksum(payload, xsum)
+	u.SetChecksum(^u.CalculateChecksum(xsum))
+	return pkt
 }
 
-func TestGenerateInternalAuthToken(t *testing.T) {
-	t1, err := generateInternalAuthToken()
+// buildIPv6UDPPacket constructs a valid IPv6+UDP packet with correct checksum.
+func buildIPv6UDPPacket(srcIP, dstIP [16]byte, srcPort, dstPort uint16, payload []byte) []byte {
+	udpLen := header.UDPMinimumSize + len(payload)
+	totalLen := header.IPv6MinimumSize + udpLen
+	pkt := make([]byte, totalLen)
+
+	ip := header.IPv6(pkt[:header.IPv6MinimumSize])
+	ip.Encode(&header.IPv6Fields{
+		PayloadLength:     uint16(udpLen),
+		TransportProtocol: header.UDPProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           tcpip.AddrFrom16(srcIP),
+		DstAddr:           tcpip.AddrFrom16(dstIP),
+	})
+
+	u := header.UDP(pkt[header.IPv6MinimumSize:])
+	u.Encode(&header.UDPFields{
+		SrcPort: srcPort,
+		DstPort: dstPort,
+		Length:  uint16(udpLen),
+	})
+	copy(pkt[header.IPv6MinimumSize+header.UDPMinimumSize:], payload)
+	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(udpLen))
+	xsum = checksum.Checksum(payload, xsum)
+	u.SetChecksum(^u.CalculateChecksum(xsum))
+	return pkt
+}
+
+func injectPacket(b *netstackBridge, raw []byte) {
+	var proto tcpip.NetworkProtocolNumber
+	switch header.IPVersion(raw) {
+	case 4:
+		proto = header.IPv4ProtocolNumber
+	case 6:
+		proto = header.IPv6ProtocolNumber
+	default:
+		panic("invalid IP version")
+	}
+	v := buffer.NewViewWithData(raw)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithView(v)})
+	b.ep.InjectInbound(proto, pkt)
+	pkt.DecRef()
+}
+
+func readOutboundPacket(t *testing.T, b *netstackBridge, timeout time.Duration) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	pkt := b.ep.ReadContext(ctx)
+	if pkt == nil {
+		return nil
+	}
+	defer pkt.DecRef()
+	tv := pkt.ToView()
+	defer tv.Release()
+	return append([]byte(nil), tv.AsSlice()...)
+}
+
+func TestUDP443_IPv4AndIPv6_ICMPPortUnreachableAndRateLimit(t *testing.T) {
+	coreCfg := buildCoreConfig(&Config{NameServers: []string{"1.1.1.1:53"}, EnableIPv6: true})
+	r := rules.NewRules()
+	r.Hosts["example.com"] = "93.184.216.34"
+	r.Init()
+
+	srv := proxy.NewProxyServer(coreCfg, r, nil, &staticProxyResolver{})
+	b, err := newNetstackBridge(newNoopTunFile(), srv, 1500, coreCfg, nil, r)
 	if err != nil {
-		t.Fatalf("generateInternalAuthToken() error: %v", err)
+		t.Fatalf("newNetstackBridge: %v", err)
 	}
-	t2, err := generateInternalAuthToken()
+	defer b.Close()
+
+	// Use a deterministic clock with burst=2, rate=1/s to verify rate limiting cleanly.
+	var nowMu sync.Mutex
+	curTime := time.Unix(1_700_000_000, 0)
+	fakeNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		curTime = curTime.Add(d)
+		nowMu.Unlock()
+	}
+	b.quicRejectLimiter = newICMPRateLimiter(1, 2, fakeNow)
+
+	// 1. IPv4 UDP :443 -> valid ICMPv4 Destination Unreachable (Type 3) / Port Unreachable (Code 3).
+	v4Src := [4]byte{10, 0, 0, 1}
+	v4Dst := [4]byte{1, 1, 1, 1}
+	injectPacket(b, buildIPv4UDPPacket(v4Src, v4Dst, 50443, 443, []byte("QUIC-INITIAL-V4")))
+
+	outV4 := readOutboundPacket(t, b, time.Second)
+	if outV4 == nil {
+		t.Fatal("expected ICMPv4 Port Unreachable reply for IPv4 UDP :443, got none")
+	}
+	if header.IPVersion(outV4) != 4 {
+		t.Fatalf("expected IPv4 reply, got version %d", header.IPVersion(outV4))
+	}
+	ip4 := header.IPv4(outV4)
+	if !ip4.IsChecksumValid() {
+		t.Fatal("ICMPv4 reply has invalid IPv4 header checksum")
+	}
+	if ip4.TransportProtocol() != header.ICMPv4ProtocolNumber {
+		t.Fatalf("expected ICMPv4 protocol (%d), got %d", header.ICMPv4ProtocolNumber, ip4.TransportProtocol())
+	}
+	if ip4.SourceAddress() != tcpip.AddrFrom4(v4Dst) || ip4.DestinationAddress() != tcpip.AddrFrom4(v4Src) {
+		t.Fatalf("unexpected ICMPv4 src/dst: %s -> %s", ip4.SourceAddress(), ip4.DestinationAddress())
+	}
+	icmp4 := header.ICMPv4(ip4.Payload())
+	if icmp4.Type() != header.ICMPv4DstUnreachable || icmp4.Code() != header.ICMPv4PortUnreachable {
+		t.Fatalf("ICMPv4 type/code = %d/%d, want %d/%d", icmp4.Type(), icmp4.Code(), header.ICMPv4DstUnreachable, header.ICMPv4PortUnreachable)
+	}
+	if checksum.Checksum(icmp4, 0) != 0xffff {
+		t.Fatal("ICMPv4 reply has invalid ICMP checksum")
+	}
+
+	// 2. IPv6 UDP :443 -> valid ICMPv6 Destination Unreachable (Type 1) / Port Unreachable (Code 4).
+	v6Src := [16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	v6Dst := [16]byte{0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11}
+	injectPacket(b, buildIPv6UDPPacket(v6Src, v6Dst, 50444, 443, []byte("QUIC-INITIAL-V6")))
+
+	outV6 := readOutboundPacket(t, b, time.Second)
+	if outV6 == nil {
+		t.Fatal("expected ICMPv6 Port Unreachable reply for IPv6 UDP :443, got none")
+	}
+	if header.IPVersion(outV6) != 6 {
+		t.Fatalf("expected IPv6 reply, got version %d", header.IPVersion(outV6))
+	}
+	ip6 := header.IPv6(outV6)
+	if ip6.TransportProtocol() != header.ICMPv6ProtocolNumber {
+		t.Fatalf("expected ICMPv6 protocol (%d), got %d", header.ICMPv6ProtocolNumber, ip6.TransportProtocol())
+	}
+	if ip6.SourceAddress() != tcpip.AddrFrom16(v6Dst) || ip6.DestinationAddress() != tcpip.AddrFrom16(v6Src) {
+		t.Fatalf("unexpected ICMPv6 src/dst: %s -> %s", ip6.SourceAddress(), ip6.DestinationAddress())
+	}
+	icmp6 := header.ICMPv6(ip6.Payload())
+	if icmp6.Type() != header.ICMPv6DstUnreachable || icmp6.Code() != header.ICMPv6PortUnreachable {
+		t.Fatalf("ICMPv6 type/code = %d/%d, want %d/%d", icmp6.Type(), icmp6.Code(), header.ICMPv6DstUnreachable, header.ICMPv6PortUnreachable)
+	}
+	wantV6Sum := header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+		Header:      icmp6,
+		Src:         ip6.SourceAddress(),
+		Dst:         ip6.DestinationAddress(),
+		PayloadCsum: 0,
+		PayloadLen:  0,
+	})
+	// Checksum over header+payload including pseudo-header must fold to 0xffff.
+	pseudo := header.PseudoHeaderChecksum(header.ICMPv6ProtocolNumber, ip6.SourceAddress(), ip6.DestinationAddress(), uint16(len(icmp6)))
+	if checksum.Checksum(icmp6, pseudo) != 0xffff {
+		t.Fatalf("ICMPv6 reply has invalid checksum (got=0x%x, expected calc=0x%x)", icmp6.Checksum(), wantV6Sum)
+	}
+
+	// 3. Burst of 2 is now exhausted -> 3rd UDP :443 packet must be rate-limited (no ICMP reply).
+	injectPacket(b, buildIPv4UDPPacket(v4Src, v4Dst, 50445, 443, []byte("QUIC-FLOOD")))
+	if out := readOutboundPacket(t, b, 100*time.Millisecond); out != nil {
+		t.Fatalf("expected rate-limited UDP :443 to be dropped, got %d-byte reply", len(out))
+	}
+
+	// 4. Advance clock by 1s -> token refills, next UDP :443 receives ICMP again.
+	advance(time.Second)
+	injectPacket(b, buildIPv4UDPPacket(v4Src, v4Dst, 50446, 443, []byte("QUIC-AFTER-REFILL")))
+	if out := readOutboundPacket(t, b, time.Second); out == nil {
+		t.Fatal("expected ICMPv4 reply after rate limiter refill, got none")
+	}
+
+	// 5. Non-53, non-443 UDP packet (e.g. port 1234) is silently dropped (no ICMP).
+	advance(5 * time.Second)
+	injectPacket(b, buildIPv4UDPPacket(v4Src, v4Dst, 50999, 1234, []byte("NON-QUIC-UDP")))
+	if out := readOutboundPacket(t, b, 100*time.Millisecond); out != nil {
+		t.Fatalf("expected non-443/non-53 UDP to be silently dropped, got %d-byte reply", len(out))
+	}
+
+	// 6. UDP :53 still resolves DNS through handleDNS!
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	wireQ, err := q.Pack()
 	if err != nil {
-		t.Fatalf("generateInternalAuthToken() second call error: %v", err)
+		t.Fatalf("pack DNS query: %v", err)
 	}
-	if len(t1) != 64 || len(t2) != 64 {
-		t.Fatalf("token lengths = (%d, %d), want (64, 64)", len(t1), len(t2))
+	injectPacket(b, buildIPv4UDPPacket(v4Src, [4]byte{8, 8, 8, 8}, 53001, 53, wireQ))
+
+	outDNS := readOutboundPacket(t, b, time.Second)
+	if outDNS == nil {
+		t.Fatal("expected DNS UDP reply on port 53, got none")
 	}
-	if t1 == t2 {
-		t.Fatal("expected distinct per-session tokens across calls")
+	dnsIP := header.IPv4(outDNS)
+	if dnsIP.TransportProtocol() != header.UDPProtocolNumber {
+		t.Fatalf("expected UDP reply for DNS, got proto %d", dnsIP.TransportProtocol())
+	}
+	dnsUDP := header.UDP(dnsIP.Payload())
+	if dnsUDP.SourcePort() != 53 || dnsUDP.DestinationPort() != 53001 {
+		t.Fatalf("unexpected DNS UDP ports: %d -> %d", dnsUDP.SourcePort(), dnsUDP.DestinationPort())
+	}
+	resp := new(dns.Msg)
+	if err := resp.Unpack(dnsUDP.Payload()); err != nil {
+		t.Fatalf("unpack DNS reply: %v", err)
+	}
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("unexpected DNS reply: rcode=%d answers=%d", resp.Rcode, len(resp.Answer))
+	}
+	aRec, ok := resp.Answer[0].(*dns.A)
+	if !ok || !aRec.A.Equal(net.IPv4(93, 184, 216, 34)) {
+		t.Fatalf("unexpected DNS A record: %+v (id=%d)", resp.Answer[0], binary.BigEndian.Uint16(wireQ[:2]))
 	}
 }
 
@@ -311,7 +538,7 @@ func TestHandleDNS_StaticHostOverrideAndAAAA(t *testing.T) {
 		t.Fatalf("A reply unexpected: rcode=%d answers=%d", respA.Rcode, len(respA.Answer))
 	}
 	aRec, ok := respA.Answer[0].(*dns.A)
-	if !ok || !aRec.A.Equal(net.IPv4(93, 184, 216, 34)) || aRec.Hdr.Ttl != 60 || aRec.Hdr.Name != "example.com." {
+	if !ok || !aRec.A.Equal(net.IPv4(93, 184, 216, 34)) || aRec.Hdr.Ttl != 300 || aRec.Hdr.Name != "example.com." {
 		t.Fatalf("unexpected A record: %+v", respA.Answer[0])
 	}
 
@@ -330,60 +557,6 @@ func TestHandleDNS_StaticHostOverrideAndAAAA(t *testing.T) {
 	}
 	if respAAAA.Rcode != dns.RcodeSuccess || len(respAAAA.Answer) != 0 {
 		t.Fatalf("AAAA reply unexpected: rcode=%d answers=%d", respAAAA.Rcode, len(respAAAA.Answer))
-	}
-}
-
-func BenchmarkNetstack_Pipe_CopyBuffer(b *testing.B) {
-	const payloadSize = 256 * 1024
-	const overread = 64
-	header := []byte("HTTP/1.1 200 OK\r\n\r\n")
-	payload := make([]byte, payloadSize)
-	for i := range payload {
-		payload[i] = byte(i)
-	}
-
-	b.SetBytes(int64(payloadSize))
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := 0; i < b.N; i++ {
-		clientSide, client := net.Pipe()
-		upstream, upstreamSide := net.Pipe()
-
-		var wg sync.WaitGroup
-		wg.Add(2)
-
-		// Simulated proxy writing CONNECT response + over-read bytes + payload.
-		go func() {
-			defer wg.Done()
-			defer upstreamSide.Close()
-			_, _ = upstreamSide.Write(header)
-			_, _ = upstreamSide.Write(payload[:overread])
-			_, _ = upstreamSide.Write(payload[overread:])
-		}()
-
-		// Simulated client draining everything sent through pipe.
-		go func() {
-			defer wg.Done()
-			defer clientSide.Close()
-			_, _ = io.Copy(io.Discard, clientSide)
-		}()
-
-		br := bufio.NewReader(upstream)
-		for {
-			line, err := br.ReadString('\n')
-			if err != nil {
-				b.Fatalf("read response: %v", err)
-			}
-			if line == "\r\n" {
-				break
-			}
-		}
-
-		pipe(client, br, upstream, "bench")
-		_ = client.Close()
-		_ = upstream.Close()
-		wg.Wait()
 	}
 }
 
@@ -429,158 +602,6 @@ func BenchmarkHandleDNS_StaticHostOverride(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		conn.read = false
 		bridge.handleDNS(conn)
-	}
-}
-
-func TestRelayToProxy_Port443SkipsUIDLookup(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer ln.Close()
-
-	hdrCh := make(chan string, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			errCh <- err
-			return
-		}
-		defer conn.Close()
-
-		br := bufio.NewReader(conn)
-		var hdrs strings.Builder
-		for {
-			line, err := br.ReadString('\n')
-			if err != nil {
-				errCh <- err
-				return
-			}
-			hdrs.WriteString(line)
-			if line == "\r\n" {
-				break
-			}
-		}
-		hdrCh <- hdrs.String()
-		_, err = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-		errCh <- err
-	}()
-
-	clientSide, relayClient := net.Pipe()
-	b := &netstackBridge{
-		localPort:   ln.Addr().(*net.TCPAddr).Port,
-		proxyDialer: &net.Dialer{Timeout: 5 * time.Second},
-	}
-	flow := flowTuple{
-		srcIP:   net.IPv4(10, 0, 0, 2).To4(),
-		dstIP:   net.IPv4(1, 2, 3, 4).To4(),
-		srcPort: 45678,
-		dstPort: 443,
-	}
-
-	relayDone := make(chan struct{})
-	go func() {
-		defer close(relayDone)
-		b.relayToProxy(relayClient, flow)
-	}()
-
-	_, _ = io.Copy(io.Discard, clientSide)
-	_ = clientSide.Close()
-	<-relayDone
-
-	if err := <-errCh; err != nil {
-		t.Fatalf("mock proxy error: %v", err)
-	}
-	gotHdrs := <-hdrCh
-	if !strings.Contains(gotHdrs, "CONNECT 1.2.3.4:443 HTTP/1.1\r\n") {
-		t.Fatalf("missing CONNECT line in headers: %q", gotHdrs)
-	}
-	if !strings.Contains(gotHdrs, "X-Snirect-Src: 10.0.0.2:45678\r\n") {
-		t.Fatalf("missing X-Snirect-Src header: %q", gotHdrs)
-	}
-	if strings.Contains(gotHdrs, "X-Snirect-Uid:") {
-		t.Fatalf("unexpected X-Snirect-Uid header in port 443 CONNECT: %q", gotHdrs)
-	}
-}
-
-func BenchmarkRelayToProxy_Port443Burst32(b *testing.B) {
-	const burst = 32
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		b.Fatalf("listen: %v", err)
-	}
-	defer ln.Close()
-
-	var acceptWG sync.WaitGroup
-	acceptWG.Add(1)
-	go func() {
-		defer acceptWG.Done()
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				br := bufio.NewReader(c)
-				for {
-					line, err := br.ReadString('\n')
-					if err != nil {
-						return
-					}
-					if line == "\r\n" {
-						break
-					}
-				}
-				_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-			}(conn)
-		}
-	}()
-	defer func() {
-		_ = ln.Close()
-		acceptWG.Wait()
-	}()
-
-	bridge := &netstackBridge{
-		localPort:   ln.Addr().(*net.TCPAddr).Port,
-		proxyDialer: &net.Dialer{Timeout: 5 * time.Second},
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	start := time.Now()
-	for i := 0; i < b.N; i++ {
-		var wg sync.WaitGroup
-		wg.Add(burst)
-		for j := 0; j < burst; j++ {
-			flow := flowTuple{
-				srcIP:   net.IPv4(10, 0, 0, 2).To4(),
-				dstIP:   net.IPv4(1, 2, 3, 4).To4(),
-				srcPort: uint16(40000 + j),
-				dstPort: 443,
-			}
-			go func(f flowTuple) {
-				defer wg.Done()
-				clientSide, relayClient := net.Pipe()
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					bridge.relayToProxy(relayClient, f)
-				}()
-				_, _ = io.Copy(io.Discard, clientSide)
-				_ = clientSide.Close()
-				<-done
-			}(flow)
-		}
-		wg.Wait()
-	}
-	elapsed := time.Since(start)
-	b.StopTimer()
-	if elapsed > 0 {
-		totalHandshakes := float64(b.N * burst)
-		b.ReportMetric(totalHandshakes/elapsed.Seconds(), "handshakes/s")
 	}
 }
 
@@ -658,4 +679,203 @@ func TestResolveCertRejectUID(t *testing.T) {
 	}
 }
 
+func startTestTCPDNSServer(t *testing.T, handler func(req *dns.Msg) *dns.Msg) (string, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
 
+	var count atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(raw net.Conn) {
+				dc := &dns.Conn{Conn: raw}
+				defer dc.Close()
+				for {
+					req, err := dc.ReadMsg()
+					if err != nil {
+						return
+					}
+					count.Add(1)
+					resp := handler(req)
+					if resp == nil {
+						return
+					}
+					if err := dc.WriteMsg(resp); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), &count
+}
+
+func queryHandleDNS(t *testing.T, bridge *netstackBridge, name string, qtype uint16) *dns.Msg {
+	t.Helper()
+	q := new(dns.Msg)
+	q.SetQuestion(name, qtype)
+	wire, err := q.Pack()
+	if err != nil {
+		t.Fatalf("pack query: %v", err)
+	}
+	conn := &captureDNSConn{req: wire}
+	bridge.handleDNS(conn)
+	resp := new(dns.Msg)
+	if err := resp.Unpack(conn.resp); err != nil {
+		t.Fatalf("unpack reply: %v", err)
+	}
+	return resp
+}
+
+func TestHandleDNS_SharedCacheAndSingleflight(t *testing.T) {
+	addr, upstreamCount := startTestTCPDNSServer(t, func(req *dns.Msg) *dns.Msg {
+		// Brief delay so concurrent requests overlap in singleflight.
+		time.Sleep(25 * time.Millisecond)
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		if len(req.Question) == 0 {
+			return resp
+		}
+		q := req.Question[0]
+		switch q.Qtype {
+		case dns.TypeA:
+			resp.Answer = append(resp.Answer, &dns.A{
+				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 180},
+				A:   net.IPv4(198, 51, 100, 42).To4(),
+			})
+		case dns.TypeAAAA:
+			resp.Answer = append(resp.Answer, &dns.AAAA{
+				Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 240},
+				AAAA: net.ParseIP("2001:db8::42"),
+			})
+		case dns.TypeTXT:
+			resp.Answer = append(resp.Answer, &dns.TXT{
+				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},
+				Txt: []string{"hello-txt"},
+			})
+		}
+		return resp
+	})
+
+	cfg := &coreconfig.Config{
+		IPv6: true,
+		DNS: coreconfig.DNSConfig{
+			Nameserver: []string{"tcp://" + addr},
+		},
+		Timeout: coreconfig.TimeoutConfig{DNS: 5},
+	}
+	resolver := coredns.NewResolver(cfg, nil)
+	defer resolver.Close()
+
+	bridge := &netstackBridge{
+		cfg:      cfg,
+		resolver: resolver,
+	}
+
+	// 1. Concurrent TypeA lookups coalesce through Resolver.lookupSF singleflight.
+	const concurrent = 6
+	var wg sync.WaitGroup
+	wg.Add(concurrent)
+	for i := 0; i < concurrent; i++ {
+		go func() {
+			defer wg.Done()
+			resp := queryHandleDNS(t, bridge, "shared.example.com.", dns.TypeA)
+			if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+				t.Errorf("concurrent A reply unexpected: rcode=%d answers=%d", resp.Rcode, len(resp.Answer))
+				return
+			}
+			a, ok := resp.Answer[0].(*dns.A)
+			if !ok || !a.A.Equal(net.IPv4(198, 51, 100, 42)) || a.Hdr.Ttl == 0 || a.Hdr.Ttl > 180 {
+				t.Errorf("unexpected concurrent A record: %+v", resp.Answer[0])
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := upstreamCount.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced upstream exchange for %d concurrent A queries, got %d", concurrent, got)
+	}
+
+	// 2. Repeated TypeA lookup hits Resolver cache with 0 additional upstream exchanges.
+	respA2 := queryHandleDNS(t, bridge, "shared.example.com.", dns.TypeA)
+	if respA2.Rcode != dns.RcodeSuccess || len(respA2.Answer) != 1 {
+		t.Fatalf("cached A reply unexpected: rcode=%d answers=%d", respA2.Rcode, len(respA2.Answer))
+	}
+	if a := respA2.Answer[0].(*dns.A); a.Hdr.Ttl == 0 || a.Hdr.Ttl > 180 {
+		t.Fatalf("expected remaining TTL in 1..180, got %d", a.Hdr.Ttl)
+	}
+	if got := upstreamCount.Load(); got != 1 {
+		t.Fatalf("expected 0 extra upstream exchanges on cached A lookup, total=%d", got)
+	}
+
+	// 3. Repeated TypeAAAA lookups (with IPv6 enabled) hit Resolver cache.
+	respAAAA1 := queryHandleDNS(t, bridge, "v6.example.com.", dns.TypeAAAA)
+	if respAAAA1.Rcode != dns.RcodeSuccess || len(respAAAA1.Answer) != 1 {
+		t.Fatalf("first AAAA reply unexpected: rcode=%d answers=%d", respAAAA1.Rcode, len(respAAAA1.Answer))
+	}
+	if aaaa, ok := respAAAA1.Answer[0].(*dns.AAAA); !ok || !aaaa.AAAA.Equal(net.ParseIP("2001:db8::42")) || aaaa.Hdr.Ttl == 0 || aaaa.Hdr.Ttl > 240 {
+		t.Fatalf("unexpected AAAA record: %+v", respAAAA1.Answer[0])
+	}
+	respAAAA2 := queryHandleDNS(t, bridge, "v6.example.com.", dns.TypeAAAA)
+	if respAAAA2.Rcode != dns.RcodeSuccess || len(respAAAA2.Answer) != 1 {
+		t.Fatalf("cached AAAA reply unexpected: rcode=%d answers=%d", respAAAA2.Rcode, len(respAAAA2.Answer))
+	}
+	if got := upstreamCount.Load(); got != 2 {
+		t.Fatalf("expected 2 total upstream exchanges (1 A + 1 AAAA), got %d", got)
+	}
+
+	// 4. Non-A/AAAA record types fall back to Backend().Exchange.
+	respTXT := queryHandleDNS(t, bridge, "txt.example.com.", dns.TypeTXT)
+	if respTXT.Rcode != dns.RcodeSuccess || len(respTXT.Answer) != 1 {
+		t.Fatalf("TXT reply unexpected: rcode=%d answers=%d", respTXT.Rcode, len(respTXT.Answer))
+	}
+	if txt, ok := respTXT.Answer[0].(*dns.TXT); !ok || len(txt.Txt) != 1 || txt.Txt[0] != "hello-txt" {
+		t.Fatalf("unexpected TXT record: %+v", respTXT.Answer[0])
+	}
+	if got := upstreamCount.Load(); got != 3 {
+		t.Fatalf("expected 3 total upstream exchanges after TXT fallback, got %d", got)
+	}
+}
+
+func TestHandleDNS_FailureReturnsServfailWithoutRetry(t *testing.T) {
+	addr, upstreamCount := startTestTCPDNSServer(t, func(req *dns.Msg) *dns.Msg {
+		// Return SERVFAIL to simulate hard upstream failure.
+		resp := new(dns.Msg)
+		resp.SetRcode(req, dns.RcodeServerFailure)
+		return resp
+	})
+
+	cfg := &coreconfig.Config{
+		DNS: coreconfig.DNSConfig{
+			Nameserver: []string{"tcp://" + addr},
+		},
+		Timeout: coreconfig.TimeoutConfig{DNS: 5},
+	}
+	resolver := coredns.NewResolver(cfg, nil)
+	defer resolver.Close()
+
+	bridge := &netstackBridge{
+		cfg:      cfg,
+		resolver: resolver,
+	}
+
+	start := time.Now()
+	resp := queryHandleDNS(t, bridge, "fail.example.com.", dns.TypeA)
+	elapsed := time.Since(start)
+	if resp.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("expected SERVFAIL, got rcode=%d", resp.Rcode)
+	}
+	if elapsed >= 90*time.Millisecond {
+		t.Fatalf("expected SERVFAIL without 100ms retry sleep, took %v", elapsed)
+	}
+	if got := upstreamCount.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream attempt without blind retry, got %d", got)
+	}
+}

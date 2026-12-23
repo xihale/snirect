@@ -22,6 +22,14 @@ func isSystemProxySet() bool {
 		if err == nil && IsMacOSAutoProxyEnabled(string(out)) {
 			return true
 		}
+		out, err = exec.Command("networksetup", "-getwebproxy", line).Output()
+		if err == nil && IsMacOSGlobalProxyEnabled(string(out)) {
+			return true
+		}
+		out, err = exec.Command("networksetup", "-getsecurewebproxy", line).Output()
+		if err == nil && IsMacOSGlobalProxyEnabled(string(out)) {
+			return true
+		}
 	}
 	return false
 }

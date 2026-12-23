@@ -8,18 +8,26 @@ public enum CheckHostnameMode: String, CaseIterable, Codable, Identifiable, Send
     public var id: String { rawValue }
 
     public var displayName: String {
+        displayName(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func displayName(locale: Locale) -> String {
         switch self {
-        case .strict: return "严格"
-        case .loose: return "宽松"
-        case .off: return "关闭"
+        case .strict: return CoreL10n.string("hostnameMode.strict.name", locale: locale)
+        case .loose: return CoreL10n.string("hostnameMode.loose.name", locale: locale)
+        case .off: return CoreL10n.string("hostnameMode.off.name", locale: locale)
         }
     }
 
     public var subtitle: String {
+        subtitle(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func subtitle(locale: Locale) -> String {
         switch self {
-        case .strict: return "校验上游证书与目标主机名完全匹配"
-        case .loose: return "允许规则映射域名的有效证书（默认）"
-        case .off: return "跳过主机名校验，存在中间人风险"
+        case .strict: return CoreL10n.string("hostnameMode.strict.subtitle", locale: locale)
+        case .loose: return CoreL10n.string("hostnameMode.loose.subtitle", locale: locale)
+        case .off: return CoreL10n.string("hostnameMode.off.subtitle", locale: locale)
         }
     }
 }
@@ -39,37 +47,53 @@ public enum CoreLogLevel: String, CaseIterable, Codable, Identifiable, Sendable 
 
 public struct DNSPreset: Identifiable, Sendable {
     public let id: String
-    public let name: String
-    public let subtitle: String
+    private let nameKey: String
+    private let subtitleKey: String
     public let nameservers: [String]
     public let bootstrapDNS: [String]
+
+    public var name: String {
+        name(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func name(locale: Locale) -> String {
+        CoreL10n.string(nameKey, locale: locale)
+    }
+
+    public var subtitle: String {
+        subtitle(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func subtitle(locale: Locale) -> String {
+        CoreL10n.string(subtitleKey, locale: locale)
+    }
 
     public static let all: [DNSPreset] = [
         DNSPreset(
             id: "default",
-            name: "默认",
-            subtitle: "Soraharu DoH + 阿里 DoT",
+            nameKey: "dnsPreset.default.name",
+            subtitleKey: "dnsPreset.default.subtitle",
             nameservers: SnirectSettings.defaultNameservers,
             bootstrapDNS: SnirectSettings.defaultBootstrapDNS
         ),
         DNSPreset(
             id: "alidns",
-            name: "阿里 DNS",
-            subtitle: "dns.alidns.com (DoH / DoT)",
+            nameKey: "dnsPreset.alidns.name",
+            subtitleKey: "dnsPreset.alidns.subtitle",
             nameservers: ["https://dns.alidns.com/dns-query", "tls://223.5.5.5"],
             bootstrapDNS: ["tls://223.5.5.5"]
         ),
         DNSPreset(
             id: "dnspod",
-            name: "腾讯 DNSPod",
-            subtitle: "doh.pub (DoH)",
+            nameKey: "dnsPreset.dnspod.name",
+            subtitleKey: "dnsPreset.dnspod.subtitle",
             nameservers: ["https://doh.pub/dns-query", "tls://1.12.12.12"],
             bootstrapDNS: ["119.29.29.29"]
         ),
         DNSPreset(
             id: "cloudflare",
-            name: "Cloudflare",
-            subtitle: "1.1.1.1 (DoH / DoT)",
+            nameKey: "dnsPreset.cloudflare.name",
+            subtitleKey: "dnsPreset.cloudflare.subtitle",
             nameservers: ["https://cloudflare-dns.com/dns-query", "tls://1.1.1.1"],
             bootstrapDNS: ["1.1.1.1"]
         ),
@@ -84,6 +108,16 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
     public static let defaultBootstrapDNS = [
         "tls://223.5.5.5",
     ]
+    public static let loopbackBypassEntries = [
+        "127.0.0.1",
+        "localhost",
+    ]
+    public static let lanBypassEntries = [
+        "*.local",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ]
 
     public var nameservers: [String]
     public var bootstrapDNS: [String]
@@ -91,6 +125,8 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
     public var ipv6: Bool
     public var logLevel: String
     public var port: Int
+    public var bypassDomains: [String]
+    public var bypassLAN: Bool
 
     enum CodingKeys: String, CodingKey {
         case nameservers
@@ -99,6 +135,8 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         case ipv6
         case logLevel = "log_level"
         case port
+        case bypassDomains = "bypass_domains"
+        case bypassLAN = "bypass_lan"
     }
 
     public init(
@@ -107,7 +145,9 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         checkHostname: String = CheckHostnameMode.loose.rawValue,
         ipv6: Bool = false,
         logLevel: String = CoreLogLevel.info.rawValue,
-        port: Int = 0
+        port: Int = 0,
+        bypassDomains: [String] = [],
+        bypassLAN: Bool = true
     ) {
         self.nameservers = nameservers
         self.bootstrapDNS = bootstrapDNS
@@ -115,6 +155,8 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         self.ipv6 = ipv6
         self.logLevel = logLevel
         self.port = port
+        self.bypassDomains = bypassDomains
+        self.bypassLAN = bypassLAN
     }
 
     public init(from decoder: Decoder) throws {
@@ -125,6 +167,8 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         ipv6 = try c.decodeIfPresent(Bool.self, forKey: .ipv6) ?? false
         logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? CoreLogLevel.info.rawValue
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 0
+        bypassDomains = try c.decodeIfPresent([String].self, forKey: .bypassDomains) ?? []
+        bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
     }
 
     public var checkHostnameMode: CheckHostnameMode {
@@ -138,7 +182,13 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
     }
 
     public var dnsSummary: String {
-        guard !nameservers.isEmpty else { return "默认" }
+        dnsSummary(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func dnsSummary(locale: Locale) -> String {
+        guard !nameservers.isEmpty else {
+            return CoreL10n.string("dns.summary.default", locale: locale)
+        }
         let hasDoH = nameservers.contains { $0.lowercased().hasPrefix("https://") }
         let hasDoT = nameservers.contains { $0.lowercased().hasPrefix("tls://") }
         let hasDoQ = nameservers.contains { $0.lowercased().hasPrefix("quic://") }
@@ -152,7 +202,58 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         } else {
             proto = "UDP"
         }
-        return "\(proto) · \(nameservers.count) 项"
+        let key = nameservers.count == 1 ? "dns.summary.count.one" : "dns.summary.count.other"
+        return CoreL10n.format(key, locale: locale, proto, Int64(nameservers.count))
+    }
+
+    public var bypassSummary: String {
+        bypassSummary(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func bypassSummary(locale: Locale) -> String {
+        if bypassLAN {
+            if bypassDomains.isEmpty {
+                return CoreL10n.string("bypass.summary.lanOnly", locale: locale)
+            }
+            let key = bypassDomains.count == 1
+                ? "bypass.summary.lanAndCount.one"
+                : "bypass.summary.lanAndCount.other"
+            return CoreL10n.format(key, locale: locale, Int64(bypassDomains.count))
+        }
+        let key = bypassDomains.count == 1
+            ? "bypass.summary.count.one"
+            : "bypass.summary.count.other"
+        return CoreL10n.format(key, locale: locale, Int64(bypassDomains.count))
+    }
+
+    /// Builds the `NEProxySettings.exceptionList` entries.
+    /// Always keeps loopback entries (`127.0.0.1`, `localhost`) to prevent proxy loops,
+    /// conditionally adds LAN ranges when `bypassLAN` is enabled, and appends
+    /// normalized, deduplicated user `bypassDomains`.
+    public var proxyExceptionList: [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+
+        func appendUnique(_ entry: String) {
+            let key = entry.lowercased()
+            guard !key.isEmpty, seen.insert(key).inserted else { return }
+            result.append(entry)
+        }
+
+        for entry in Self.loopbackBypassEntries {
+            appendUnique(entry)
+        }
+        if bypassLAN {
+            for entry in Self.lanBypassEntries {
+                appendUnique(entry)
+            }
+        }
+        for raw in bypassDomains {
+            if let normalized = SettingsValidator.validateBypassDomain(raw).normalized {
+                appendUnique(normalized)
+            }
+        }
+        return result
     }
 
     public func toConfigJSON() -> String {

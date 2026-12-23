@@ -9,16 +9,17 @@ snirect rules list               # 查看全部内置规则
 snirect rules match github.com   # 检查单域名命中的 IP、SNI 策略与证书策略
 ```
 
-## 上游分流导出（dae / clash）
+## 上游分流与 PAC 导出（dae / clash / pac）
 
-如果本机或网关已有 `dae`、`clash` / `mihomo` 等分流工具，可以只把 Snirect 认识的域名转给 Snirect：
+如果本机或网关已有 `dae`、`clash` / `mihomo` 等分流工具，或需要基于内置规则定制 PAC 脚本，可以只把 Snirect 认识的域名导出：
 
 ```bash
 snirect rules export dae >> my-dae.conf        # 输出 domain(...) -> snirect 路由块
 snirect rules export clash > snirect.yaml      # 输出 - DOMAIN-SUFFIX,... / DOMAIN,... 规则
+snirect rules export pac > pac.custom          # 输出与 /pac/ 一致的 ES5 PAC 脚本（可用 --host / --port 指定代理地址）
 ```
 
-默认导出指向名为 `snirect` 的策略组/出站，可用 `--policy <名称>` 覆盖。导出器会自动对所有规则表的域名去重和合并（被更宽后缀覆盖的子域会被省略）。
+`dae` / `clash` 默认导出指向名为 `snirect` 的策略组/出站，可用 `--policy <名称>` 覆盖。导出器会自动对所有规则表的域名去重和合并（被更宽后缀覆盖的子域会被省略）。
 
 ---
 

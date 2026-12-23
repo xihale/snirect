@@ -29,10 +29,41 @@ public struct DNSValidationResult: Equatable, Sendable {
     }
 }
 
-public enum SettingsValidator {
-    public static let dnsFormatHint = "支持 https://、tls://、quic://、tcp://、udp:// 或 IP/域名（如 https://dns.alidns.com/dns-query、tls://223.5.5.5、1.1.1.1）"
+public struct BypassDomainValidationResult: Equatable, Sendable {
+    public let isValid: Bool
+    public let normalized: String?
+    public let errorMessage: String?
 
-    public static func validatePort(_ raw: String) -> PortValidationResult {
+    public static func valid(_ normalized: String) -> BypassDomainValidationResult {
+        BypassDomainValidationResult(isValid: true, normalized: normalized, errorMessage: nil)
+    }
+
+    public static func invalid(_ message: String) -> BypassDomainValidationResult {
+        BypassDomainValidationResult(isValid: false, normalized: nil, errorMessage: message)
+    }
+}
+
+public enum SettingsValidator {
+    public static var dnsFormatHint: String {
+        dnsFormatHint(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public static func dnsFormatHint(locale: Locale) -> String {
+        CoreL10n.string("validator.dns.formatHint", locale: locale)
+    }
+
+    public static var bypassFormatHint: String {
+        bypassFormatHint(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public static func bypassFormatHint(locale: Locale) -> String {
+        CoreL10n.string("validator.bypass.formatHint", locale: locale)
+    }
+
+    public static func validatePort(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> PortValidationResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return .valid(0)
@@ -41,23 +72,28 @@ public enum SettingsValidator {
               let value = Int(trimmed),
               (0...65535).contains(value)
         else {
-            return .invalid("端口必须为 0 或 1–65535 之间的整数")
+            return .invalid(CoreL10n.string("validator.port.invalid", locale: locale))
         }
         return .valid(value)
     }
 
     /// Validates a DNS upstream entry in alignment with `coredns.NewResolver` (`parseUpstream`),
     /// accepting `https://` (DoH), `tls://` (DoT), `quic://` (DoQ), `tcp://`, `udp://`, or bare IP/host[:port].
-    public static func validateDNSUpstream(_ raw: String) -> DNSValidationResult {
+    public static func validateDNSUpstream(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> DNSValidationResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return .invalid("请输入上游 DNS 地址")
+            return .invalid(CoreL10n.string("validator.dns.empty", locale: locale))
         }
         if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
             || trimmed.rangeOfCharacter(from: .controlCharacters) != nil
         {
-            return .invalid("地址不能包含空格或控制字符")
+            return .invalid(CoreL10n.string("validator.dns.whitespaceOrControl", locale: locale))
         }
+
+        let hint = dnsFormatHint(locale: locale)
 
         if let schemeRange = trimmed.range(of: "://") {
             let scheme = String(trimmed[..<schemeRange.lowerBound]).lowercased()
@@ -65,34 +101,37 @@ public enum SettingsValidator {
 
             switch scheme {
             case "https":
-                return validateDoHURL(trimmed)
+                return validateDoHURL(trimmed, locale: locale)
             case "tls", "quic", "tcp", "udp":
                 guard !remainder.isEmpty else {
-                    return .invalid("缺少服务器主机或 IP 地址")
+                    return .invalid(CoreL10n.string("validator.dns.missingHost", locale: locale))
                 }
                 if remainder.contains("/") || remainder.contains("?") || remainder.contains("#") {
-                    return .invalid("\(scheme):// 地址不能包含路径，请仅填写主机或 IP（可选端口）")
+                    return .invalid(CoreL10n.format("validator.dns.schemeNoPath", locale: locale, scheme))
                 }
                 guard isValidHostOrHostPort(remainder) else {
-                    return .invalid("主机或端口格式无效。\(dnsFormatHint)")
+                    return .invalid(CoreL10n.format("validator.dns.invalidHostOrPort", locale: locale, hint))
                 }
                 return .valid(trimmed)
             default:
-                return .invalid("不支持的协议「\(scheme)://」。\(dnsFormatHint)")
+                return .invalid(CoreL10n.format("validator.dns.unsupportedScheme", locale: locale, scheme, hint))
             }
         }
 
         if trimmed.contains("/") || trimmed.contains("?") || trimmed.contains("#") {
-            return .invalid("裸主机地址不能包含路径；若使用 DoH 请以 https:// 开头")
+            return .invalid(CoreL10n.string("validator.dns.bareHostNoPath", locale: locale))
         }
 
         guard isValidHostOrHostPort(trimmed) else {
-            return .invalid("格式无效。\(dnsFormatHint)")
+            return .invalid(CoreL10n.format("validator.dns.invalidFormat", locale: locale, hint))
         }
         return .valid(trimmed)
     }
 
-    public static func validateBootstrapDNSList(_ raw: String) -> (isValid: Bool, entries: [String], errorMessage: String?) {
+    public static func validateBootstrapDNSList(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> (isValid: Bool, entries: [String], errorMessage: String?) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return (true, [], nil)
@@ -102,30 +141,155 @@ public enum SettingsValidator {
             .filter { !$0.isEmpty }
 
         for entry in parts {
-            let result = validateDNSUpstream(entry)
+            let result = validateDNSUpstream(entry, locale: locale)
             if !result.isValid {
-                return (false, [], "引导 DNS「\(entry)」无效：\(result.errorMessage ?? "格式错误")")
+                let reason = result.errorMessage ?? CoreL10n.string("validator.dns.genericFormatError", locale: locale)
+                return (
+                    false,
+                    [],
+                    CoreL10n.format("validator.dns.bootstrapInvalid", locale: locale, entry, reason)
+                )
             }
         }
         return (true, parts, nil)
     }
 
+    /// Validates a proxy bypass rule for `NEProxySettings.exceptionList`.
+    /// Accepts normalized exact hostnames, `*.example.com` wildcard subdomains,
+    /// and IPv4/IPv6 addresses or CIDR blocks. Rejects whitespace, schemes, paths,
+    /// ports, empty entries, and unsupported wildcard patterns.
+    public static func validateBypassDomain(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> BypassDomainValidationResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .invalid(CoreL10n.string("validator.bypass.empty", locale: locale))
+        }
+        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+            || trimmed.rangeOfCharacter(from: .controlCharacters) != nil
+        {
+            return .invalid(CoreL10n.string("validator.bypass.whitespaceOrControl", locale: locale))
+        }
+        if trimmed.contains("://") {
+            return .invalid(CoreL10n.string("validator.bypass.noScheme", locale: locale))
+        }
+        if trimmed.contains("?") || trimmed.contains("#") {
+            return .invalid(CoreL10n.string("validator.bypass.noQueryOrFragment", locale: locale))
+        }
+
+        let lowered = trimmed.lowercased()
+        let hint = bypassFormatHint(locale: locale)
+
+        // Handle CIDR notation (IPv4/prefix or IPv6/prefix) and reject URL paths.
+        if lowered.contains("/") {
+            let parts = lowered.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2 else {
+                return .invalid(CoreL10n.string("validator.bypass.noPathSingleSlash", locale: locale))
+            }
+            let rawIP = String(parts[0])
+            let prefixPart = String(parts[1])
+
+            let isV4 = isValidIPv4(rawIP)
+            let v6IP = stripIPv6Brackets(rawIP)
+            let isV6 = !isV4 && isValidIPv6(v6IP)
+            guard isV4 || isV6 else {
+                let candidateDomain = rawIP.hasPrefix("*.") ? String(rawIP.dropFirst(2)) : rawIP
+                if !candidateDomain.hasSuffix("..") && isValidDomain(candidateDomain) {
+                    return .invalid(CoreL10n.string("validator.bypass.domainNoPath", locale: locale))
+                }
+                return .invalid(CoreL10n.format("validator.bypass.invalidCIDR", locale: locale, hint))
+            }
+            let ipPart = isV4 ? rawIP : v6IP
+
+            guard !prefixPart.isEmpty,
+                  prefixPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let prefix = Int(prefixPart)
+            else {
+                return .invalid(CoreL10n.string(
+                    isV4 ? "validator.bypass.ipv4PrefixRange" : "validator.bypass.ipv6PrefixRange",
+                    locale: locale
+                ))
+            }
+            let maxPrefix = isV4 ? 32 : 128
+            guard (0...maxPrefix).contains(prefix) else {
+                return .invalid(CoreL10n.string(
+                    isV4 ? "validator.bypass.ipv4PrefixRange" : "validator.bypass.ipv6PrefixRange",
+                    locale: locale
+                ))
+            }
+            return .valid("\(ipPart)/\(prefix)")
+        }
+
+        // Handle wildcard subdomains (`*.example.com`).
+        if lowered.contains("*") {
+            guard lowered.hasPrefix("*.") else {
+                return .invalid(CoreL10n.string("validator.bypass.wildcardFormat", locale: locale))
+            }
+            let suffix = String(lowered.dropFirst(2))
+            guard !suffix.isEmpty, !suffix.contains("*") else {
+                return .invalid(CoreL10n.string("validator.bypass.wildcardFormat", locale: locale))
+            }
+            let normalizedSuffix = suffix.hasSuffix(".") ? String(suffix.dropLast()) : suffix
+            guard !normalizedSuffix.hasSuffix("."), isValidDomain(normalizedSuffix) else {
+                return .invalid(CoreL10n.string("validator.bypass.wildcardInvalidDomain", locale: locale))
+            }
+            return .valid("*.\(normalizedSuffix)")
+        }
+
+        // Exact IPv4 literal.
+        if isValidIPv4(lowered) {
+            return .valid(lowered)
+        }
+
+        // Exact IPv6 literal (bare or bracketed without port).
+        let unbracketed = stripIPv6Brackets(lowered)
+        if isValidIPv6(unbracketed) {
+            return .valid(unbracketed)
+        }
+
+        // Reject host:port or malformed colon syntax.
+        if lowered.contains(":") {
+            return .invalid(CoreL10n.string("validator.bypass.noPort", locale: locale))
+        }
+
+        // Exact hostname.
+        let normalizedHost = lowered.hasSuffix(".") ? String(lowered.dropLast()) : lowered
+        guard !normalizedHost.hasSuffix("."), isValidDomain(normalizedHost) else {
+            return .invalid(CoreL10n.format("validator.bypass.invalidFormat", locale: locale, hint))
+        }
+        return .valid(normalizedHost)
+    }
+
+    /// Normalizes and deduplicates a list of bypass domain/IP/CIDR entries, preserving order.
+    public static func normalizeBypassDomains(_ entries: [String]) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for entry in entries {
+            let validation = validateBypassDomain(entry)
+            if let normalized = validation.normalized, seen.insert(normalized).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
+    }
+
     // MARK: - Private Helpers
 
-    private static func validateDoHURL(_ raw: String) -> DNSValidationResult {
+    private static func validateDoHURL(_ raw: String, locale: Locale) -> DNSValidationResult {
         guard let components = URLComponents(string: raw),
               components.scheme?.lowercased() == "https",
               let host = components.host,
               !host.isEmpty
         else {
-            return .invalid("DoH 地址格式无效，示例：https://dns.alidns.com/dns-query")
+            return .invalid(CoreL10n.string("validator.dns.dohInvalidURL", locale: locale))
         }
         if let port = components.port, !(1...65535).contains(port) {
-            return .invalid("端口必须在 1–65535 之间")
+            return .invalid(CoreL10n.string("validator.dns.portRange", locale: locale))
         }
         let bareHost = stripIPv6Brackets(host)
         guard isValidIPv4(bareHost) || isValidIPv6(bareHost) || isValidDomain(bareHost) else {
-            return .invalid("DoH 主机名无效，示例：https://dns.alidns.com/dns-query")
+            return .invalid(CoreL10n.string("validator.dns.dohInvalidHost", locale: locale))
         }
         return .valid(raw)
     }

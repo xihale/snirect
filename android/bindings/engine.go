@@ -4,10 +4,20 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"syscall"
+	"time"
 
 	coreconfig "github.com/xihale/snirect/internal/config"
 	coredns "github.com/xihale/snirect/internal/dns"
 	ruleslib "github.com/xihale/snirect/internal/rules"
+)
+
+const (
+	androidDNSCacheSize     = 1024
+	androidBufferSize       = 16384
+	androidSessionCacheSize = 128
+	androidCertCacheSize    = 128
+	androidIdleTimeout      = 60 * time.Second
 )
 
 // Config is the JSON-shaped engine configuration handed in from the Kotlin side
@@ -16,12 +26,16 @@ import (
 // reachable from Android, so we keep this slim mirror and expand it into a
 // core config.Config where the shared resolver/proxy code needs one.
 type Config struct {
-	NameServers  []string `json:"nameservers"`
-	BootstrapDNS []string `json:"bootstrap_dns"`
-	CheckHN      bool     `json:"check_hostname"`
-	MTU          int      `json:"mtu"`
-	EnableIPv6   bool     `json:"enable_ipv6"`
-	LogLevel     string   `json:"log_level"`
+	NameServers     []string `json:"nameservers"`
+	BootstrapDNS    []string `json:"bootstrap_dns"`
+	CheckHN         bool     `json:"check_hostname"`
+	MTU             int      `json:"mtu"`
+	EnableIPv6      bool     `json:"enable_ipv6"`
+	LogLevel        string   `json:"log_level"`
+	CustomRulesPath string   `json:"custom_rules_path,omitempty"`
+	CustomRulesJSON string   `json:"custom_rules_json,omitempty"`
+	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
+	RuleUpdateURLs  []string `json:"rule_update_urls,omitempty"`
 }
 
 // initEngine loads the compiled built-in rules and builds the resolver from an
@@ -45,7 +59,7 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 	// without a usable bootstrap — otherwise the warning was a lie.
 	hasHostname := false
 	for _, ns := range config.NameServers {
-		if isHostnameUpstream(ns) {
+		if strings.TrimSpace(ns) != "" && coredns.IsHostnameEndpoint(ns) {
 			hasHostname = true
 			break
 		}
@@ -56,18 +70,23 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 		LogInfo("Engine: hostname DNS upstreams will be resolved via bootstrap %s", strings.Join(config.BootstrapDNS, ", "))
 	}
 
-	rules, err := ruleslib.LoadRules()
+	rules, err := loadAndroidRules(config)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to load built-in rules: %v", err)
+		LogWarn("Engine: layered rules load failed (%v); falling back to built-in rules", err)
+		rules, err = ruleslib.LoadRules()
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("failed to load built-in rules: %v", err)
+		}
 	}
 
 	coreCfg := buildCoreConfig(config)
 
-	// protect() bypass dialer: the single source for all outbound sockets that
-	// must escape the VPN's own TUN. The resolver's upstream DNS queries and the
-	// proxy's upstream TCP dials both go through it.
-	bypass := bypassDialer(cb)
-	resolver := coredns.NewResolver(coreCfg, rules, coredns.WithDialer(bypass))
+	// protect() bypass dialers: all outbound sockets must escape the VPN's own
+	// TUN, but DNS upstreams disable TCP keepalive while proxy outbound tunnels
+	// use the long-idle keepalive profile.
+	proxyBypass := bypassDialer(cb)
+	dnsBypass := dnsBypassDialer(cb)
+	resolver := coredns.NewResolver(coreCfg, rules, coredns.WithDialer(dnsBypass))
 
 	// NewResolver eagerly builds its backend; a nil backend means every
 	// upstream failed to parse (the empty case was rejected above). Without
@@ -77,41 +96,47 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 	}
 
 	LogInfo("Engine: Initialized with built-in rules")
-	return coreCfg, resolver, rules, bypass, nil
+	return coreCfg, resolver, rules, proxyBypass, nil
 }
 
-// isHostnameUpstream reports whether a nameserver entry is an http(s)/tls
-// upstream whose host is a name rather than an IP literal. Plain UDP/TCP
-// entries default to IP literals in practice and are not warned about here.
-func isHostnameUpstream(ns string) bool {
-	lower := strings.ToLower(ns)
-	var rest string
-	switch {
-	case strings.HasPrefix(lower, "https://"):
-		rest = ns[len("https://"):]
-	case strings.HasPrefix(lower, "http://"):
-		rest = ns[len("http://"):]
-	case strings.HasPrefix(lower, "tls://"):
-		rest = ns[len("tls://"):]
-	default:
-		return false
+// protectControl returns a net.Dialer Control hook that routes each outbound
+// socket through VpnService.protect(fd) so it escapes the VPN's own TUN.
+func protectControl(cb EngineCallbacks) func(network, address string, c syscall.RawConn) error {
+	return func(network, address string, c syscall.RawConn) error {
+		// Guard nil callbacks: calling Protect on a nil interface would
+		// panic inside the dial path and take down the process.
+		if cb == nil {
+			return fmt.Errorf("no engine callbacks: cannot protect socket out of the VPN")
+		}
+		var protectErr error
+		controlErr := c.Control(func(fd uintptr) {
+			if !cb.Protect(int(fd)) {
+				protectErr = fmt.Errorf("VpnService.protect failed for fd %d", fd)
+				return
+			}
+			// Through LogDebug, not log.Printf: stdout writes are
+			// invisible on Android, and this fires on every outbound
+			// socket (audit L3).
+			LogDebug("VPN: protected socket fd %d", fd)
+		})
+		if controlErr != nil {
+			return controlErr
+		}
+		return protectErr
 	}
-	if i := strings.IndexAny(rest, "/"); i >= 0 {
-		rest = rest[:i] // strip the DoH path
-	}
-	if host, _, err := net.SplitHostPort(rest); err == nil {
-		rest = host // strip :853 etc.
-	} else {
-		// A bracketed IPv6 literal without a port ("https://[::1]/dns-query")
-		// fails SplitHostPort; trim the brackets so it is not miswarned.
-		rest = strings.Trim(rest, "[]")
-	}
-	return net.ParseIP(strings.TrimSpace(rest)) == nil
+}
+
+// newProtectedDialer clones base and attaches the VpnService.protect Control
+// hook without altering the dialer's Timeout, KeepAlive, or KeepAliveConfig.
+func newProtectedDialer(cb EngineCallbacks, base *net.Dialer) *net.Dialer {
+	d := *base
+	d.Control = protectControl(cb)
+	return &d
 }
 
 func hasIPLiteralBootstrap(servers []string) bool {
 	for _, ns := range servers {
-		if strings.TrimSpace(ns) != "" && !isHostnameUpstream(ns) {
+		if strings.TrimSpace(ns) != "" && !coredns.IsHostnameEndpoint(ns) {
 			return true
 		}
 	}
@@ -120,10 +145,8 @@ func hasIPLiteralBootstrap(servers []string) bool {
 
 // buildCoreConfig expands the slim mobile Config into a core config.Config so
 // the shared resolver/proxy code (which reads the richer struct) gets sensible
-// values. Mobile exposes only the knobs below; everything else stays at zero.
-//
-// Server.Port=0 asks the proxy to auto-pick a free loopback port; Server.Address
-// is 127.0.0.1 so the netstack bridge's loopback hop never touches the TUN.
+// mobile-sized values. Mobile exposes only the knobs below; everything else
+// stays at zero.
 func buildCoreConfig(c *Config) *coreconfig.Config {
 	return &coreconfig.Config{
 		IPv6: c.EnableIPv6,
@@ -142,14 +165,15 @@ func buildCoreConfig(c *Config) *coreconfig.Config {
 			DNS:  5,
 		},
 		Limit: coreconfig.LimitConfig{
-			DNSCacheSize: 10000,
+			DNSCacheSize: androidDNSCacheSize,
 		},
 		Preference: coreconfig.PreferenceConfig{
 			Mode: coreconfig.IPPreferenceStandard,
 		},
 		Server: coreconfig.ServerConfig{
-			Address: "127.0.0.1",
-			Port:    0, // auto-pick
+			Address:    "127.0.0.1",
+			Port:       0,
+			BufferSize: androidBufferSize,
 		},
 	}
 }

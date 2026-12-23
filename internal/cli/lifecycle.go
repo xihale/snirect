@@ -16,7 +16,6 @@ import (
 	"github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/proxy"
-	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/sysproxy"
 
 	"github.com/spf13/cobra"
@@ -32,19 +31,24 @@ type ProxyEnv struct {
 	// client; closed in Cleanup.
 	resolver *dns.Resolver
 	Server   proxyServer
-	// pacSet is true if this process programmed the system PAC. Only the main
-	// goroutine touches it (set before serving, read in Cleanup after serving
-	// ends), so it needs no lock. This fixes the old predicate that gated
-	// cleanup on the --set-proxy flag.
-	pacSet bool
+	// pacSet / globalProxySet record whether this process programmed the system
+	// PAC or global HTTP/HTTPS proxy. Only the main goroutine touches them (set
+	// before serving, read in Cleanup after serving ends), so they need no lock.
+	pacSet         bool
+	globalProxySet bool
 }
 
-// Cleanup clears the system PAC iff this process set it, then closes the
-// resolver and certificate manager.
+// Cleanup clears whichever system proxy (PAC or global) this process set, then
+// closes the resolver and certificate manager.
 func (env *ProxyEnv) Cleanup() {
 	if env.pacSet {
 		if err := clearSystemPAC(); err != nil {
-			logger.Control().Warn("failed to clear system proxy", "error", err)
+			logger.Control().Warn("failed to clear system PAC proxy", "error", err)
+		}
+	}
+	if env.globalProxySet {
+		if err := clearSystemGlobal(); err != nil {
+			logger.Control().Warn("failed to clear system global proxy", "error", err)
 		}
 	}
 	if env.resolver != nil {
@@ -56,12 +60,29 @@ func (env *ProxyEnv) Cleanup() {
 }
 
 func (env *ProxyEnv) enableSystemProxy(cmd *cobra.Command, port int) {
-	if err := setSystemPAC(pacURL("127.0.0.1", port)); err != nil {
-		logger.Control().Warn("failed to set system proxy", "error", err)
-		fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to enable system proxy: %v\n", err)
-		return
+	mode := config.ProxyModePAC
+	if env.Cfg != nil {
+		mode = env.Cfg.Server.EffectiveProxyMode()
 	}
-	env.pacSet = true
+
+	switch mode {
+	case config.ProxyModeNone:
+		return
+	case config.ProxyModeGlobal:
+		if err := setSystemGlobal("127.0.0.1", port); err != nil {
+			logger.Control().Warn("failed to set system global proxy", "error", err)
+			fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to enable system proxy: %v\n", err)
+			return
+		}
+		env.globalProxySet = true
+	default:
+		if err := setSystemPAC(pacURL("127.0.0.1", port)); err != nil {
+			logger.Control().Warn("failed to set system proxy", "error", err)
+			fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to enable system proxy: %v\n", err)
+			return
+		}
+		env.pacSet = true
+	}
 }
 
 // proxyServer is the subset of *proxy.ProxyServer the lifecycle uses. Extracted
@@ -70,6 +91,23 @@ type proxyServer interface {
 	Listen() error
 	Serve() error
 	Shutdown(ctx context.Context) error
+	OnWake()
+	OnNetworkChange()
+}
+
+const (
+	wakeCheckInterval = 5 * time.Second
+	wakeJumpThreshold = 15 * time.Second
+)
+
+// detectWakeJump reports whether the elapsed wall-clock or monotonic time
+// between consecutive periodic ticks exceeds expectedInterval + threshold,
+// indicating the host resumed from sleep/suspend.
+func detectWakeJump(prev, curr time.Time, expectedInterval, threshold time.Duration) bool {
+	wallDelta := curr.Round(0).Sub(prev.Round(0))
+	monoDelta := curr.Sub(prev)
+	limit := expectedInterval + threshold
+	return wallDelta >= limit || monoDelta >= limit
 }
 
 // RunOptions configures RunProxy. Today the only option is OnReady; the type
@@ -98,9 +136,22 @@ func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
 	setupLogging(cfg, cmd)
 	startPprof()
 
-	r, err := rules.LoadRules()
+	if cfg.Rules.AutoUpdate {
+		cachePath := resolveRulePath(appDir, cfg.Rules.CacheFile, defaultUpstreamCacheFile)
+		seedRules, _ := loadActiveRules(cfg, appDir)
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		res, syncErr := newRuleSyncClientFn(seedRules).SyncToFile(syncCtx, cfg.Rules.UpstreamURLs, cachePath, false)
+		syncCancel()
+		if syncErr != nil {
+			logger.Control().Warn("startup upstream rule sync failed; continuing with local rules", "error", syncErr)
+		} else if res.Changed {
+			logger.Control().Info("startup upstream rules updated", "source", res.SourceURL, "hosts", res.HostsCount)
+		}
+	}
+
+	r, err := loadActiveRules(cfg, appDir)
 	if err != nil {
-		logger.Control().Warn("failed to load rules", "error", err)
+		logger.Control().Warn("failed to load layered rules; using built-in defaults", "error", err)
 	}
 
 	cm, err := cert.NewCertificateManager(certPath(appDir), filepath.Join(cd, "root.key"))
@@ -143,23 +194,58 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 	proxyErr := make(chan error, 1)
 	go func() { proxyErr <- env.Server.Serve() }()
 
-	// Block until a signal or the proxy fails.
+	// Block until a termination signal or proxy failure, while handling
+	// SIGHUP reloads and wake clock jumps without restarting the listener.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
 
-	var runErr error
-	select {
-	case err := <-proxyErr:
-		runErr = fmt.Errorf("proxy failed: %w", err)
-	case <-sig:
-		logger.Control().Info("shutting down")
-	}
+	reloadSig := make(chan os.Signal, 1)
+	signal.Notify(reloadSig, syscall.SIGHUP)
+	defer signal.Stop(reloadSig)
+
+	wakeTicker := time.NewTicker(wakeCheckInterval)
+	defer wakeTicker.Stop()
+
+	runErr := runProxyLoop(env.Server, proxyErr, sig, reloadSig, wakeTicker.C, wakeCheckInterval, wakeJumpThreshold, time.Now)
 
 	// Centralized teardown. Shutdown is a safe no-op on an already-stopped server.
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer scancel()
 	_ = env.Server.Shutdown(sctx)
 	return runErr
+}
+
+func runProxyLoop(
+	srv proxyServer,
+	proxyErr <-chan error,
+	stopSig <-chan os.Signal,
+	reloadSig <-chan os.Signal,
+	wakeTick <-chan time.Time,
+	expectedInterval time.Duration,
+	jumpThreshold time.Duration,
+	nowFn func() time.Time,
+) error {
+	lastTick := nowFn()
+	for {
+		select {
+		case err := <-proxyErr:
+			return fmt.Errorf("proxy failed: %w", err)
+		case <-stopSig:
+			logger.Control().Info("shutting down")
+			return nil
+		case <-reloadSig:
+			logger.Control().Info("received SIGHUP, resetting DNS pools and in-flight dials")
+			srv.OnNetworkChange()
+			lastTick = nowFn()
+		case now := <-wakeTick:
+			if detectWakeJump(lastTick, now, expectedInterval, jumpThreshold) {
+				logger.Control().Info("detected system wake clock jump, resetting DNS pools and in-flight dials")
+				srv.OnWake()
+			}
+			lastTick = now
+		}
+	}
 }
 
 func setupLogging(cfg *config.Config, cmd *cobra.Command) {

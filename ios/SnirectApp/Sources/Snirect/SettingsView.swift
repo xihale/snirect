@@ -3,6 +3,8 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var vpn: VPNManager
+    @EnvironmentObject private var languageManager: AppLanguageManager
+    @Environment(\.locale) private var locale
 
     @State private var showPort = false
     @State private var showCASetup = false
@@ -25,20 +27,21 @@ struct SettingsView: View {
                     .listRowBackground(Color.clear)
             }
 
-            Section { network } header: { SectionTitle("网络") }
-            Section { security } header: { SectionTitle("解析与安全") }
+            Section { general } header: { SectionTitle(L10n.string("settings.section.general", locale: locale)) }
+            Section { network } header: { SectionTitle(L10n.string("settings.section.network", locale: locale)) }
+            Section { security } header: { SectionTitle(L10n.string("settings.section.security", locale: locale)) }
             Section {
                 certificate
             } header: {
-                SectionTitle("证书")
+                SectionTitle(L10n.string("settings.section.certificate", locale: locale))
             } footer: {
-                SectionTitle("安装描述文件与开启完全信任需在系统“设置 > 通用”中手动完成。")
+                SectionTitle(L10n.string("settings.certificate.footer", locale: locale))
             }
-            Section { about } header: { SectionTitle("关于") }
+            Section { about } header: { SectionTitle(L10n.string("settings.section.about", locale: locale)) }
         }
         .scrollContentBackground(.hidden)
         .background(Theme.background)
-        .navigationTitle("设置")
+        .navigationTitle(L10n.string("tab.settings", locale: locale))
         .sheet(isPresented: $showPort) {
             PortEditorSheet(initialPort: vpn.settings.port) { port in
                 vpn.updateSettings { $0.port = port }
@@ -47,21 +50,31 @@ struct SettingsView: View {
         }
         .alert(updateTitle, isPresented: $showUpdate) {
             if let update, update.hasUpdate, let url = URL(string: update.releaseURL) {
-                Button("前往下载") { UIApplication.shared.open(url) }
-                Button("稍后", role: .cancel) {}
+                Button(L10n.string("update.action.download", locale: locale)) { UIApplication.shared.open(url) }
+                Button(L10n.string("action.later", locale: locale), role: .cancel) {}
             } else {
-                Button("好", role: .cancel) {}
+                Button(L10n.string("action.ok", locale: locale), role: .cancel) {}
             }
         } message: {
             Text(updateMessage)
         }
         .sensoryFeedback(.selection, trigger: vpn.settings)
+        .sensoryFeedback(.selection, trigger: languageManager.language)
         .sheet(isPresented: $showCASetup) {
             CASetupSheet()
         }
     }
 
     // MARK: Sections
+
+    @ViewBuilder private var general: some View {
+        Picker(L10n.string("settings.language", locale: locale), selection: $languageManager.language) {
+            ForEach(AppLanguage.allCases) { option in
+                Text(option.displayName(locale: locale)).tag(option)
+            }
+        }
+        .tint(Theme.secondary)
+    }
 
     @ViewBuilder private var network: some View {
         Toggle("IPv6", isOn: Binding(
@@ -72,10 +85,23 @@ struct SettingsView: View {
         Button {
             showPort = true
         } label: {
-            valueRow("代理端口", vpn.settings.port == 0 ? "自动" : String(vpn.settings.port), chevron: true)
+            valueRow(
+                L10n.string("settings.proxyPort", locale: locale),
+                vpn.settings.port == 0 ? L10n.string("common.auto", locale: locale) : String(vpn.settings.port),
+                chevron: true
+            )
         }
 
-        Picker("日志级别", selection: Binding(
+        NavigationLink {
+            BypassSettingsView()
+        } label: {
+            valueRow(
+                L10n.string("settings.bypassRules", locale: locale),
+                vpn.settings.bypassSummary(locale: locale)
+            )
+        }
+
+        Picker(L10n.string("settings.logLevel", locale: locale), selection: Binding(
             get: { vpn.settings.coreLogLevel },
             set: { v in vpn.updateSettings { $0.coreLogLevel = v } }
         )) {
@@ -88,12 +114,23 @@ struct SettingsView: View {
         NavigationLink {
             DNSSettingsView()
         } label: {
-            valueRow("DNS", vpn.settings.dnsSummary)
+            valueRow("DNS", vpn.settings.dnsSummary(locale: locale))
         }
         NavigationLink {
             HostnameCheckView()
         } label: {
-            valueRow("主机名校验", vpn.settings.checkHostnameMode.displayName)
+            valueRow(
+                L10n.string("settings.hostnameCheck", locale: locale),
+                vpn.settings.checkHostnameMode.displayName(locale: locale)
+            )
+        }
+        NavigationLink {
+            DiagnosticsView()
+        } label: {
+            valueRow(
+                L10n.string("settings.diagnostics.title", locale: locale),
+                L10n.string("settings.diagnostics.subtitle", locale: locale)
+            )
         }
     }
 
@@ -101,12 +138,12 @@ struct SettingsView: View {
         Button { showCASetup = true } label: {
             HStack(spacing: 12) {
                 Label(
-                    "安装并信任 Root CA",
+                    L10n.string("settings.certificate.installTrust", locale: locale),
                     systemImage: vpn.caTrustStatus == .trusted ? "checkmark.seal.fill" : "exclamationmark.shield"
                 )
                 .foregroundStyle(Color.primary)
                 Spacer(minLength: 12)
-                Text(vpn.caTrustStatus.displayName)
+                Text(vpn.caTrustStatus.displayName(locale: locale))
                     .font(.subheadline)
                     .foregroundStyle(caTrustColor)
                     .lineLimit(1)
@@ -125,13 +162,19 @@ struct SettingsView: View {
             }
         } label: {
             HStack {
-                Label("复制 Root CA (PEM)", systemImage: "doc.on.doc")
+                Label(L10n.string("settings.certificate.copyPEM", locale: locale), systemImage: "doc.on.doc")
                 Spacer()
                 if copiedPEM { Image(systemName: "checkmark").foregroundStyle(Theme.success) }
             }
         }
         Button { vpn.openSystemSettings() } label: {
-            Label("打开应用权限设置", systemImage: "gear")
+            Label(L10n.string("settings.certificate.openAppSettings", locale: locale), systemImage: "gear")
+        }
+        NavigationLink {
+            CertificateHelpView()
+        } label: {
+            Label(L10n.string("settings.certificate.help", locale: locale), systemImage: "questionmark.circle")
+                .foregroundStyle(Color.primary)
         }
     }
 
@@ -154,12 +197,12 @@ struct SettingsView: View {
             }
         } label: {
             HStack {
-                Label("检查更新", systemImage: "arrow.down.circle")
+                Label(L10n.string("settings.about.checkUpdates", locale: locale), systemImage: "arrow.down.circle")
                 Spacer()
                 if checking { ProgressView() }
             }
         }
-        LabeledContent("版本") {
+        LabeledContent(L10n.string("settings.about.version", locale: locale)) {
             Text(version).foregroundStyle(Theme.secondary).monospacedDigit()
         }
         Link(destination: github) {
@@ -190,17 +233,19 @@ struct SettingsView: View {
     }
 
     private var updateTitle: String {
-        guard let update else { return "检查更新" }
-        if isNoStableRelease { return "暂无正式版更新" }
-        if !update.error.isEmpty { return "检查失败" }
-        return update.hasUpdate ? "发现新版本" : "已是最新版本"
+        guard let update else { return L10n.string("settings.about.checkUpdates", locale: locale) }
+        if isNoStableRelease { return L10n.string("update.title.noStable", locale: locale) }
+        if !update.error.isEmpty { return L10n.string("update.title.failed", locale: locale) }
+        return L10n.string(update.hasUpdate ? "update.title.available" : "update.title.upToDate", locale: locale)
     }
 
     private var updateMessage: String {
         guard let update else { return "" }
-        if isNoStableRelease { return "当前为测试版 \(version)，暂无正式版更新" }
+        if isNoStableRelease { return L10n.format("update.message.betaNoStable", locale: locale, version) }
         if !update.error.isEmpty { return update.error }
-        return update.hasUpdate ? "最新版本：\(update.latestVersion)" : "当前版本 \(version)"
+        return update.hasUpdate
+            ? L10n.format("update.message.latest", locale: locale, update.latestVersion)
+            : L10n.format("update.message.current", locale: locale, version)
     }
 }
 
@@ -208,6 +253,7 @@ struct SettingsView: View {
 
 struct HostnameCheckView: View {
     @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
     @State private var confirmOff = false
 
     var body: some View {
@@ -219,8 +265,8 @@ struct HostnameCheckView: View {
                     } label: {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(mode.displayName).foregroundStyle(Color.primary)
-                                Text(mode.subtitle).font(.footnote).foregroundStyle(Theme.secondary)
+                                Text(mode.displayName(locale: locale)).foregroundStyle(Color.primary)
+                                Text(mode.subtitle(locale: locale)).font(.footnote).foregroundStyle(Theme.secondary)
                             }
                             Spacer()
                             if vpn.settings.checkHostnameMode == mode {
@@ -234,11 +280,17 @@ struct HostnameCheckView: View {
         }
         .scrollContentBackground(.hidden)
         .background(Theme.background)
-        .navigationTitle("主机名校验")
+        .navigationTitle(L10n.string("settings.hostnameCheck", locale: locale))
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("关闭主机名校验会带来中间人风险", isPresented: $confirmOff, titleVisibility: .visible) {
-            Button("仍要关闭", role: .destructive) { vpn.updateSettings { $0.checkHostnameMode = .off } }
-            Button("取消", role: .cancel) {}
+        .confirmationDialog(
+            L10n.string("hostnameCheck.confirmOff.title", locale: locale),
+            isPresented: $confirmOff,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.string("hostnameCheck.confirmOff.action", locale: locale), role: .destructive) {
+                vpn.updateSettings { $0.checkHostnameMode = .off }
+            }
+            Button(L10n.string("action.cancel", locale: locale), role: .cancel) {}
         }
     }
 }
@@ -253,41 +305,115 @@ struct DNSSettingsView: View {
     }
 
     @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
+
+    private enum UpstreamProbeFailure {
+        case unreachable
+        case noResponse
+        case raw(String)
+
+        func message(locale: Locale) -> String {
+            switch self {
+            case .unreachable:
+                return L10n.string("dns.probe.unreachable", locale: locale)
+            case .noResponse:
+                return L10n.string("dns.probe.noResponse", locale: locale)
+            case .raw(let text):
+                return text
+            }
+        }
+    }
+
+    private enum UpstreamProbeState {
+        case running
+        case ok(Int64)
+        case failed(UpstreamProbeFailure)
+    }
 
     @State private var bootstrap = ""
     @State private var bootstrapError: String?
     @State private var editorRequest: EditorRequest?
     @State private var showLastUpstreamDialog = false
+    @State private var probeStates: [String: UpstreamProbeState] = [:]
+    @State private var probingAll = false
 
     var body: some View {
         List {
-            Section { presets } header: { SectionTitle("预设") }
+            Section { presets } header: { SectionTitle(L10n.string("dns.section.presets", locale: locale)) }
             Section {
                 ForEach(Array(vpn.settings.nameservers.enumerated()), id: \.offset) { index, server in
-                    Button {
-                        editorRequest = EditorRequest(index: index, initialValue: server)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Text(kind(server))
-                                .font(.caption2.weight(.bold).monospaced())
-                                .foregroundStyle(Theme.secondary)
-                                .frame(width: 30, alignment: .leading)
-                            Text(server)
-                                .font(.footnote.monospaced())
-                                .foregroundStyle(Color.primary)
-                                .lineLimit(1).truncationMode(.middle)
+                    HStack(spacing: 10) {
+                        Button {
+                            editorRequest = EditorRequest(index: index, initialValue: server)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text(kind(server))
+                                        .font(.caption2.weight(.bold).monospaced())
+                                        .foregroundStyle(Theme.secondary)
+                                        .frame(width: 30, alignment: .leading)
+                                    Text(server)
+                                        .font(.footnote.monospaced())
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                if let state = probeStates[server] {
+                                    switch state {
+                                    case .running:
+                                        Text(L10n.string("dns.probe.running", locale: locale))
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.secondary)
+                                    case .ok(let ms):
+                                        Text("\(ms) ms")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(Theme.success)
+                                    case .failed(let failure):
+                                        Text(failure.message(locale: locale))
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.danger)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
                         }
+                        .buttonStyle(.plain)
+                        Spacer(minLength: 8)
+                        Button {
+                            probeUpstream(server)
+                        } label: {
+                            if case .running = probeStates[server] {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "gauge.with.dots.needle.67percent")
+                                    .foregroundStyle(Theme.accent)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled({
+                            if case .running = probeStates[server] { return true }
+                            return false
+                        }())
                     }
                 }
                 .onDelete(perform: handleDeleteUpstreams)
                 Button {
+                    probeAllUpstreams()
+                } label: {
+                    HStack {
+                        Label(L10n.string("dns.action.probeAll", locale: locale), systemImage: "speedometer")
+                        Spacer()
+                        if probingAll { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(probingAll || vpn.settings.nameservers.isEmpty)
+                Button {
                     editorRequest = EditorRequest(index: nil, initialValue: "")
-                } label: { Label("添加上游", systemImage: "plus") }
+                } label: { Label(L10n.string("dns.action.addUpstream", locale: locale), systemImage: "plus") }
             } header: {
-                SectionTitle("上游 (DoH / DoT / DoQ)")
+                SectionTitle(L10n.string("dns.section.upstreams", locale: locale))
             } footer: {
                 if vpn.settings.nameservers.count <= 1 {
-                    Text("至少保留 1 个上游；删除最后一项时将提示恢复默认 DNS 配置。")
+                    Text(L10n.string("dns.upstreams.minimumFooter", locale: locale))
                         .foregroundStyle(Theme.secondary)
                 }
             }
@@ -298,18 +424,27 @@ struct DNSSettingsView: View {
                     .autocorrectionDisabled()
                     .submitLabel(.done)
                     .onChange(of: bootstrap) { _, newValue in
-                        let validation = SettingsValidator.validateBootstrapDNSList(newValue)
+                        let validation = SettingsValidator.validateBootstrapDNSList(newValue, locale: locale)
                         bootstrapError = validation.errorMessage
+                    }
+                    .onChange(of: locale) { _, newLocale in
+                        if bootstrapError != nil {
+                            bootstrapError = SettingsValidator.validateBootstrapDNSList(bootstrap, locale: newLocale).errorMessage
+                        }
                     }
                     .onSubmit(saveBootstrap)
             } header: {
-                SectionTitle("引导 DNS（逗号分隔）")
+                SectionTitle(L10n.string("dns.section.bootstrap", locale: locale))
             } footer: {
                 if let bootstrapError {
                     Text(bootstrapError)
                         .foregroundStyle(Theme.danger)
                 } else {
-                    Text("留空将回退到默认引导 DNS（\(SnirectSettings.defaultBootstrapDNS.joined(separator: ", "))）。")
+                    Text(L10n.format(
+                        "dns.bootstrap.defaultFooter",
+                        locale: locale,
+                        SnirectSettings.defaultBootstrapDNS.joined(separator: ", ")
+                    ))
                         .foregroundStyle(Theme.secondary)
                 }
             }
@@ -326,7 +461,10 @@ struct DNSSettingsView: View {
         .onDisappear(perform: saveBootstrap)
         .sheet(item: $editorRequest) { request in
             DNSUpstreamEditorSheet(
-                title: request.index == nil ? "添加上游" : "编辑上游",
+                title: L10n.string(
+                    request.index == nil ? "dns.action.addUpstream" : "dns.action.editUpstream",
+                    locale: locale
+                ),
                 initialValue: request.initialValue
             ) { value in
                 vpn.updateSettings { s in
@@ -340,16 +478,16 @@ struct DNSSettingsView: View {
             .presentationDetents([.medium])
         }
         .confirmationDialog(
-            "不能清空全部上游 DNS",
+            L10n.string("dns.lastUpstream.title", locale: locale),
             isPresented: $showLastUpstreamDialog,
             titleVisibility: .visible
         ) {
-            Button("恢复默认上游") {
+            Button(L10n.string("dns.lastUpstream.restoreDefault", locale: locale)) {
                 vpn.updateSettings { $0.nameservers = SnirectSettings.defaultNameservers }
             }
-            Button("保留当前", role: .cancel) {}
+            Button(L10n.string("dns.lastUpstream.keepCurrent", locale: locale), role: .cancel) {}
         } message: {
-            Text("若删除最后一个上游，连接时会自动回退到默认 DNS 配置。你可以选择恢复默认上游，或保留当前配置。")
+            Text(L10n.string("dns.lastUpstream.message", locale: locale))
         }
     }
 
@@ -362,8 +500,8 @@ struct DNSSettingsView: View {
             } label: {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(preset.name).foregroundStyle(Color.primary)
-                        Text(preset.subtitle).font(.footnote).foregroundStyle(Theme.secondary)
+                        Text(preset.name(locale: locale)).foregroundStyle(Color.primary)
+                        Text(preset.subtitle(locale: locale)).font(.footnote).foregroundStyle(Theme.secondary)
                     }
                     Spacer()
                     if vpn.settings.nameservers == preset.nameservers {
@@ -388,11 +526,57 @@ struct DNSSettingsView: View {
     }
 
     private func saveBootstrap() {
-        let validation = SettingsValidator.validateBootstrapDNSList(bootstrap)
+        let validation = SettingsValidator.validateBootstrapDNSList(bootstrap, locale: locale)
         bootstrapError = validation.errorMessage
         guard validation.isValid else { return }
         vpn.updateSettings {
             $0.bootstrapDNS = validation.entries.isEmpty ? SnirectSettings.defaultBootstrapDNS : validation.entries
+        }
+    }
+
+    private func probeUpstream(_ server: String) {
+        probeStates[server] = .running
+        var probeSettings = vpn.settings
+        probeSettings.nameservers = [server]
+        let configJSON = probeSettings.toConfigJSON()
+        Task.detached(priority: .userInitiated) {
+            let summary = SnirectCoreBridge.probeDNS(configJSON: configJSON)
+            await MainActor.run {
+                if let res = summary.results.first {
+                    if res.ok {
+                        probeStates[server] = .ok(res.durationMs)
+                    } else {
+                        let rawMsg = res.error.isEmpty ? res.category : res.error
+                        probeStates[server] = .failed(rawMsg.isEmpty ? .unreachable : .raw(rawMsg))
+                    }
+                } else {
+                    probeStates[server] = .failed(summary.error.isEmpty ? .noResponse : .raw(summary.error))
+                }
+            }
+        }
+    }
+
+    private func probeAllUpstreams() {
+        guard !probingAll else { return }
+        probingAll = true
+        let servers = vpn.settings.nameservers
+        for s in servers {
+            probeStates[s] = .running
+        }
+        let configJSON = vpn.settings.toConfigJSON()
+        Task.detached(priority: .userInitiated) {
+            let summary = SnirectCoreBridge.probeDNS(configJSON: configJSON)
+            await MainActor.run {
+                for res in summary.results {
+                    if res.ok {
+                        probeStates[res.upstream] = .ok(res.durationMs)
+                    } else {
+                        let rawMsg = res.error.isEmpty ? res.category : res.error
+                        probeStates[res.upstream] = .failed(rawMsg.isEmpty ? .unreachable : .raw(rawMsg))
+                    }
+                }
+                probingAll = false
+            }
         }
     }
 
@@ -408,6 +592,7 @@ struct DNSSettingsView: View {
 
 private struct PortEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
     @FocusState private var isFocused: Bool
     @State private var draft: String
 
@@ -419,41 +604,41 @@ private struct PortEditorSheet: View {
     }
 
     private var validation: PortValidationResult {
-        SettingsValidator.validatePort(draft)
+        SettingsValidator.validatePort(draft, locale: locale)
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("0 为自动", text: $draft)
+                    TextField(L10n.string("portEditor.placeholder", locale: locale), text: $draft)
                         .keyboardType(.numberPad)
                         .monospacedDigit()
                         .focused($isFocused)
                         .submitLabel(.done)
                         .onSubmit(commit)
                 } header: {
-                    SectionTitle("本地代理端口")
+                    SectionTitle(L10n.string("portEditor.sectionHeader", locale: locale))
                 } footer: {
                     if let error = validation.errorMessage {
                         Text(error)
                             .foregroundStyle(Theme.danger)
                     } else {
-                        Text("输入 1–65535 指定固定端口；留空或输入 0 由系统自动分配。")
+                        Text(L10n.string("portEditor.footer", locale: locale))
                             .foregroundStyle(Theme.secondary)
                     }
                 }
             }
             .scrollContentBackground(.hidden)
             .background(Theme.background)
-            .navigationTitle("代理端口")
+            .navigationTitle(L10n.string("settings.proxyPort", locale: locale))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存", action: commit)
+                    Button(L10n.string("action.save", locale: locale), action: commit)
                         .disabled(!validation.isValid)
                 }
             }
@@ -470,6 +655,7 @@ private struct PortEditorSheet: View {
 
 private struct DNSUpstreamEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
     @FocusState private var isFocused: Bool
     @State private var draft: String
 
@@ -483,7 +669,7 @@ private struct DNSUpstreamEditorSheet: View {
     }
 
     private var validation: DNSValidationResult {
-        SettingsValidator.validateDNSUpstream(draft)
+        SettingsValidator.validateDNSUpstream(draft, locale: locale)
     }
 
     private var showInlineError: Bool {
@@ -503,13 +689,13 @@ private struct DNSUpstreamEditorSheet: View {
                         .submitLabel(.done)
                         .onSubmit(commit)
                 } header: {
-                    SectionTitle("上游地址")
+                    SectionTitle(L10n.string("dnsEditor.sectionHeader", locale: locale))
                 } footer: {
                     if showInlineError, let error = validation.errorMessage {
                         Text(error)
                             .foregroundStyle(Theme.danger)
                     } else {
-                        Text(SettingsValidator.dnsFormatHint)
+                        Text(SettingsValidator.dnsFormatHint(locale: locale))
                             .foregroundStyle(Theme.secondary)
                     }
                 }
@@ -520,10 +706,10 @@ private struct DNSUpstreamEditorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存", action: commit)
+                    Button(L10n.string("action.save", locale: locale), action: commit)
                         .disabled(!validation.isValid)
                 }
             }
@@ -533,6 +719,225 @@ private struct DNSUpstreamEditorSheet: View {
 
     private func commit() {
         guard let normalized = validation.normalized else { return }
+        onSave(normalized)
+        dismiss()
+    }
+}
+
+// MARK: - Bypass Rules
+
+struct BypassSettingsView: View {
+    private struct EditorRequest: Identifiable {
+        let id = UUID()
+        let index: Int?
+        let initialValue: String
+    }
+
+    @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
+    @State private var editorRequest: EditorRequest?
+
+    var body: some View {
+        List {
+            if vpn.hasPendingConfigChanges && vpn.isConnected {
+                PendingBanner()
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
+            Section {
+                Toggle(L10n.string("bypass.lan.toggle", locale: locale), isOn: Binding(
+                    get: { vpn.settings.bypassLAN },
+                    set: { v in vpn.updateSettings { $0.bypassLAN = v } }
+                ))
+            } header: {
+                SectionTitle(L10n.string("bypass.section.localAndLAN", locale: locale))
+            } footer: {
+                Text(L10n.string("bypass.lan.footer", locale: locale))
+                    .foregroundStyle(Theme.secondary)
+            }
+
+            Section {
+                if vpn.settings.bypassDomains.isEmpty {
+                    Text(L10n.string("bypass.custom.empty", locale: locale))
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.secondary)
+                } else {
+                    ForEach(Array(vpn.settings.bypassDomains.enumerated()), id: \.offset) { index, entry in
+                        Button {
+                            editorRequest = EditorRequest(index: index, initialValue: entry)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(ruleKind(entry))
+                                    .font(.caption2.weight(.bold).monospaced())
+                                    .foregroundStyle(Theme.secondary)
+                                    .frame(width: 38, alignment: .leading)
+                                Text(entry)
+                                    .font(.footnote.monospaced())
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
+                    .onDelete(perform: handleDeleteBypassDomains)
+                }
+                Button {
+                    editorRequest = EditorRequest(index: nil, initialValue: "")
+                } label: {
+                    Label(L10n.string("bypass.action.addRule", locale: locale), systemImage: "plus")
+                }
+            } header: {
+                SectionTitle(L10n.string("bypass.section.custom", locale: locale))
+            } footer: {
+                Text(L10n.string("bypass.custom.footer", locale: locale))
+                    .foregroundStyle(Theme.secondary)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Theme.background)
+        .navigationTitle(L10n.string("settings.bypassRules", locale: locale))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !vpn.settings.bypassDomains.isEmpty {
+                EditButton()
+            }
+        }
+        .sheet(item: $editorRequest) { request in
+            BypassDomainEditorSheet(
+                title: L10n.string(
+                    request.index == nil ? "bypass.action.addBypassRule" : "bypass.action.editBypassRule",
+                    locale: locale
+                ),
+                initialValue: request.initialValue,
+                existingDomains: existingDomains(excluding: request.index)
+            ) { value in
+                vpn.updateSettings { s in
+                    if let i = request.index, i < s.bypassDomains.count {
+                        s.bypassDomains[i] = value
+                    } else {
+                        s.bypassDomains.append(value)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    private func existingDomains(excluding index: Int?) -> Set<String> {
+        var result: Set<String> = []
+        for (i, entry) in vpn.settings.bypassDomains.enumerated() where i != index {
+            result.insert(entry.lowercased())
+        }
+        return result
+    }
+
+    private func handleDeleteBypassDomains(at offsets: IndexSet) {
+        vpn.updateSettings { s in
+            for i in offsets.sorted(by: >) where i < s.bypassDomains.count {
+                s.bypassDomains.remove(at: i)
+            }
+        }
+    }
+
+    private func ruleKind(_ entry: String) -> String {
+        if entry.contains("/") { return "CIDR" }
+        if entry.hasPrefix("*.") { return L10n.string("bypass.kind.wildcard", locale: locale) }
+        if entry.contains(":") || entry.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ".") }) {
+            return "IP"
+        }
+        return L10n.string("bypass.kind.domain", locale: locale)
+    }
+}
+
+private struct BypassDomainEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
+    @FocusState private var isFocused: Bool
+    @State private var draft: String
+
+    let title: String
+    let existingDomains: Set<String>
+    let onSave: (String) -> Void
+
+    init(
+        title: String,
+        initialValue: String,
+        existingDomains: Set<String>,
+        onSave: @escaping (String) -> Void
+    ) {
+        self.title = title
+        self.existingDomains = existingDomains
+        _draft = State(initialValue: initialValue)
+        self.onSave = onSave
+    }
+
+    private var validation: BypassDomainValidationResult {
+        SettingsValidator.validateBypassDomain(draft, locale: locale)
+    }
+
+    private var isDuplicate: Bool {
+        guard let normalized = validation.normalized else { return false }
+        return existingDomains.contains(normalized)
+    }
+
+    private var canSave: Bool {
+        validation.isValid && !isDuplicate
+    }
+
+    private var inlineErrorMessage: String? {
+        if isDuplicate {
+            return L10n.string("bypass.error.duplicate", locale: locale)
+        }
+        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validation.isValid {
+            return validation.errorMessage
+        }
+        return nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("*.example.com", text: $draft)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
+                } header: {
+                    SectionTitle(L10n.string("bypassEditor.sectionHeader", locale: locale))
+                } footer: {
+                    if let error = inlineErrorMessage {
+                        Text(error)
+                            .foregroundStyle(Theme.danger)
+                    } else {
+                        Text(SettingsValidator.bypassFormatHint(locale: locale))
+                            .foregroundStyle(Theme.secondary)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.string("action.save", locale: locale), action: commit)
+                        .disabled(!canSave)
+                }
+            }
+            .onAppear { isFocused = true }
+        }
+    }
+
+    private func commit() {
+        guard canSave, let normalized = validation.normalized else { return }
         onSave(normalized)
         dismiss()
     }

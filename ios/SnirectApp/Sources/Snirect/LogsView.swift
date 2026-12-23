@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LogsView: View {
     @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
 
     @State private var query = ""
     @State private var filter: LogLevel?
@@ -19,7 +20,10 @@ struct LogsView: View {
         Group {
             if entries.isEmpty {
                 ContentUnavailableView {
-                    Label(vpn.logEntries.isEmpty ? "暂无日志" : "无匹配结果", systemImage: "text.alignleft")
+                    Label(
+                        L10n.string(vpn.logEntries.isEmpty ? "logs.empty.noLogs" : "logs.empty.noMatches", locale: locale),
+                        systemImage: "text.alignleft"
+                    )
                         .foregroundStyle(Color.primary)
                 }
             } else {
@@ -34,16 +38,16 @@ struct LogsView: View {
             }
         }
         .background(Theme.background)
-        .navigationTitle("日志")
+        .navigationTitle(L10n.string("tab.logs", locale: locale))
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "搜索日志")
+        .searchable(text: $query, prompt: L10n.string("logs.search.prompt", locale: locale))
         .refreshable { await vpn.refreshStatusAndLogs() }
         .task { await vpn.refreshStatusAndLogs() }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Menu {
-                    Picker("级别", selection: $filter) {
-                        Text("全部").tag(LogLevel?.none)
+                    Picker(L10n.string("logs.filter.level", locale: locale), selection: $filter) {
+                        Text(L10n.string("logs.filter.all", locale: locale)).tag(LogLevel?.none)
                         ForEach(LogLevel.allCases) { Text($0.displayName).tag(LogLevel?.some($0)) }
                     }
                 } label: {
@@ -51,33 +55,37 @@ struct LogsView: View {
                           ? "line.3.horizontal.decrease.circle"
                           : "line.3.horizontal.decrease.circle.fill")
                 }
-                .accessibilityLabel("级别筛选")
+                .accessibilityLabel(L10n.string("logs.a11y.filterLevel", locale: locale))
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     UIPasteboard.general.string = vpn.logsText
                     copied = true
                 } label: { Image(systemName: "doc.on.doc") }
-                    .accessibilityLabel("复制日志")
+                    .accessibilityLabel(L10n.string("logs.a11y.copy", locale: locale))
                     .disabled(vpn.logsText.isEmpty)
                 ShareLink(item: vpn.logsText) { Image(systemName: "square.and.arrow.up") }
-                    .accessibilityLabel("分享日志")
+                    .accessibilityLabel(L10n.string("logs.a11y.share", locale: locale))
                     .disabled(vpn.logsText.isEmpty)
                 Button {
                     Task { await vpn.refreshStatusAndLogs() }
                 } label: { Image(systemName: "arrow.clockwise") }
-                    .accessibilityLabel("刷新")
+                    .accessibilityLabel(L10n.string("logs.a11y.refresh", locale: locale))
                     .disabled(vpn.isRefreshing)
                 Button(role: .destructive) {
                     confirmClear = true
                 } label: { Image(systemName: "trash") }
-                    .accessibilityLabel("清除日志")
+                    .accessibilityLabel(L10n.string("logs.a11y.clear", locale: locale))
                     .disabled(vpn.logEntries.isEmpty)
             }
         }
-        .confirmationDialog("清除全部日志？", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("清除", role: .destructive) { Task { await vpn.clearLogs() } }
-            Button("取消", role: .cancel) {}
+        .confirmationDialog(
+            L10n.string("logs.clear.confirmTitle", locale: locale),
+            isPresented: $confirmClear,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.string("logs.clear.action", locale: locale), role: .destructive) { Task { await vpn.clearLogs() } }
+            Button(L10n.string("action.cancel", locale: locale), role: .cancel) {}
         }
         .sensoryFeedback(.success, trigger: copied)
     }

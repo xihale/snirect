@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1355,4 +1357,823 @@ func TestShutdownWhileSemaphoreSaturated(t *testing.T) {
 		t.Fatalf("Shutdown deadlocked or failed: %v", err)
 	}
 	<-serveErr
+}
+
+func TestHandleTransparentConn_DirectTunnelAndSNIPeek(t *testing.T) {
+	// Upstream TLS server for a non-intercepted SNI: must receive the client's
+	// untouched ClientHello and complete TLS directly (client sees upstream cert).
+	caCert, caPriv, err := generateCA()
+	if err != nil {
+		t.Fatalf("generateCA: %v", err)
+	}
+	leaf, leafPriv, err := generateLeaf(caCert, caPriv)
+	if err != nil {
+		t.Fatalf("generateLeaf: %v", err)
+	}
+	upstreamCert := tls.Certificate{
+		Certificate: [][]byte{leaf.Raw, caCert.Raw},
+		PrivateKey:  leafPriv,
+	}
+	var gotUpstreamSNI string
+	upLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{upstreamCert},
+		NextProtos:   []string{"http/1.1"},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			gotUpstreamSNI = hello.ServerName
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer upLn.Close()
+	go func() {
+		c, err := upLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		tc := c.(*tls.Conn)
+		if err := tc.Handshake(); err == nil {
+			_, _ = tc.Write([]byte("DIRECT-OK"))
+		}
+	}()
+
+	rls := rules.NewRules()
+	// No rule for direct.example -> bare IP :443 peeks SNI and direct-tunnels.
+	cfg := &config.Config{
+		Timeout: config.TimeoutConfig{Dial: 5},
+		Server:  config.ServerConfig{BufferSize: 16384},
+	}
+	srv := NewProxyServer(cfg, rls, &mockCertificateManager{}, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return host, nil
+		},
+	})
+	srv.dialOutboundOverride = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		return net.DialTimeout("tcp", upLn.Addr().String(), timeout)
+	}
+
+	clientSide, serverSide := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.HandleTransparentConn(serverSide, "1.2.3.4", "443", "10.0.0.1:40000", 0)
+	}()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	tc := tls.Client(clientSide, &tls.Config{
+		ServerName: "leaf.example.com",
+		RootCAs:    roots,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("direct tunnel TLS handshake failed: %v", err)
+	}
+	body, err := io.ReadAll(tc)
+	if err != nil {
+		t.Fatalf("read direct body: %v", err)
+	}
+	_ = tc.Close()
+	<-done
+
+	if string(body) != "DIRECT-OK" {
+		t.Fatalf("direct body = %q, want %q", string(body), "DIRECT-OK")
+	}
+	if gotUpstreamSNI != "leaf.example.com" {
+		t.Fatalf("upstream saw SNI %q, want %q", gotUpstreamSNI, "leaf.example.com")
+	}
+}
+
+func TestHandleTransparentConn_MITM_SNIRewrite_ALPN_And_CertReject(t *testing.T) {
+	tmpDir := t.TempDir()
+	certMgr, err := cert.NewCertificateManager(filepath.Join(tmpDir, "root.crt"), filepath.Join(tmpDir, "root.key"))
+	if err != nil {
+		t.Fatalf("NewCertificateManager: %v", err)
+	}
+	defer certMgr.Close()
+
+	caCert, caPriv, err := generateCA()
+	if err != nil {
+		t.Fatalf("generateCA: %v", err)
+	}
+	leaf, leafPriv, err := generateLeaf(caCert, caPriv)
+	if err != nil {
+		t.Fatalf("generateLeaf: %v", err)
+	}
+	upstreamCert := tls.Certificate{
+		Certificate: [][]byte{leaf.Raw, caCert.Raw},
+		PrivateKey:  leafPriv,
+	}
+
+	seenSNIs := make(chan string, 4)
+	upLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{upstreamCert},
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			seenSNIs <- hello.ServerName
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer upLn.Close()
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				tc := conn.(*tls.Conn)
+				if err := tc.Handshake(); err == nil {
+					_, _ = tc.Write([]byte("MITM-OK:" + tc.ConnectionState().NegotiatedProtocol))
+				}
+			}(c)
+		}
+	}()
+
+	rls := rules.NewRules()
+	rls.AlterHostname["target.example"] = "rewritten.example"
+	cfg := &config.Config{
+		CheckHostname: "off",
+		Timeout:       config.TimeoutConfig{Dial: 5},
+		Server:        config.ServerConfig{BufferSize: 16384},
+	}
+	srv := NewProxyServer(cfg, rls, certMgr, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return host, nil
+		},
+	})
+	srv.dialOutboundOverride = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		return net.DialTimeout("tcp", upLn.Addr().String(), timeout)
+	}
+
+	rejectEvents := make(chan struct {
+		uid    int
+		src    string
+		host   string
+		reason string
+	}, 2)
+	srv.OnClientCertReject = func(uid int, src, host, reason string) {
+		rejectEvents <- struct {
+			uid    int
+			src    string
+			host   string
+			reason string
+		}{uid, src, host, reason}
+	}
+
+	// 1. MITM with bare-IP :443, SNI rewrite, and h2 ALPN negotiation.
+	mitmRoots := x509.NewCertPool()
+	mitmRoots.AppendCertsFromPEM(certMgr.GetRootCACertPEM())
+
+	client1, server1 := net.Pipe()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		srv.HandleTransparentConn(server1, "20.205.243.168", "443", "10.0.0.1:41001", 10123)
+	}()
+
+	tc1 := tls.Client(client1, &tls.Config{
+		ServerName: "target.example",
+		RootCAs:    mitmRoots,
+		NextProtos: []string{"h2", "http/1.1"},
+	})
+	if err := tc1.Handshake(); err != nil {
+		t.Fatalf("MITM TLS handshake failed: %v", err)
+	}
+	if proto := tc1.ConnectionState().NegotiatedProtocol; proto != "h2" {
+		t.Fatalf("negotiated ALPN = %q, want %q", proto, "h2")
+	}
+	body1, err := io.ReadAll(tc1)
+	if err != nil {
+		t.Fatalf("read MITM body: %v", err)
+	}
+	_ = tc1.Close()
+	<-done1
+
+	if string(body1) != "MITM-OK:h2" {
+		t.Fatalf("MITM body = %q, want %q", string(body1), "MITM-OK:h2")
+	}
+	if sni := <-seenSNIs; sni != "rewritten.example" {
+		t.Fatalf("upstream saw SNI %q, want %q", sni, "rewritten.example")
+	}
+
+	// 2. Pinning client rejects our leaf cert -> OnClientCertReject fires with uid, src, host.
+	client2, server2 := net.Pipe()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		srv.HandleTransparentConn(server2, "20.205.243.168", "443", "10.0.0.1:41002", 10456)
+	}()
+
+	tc2 := tls.Client(client2, &tls.Config{
+		ServerName: "target.example",
+		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+			return errors.New("pinning: untrusted leaf")
+		},
+	})
+	if err := tc2.Handshake(); err == nil {
+		t.Fatal("expected pinning client handshake to fail")
+	}
+	_ = tc2.Close()
+	<-done2
+	<-seenSNIs
+
+	select {
+	case ev := <-rejectEvents:
+		if ev.uid != 10456 || ev.src != "10.0.0.1:41002" || ev.host != "20.205.243.168" || ev.reason == "" {
+			t.Fatalf("unexpected OnClientCertReject event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnClientCertReject did not fire for transparent pinning client")
+	}
+}
+
+func TestHandleTransparentConn_ShutdownAndSemaphore(t *testing.T) {
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("upstream listen: %v", err)
+	}
+	defer upLn.Close()
+	upAccepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := upLn.Accept()
+		if err == nil {
+			upAccepted <- c
+		}
+	}()
+
+	cfg := &config.Config{
+		Limit:   config.LimitConfig{MaxConns: 1},
+		Timeout: config.TimeoutConfig{Dial: 5},
+		Server:  config.ServerConfig{BufferSize: 16384},
+	}
+	srv := NewProxyServer(cfg, rules.NewRules(), &mockCertificateManager{}, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return "127.0.0.1", nil
+		},
+	})
+	_, upPort, _ := net.SplitHostPort(upLn.Addr().String())
+
+	// 1. First transparent flow holds the single semaphore slot (no Listen/Serve).
+	c1Client, c1Proxy := net.Pipe()
+	defer c1Client.Close()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		srv.HandleTransparentConn(c1Proxy, "127.0.0.1", upPort, "10.0.0.1:50001", 0)
+	}()
+	upConn := <-upAccepted
+	defer upConn.Close()
+
+	// 2. Second transparent flow blocks on semaphore.
+	c2Client, c2Proxy := net.Pipe()
+	defer c2Client.Close()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		srv.HandleTransparentConn(c2Proxy, "127.0.0.1", upPort, "10.0.0.1:50002", 0)
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// 3. Shutdown must cancel ctx (unblocking c2), close active c1, and drain cleanly.
+	sdCtx, sdCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer sdCancel()
+	if err := srv.Shutdown(sdCtx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	select {
+	case <-done1:
+	case <-time.After(time.Second):
+		t.Fatal("active transparent flow did not exit on Shutdown")
+	}
+	select {
+	case <-done2:
+	case <-time.After(time.Second):
+		t.Fatal("semaphore-blocked transparent flow did not exit on Shutdown")
+	}
+}
+
+func TestHandleHTTP_PAC_DynamicFromRules(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	r, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{
+				PACHost: "127.0.0.1",
+				Port:    7654,
+			},
+		},
+		Rules: r,
+		CA:    &mockCertificateManager{},
+	}
+
+	req := httptest.NewRequest("GET", "/pac/?t=1", nil)
+	rr := httptest.NewRecorder()
+	ps.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	if got := rr.Header().Get("Content-Type"); !strings.Contains(got, "application/x-ns-proxy-autoconfig") {
+		t.Errorf("Content-Type = %q, want application/x-ns-proxy-autoconfig", got)
+	}
+
+	body := rr.Body.String()
+	for _, want := range []string{`"bsky.app": 1`, `"twitter.com": 1`, `"x.com": 1`, `"docker.io": 1`, `PROXY 127.0.0.1:7654`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("dynamic PAC missing %q", want)
+		}
+	}
+	for _, bad := range []string{`"*`, `"co.jp": 1`, `"co.uk": 1`, `"co.nz": 1`, `"com.tw": 1`} {
+		if strings.Contains(body, bad) {
+			t.Errorf("dynamic PAC unexpectedly contains %q", bad)
+		}
+	}
+
+	// Second request hits the cache and returns identical output.
+	rr2 := httptest.NewRecorder()
+	ps.ServeHTTP(rr2, httptest.NewRequest("GET", "/pac/?t=2", nil))
+	if rr2.Body.String() != body {
+		t.Fatal("cached PAC response differed from first response")
+	}
+	if !ps.pacCached {
+		t.Fatal("expected PAC cache to be populated")
+	}
+}
+
+func TestHandleHTTP_PAC_IgnoresUntouchedLegacyFile(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	appDir := filepath.Join(tmp, "snirect")
+	if err := os.MkdirAll(appDir, 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// Exact untouched legacy DefaultPAC written by earlier versions.
+	legacyPAC := `var domains = {
+  "*audiomack.com": 1,
+  "*google*": 1,
+  "*google.com": 1,
+  "*nicovideo.jp": 1,
+  "*twitch.tv": 1,
+  "android.com": 1,
+  "apkmirror.com": 1,
+  "archive.org": 1,
+  "archiveofourown.org": 1,
+  "audiomack.com": 1,
+  "bamgrid.com": 1,
+  "bbc.com": 1,
+  "behance.net": 1,
+  "bilibili.tv": 1,
+  "blogger.com": 1,
+  "cdn-telegram.org": 1,
+  "character.ai": 1,
+  "claude.ai": 1,
+  "co.jp": 1,
+  "co.nz": 1,
+  "co.uk": 1,
+  "com.tw": 1,
+  "dailymotion.com": 1,
+  "discord.com": 1,
+  "discord.gg": 1,
+  "discordapp.com": 1,
+  "discordapp.net": 1,
+  "disneyplus.com": 1,
+  "docker.com": 1,
+  "dropbox.com": 1,
+  "duckduckgo.com": 1,
+  "e-hentai.org": 1,
+  "ecosia.org": 1,
+  "ehgt.org": 1,
+  "ehtracker.org": 1,
+  "ehwiki.org": 1,
+  "etsy.com": 1,
+  "exhentai.org": 1,
+  "eyny.com": 1,
+  "f-droid.org": 1,
+  "facebook.com": 1,
+  "fanbox.cc": 1,
+  "fbcdn.net": 1,
+  "fdroid.org": 1,
+  "flickr.com": 1,
+  "gelbooru.com": 1,
+  "ggpht.com": 1,
+  "github.com": 1,
+  "githubusercontent.com": 1,
+  "google.com": 1,
+  "googlevideo.com": 1,
+  "gravatar.com": 1,
+  "greasyfork.org": 1,
+  "gstatic.com": 1,
+  "hentaiverse.org": 1,
+  "huggingface.co": 1,
+  "ig.me": 1,
+  "imgur.com": 1,
+  "instagr.am": 1,
+  "instagram.com": 1,
+  "itch.io": 1,
+  "jsdelivr.net": 1,
+  "live.com": 1,
+  "lumalabs.ai": 1,
+  "mediawiki.org": 1,
+  "mega.io": 1,
+  "mega.nz": 1,
+  "mit.edu": 1,
+  "netflix.com": 1,
+  "nicovideo.jp": 1,
+  "nyaa.si": 1,
+  "nyt.com": 1,
+  "nytimes.com": 1,
+  "ok.ru": 1,
+  "okx.com": 1,
+  "patreon.com": 1,
+  "patreonusercontent.com": 1,
+  "pinimg.com": 1,
+  "pinterest.com": 1,
+  "pixeldrain.com": 1,
+  "pixiv.net": 1,
+  "pornhub.com": 1,
+  "prismic.io": 1,
+  "proton.me": 1,
+  "pximg.net": 1,
+  "quora.com": 1,
+  "redd.it": 1,
+  "reddit.com": 1,
+  "redditmedia.com": 1,
+  "redditstatic.com": 1,
+  "rfi.fr": 1,
+  "rumble.com": 1,
+  "rutube.ru": 1,
+  "spotify.com": 1,
+  "startpage.com": 1,
+  "steamcommunity.com": 1,
+  "steampowered.com": 1,
+  "t.me": 1,
+  "telegram.me": 1,
+  "telegram.org": 1,
+  "telesco.pe": 1,
+  "tg.dev": 1,
+  "thetvdb.com": 1,
+  "tumblr.com": 1,
+  "twitch.tv": 1,
+  "v2ex.com": 1,
+  "vercel.app": 1,
+  "vimeo.com": 1,
+  "vrchat.com": 1,
+  "w.wiki": 1,
+  "whatsapp.com": 1,
+  "whatsapp.net": 1,
+  "wikibooks.org": 1,
+  "wikidata.org": 1,
+  "wikifunctions.org": 1,
+  "wikimedia.org": 1,
+  "wikinews.org": 1,
+  "wikipedia.org": 1,
+  "wikiquote.org": 1,
+  "wikisource.org": 1,
+  "wikiversity.org": 1,
+  "wikivoyage.org": 1,
+  "wiktionary.org": 1,
+  "xhamster.com": 1,
+  "xhamster42.desi": 1,
+  "xnxx.com": 1,
+  "xvideos.com": 1,
+  "yahoo.com": 1,
+  "yimg.com": 1,
+  "youtu.be": 1,
+  "youtube-nocookie.com": 1,
+  "youtube.com": 1,
+  "ytimg.com": 1,
+  "z-lib.help": 1,
+  "z-library.sk": 1,
+};
+
+var shexps = {
+  "*://*.bbc.co.uk/*": 1,
+  "*://*.bbci.co.uk/*": 1,
+  "*://*.japantimes.co.jp/*": 1,
+  "*://search.yahoo.co.jp/*": 1,
+  "*://*.cna.com.tw/*": 1,
+  "*://media.discordapp.net/*": 1,
+  "*://i.pximg.net/*": 1,
+  "*://*.pixivsketch.net/*": 1,
+  "*://*.githubassets.com/*": 1,
+  "*://*.githubusercontent.com/*": 1,
+  "*://*.redditstatic.com/*": 1
+};
+
+var proxy = "PROXY {{host}}:{{port}};";
+var direct = 'DIRECT;';
+var hasOwnProperty = Object.hasOwnProperty;
+
+function shExpMatchs(str, shexps) {
+    for (shexp in shexps) {
+        if (shExpMatch(str, shexp)) return true;
+    }
+    return false;
+}
+
+function FindProxyForURL(url, host) {
+    var suffix;
+    var pos = host.lastIndexOf('.');
+    pos = host.lastIndexOf('.', pos - 1);
+    while(1) {
+        if (pos <= 0) {
+            if (hasOwnProperty.call(domains, host)) return proxy;
+            if (shExpMatchs(url, shexps)) return proxy;
+            return direct;
+        }
+        suffix = host.substring(pos + 1);
+        if (hasOwnProperty.call(domains, suffix)) return proxy;
+        pos = host.lastIndexOf('.', pos - 1);
+    }
+}`
+	if err := os.WriteFile(filepath.Join(appDir, "pac"), []byte(legacyPAC), 0644); err != nil {
+		t.Fatalf("write legacy pac: %v", err)
+	}
+
+	r, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{PACHost: "127.0.0.1", Port: 7654},
+		},
+		Rules: r,
+		CA:    &mockCertificateManager{},
+	}
+
+	rr := httptest.NewRecorder()
+	ps.ServeHTTP(rr, httptest.NewRequest("GET", "/pac/", nil))
+
+	body := rr.Body.String()
+	if !strings.Contains(body, `"bsky.app": 1`) || !strings.Contains(body, `"x.com": 1`) {
+		t.Fatalf("expected dynamically generated PAC when untouched legacy pac exists, got:\n%s", body)
+	}
+	if strings.Contains(body, `"*google*"`) {
+		t.Fatal("untouched legacy pac was served instead of dynamic PAC")
+	}
+}
+
+func TestHandleHTTP_PAC_CustomOverridePrecedenceAndPlaceholders(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	appDir := filepath.Join(tmp, "snirect")
+	if err := os.MkdirAll(appDir, 0700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// Write both legacy pac and pac.custom; pac.custom must win.
+	if err := os.WriteFile(filepath.Join(appDir, "pac"), []byte("legacy-custom"), 0644); err != nil {
+		t.Fatalf("write legacy pac: %v", err)
+	}
+	customOverride := `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; }`
+	if err := os.WriteFile(config.CustomPACPath(appDir), []byte(customOverride), 0644); err != nil {
+		t.Fatalf("write pac.custom: %v", err)
+	}
+
+	r, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{PACHost: "192.168.1.50", Port: 8888},
+		},
+		Rules: r,
+		CA:    &mockCertificateManager{},
+	}
+
+	rr := httptest.NewRecorder()
+	ps.ServeHTTP(rr, httptest.NewRequest("GET", "/pac/", nil))
+
+	want := `function FindProxyForURL(url, host) { return "PROXY 192.168.1.50:8888"; }`
+	if rr.Body.String() != want {
+		t.Fatalf("got %q, want %q", rr.Body.String(), want)
+	}
+}
+
+func TestDialUpstream_RejectsSinkholeIP(t *testing.T) {
+	for _, sinkhole := range []string{"0.0.0.0", "::"} {
+		t.Run(sinkhole, func(t *testing.T) {
+			var dialCount atomic.Int32
+			var invalidated atomic.Bool
+			mock := &mockResolver{
+				resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+					return sinkhole, nil
+				},
+				invalidateFunc: func(host string) {
+					invalidated.Store(true)
+				},
+			}
+			ps := &ProxyServer{
+				Config:   &config.Config{},
+				Rules:    rules.NewRules(),
+				Resolver: mock,
+				outboundDialer: &net.Dialer{
+					Timeout: 2 * time.Second,
+					Control: func(network, address string, c syscall.RawConn) error {
+						dialCount.Add(1)
+						return nil
+					},
+				},
+			}
+
+			conn, remoteAddr, timeout, err := ps.dialUpstream(context.Background(), "ads.example.com", "443", "127.0.0.1:54321")
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatalf("expected nil conn for sinkhole IP %s", sinkhole)
+			}
+			if remoteAddr != "" || timeout != 0 {
+				t.Fatalf("expected zero remoteAddr and timeout on error, got %q and %v", remoteAddr, timeout)
+			}
+			if !errors.Is(err, errSinkholeIP) {
+				t.Fatalf("expected errSinkholeIP for %s, got: %v", sinkhole, err)
+			}
+			if dialCount.Load() != 0 {
+				t.Fatalf("expected 0 dial attempts for sinkhole IP %s, got %d", sinkhole, dialCount.Load())
+			}
+			if invalidated.Load() {
+				t.Fatalf("expected no DNS invalidation for sinkhole IP %s", sinkhole)
+			}
+		})
+	}
+}
+
+func TestDialUpstream_InvalidatesDNSOnDialFailure(t *testing.T) {
+	var invalidated string
+	mock := &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return "127.0.0.1", nil
+		},
+		invalidateFunc: func(host string) {
+			invalidated = host
+		},
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Timeout: config.TimeoutConfig{Dial: 1},
+		},
+		Resolver: mock,
+	}
+
+	conn, remoteAddr, timeout, err := ps.dialUpstream(context.Background(), "bad.example", "9", "192.168.1.10:12345")
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatal("expected nil conn on dial failure")
+	}
+	if remoteAddr != "" || timeout != 0 {
+		t.Fatalf("expected zero remoteAddr and timeout on error, got %q and %v", remoteAddr, timeout)
+	}
+	if err == nil || !strings.Contains(err.Error(), "dial failed to 127.0.0.1:9:") {
+		t.Fatalf("expected wrapped dial failure error, got: %v", err)
+	}
+	if invalidated != "bad.example" {
+		t.Fatalf("expected DNS invalidation for bad.example, got %q", invalidated)
+	}
+}
+
+func TestDialUpstream_Success(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			_ = c.Close()
+		}
+	}()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split listener addr: %v", err)
+	}
+
+	var gotClientIP net.IP
+	mock := &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			gotClientIP = clientIP
+			return "127.0.0.1", nil
+		},
+	}
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Timeout: config.TimeoutConfig{Dial: 2},
+		},
+		Resolver: mock,
+	}
+
+	conn, remoteAddr, timeout, err := ps.dialUpstream(context.Background(), "ok.example", port, "192.0.2.42:55555")
+	if err != nil {
+		t.Fatalf("dialUpstream failed: %v", err)
+	}
+	defer conn.Close()
+
+	if gotClientIP == nil || gotClientIP.String() != "192.0.2.42" {
+		t.Fatalf("expected clientIP 192.0.2.42, got %v", gotClientIP)
+	}
+	wantAddr := net.JoinHostPort("127.0.0.1", port)
+	if remoteAddr != wantAddr {
+		t.Fatalf("expected remoteAddr %q, got %q", wantAddr, remoteAddr)
+	}
+	if timeout != 2*time.Second {
+		t.Fatalf("expected timeout 2s, got %v", timeout)
+	}
+}
+
+func TestTunnel_StalledWriteTimesOut(t *testing.T) {
+	c1Client, c1Proxy := net.Pipe()
+	c2Proxy, c2Server := net.Pipe()
+	defer c1Client.Close()
+	defer c2Server.Close()
+
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{BufferSize: 65536},
+		},
+	}
+
+	const idle = 80 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		ps.tunnelWithIdle(c1Proxy, c2Proxy, idle)
+		close(done)
+	}()
+
+	// Write from c1Client while c2Server never reads. Because net.Pipe is
+	// unbuffered, c2Proxy.Write blocks until the write deadline expires.
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c1Client.Write([]byte("stalled payload"))
+		writeDone <- err
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tunnelWithIdle did not exit when dst.Write stalled")
+	}
+
+	// Both sides should be closed after write timeout tears down the tunnel.
+	select {
+	case <-writeDone:
+	case <-time.After(time.Second):
+		t.Fatal("client write did not unblock after tunnel teardown")
+	}
+
+	_ = c1Client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c1Client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected c1Proxy to be closed on stalled write timeout")
+	}
+	_ = c2Server.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c2Server.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected c2Proxy to be closed on stalled write timeout")
+	}
+}
+
+func TestProxyServer_DefaultHTTPIdleTimeout(t *testing.T) {
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0},
+		Timeout: config.TimeoutConfig{Dial: 5},
+	}
+	srv := NewProxyServer(cfg, rules.NewRules(), &mockCertificateManager{}, &mockResolver{})
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer srv.listener.Close()
+
+	if srv.server.IdleTimeout != defaultHTTPIdleTimeout || srv.server.IdleTimeout <= 0 {
+		t.Fatalf("default http.Server.IdleTimeout = %v, want %v (> 0)", srv.server.IdleTimeout, defaultHTTPIdleTimeout)
+	}
+
+	cfg2 := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0},
+		Timeout: config.TimeoutConfig{Dial: 5},
+	}
+	srv2 := NewProxyServer(cfg2, rules.NewRules(), &mockCertificateManager{}, &mockResolver{})
+	srv2.SetIdleTimeout(15 * time.Second)
+	if err := srv2.Listen(); err != nil {
+		t.Fatalf("Listen override: %v", err)
+	}
+	defer srv2.listener.Close()
+
+	if srv2.server.IdleTimeout != 15*time.Second {
+		t.Fatalf("override http.Server.IdleTimeout = %v, want 15s", srv2.server.IdleTimeout)
+	}
 }

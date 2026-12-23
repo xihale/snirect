@@ -5,7 +5,9 @@ package sysproxy
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/xihale/snirect/internal/logger"
@@ -138,6 +140,78 @@ func clearPACPlatform() error {
 	notifyProxyChange()
 
 	logger.System().Info("system proxy cleared")
+	return nil
+}
+
+func setGlobalProxyPlatform(host string, port int) error {
+	proxyServer := net.JoinHostPort(host, strconv.Itoa(port))
+	logger.System().Info("setting Windows global system proxy", "proxy_server", proxyServer)
+
+	key, err := registry.OpenKey(registry.CURRENT_USER,
+		WindowsInternetSettingsSubkey,
+		registry.SET_VALUE)
+	if err != nil {
+		logger.System().Warn("failed to open registry", "error", err)
+		return fmt.Errorf("failed to open Windows proxy registry key: %w", err)
+	}
+	defer key.Close()
+
+	if err := key.SetDWordValue("ProxyEnable", 1); err != nil {
+		logger.System().Warn("failed to set ProxyEnable", "error", err)
+		return fmt.Errorf("failed to set ProxyEnable: %w", err)
+	}
+	if err := key.SetStringValue("ProxyServer", proxyServer); err != nil {
+		logger.System().Warn("failed to set ProxyServer", "error", err)
+		return fmt.Errorf("failed to set ProxyServer: %w", err)
+	}
+	if err := key.SetStringValue("ProxyOverride", WindowsDefaultProxyOverride); err != nil {
+		logger.System().Warn("failed to set ProxyOverride", "error", err)
+	}
+
+	notifyProxyChange()
+
+	logger.System().Info("Windows global system proxy set")
+	return nil
+}
+
+func clearGlobalProxyPlatform() error {
+	logger.System().Info("clearing Windows global system proxy")
+
+	key, err := registry.OpenKey(registry.CURRENT_USER,
+		WindowsInternetSettingsSubkey,
+		registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		logger.System().Warn("failed to open registry", "error", err)
+		return fmt.Errorf("failed to open Windows proxy registry key: %w", err)
+	}
+	defer key.Close()
+
+	// Guardrail: only clear ProxyEnable/ProxyServer if ProxyServer points to a
+	// local loopback proxy that Snirect could have configured.
+	serverVal, _, err := key.GetStringValue("ProxyServer")
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return fmt.Errorf("failed to read ProxyServer: %w", err)
+	}
+	if serverVal != "" && !IsSnirectGlobalProxyAddr(serverVal) {
+		logger.System().Info("skipping Windows global proxy clear for non-loopback ProxyServer", "proxy_server", serverVal)
+		return nil
+	}
+
+	if err := key.SetDWordValue("ProxyEnable", 0); err != nil {
+		logger.System().Warn("failed to disable ProxyEnable", "error", err)
+		return fmt.Errorf("failed to disable ProxyEnable: %w", err)
+	}
+	if err := key.DeleteValue("ProxyServer"); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		logger.System().Warn("failed to delete ProxyServer", "error", err)
+		return fmt.Errorf("failed to delete ProxyServer: %w", err)
+	}
+
+	notifyProxyChange()
+
+	logger.System().Info("Windows global system proxy cleared")
 	return nil
 }
 
