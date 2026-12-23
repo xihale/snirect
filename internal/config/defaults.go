@@ -180,6 +180,19 @@ const SampleConfigTOML = `# Snirect Configuration File
 # 如果需要在局域网内共享，请将其设置为本机的局域网 IP。
 # pac_host = "127.0.0.1"
 
+# System proxy mode: "pac" (default), "global" (OS manual HTTP/HTTPS proxy), or "none".
+# 系统代理模式: "pac" (默认), "global" (全局 HTTP/HTTPS 代理), 或 "none" (不自动配置)。
+# proxy_mode = "pac"
+
+# [Upstream Proxy]
+# Optional upstream HTTP CONNECT or SOCKS5 proxy for chaining outbound connections.
+# 可选的上游代理配置，支持 HTTP CONNECT 或 SOCKS5 代理链。
+# [server.upstream]
+# url = "http://127.0.0.1:8080"   # or "socks5://127.0.0.1:1080"
+# scheme = "http"                 # optional: "http" or "socks5" (if omitted from url)
+# username = ""
+# password = ""
+
 # [Rules Settings]
 # Layered custom rule overlays, domain exclusions, and runtime Cealing-Host sync.
 #
@@ -230,9 +243,10 @@ var PreparsedDefaultConfig = Config{
 		Level: "INFO",
 	},
 	Server: ServerConfig{
-		Address: "127.0.0.1",
-		Port:    7654,
-		PACHost: "127.0.0.1",
+		Address:   "127.0.0.1",
+		Port:      7654,
+		PACHost:   "127.0.0.1",
+		ProxyMode: ProxyModePAC,
 	},
 	Preference: PreferenceConfig{
 		Mode: "standard",

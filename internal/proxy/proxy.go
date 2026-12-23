@@ -349,26 +349,40 @@ func (s *ProxyServer) hasValidInternalAuth(r *http.Request) bool {
 		subtle.ConstantTimeCompare([]byte(got), []byte(s.internalAuthToken)) == 1
 }
 
-// dialOutbound dials a TCP address using the injected dialer if present,
-// otherwise a fresh net.Dialer with the configured dial timeout. The injected
-// dialer's own Control hook (e.g. VpnService.protect) is preserved.
-func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
-	dialCtx, cancel := s.withDialEpoch(ctx)
-	defer cancel()
-
+// directDialer constructs a net.Dialer honoring the per-call timeout while
+// preserving any injected outboundDialer's Control/KeepAlive configuration.
+func (s *ProxyServer) directDialer(timeout time.Duration) *net.Dialer {
 	if s.outboundDialer != nil {
-		// Honor the per-call timeout without clobbering the injected dialer's
-		// Control/KeepAlive config: copy and override Timeout only.
 		d := *s.outboundDialer
 		if timeout > 0 {
 			d.Timeout = timeout
 		}
-		return d.DialContext(dialCtx, "tcp", addr)
+		return &d
 	}
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
-	return keepalive.NewOutboundDialer(timeout).DialContext(dialCtx, "tcp", addr)
+	return keepalive.NewOutboundDialer(timeout)
+}
+
+// dialOutbound dials a TCP address using the injected dialer if present,
+// otherwise a fresh net.Dialer with the configured dial timeout. When an
+// upstream HTTP CONNECT or SOCKS5 proxy is configured, outbound connections
+// tunnel through it while still preserving the injected dialer's Control hook
+// (e.g. VpnService.protect) and dial-epoch cancellation.
+func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+	dialCtx, cancel := s.withDialEpoch(ctx)
+	defer cancel()
+
+	baseDialer := s.directDialer(timeout)
+	if s.Config != nil && s.Config.Server.Upstream.Enabled() {
+		scheme, proxyAddr, username, password, err := s.Config.Server.Upstream.Parsed()
+		if err != nil {
+			return nil, fmt.Errorf("invalid upstream proxy config: %w", err)
+		}
+		return dialUpstream(dialCtx, baseDialer, scheme, proxyAddr, addr, username, password, timeout)
+	}
+	return baseDialer.DialContext(dialCtx, "tcp", addr)
 }
 
 // Listen binds the configured address/port, records the actual port (which

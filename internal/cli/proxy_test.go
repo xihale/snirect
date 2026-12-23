@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/config"
 )
 
 func TestProxyOnCmd_PropagatesErrorAndPrintsOnlyOnSuccess(t *testing.T) {
@@ -172,6 +173,277 @@ func TestProxyEnv_EnableSystemProxyAndCleanup(t *testing.T) {
 		env.Cleanup()
 		if !clearCalled {
 			t.Fatal("Cleanup must call ClearPAC when env.pacSet is true")
+		}
+	})
+}
+
+func TestProxyOnCmd_GlobalModeAndPortOverride(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[server]\nport = 7654\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	origConfigFile := configFile
+	origPortFlag := portFlag
+	origModeFlag := proxyOnModeFlag
+	origSetGlobal := setSystemGlobal
+	t.Cleanup(func() {
+		configFile = origConfigFile
+		portFlag = origPortFlag
+		proxyOnModeFlag = origModeFlag
+		setSystemGlobal = origSetGlobal
+	})
+	configFile = cfgPath
+	portFlag = 19090
+	proxyOnModeFlag = "global"
+
+	var gotHost string
+	var gotPort int
+	setSystemGlobal = func(host string, port int) error {
+		gotHost = host
+		gotPort = port
+		return nil
+	}
+
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+
+	if err := proxyOnCmd.RunE(cmd, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotHost != "127.0.0.1" || gotPort != 19090 {
+		t.Fatalf("SetGlobalProxy called with (%q, %d), want (127.0.0.1, 19090)", gotHost, gotPort)
+	}
+	want := "System global proxy enabled: 127.0.0.1:19090\n"
+	if out.String() != want {
+		t.Fatalf("stdout = %q, want %q", out.String(), want)
+	}
+}
+
+func TestProxyEnv_GlobalModeLifecycle(t *testing.T) {
+	origSetGlobal := setSystemGlobal
+	origClearGlobal := clearSystemGlobal
+	origSetPAC := setSystemPAC
+	origClearPAC := clearSystemPAC
+	t.Cleanup(func() {
+		setSystemGlobal = origSetGlobal
+		clearSystemGlobal = origClearGlobal
+		setSystemPAC = origSetPAC
+		clearSystemPAC = origClearPAC
+	})
+
+	pacCalled := false
+	setSystemPAC = func(string) error { pacCalled = true; return nil }
+	clearSystemPAC = func() error { pacCalled = true; return nil }
+
+	var gotHost string
+	var gotPort int
+	setSystemGlobal = func(host string, port int) error {
+		gotHost = host
+		gotPort = port
+		return nil
+	}
+	clearGlobalCalled := false
+	clearSystemGlobal = func() error {
+		clearGlobalCalled = true
+		return nil
+	}
+
+	var stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetErr(&stderr)
+
+	env := &ProxyEnv{
+		Cfg: &config.Config{
+			Server: config.ServerConfig{ProxyMode: config.ProxyModeGlobal},
+		},
+	}
+	env.enableSystemProxy(cmd, 8888)
+
+	if pacCalled {
+		t.Fatal("PAC must not be called in global proxy mode")
+	}
+	if gotHost != "127.0.0.1" || gotPort != 8888 {
+		t.Fatalf("SetGlobalProxy(%q, %d), want (127.0.0.1, 8888)", gotHost, gotPort)
+	}
+	if !env.globalProxySet {
+		t.Fatal("env.globalProxySet must be true")
+	}
+
+	env.Cleanup()
+	if !clearGlobalCalled {
+		t.Fatal("Cleanup must call clearSystemGlobal when env.globalProxySet is true")
+	}
+}
+
+func TestProxyEnvCmd_AllShellsAndPortProbe(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[server]\nport = 7654\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	origConfigFile := configFile
+	origPortFlag := portFlag
+	origUnset := proxyEnvUnset
+	origShell := proxyEnvShell
+	origProbe := probeProxyPortFn
+	t.Cleanup(func() {
+		configFile = origConfigFile
+		portFlag = origPortFlag
+		proxyEnvUnset = origUnset
+		proxyEnvShell = origShell
+		probeProxyPortFn = origProbe
+	})
+	configFile = cfgPath
+
+	tests := []struct {
+		name     string
+		shell    string
+		port     int
+		unset    bool
+		probe    portProbe
+		wantOut  string
+		wantWarn string
+	}{
+		{
+			name:  "fish set with -p 18080 and listening snirect",
+			shell: "fish",
+			port:  18080,
+			unset: false,
+			probe: portProbe{occupied: true, owner: "snirect"},
+			wantOut: "set -gx http_proxy http://127.0.0.1:18080\n" +
+				"set -gx https_proxy http://127.0.0.1:18080\n" +
+				"set -gx HTTP_PROXY http://127.0.0.1:18080\n" +
+				"set -gx HTTPS_PROXY http://127.0.0.1:18080\n",
+		},
+		{
+			name:  "fish unset",
+			shell: "fish",
+			port:  18080,
+			unset: true,
+			probe: portProbe{occupied: false},
+			wantOut: "set -e http_proxy\n" +
+				"set -e https_proxy\n" +
+				"set -e HTTP_PROXY\n" +
+				"set -e HTTPS_PROXY\n",
+		},
+		{
+			name:  "posix bash set warns when not listening",
+			shell: "bash",
+			port:  0,
+			unset: false,
+			probe: portProbe{occupied: false},
+			wantOut: "export http_proxy=http://127.0.0.1:7654\n" +
+				"export https_proxy=http://127.0.0.1:7654\n" +
+				"export HTTP_PROXY=http://127.0.0.1:7654\n" +
+				"export HTTPS_PROXY=http://127.0.0.1:7654\n",
+			wantWarn: "WARNING: Snirect does not appear to be listening on port 7654",
+		},
+		{
+			name:  "posix zsh unset",
+			shell: "zsh",
+			port:  0,
+			unset: true,
+			probe: portProbe{occupied: false},
+			wantOut: "unset http_proxy\n" +
+				"unset https_proxy\n" +
+				"unset HTTP_PROXY\n" +
+				"unset HTTPS_PROXY\n",
+		},
+		{
+			name:  "pwsh set",
+			shell: "pwsh",
+			port:  0,
+			unset: false,
+			probe: portProbe{occupied: true, owner: "snirect.exe"},
+			wantOut: "$env:http_proxy = \"http://127.0.0.1:7654\"\n" +
+				"$env:https_proxy = \"http://127.0.0.1:7654\"\n" +
+				"$env:HTTP_PROXY = \"http://127.0.0.1:7654\"\n" +
+				"$env:HTTPS_PROXY = \"http://127.0.0.1:7654\"\n",
+		},
+		{
+			name:  "powershell unset",
+			shell: "powershell",
+			port:  0,
+			unset: true,
+			probe: portProbe{occupied: false},
+			wantOut: "$env:http_proxy = $null\n" +
+				"$env:https_proxy = $null\n" +
+				"$env:HTTP_PROXY = $null\n" +
+				"$env:HTTPS_PROXY = $null\n",
+		},
+		{
+			name:  "cmd set",
+			shell: "cmd",
+			port:  0,
+			unset: false,
+			probe: portProbe{occupied: true, owner: "snirect"},
+			wantOut: "set http_proxy=http://127.0.0.1:7654\n" +
+				"set https_proxy=http://127.0.0.1:7654\n" +
+				"set HTTP_PROXY=http://127.0.0.1:7654\n" +
+				"set HTTPS_PROXY=http://127.0.0.1:7654\n",
+		},
+		{
+			name:  "cmd unset",
+			shell: "cmd",
+			port:  0,
+			unset: true,
+			probe: portProbe{occupied: false},
+			wantOut: "set http_proxy=\n" +
+				"set https_proxy=\n" +
+				"set HTTP_PROXY=\n" +
+				"set HTTPS_PROXY=\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			portFlag = tc.port
+			proxyEnvShell = tc.shell
+			proxyEnvUnset = tc.unset
+			var probedPort int
+			probeProxyPortFn = func(p int) portProbe {
+				probedPort = p
+				return tc.probe
+			}
+
+			var stdout, stderr bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+
+			if err := proxyEnvCmd.RunE(cmd, nil); err != nil {
+				t.Fatalf("proxyEnvCmd.RunE: %v", err)
+			}
+			if stdout.String() != tc.wantOut {
+				t.Fatalf("stdout =\n%q\nwant:\n%q", stdout.String(), tc.wantOut)
+			}
+			if tc.wantWarn != "" {
+				if !strings.Contains(stderr.String(), tc.wantWarn) {
+					t.Fatalf("stderr = %q, want substring %q", stderr.String(), tc.wantWarn)
+				}
+			} else if stderr.Len() != 0 {
+				t.Fatalf("expected empty stderr, got %q", stderr.String())
+			}
+			if !tc.unset {
+				wantPort := 7654
+				if tc.port > 0 {
+					wantPort = tc.port
+				}
+				if probedPort != wantPort {
+					t.Fatalf("probedPort = %d, want %d", probedPort, wantPort)
+				}
+			}
+		})
+	}
+
+	t.Run("unsupported shell returns error", func(t *testing.T) {
+		proxyEnvShell = "nushell"
+		proxyEnvUnset = false
+		cmd := &cobra.Command{}
+		if err := proxyEnvCmd.RunE(cmd, nil); err == nil {
+			t.Fatal("expected error for unsupported shell")
 		}
 	})
 }

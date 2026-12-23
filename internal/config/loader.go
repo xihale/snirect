@@ -135,6 +135,25 @@ func validate(cfg *Config) error {
 		}
 		return fmt.Errorf("preference.mode: %q is not one of \"standard\", \"ipv6\", \"ipv4\"", cfg.Preference.Mode)
 	}
+
+	switch cfg.Server.ProxyMode {
+	case "", ProxyModePAC, ProxyModeGlobal, ProxyModeNone:
+	default:
+		return fmt.Errorf("server.proxy_mode: %q is not one of \"pac\", \"global\", \"none\"", cfg.Server.ProxyMode)
+	}
+
+	if cfg.Server.Upstream.Enabled() {
+		if _, _, _, _, err := cfg.Server.Upstream.Parsed(); err != nil {
+			return err
+		}
+	} else if cfg.Server.Upstream.Scheme != "" {
+		switch cfg.Server.Upstream.Scheme {
+		case "http", "socks5":
+		default:
+			return fmt.Errorf("server.upstream.scheme: %q is not one of \"http\", \"socks5\"", cfg.Server.Upstream.Scheme)
+		}
+	}
+
 	return nil
 }
 

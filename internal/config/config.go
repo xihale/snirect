@@ -3,6 +3,11 @@
 package config
 
 import (
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+
 	"github.com/xihale/snirect/internal/rules"
 )
 
@@ -89,12 +94,124 @@ type LogConfig struct {
 	File  string `toml:"logfile"`  // Path to log file
 }
 
+// ProxyMode defines how Snirect configures the OS system proxy.
+type ProxyMode string
+
+const (
+	ProxyModePAC    ProxyMode = "pac"
+	ProxyModeGlobal ProxyMode = "global"
+	ProxyModeNone   ProxyMode = "none"
+)
+
+// UpstreamConfig configures an optional upstream HTTP CONNECT or SOCKS5 proxy
+// for outbound connections.
+type UpstreamConfig struct {
+	URL      string `toml:"url"`      // Upstream proxy URL (e.g., "http://127.0.0.1:8080" or "socks5://127.0.0.1:1080")
+	Scheme   string `toml:"scheme"`   // Optional scheme ("http" or "socks5") if omitted from URL
+	Username string `toml:"username"` // Optional authentication username
+	Password string `toml:"password"` // Optional authentication password
+}
+
+// Enabled reports whether an upstream proxy URL is configured.
+func (u UpstreamConfig) Enabled() bool {
+	return strings.TrimSpace(u.URL) != ""
+}
+
+// Parsed validates and normalizes the upstream proxy configuration into its
+// scheme ("http" or "socks5"), host:port address, and optional credentials.
+// Explicit Username/Password fields take precedence over credentials embedded
+// in the URL.
+func (u UpstreamConfig) Parsed() (scheme, hostPort, username, password string, err error) {
+	rawURL := strings.TrimSpace(u.URL)
+	if rawURL == "" {
+		return "", "", "", "", nil
+	}
+
+	explicitScheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if explicitScheme != "" && explicitScheme != "http" && explicitScheme != "socks5" {
+		return "", "", "", "", fmt.Errorf("server.upstream.scheme: %q is not one of \"http\", \"socks5\"", u.Scheme)
+	}
+
+	parseInput := rawURL
+	if !strings.Contains(parseInput, "://") {
+		if explicitScheme != "" {
+			parseInput = explicitScheme + "://" + parseInput
+		} else {
+			parseInput = "http://" + parseInput
+		}
+	}
+
+	parsed, err := url.Parse(parseInput)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("server.upstream.url: invalid URL")
+	}
+
+	scheme = strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "socks5" {
+		return "", "", "", "", fmt.Errorf("server.upstream.url: unsupported scheme %q (must be \"http\" or \"socks5\")", parsed.Scheme)
+	}
+	if explicitScheme != "" && explicitScheme != scheme {
+		return "", "", "", "", fmt.Errorf("server.upstream.scheme: %q conflicts with URL scheme %q", explicitScheme, scheme)
+	}
+
+	host := parsed.Hostname()
+	if host == "" {
+		return "", "", "", "", fmt.Errorf("server.upstream.url: missing host")
+	}
+	port := parsed.Port()
+	if port == "" {
+		if scheme == "socks5" {
+			port = "1080"
+		} else {
+			port = "80"
+		}
+	}
+	hostPort = net.JoinHostPort(host, port)
+
+	if parsed.User != nil {
+		username = parsed.User.Username()
+		password, _ = parsed.User.Password()
+	}
+	if u.Username != "" {
+		username = u.Username
+	}
+	if u.Password != "" {
+		password = u.Password
+	}
+
+	return scheme, hostPort, username, password, nil
+}
+
+// RedactedURL returns a log-safe representation of the upstream proxy URL with
+// any credentials stripped.
+func (u UpstreamConfig) RedactedURL() string {
+	scheme, hostPort, username, password, err := u.Parsed()
+	if err != nil || hostPort == "" {
+		return ""
+	}
+	if username != "" || password != "" {
+		return fmt.Sprintf("%s://***@%s", scheme, hostPort)
+	}
+	return fmt.Sprintf("%s://%s", scheme, hostPort)
+}
+
 // ServerConfig contains proxy server settings.
 type ServerConfig struct {
-	Address    string `toml:"address"`     // Bind address (e.g., "127.0.0.1")
-	Port       int    `toml:"port"`        // Listen port
-	PACHost    string `toml:"pac_host"`    // Hostname for PAC file generation
-	BufferSize int    `toml:"buffer_size"` // Tunnel copy buffer size in bytes (default 65536, min 4096, max 1048576)
+	Address    string         `toml:"address"`     // Bind address (e.g., "127.0.0.1")
+	Port       int            `toml:"port"`        // Listen port
+	PACHost    string         `toml:"pac_host"`    // Hostname for PAC file generation
+	BufferSize int            `toml:"buffer_size"` // Tunnel copy buffer size in bytes (default 65536, min 4096, max 1048576)
+	ProxyMode  ProxyMode      `toml:"proxy_mode"`  // System proxy mode: "pac" (default), "global", or "none"
+	Upstream   UpstreamConfig `toml:"upstream"`    // Optional upstream proxy configuration
+}
+
+// EffectiveProxyMode returns the configured proxy mode, defaulting to ProxyModePAC
+// when unset.
+func (s ServerConfig) EffectiveProxyMode() ProxyMode {
+	if s.ProxyMode == "" {
+		return ProxyModePAC
+	}
+	return s.ProxyMode
 }
 
 // RulesConfig contains custom rule overlay, domain exclusion, and upstream sync settings.

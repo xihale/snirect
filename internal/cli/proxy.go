@@ -1,17 +1,37 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/sysproxy"
 )
 
 var (
-	setSystemPAC   = sysproxy.SetPAC
-	clearSystemPAC = sysproxy.ClearPAC
+	setSystemPAC      = sysproxy.SetPAC
+	clearSystemPAC    = sysproxy.ClearPAC
+	setSystemGlobal   = sysproxy.SetGlobalProxy
+	clearSystemGlobal = sysproxy.ClearGlobalProxy
+	isSystemProxySet  = sysproxy.IsSystemProxySet
+	probeProxyPortFn  = probeProxyPort
+
+	proxyOnModeFlag string
+	proxyEnvUnset   bool
+	proxyEnvShell   string
 )
+
+var proxyEnvVars = []string{
+	"http_proxy",
+	"https_proxy",
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+}
 
 var proxyCmd = &cobra.Command{
 	Use:   "proxy",
@@ -21,18 +41,42 @@ var proxyCmd = &cobra.Command{
 var proxyOnCmd = &cobra.Command{
 	Use:     "on",
 	Aliases: []string{"set"},
-	Short:   "Enable system PAC proxy",
+	Short:   "Enable system proxy (PAC or global HTTP/HTTPS)",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, _, err := loadAppConfig()
 		if err != nil {
 			return err
 		}
-		url := pacURL("127.0.0.1", cfg.Server.Port)
-		if err := setSystemPAC(url); err != nil {
-			return fmt.Errorf("failed to enable system proxy: %w", err)
+		port := cfg.Server.Port
+		if portFlag > 0 {
+			port = portFlag
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "System proxy enabled: %s\n", url)
-		return nil
+
+		mode := cfg.Server.EffectiveProxyMode()
+		if strings.TrimSpace(proxyOnModeFlag) != "" {
+			mode = config.ProxyMode(strings.ToLower(strings.TrimSpace(proxyOnModeFlag)))
+		}
+
+		switch mode {
+		case config.ProxyModePAC:
+			url := pacURL("127.0.0.1", port)
+			if err := setSystemPAC(url); err != nil {
+				return fmt.Errorf("failed to enable system proxy: %w", err)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "System proxy enabled: %s\n", url)
+			return nil
+		case config.ProxyModeGlobal:
+			if err := setSystemGlobal("127.0.0.1", port); err != nil {
+				return fmt.Errorf("failed to enable global system proxy: %w", err)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "System global proxy enabled: 127.0.0.1:%d\n", port)
+			return nil
+		case config.ProxyModeNone:
+			fmt.Fprintln(cmd.OutOrStdout(), "System proxy mode is none; nothing enabled")
+			return nil
+		default:
+			return fmt.Errorf("invalid proxy mode %q: must be one of \"pac\", \"global\", \"none\"", mode)
+		}
 	},
 }
 
@@ -41,11 +85,32 @@ var proxyOffCmd = &cobra.Command{
 	Aliases: []string{"unset", "clear"},
 	Short:   "Disable system proxy settings",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if err := clearSystemPAC(); err != nil {
-			return fmt.Errorf("failed to disable system proxy: %w", err)
+		errPAC := clearSystemPAC()
+		errGlobal := clearSystemGlobal()
+
+		if errPAC == nil && errGlobal == nil {
+			fmt.Fprintln(cmd.OutOrStdout(), "System proxy disabled")
+			return nil
 		}
-		fmt.Fprintln(cmd.OutOrStdout(), "System proxy disabled")
-		return nil
+		if errPAC == nil && errors.Is(errGlobal, sysproxy.ErrUnsupportedDesktop) {
+			fmt.Fprintln(cmd.OutOrStdout(), "System proxy disabled")
+			return nil
+		}
+		if errGlobal == nil && errors.Is(errPAC, sysproxy.ErrUnsupportedDesktop) {
+			fmt.Fprintln(cmd.OutOrStdout(), "System proxy disabled")
+			return nil
+		}
+
+		var errs []error
+		if errPAC != nil {
+			errs = append(errs, errPAC)
+		}
+		if errGlobal != nil && !errors.Is(errGlobal, sysproxy.ErrUnsupportedDesktop) {
+			errs = append(errs, errGlobal)
+		} else if errPAC == nil && errGlobal != nil {
+			errs = append(errs, errGlobal)
+		}
+		return fmt.Errorf("failed to disable system proxy: %w", errors.Join(errs...))
 	},
 }
 
@@ -53,38 +118,140 @@ var proxyStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show system proxy status",
 	Run: func(cmd *cobra.Command, args []string) {
-		if sysproxy.IsSystemProxySet() {
-			fmt.Println("System proxy: enabled")
+		if isSystemProxySet() {
+			fmt.Fprintln(cmd.OutOrStdout(), "System proxy: enabled")
 		} else {
-			fmt.Println("System proxy: disabled")
+			fmt.Fprintln(cmd.OutOrStdout(), "System proxy: disabled")
 		}
 	},
 }
 
 var proxyEnvCmd = &cobra.Command{
 	Use:   "env",
-	Short: "Print shell export commands for proxy",
+	Short: "Print shell export/unset commands for proxy",
 	Long: `Print environment variable commands for current shell proxy setup.
 
-  Linux/macOS: eval $(snirect proxy env)
-  Windows CMD: FOR /F %i IN ('snirect proxy env') DO %i`,
+  POSIX (sh/bash/zsh): eval "$(snirect proxy env)"
+  Fish:                snirect proxy env --shell fish | source
+  PowerShell:          snirect proxy env --shell pwsh | Invoke-Expression
+  Windows CMD:         FOR /F "tokens=*" %i IN ('snirect proxy env --shell cmd') DO %i
+
+Pass --unset to emit matching unset commands.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, _, err := loadAppConfig()
 		if err != nil {
 			return err
 		}
-		addr := fmt.Sprintf("http://127.0.0.1:%d", cfg.Server.Port)
-		if runtime.GOOS == "windows" {
-			fmt.Printf("set http_proxy=%s\n", addr)
-			fmt.Printf("set https_proxy=%s\n", addr)
-		} else {
-			fmt.Printf("export http_proxy=%s\n", addr)
-			fmt.Printf("export https_proxy=%s\n", addr)
+		port := cfg.Server.Port
+		if portFlag > 0 {
+			port = portFlag
 		}
-		return nil
+
+		shell, err := resolveEnvShell(proxyEnvShell)
+		if err != nil {
+			return err
+		}
+
+		addr := fmt.Sprintf("http://127.0.0.1:%d", port)
+		out, err := formatProxyEnv(shell, addr, proxyEnvUnset)
+		if err != nil {
+			return err
+		}
+
+		if !proxyEnvUnset {
+			probe := probeProxyPortFn(port)
+			if probe.err == "" {
+				if !probe.occupied {
+					fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: Snirect does not appear to be listening on port %d\n", port)
+				} else if probe.owner != "" && !looksLikeSnirect(probe.owner) {
+					fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: port %d is in use by %q, not snirect\n", port, probe.owner)
+				}
+			}
+		}
+
+		_, err = fmt.Fprint(cmd.OutOrStdout(), out)
+		return err
 	},
 }
 
+func resolveEnvShell(flagVal string) (string, error) {
+	sh := strings.ToLower(strings.TrimSpace(flagVal))
+	if sh == "" {
+		sh = detectDefaultShell()
+	}
+	switch sh {
+	case "sh", "bash", "zsh", "fish", "pwsh", "powershell", "cmd":
+		return sh, nil
+	default:
+		return "", fmt.Errorf("unsupported shell %q: must be one of sh, bash, zsh, fish, pwsh, powershell, cmd", flagVal)
+	}
+}
+
+func detectDefaultShell() string {
+	if runtime.GOOS == "windows" {
+		if os.Getenv("PSModulePath") != "" && os.Getenv("PROMPT") == "" {
+			return "pwsh"
+		}
+		return "cmd"
+	}
+	if s := strings.TrimSpace(os.Getenv("SHELL")); s != "" {
+		switch strings.ToLower(filepath.Base(s)) {
+		case "fish":
+			return "fish"
+		case "zsh":
+			return "zsh"
+		case "bash":
+			return "bash"
+		}
+	}
+	return "sh"
+}
+
+func formatProxyEnv(shell, addr string, unset bool) (string, error) {
+	var b strings.Builder
+	switch shell {
+	case "sh", "bash", "zsh":
+		for _, v := range proxyEnvVars {
+			if unset {
+				fmt.Fprintf(&b, "unset %s\n", v)
+			} else {
+				fmt.Fprintf(&b, "export %s=%s\n", v, addr)
+			}
+		}
+	case "fish":
+		for _, v := range proxyEnvVars {
+			if unset {
+				fmt.Fprintf(&b, "set -e %s\n", v)
+			} else {
+				fmt.Fprintf(&b, "set -gx %s %s\n", v, addr)
+			}
+		}
+	case "pwsh", "powershell":
+		for _, v := range proxyEnvVars {
+			if unset {
+				fmt.Fprintf(&b, "$env:%s = $null\n", v)
+			} else {
+				fmt.Fprintf(&b, "$env:%s = \"%s\"\n", v, addr)
+			}
+		}
+	case "cmd":
+		for _, v := range proxyEnvVars {
+			if unset {
+				fmt.Fprintf(&b, "set %s=\n", v)
+			} else {
+				fmt.Fprintf(&b, "set %s=%s\n", v, addr)
+			}
+		}
+	default:
+		return "", fmt.Errorf("unsupported shell %q", shell)
+	}
+	return b.String(), nil
+}
+
 func init() {
+	proxyOnCmd.Flags().StringVarP(&proxyOnModeFlag, "mode", "m", "", "Proxy mode: pac, global, or none (default: from config)")
+	proxyEnvCmd.Flags().BoolVar(&proxyEnvUnset, "unset", false, "Print commands to unset proxy environment variables")
+	proxyEnvCmd.Flags().StringVar(&proxyEnvShell, "shell", "", "Target shell format (sh, bash, zsh, fish, pwsh, powershell, cmd)")
+
 	proxyCmd.AddCommand(proxyOnCmd, proxyOffCmd, proxyStatusCmd, proxyEnvCmd)
 }
