@@ -5,6 +5,8 @@ struct CASetupSheet: View {
     @EnvironmentObject private var vpn: VPNManager
     @Environment(\.dismiss) private var dismiss
 
+    var isBlockedConnect: Bool = false
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -13,11 +15,14 @@ struct CASetupSheet: View {
 
                     if vpn.caTrustStatus == .trusted {
                         trustedBanner
+                    } else if isBlockedConnect {
+                        blockedConnectNotice
                     }
 
                     step1Card
                     step2Card
                     step3Card
+                    CATroubleshootingFAQSection()
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 4)
@@ -113,7 +118,9 @@ struct CASetupSheet: View {
                 Text("Root CA 已受信任")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.primary)
-                Text("HTTPS 代理证书已配置完成，现在可以返回概览连接并正常浏览网页。")
+                Text(isBlockedConnect
+                     ? "HTTPS 代理证书已配置完成，点击下方“立即连接”即可启动隧道。"
+                     : "HTTPS 代理证书已配置完成，现在可以返回概览连接并正常浏览网页。")
                     .font(.footnote)
                     .foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -125,6 +132,32 @@ struct CASetupSheet: View {
         .overlay(
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
                 .strokeBorder(Theme.success.opacity(0.4), lineWidth: 1)
+        )
+    }
+
+    private var blockedConnectNotice: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(Theme.warning)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("连接前请先信任 Root CA")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                Text("当前尚未信任 Snirect Root CA，直接启动隧道会导致浏览器和其他应用的 HTTPS 请求失败。请先完成下方安装与信任步骤，或选择下方“仍然连接”。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.warning.opacity(0.4), lineWidth: 1)
         )
     }
 
@@ -271,32 +304,56 @@ struct CASetupSheet: View {
 
     private var bottomBar: some View {
         VStack(spacing: 8) {
-            Button {
-                Task { await vpn.refreshCATrustStatus() }
-            } label: {
-                HStack(spacing: 6) {
-                    if vpn.isCheckingCATrust {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
+            if isBlockedConnect && vpn.caTrustStatus == .trusted {
+                Button {
+                    continueConnect(bypassCATrustCheck: false)
+                } label: {
+                    Text("立即连接")
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .disabled(vpn.isBusy)
+            } else {
+                Button {
+                    Task { await vpn.refreshCATrustStatus() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if vpn.isCheckingCATrust {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Text(vpn.isCheckingCATrust ? "正在检测…" : "重新检测信任状态")
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text(vpn.isCheckingCATrust ? "正在检测…" : "重新检测信任状态")
-                        .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Theme.card, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color(uiColor: .separator), lineWidth: 0.75))
                 }
-                .foregroundStyle(Color.primary)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(Theme.card, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color(uiColor: .separator), lineWidth: 0.75))
-            }
-            .buttonStyle(.plain)
-            .disabled(vpn.isCheckingCATrust)
+                .buttonStyle(.plain)
+                .disabled(vpn.isCheckingCATrust)
 
-            Text("返回应用时将自动检测证书状态")
-                .font(.caption)
-                .foregroundStyle(Theme.secondary)
-                .multilineTextAlignment(.center)
+                if isBlockedConnect {
+                    Button {
+                        continueConnect(bypassCATrustCheck: true)
+                    } label: {
+                        Text("仍然连接")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Theme.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vpn.isBusy)
+                }
+
+                Text("返回应用时将自动检测证书状态")
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondary)
+                    .multilineTextAlignment(.center)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
@@ -304,6 +361,16 @@ struct CASetupSheet: View {
         .background(Theme.background)
         .overlay(alignment: .top) {
             Divider()
+        }
+    }
+
+    private func continueConnect(bypassCATrustCheck: Bool) {
+        vpn.dismissCATrustGuard()
+        dismiss()
+        if vpn.isConnectedOrTransitioning {
+            vpn.reconnect(bypassCATrustCheck: bypassCATrustCheck)
+        } else {
+            vpn.setVPNEnabled(true, bypassCATrustCheck: bypassCATrustCheck)
         }
     }
 }

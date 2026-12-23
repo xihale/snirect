@@ -47,5 +47,10 @@ let package = Package(
             swiftSettings: releaseSwiftSettings,
             linkerSettings: releaseDeadStripSettings
         ),
+        .testTarget(
+            name: "SnirectTests",
+            dependencies: ["Snirect", "SnirectCore"],
+            path: "Tests/SnirectTests"
+        ),
     ]
 )
