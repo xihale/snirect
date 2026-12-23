@@ -15,11 +15,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let passedConfig = (options?["configJSON"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let tunnelSettings: SnirectSettings
         let configJSON: String
         if let passedConfig, !passedConfig.isEmpty, passedConfig != "{}" {
             configJSON = passedConfig
+            if let data = passedConfig.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(SnirectSettings.self, from: data)
+            {
+                tunnelSettings = decoded
+            } else {
+                tunnelSettings = SnirectSettings.load()
+            }
         } else {
-            configJSON = SnirectSettings.load().toConfigJSON()
+            tunnelSettings = SnirectSettings.load()
+            configJSON = tunnelSettings.toConfigJSON()
         }
         let result = SnirectCoreBridge.startProxy(configJSON: configJSON)
         guard result.ok, let port = result.port, port > 0 else {
@@ -47,14 +56,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxySettings.httpsServer = NEProxyServer(address: "127.0.0.1", port: port)
         proxySettings.matchDomains = [""]
         proxySettings.excludeSimpleHostnames = true
-        proxySettings.exceptionList = [
-            "127.0.0.1",
-            "localhost",
-            "*.local",
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-        ]
+        let exceptionList = tunnelSettings.proxyExceptionList
+        proxySettings.exceptionList = exceptionList
+        logger.info("Configured proxy exceptionList with \(exceptionList.count) entries (bypassLAN: \(tunnelSettings.bypassLAN))")
         settings.proxySettings = proxySettings
         settings.mtu = 1500
 

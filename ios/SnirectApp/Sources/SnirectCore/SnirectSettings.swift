@@ -84,6 +84,16 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
     public static let defaultBootstrapDNS = [
         "tls://223.5.5.5",
     ]
+    public static let loopbackBypassEntries = [
+        "127.0.0.1",
+        "localhost",
+    ]
+    public static let lanBypassEntries = [
+        "*.local",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ]
 
     public var nameservers: [String]
     public var bootstrapDNS: [String]
@@ -91,6 +101,8 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
     public var ipv6: Bool
     public var logLevel: String
     public var port: Int
+    public var bypassDomains: [String]
+    public var bypassLAN: Bool
 
     enum CodingKeys: String, CodingKey {
         case nameservers
@@ -99,6 +111,8 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         case ipv6
         case logLevel = "log_level"
         case port
+        case bypassDomains = "bypass_domains"
+        case bypassLAN = "bypass_lan"
     }
 
     public init(
@@ -107,7 +121,9 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         checkHostname: String = CheckHostnameMode.loose.rawValue,
         ipv6: Bool = false,
         logLevel: String = CoreLogLevel.info.rawValue,
-        port: Int = 0
+        port: Int = 0,
+        bypassDomains: [String] = [],
+        bypassLAN: Bool = true
     ) {
         self.nameservers = nameservers
         self.bootstrapDNS = bootstrapDNS
@@ -115,6 +131,8 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         self.ipv6 = ipv6
         self.logLevel = logLevel
         self.port = port
+        self.bypassDomains = bypassDomains
+        self.bypassLAN = bypassLAN
     }
 
     public init(from decoder: Decoder) throws {
@@ -125,6 +143,8 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         ipv6 = try c.decodeIfPresent(Bool.self, forKey: .ipv6) ?? false
         logLevel = try c.decodeIfPresent(String.self, forKey: .logLevel) ?? CoreLogLevel.info.rawValue
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 0
+        bypassDomains = try c.decodeIfPresent([String].self, forKey: .bypassDomains) ?? []
+        bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
     }
 
     public var checkHostnameMode: CheckHostnameMode {
@@ -153,6 +173,43 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
             proto = "UDP"
         }
         return "\(proto) · \(nameservers.count) 项"
+    }
+
+    public var bypassSummary: String {
+        if bypassLAN {
+            return bypassDomains.isEmpty ? "局域网" : "局域网 · \(bypassDomains.count) 项"
+        }
+        return "\(bypassDomains.count) 项"
+    }
+
+    /// Builds the `NEProxySettings.exceptionList` entries.
+    /// Always keeps loopback entries (`127.0.0.1`, `localhost`) to prevent proxy loops,
+    /// conditionally adds LAN ranges when `bypassLAN` is enabled, and appends
+    /// normalized, deduplicated user `bypassDomains`.
+    public var proxyExceptionList: [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+
+        func appendUnique(_ entry: String) {
+            let key = entry.lowercased()
+            guard !key.isEmpty, seen.insert(key).inserted else { return }
+            result.append(entry)
+        }
+
+        for entry in Self.loopbackBypassEntries {
+            appendUnique(entry)
+        }
+        if bypassLAN {
+            for entry in Self.lanBypassEntries {
+                appendUnique(entry)
+            }
+        }
+        for raw in bypassDomains {
+            if let normalized = SettingsValidator.validateBypassDomain(raw).normalized {
+                appendUnique(normalized)
+            }
+        }
+        return result
     }
 
     public func toConfigJSON() -> String {
