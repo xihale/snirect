@@ -51,9 +51,9 @@ class VpnStatusManagerTest {
     }
 
     @Test
-    fun localFailedUpdateStatusPublishesFailedImmediately() {
+    fun localFailurePublishesFailedImmediately() {
         VpnStatusManager.onStarting()
-        VpnStatusManager.updateStatus(false, "FAILED:Failed to establish TUN interface")
+        VpnStatusManager.onFailed("Failed to establish TUN interface")
 
         assertEquals(
             VpnUiState.Failed("Failed to establish TUN interface"),
@@ -86,9 +86,6 @@ class VpnStatusManagerTest {
         assertEquals(VpnUiState.Failed("engine crashed"), VpnStatusManager.uiState.value)
 
         VpnStatusManager.onDisconnected()
-        assertEquals(VpnUiState.Failed("engine crashed"), VpnStatusManager.uiState.value)
-
-        VpnStatusManager.updateStatus(false, "DISCONNECTED")
         assertEquals(VpnUiState.Failed("engine crashed"), VpnStatusManager.uiState.value)
     }
 
@@ -134,36 +131,43 @@ class VpnStatusManagerTest {
         VpnStatusManager.markPendingChanges()
         assertFalse(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
     }
 
     @Test
     fun statusTransitions_clearPendingChangesOnStopRestartDisconnectOrFailure() {
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(false, "STOPPING")
+        VpnStatusManager.onStopping()
         assertFalse(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(false, "STARTING")
+        VpnStatusManager.onStarting()
         assertFalse(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(false, "FAILED:boom")
+        VpnStatusManager.onDisconnected()
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.onRunning()
+        VpnStatusManager.markPendingChanges()
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.onFailed("boom")
         assertFalse(VpnStatusManager.hasPendingChanges.value)
 
         // Engine-side failure also clears the pending-changes flag.
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
         VpnStatusManager.onEngineState(EngineState.Failed("runtime error"))

@@ -58,11 +58,11 @@ type fakeLifecycleProxy struct {
 	shutdowns    atomic.Int32
 }
 
-func (f *fakeLifecycleProxy) Listen() error                { return nil }
-func (f *fakeLifecycleProxy) Serve() error                 { return nil }
+func (f *fakeLifecycleProxy) Listen() error                  { return nil }
+func (f *fakeLifecycleProxy) Serve() error                   { return nil }
 func (f *fakeLifecycleProxy) Shutdown(context.Context) error { f.shutdowns.Add(1); return nil }
-func (f *fakeLifecycleProxy) OnWake()                      { f.wakeCalls.Add(1) }
-func (f *fakeLifecycleProxy) OnNetworkChange()             { f.networkCalls.Add(1) }
+func (f *fakeLifecycleProxy) OnWake()                        { f.wakeCalls.Add(1) }
+func (f *fakeLifecycleProxy) OnNetworkChange()               { f.networkCalls.Add(1) }
 
 func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
 	srv := &fakeLifecycleProxy{}

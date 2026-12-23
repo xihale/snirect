@@ -451,26 +451,6 @@ func (e *coreEngine) getCACertPEM() string {
 	return string(pemBytes)
 }
 
-func (e *coreEngine) getMobileConfig() string {
-	pemBytes, err := e.loadCACertPEM()
-	if err != nil {
-		e.mu.Lock()
-		e.lastError = err.Error()
-		e.mu.Unlock()
-		logger.System().Error("load CA for mobileconfig failed", "error", err)
-		return ""
-	}
-	xmlStr, err := buildMobileConfig(pemBytes)
-	if err != nil {
-		e.mu.Lock()
-		e.lastError = err.Error()
-		e.mu.Unlock()
-		logger.System().Error("build mobileconfig failed", "error", err)
-		return ""
-	}
-	return xmlStr
-}
-
 func (e *coreEngine) getStatus() string {
 	e.mu.Lock()
 	resp := statusResponse{

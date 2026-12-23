@@ -75,12 +75,10 @@ func TestResolver_FlushCache_ClearsPositiveNegativeAutoECSAndForgetsSingleflight
 		},
 	}
 	r := &Resolver{
-		Config:   cfg,
-		backend:  backend,
-		cache:    make(map[dnsCacheKey]*cacheEntry),
-		stopChan: make(chan struct{}),
+		Config:  cfg,
+		backend: backend,
+		cache:   make(map[dnsCacheKey]*cacheEntry),
 	}
-	go r.cleanCacheRoutine()
 	defer r.Close()
 
 	// Seed positive, negative, system, and auto-ECS entries.
@@ -109,13 +107,6 @@ func TestResolver_FlushCache_ClearsPositiveNegativeAutoECSAndForgetsSingleflight
 
 	// FlushCache while the first singleflight lookup is active.
 	r.FlushCache()
-
-	// stopChan must still be open (background cleanup goroutine stays alive).
-	select {
-	case <-r.stopChan:
-		t.Fatal("FlushCache must not close stopChan")
-	default:
-	}
 
 	// Positive, negative, and system cache entries must all be cleared.
 	if _, _, ok := r.getCacheEntry("pos.example.com", miekgdns.TypeA); ok {
@@ -254,10 +245,9 @@ func TestResolver_CloseIdleConnections_DrainsTCPPoolAndDoHClient(t *testing.T) {
 	}
 
 	r := &Resolver{
-		Config:   &config.Config{Timeout: config.TimeoutConfig{DNS: 2}},
-		backend:  &stdBackend{upstreams: []stdUpstream{tcpUp, dohUp}, timeout: 2 * time.Second},
-		cache:    make(map[dnsCacheKey]*cacheEntry),
-		stopChan: make(chan struct{}),
+		Config:  &config.Config{Timeout: config.TimeoutConfig{DNS: 2}},
+		backend: &stdBackend{upstreams: []stdUpstream{tcpUp, dohUp}, timeout: 2 * time.Second},
+		cache:   make(map[dnsCacheKey]*cacheEntry),
 	}
 	defer r.Close()
 

@@ -86,8 +86,7 @@ type Resolver struct {
 	negativeCacheTTL time.Duration // Optional override for testing; defaults to 60s
 	systemLookup     func(ctx context.Context, host string) ([]string, error)
 
-	dialer   *net.Dialer // Optional custom dialer for upstream connections
-	stopChan chan struct{}
+	dialer *net.Dialer // Optional custom dialer for upstream connections
 }
 
 // ResolverOption is a functional option for configuring a Resolver.
@@ -104,10 +103,9 @@ func WithDialer(d *net.Dialer) ResolverOption {
 // NewResolver creates a new Resolver instance based on the provided configuration.
 func NewResolver(cfg *config.Config, rules *rules.Rules, opts ...ResolverOption) *Resolver {
 	r := &Resolver{
-		Config:   cfg,
-		Rules:    rules,
-		cache:    make(map[dnsCacheKey]*cacheEntry),
-		stopChan: make(chan struct{}),
+		Config: cfg,
+		Rules:  rules,
+		cache:  make(map[dnsCacheKey]*cacheEntry),
 	}
 
 	for _, opt := range opts {
@@ -116,8 +114,6 @@ func NewResolver(cfg *config.Config, rules *rules.Rules, opts ...ResolverOption)
 
 	r.initStaticECS()
 	r.backend = newBackend(cfg, rules, r.dialer)
-
-	go r.cleanCacheRoutine()
 
 	if cfg.ECS == "auto" {
 		go r.initAutoECS()
@@ -754,28 +750,6 @@ func (r *Resolver) evictSampledLocked(now time.Time, limit int) {
 	}
 }
 
-func (r *Resolver) cleanCacheRoutine() {
-	ticker := time.NewTicker(10 * time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-r.stopChan:
-			return
-		case <-ticker.C:
-			r.cacheMu.Lock()
-			now := time.Now()
-			for k, v := range r.cache {
-				if !now.Before(v.expiresAt) {
-					delete(r.cache, k)
-				}
-			}
-			remaining := len(r.cache)
-			r.cacheMu.Unlock()
-			logger.DNS().Debug("dns cache cleanup completed", "entries", remaining)
-		}
-	}
-}
-
 func (r *Resolver) trackLookupSF(key string) {
 	r.sfMu.Lock()
 	if r.activeLookupSF == nil {
@@ -829,7 +803,7 @@ func (r *Resolver) Invalidate(host string) {
 }
 
 // FlushCache clears all cached positive, negative, system, and auto-ECS entries
-// and forgets active singleflight keys without stopping background routines.
+// and forgets active singleflight keys.
 func (r *Resolver) FlushCache() {
 	if r == nil {
 		return
@@ -877,9 +851,8 @@ func (r *Resolver) CloseIdleConnections() {
 	}
 }
 
-// Close gracefully shuts down the resolver, stopping background routines.
+// Close gracefully shuts down the resolver and closes its underlying backend if applicable.
 func (r *Resolver) Close() error {
-	close(r.stopChan)
 	if c, ok := r.backend.(io.Closer); ok {
 		return c.Close()
 	}

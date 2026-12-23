@@ -72,7 +72,7 @@ func TestCertInstallReportsPerStoreOutcomesAndErrors(t *testing.T) {
 	resetCLISeams(t)
 
 	appDir := t.TempDir()
-	setupCAFn = func(bool) error { return nil }
+	setupCAFn = func() error { return nil }
 	loadAppConfigFn = func() (*config.Config, string, error) { return &config.Config{}, appDir, nil }
 	installSystemCertFn = func(string) (bool, error) { return true, nil }
 	cliGOOS = func() string { return "linux" }

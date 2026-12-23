@@ -153,18 +153,8 @@ public enum SnirectCoreBridge {
         takeCString(SnirectGetCACertPEM())
     }
 
-    public static func getMobileConfig() -> String {
-        takeCString(SnirectGetMobileConfig())
-    }
-
     public static func getStatusJSON() -> String {
         takeCString(SnirectGetStatus())
-    }
-
-    public static func getStatus() -> ProxyStatus {
-        let raw = getStatusJSON()
-        return decode(ProxyStatus.self, from: raw)
-            ?? ProxyStatus(running: false, port: 0, addr: "", uptimeSec: 0, lastError: raw)
     }
 
     public static func getLogs(maxLines: Int = 200) -> String {
