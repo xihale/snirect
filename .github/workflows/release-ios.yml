@@ -16,14 +16,10 @@ permissions:
   contents: read
 
 jobs:
-  build-and-release:
-    name: Build and Release
+  build:
+    name: Build
     runs-on: macos-15
     timeout-minutes: 60
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -57,22 +53,35 @@ jobs:
           ./scripts/package_ios_ipa.sh "$TAG"
           ls -lh dist/
 
-      - name: Upload IPA artifact (manual dispatch)
-        if: "!startsWith(github.ref, 'refs/tags/')"
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: snirect-ios-ipa
           path: dist/*
           retention-days: 7
 
+  publish:
+    name: Publish Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: snirect-ios-ipa
+          path: dist
+
       - name: Attest Build Provenance
-        if: startsWith(github.ref, 'refs/tags/')
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/*
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
