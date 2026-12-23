@@ -22,6 +22,7 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Route
@@ -345,6 +346,16 @@ fun SettingsScreen(
                     subtitle = dnsSummary,
                     showChevron = true,
                     onClick = { navController.navigate("dns") }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                SettingsTile(
+                    icon = Icons.Outlined.NetworkCheck,
+                    title = stringResource(R.string.diagnostics_title),
+                    subtitle = stringResource(R.string.diagnostics_subtitle),
+                    showChevron = true,
+                    onClick = { navController.navigate("diagnostics") }
                 )
             }
 

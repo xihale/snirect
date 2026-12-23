@@ -24,7 +24,31 @@ public final class Core {
         throw new UnsupportedOperationException("core.aar stub");
     }
 
+    public static void onSleep() {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
+
+    public static void onWake() {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
+
+    public static void onNetworkChange() {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
+
     public static UpdateInfo checkUpdate(String current) throws Exception {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
+
+    public static String probeDNS(String configStr) {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
+
+    public static String testHost(String host, String configStr) {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
+
+    public static String exportDiagnostics(String configStr, boolean caInstalled, String appVersion, String recentLogs) {
         throw new UnsupportedOperationException("core.aar stub");
     }
 }
