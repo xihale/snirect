@@ -5,10 +5,19 @@ import (
 	"net"
 	"strings"
 	"syscall"
+	"time"
 
 	coreconfig "github.com/xihale/snirect/internal/config"
 	coredns "github.com/xihale/snirect/internal/dns"
 	ruleslib "github.com/xihale/snirect/internal/rules"
+)
+
+const (
+	androidDNSCacheSize     = 1024
+	androidBufferSize       = 16384
+	androidSessionCacheSize = 128
+	androidCertCacheSize    = 128
+	androidIdleTimeout      = 60 * time.Second
 )
 
 // Config is the JSON-shaped engine configuration handed in from the Kotlin side
@@ -136,10 +145,8 @@ func hasIPLiteralBootstrap(servers []string) bool {
 
 // buildCoreConfig expands the slim mobile Config into a core config.Config so
 // the shared resolver/proxy code (which reads the richer struct) gets sensible
-// values. Mobile exposes only the knobs below; everything else stays at zero.
-//
-// Server.Port=0 asks the proxy to auto-pick a free loopback port; Server.Address
-// is 127.0.0.1 so the netstack bridge's loopback hop never touches the TUN.
+// mobile-sized values. Mobile exposes only the knobs below; everything else
+// stays at zero.
 func buildCoreConfig(c *Config) *coreconfig.Config {
 	return &coreconfig.Config{
 		IPv6: c.EnableIPv6,
@@ -158,14 +165,15 @@ func buildCoreConfig(c *Config) *coreconfig.Config {
 			DNS:  5,
 		},
 		Limit: coreconfig.LimitConfig{
-			DNSCacheSize: 10000,
+			DNSCacheSize: androidDNSCacheSize,
 		},
 		Preference: coreconfig.PreferenceConfig{
 			Mode: coreconfig.IPPreferenceStandard,
 		},
 		Server: coreconfig.ServerConfig{
-			Address: "127.0.0.1",
-			Port:    0, // auto-pick
+			Address:    "127.0.0.1",
+			Port:       0,
+			BufferSize: androidBufferSize,
 		},
 	}
 }

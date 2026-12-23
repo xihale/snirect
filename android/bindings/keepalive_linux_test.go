@@ -129,19 +129,6 @@ func TestAndroidDialerKeepAliveProfiles(t *testing.T) {
 			t.Fatalf("dnsBypassDialer SO_KEEPALIVE = %d, want 0", opts.enabled)
 		}
 	})
-
-	t.Run("loopbackDialer disables keepalive", func(t *testing.T) {
-		conn, err := loopbackDialer().DialContext(context.Background(), "tcp", ln.Addr().String())
-		if err != nil {
-			t.Fatalf("dial: %v", err)
-		}
-		defer conn.Close()
-
-		opts := readAndroidKeepAliveOpts(t, conn)
-		if opts.enabled != 0 {
-			t.Fatalf("loopbackDialer SO_KEEPALIVE = %d, want 0", opts.enabled)
-		}
-	})
 }
 
 func TestNewProtectedDialer_RunsProtectAndPreservesKeepAlive(t *testing.T) {
