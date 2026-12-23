@@ -29,6 +29,7 @@ func TestCAAndMobileConfigGeneration(t *testing.T) {
 	dir := t.TempDir()
 	eng := &coreEngine{}
 	eng.setDataDir(dir)
+	t.Cleanup(func() { eng.setDataDir("") })
 
 	pemStr := eng.getCACertPEM()
 	if pemStr == "" {
@@ -89,6 +90,7 @@ func TestProxyStartStopLifecycleAndStatus(t *testing.T) {
 	dir := t.TempDir()
 	eng := &coreEngine{}
 	eng.setDataDir(dir)
+	t.Cleanup(func() { eng.setDataDir("") })
 
 	// Initial status: not running.
 	var st statusResponse
@@ -168,6 +170,7 @@ func TestProxyStartStopLifecycleAndStatus(t *testing.T) {
 func TestStartProxyInvalidConfigJSON(t *testing.T) {
 	eng := &coreEngine{}
 	eng.setDataDir(t.TempDir())
+	t.Cleanup(func() { eng.setDataDir("") })
 
 	raw := eng.startProxy("{invalid-json")
 	var resp startProxyResponse
@@ -183,6 +186,7 @@ func TestStartProxyExportsMatchDomains(t *testing.T) {
 	dir := t.TempDir()
 	eng := &coreEngine{}
 	eng.setDataDir(dir)
+	t.Cleanup(func() { eng.setDataDir("") })
 
 	loadedRules, err := rules.LoadRules()
 	if err != nil {
@@ -294,6 +298,7 @@ func TestStartProxyAbortsWhenMatchDomainsEmpty(t *testing.T) {
 		hookDomains: func() []string { return nil },
 	}
 	eng.setDataDir(t.TempDir())
+	t.Cleanup(func() { eng.setDataDir("") })
 
 	raw := eng.startProxy("{}")
 	var resp startProxyResponse
@@ -309,6 +314,7 @@ func TestCertServerServesMobileConfig(t *testing.T) {
 	dir := t.TempDir()
 	eng := &coreEngine{}
 	eng.setDataDir(dir)
+	t.Cleanup(func() { eng.setDataDir("") })
 
 	raw := eng.startCertServer()
 	var resp certServerResponse
@@ -359,6 +365,7 @@ func TestLogsRingBufferAndFileMirror(t *testing.T) {
 	dir := t.TempDir()
 	globalLogSink.reset()
 	globalLogSink.setDataDir(dir)
+	t.Cleanup(func() { globalLogSink.setDataDir("") })
 	installLogSink()
 
 	logger.Control().Info("ios-test-log-marker", "host", "example.com")

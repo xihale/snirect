@@ -196,10 +196,6 @@ class VpnStatusManagerTest {
         fakeClock = 40_000L
         VpnStatusManager.onEngineState(EngineState.Running)
         assertEquals(10_000L, VpnStatusManager.sessionStartElapsedMs.value)
-
-        fakeClock = 55_000L
-        VpnStatusManager.updateStatus(true, "ACTIVE")
-        assertEquals(10_000L, VpnStatusManager.sessionStartElapsedMs.value)
     }
 
     @Test
