@@ -14,6 +14,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/diag"
+	coredns "github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/update"
@@ -26,6 +28,9 @@ var (
 	rulesClashPolicy string
 	rulesUpdateCheck bool
 	rulesUpdateReset bool
+	rulesMatchProbe  bool
+	rulesPACHost     string
+	rulesPACPort     int
 
 	// newRuleSyncClientFn is overridden in unit tests to inject a mock transport.
 	newRuleSyncClientFn = func(r *rules.Rules) *update.RuleSyncClient {
@@ -122,9 +127,90 @@ var rulesMatchCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		printMatchResult(cmd.OutOrStdout(), r, host)
-		return nil
+		cfg, _, cfgErr := loadAppConfig()
+		if cfgErr != nil || cfg == nil {
+			cfgCopy := config.PreparsedDefaultConfig
+			cfg = &cfgCopy
+		}
+
+		return runRulesMatch(cmd.Context(), cmd.OutOrStdout(), host, cfg, r, rulesMatchProbe)
 	},
+}
+
+func runRulesMatch(ctx context.Context, w interface{ Write([]byte) (int, error) }, host string, cfg *config.Config, r *rules.Rules, probe bool) error {
+	cleanHost, _, parseErr := diag.ParseHostTarget(host, "443")
+	if parseErr != nil {
+		cleanHost = host
+	}
+
+	var hostTarget string
+	if ip, ok := r.GetHost(cleanHost); ok {
+		hostTarget = ip
+	} else {
+		resolver := coredns.NewResolver(cfg, r)
+		defer func() { _ = resolver.Close() }()
+
+		resolveCtx, cancel := context.WithTimeout(ctx, diag.DefaultDNSTimeout)
+		if resolver.Backend() != nil {
+			if ips, upstream, err := resolver.ResolveUpstreamOnly(resolveCtx, cleanHost); err == nil && len(ips) > 0 {
+				hostTarget = fmt.Sprintf("%s (dns: %s)", ips[0], upstream)
+			} else {
+				hostTarget = "<unresolved>"
+			}
+		} else if ip, err := resolver.Resolve(resolveCtx, cleanHost, nil); err == nil && ip != "" {
+			hostTarget = fmt.Sprintf("%s (system dns)", ip)
+		} else {
+			hostTarget = "<unresolved>"
+		}
+		cancel()
+	}
+
+	var sniTarget string
+	if alt, ok := r.GetAlterHostname(cleanHost); ok {
+		if alt == "" {
+			sniTarget = "<stripped>"
+		} else {
+			sniTarget = alt
+		}
+	} else {
+		sniTarget = "<unchanged>"
+	}
+
+	var certVerifyTarget string
+	if pol, ok := r.GetCertVerify(cleanHost); ok {
+		switch {
+		case pol.Strict:
+			certVerifyTarget = "strict"
+		case len(pol.Allowed) > 0:
+			certVerifyTarget = strings.Join(pol.Allowed, ", ")
+		case pol.Enabled:
+			certVerifyTarget = "true"
+		default:
+			certVerifyTarget = "false"
+		}
+	} else {
+		certVerifyTarget = "default (true)"
+	}
+
+	ignoreExpiry := r.GetIgnoreExpiry(cleanHost)
+
+	fmt.Fprintf(w, "Host:         %s\n", hostTarget)
+	fmt.Fprintf(w, "SNI:          %s\n", sniTarget)
+	fmt.Fprintf(w, "CertVerify:   %s\n", certVerifyTarget)
+	fmt.Fprintf(w, "IgnoreExpiry: %v\n", ignoreExpiry)
+
+	if probe {
+		res := diag.TestHost(ctx, host, cfg, r, diag.Options{
+			DNSTimeout:  5 * time.Second,
+			DialTimeout: 5 * time.Second,
+			TLSTimeout:  5 * time.Second,
+		})
+		renderHostTestResult(w, res)
+		if !res.OK {
+			return failedStageError(res)
+		}
+	}
+	return nil
 }
 
 var rulesUpdateCmd = &cobra.Command{
@@ -203,7 +289,7 @@ func shortHash(h string) string {
 
 var rulesExportCmd = &cobra.Command{
 	Use:   "export",
-	Short: "Export active domain rules for upstream routers",
+	Short: "Export active domain rules for upstream routers and PAC",
 }
 
 var exportDAECmd = &cobra.Command{
@@ -216,6 +302,13 @@ var exportClashCmd = &cobra.Command{
 	Use:   "clash",
 	Short: "Print active domains as clash rules",
 	RunE:  runClashExport,
+}
+
+var exportPACCmd = &cobra.Command{
+	Use:   "pac",
+	Short: "Print builtin domains as a PAC script",
+	Long:  "Print a dynamically generated PAC script from built-in rules. Save the output to pac.custom in the config directory to customize PAC routing.",
+	RunE:  runPACExport,
 }
 
 var rulesDAECmd = &cobra.Command{
@@ -318,6 +411,16 @@ func printMatchResult(w io.Writer, r *rules.Rules, host string) {
 	fmt.Fprintf(w, "Layer:        %s\n", winningLayer)
 }
 
+func runPACExport(cmd *cobra.Command, args []string) error {
+	r, err := loadActiveRulesForCLI(cmd)
+	if err != nil {
+		return err
+	}
+	suffixes, exacts := r.ExportDomains()
+	fmt.Fprint(cmd.OutOrStdout(), rules.FormatPAC(suffixes, exacts, rulesPACHost, rulesPACPort))
+	return nil
+}
+
 func printRules(r *rules.Rules) {
 	printRulesTo(os.Stdout, r)
 }
@@ -413,15 +516,17 @@ func printRulesTo(w io.Writer, r *rules.Rules) {
 func init() {
 	rulesUpdateCmd.Flags().BoolVar(&rulesUpdateCheck, "check", false, "Check for upstream rule updates without writing cache")
 	rulesUpdateCmd.Flags().BoolVar(&rulesUpdateReset, "reset", false, "Remove cached upstream rules and revert to built-in defaults")
-
+	rulesMatchCmd.Flags().BoolVar(&rulesMatchProbe, "probe", false, "Run live TCP/TLS SNI and certificate verification probe")
 	exportDAECmd.Flags().StringVar(&rulesDAEPolicy, "policy", "snirect", "dae group the rules point to")
 	rulesDAECmd.Flags().StringVar(&rulesDAEPolicy, "policy", "snirect", "dae group the rules point to")
 	exportClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
 	rulesClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
+	exportPACCmd.Flags().StringVar(&rulesPACHost, "host", config.PreparsedDefaultConfig.Server.PACHost, "proxy host written into the PAC script")
+	exportPACCmd.Flags().IntVar(&rulesPACPort, "port", config.PreparsedDefaultConfig.Server.Port, "proxy port written into the PAC script")
 
 	rulesDAECmd.Hidden = true
 	rulesClashCmd.Hidden = true
 
-	rulesExportCmd.AddCommand(exportDAECmd, exportClashCmd)
+	rulesExportCmd.AddCommand(exportDAECmd, exportClashCmd, exportPACCmd)
 	rulesCmd.AddCommand(rulesListCmd, rulesMatchCmd, rulesUpdateCmd, rulesExportCmd, rulesDAECmd, rulesClashCmd)
 }
