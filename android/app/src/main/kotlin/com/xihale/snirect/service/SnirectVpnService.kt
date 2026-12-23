@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
@@ -52,9 +53,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
          */
         private const val CERT_REJECT_THRESHOLD = 3
         private const val CERT_REJECT_WINDOW_MS = 120_000L
-
-        var isServiceRunning = false
-            private set
 
         /**
          * Parses an `ip:port` or bracketed IPv6 `[ip]:port` source tuple from
@@ -112,13 +110,40 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     private lateinit var repository: ConfigRepository
     private lateinit var snirectClient: SnirectClient
 
+    private val defaultNetworkMonitor by lazy {
+        DefaultNetworkMonitor(
+            registerCallback = { cb ->
+                val cm = connectivityManager
+                    ?: throw IllegalStateException("ConnectivityManager unavailable")
+                cm.registerDefaultNetworkCallback(cb)
+            },
+            unregisterCallback = { cb ->
+                connectivityManager?.unregisterNetworkCallback(cb)
+            },
+            updateUnderlyingNetworks = { networks ->
+                setUnderlyingNetworks(networks)
+            },
+            notifyNetworkChange = {
+                if (!isDestroyed && isRunning) {
+                    serviceScope.launch {
+                        runCatching {
+                            snirectClient.onNetworkChange()
+                        }.onFailure { e ->
+                            AppLogger.w("VPN: onNetworkChange failed: ${e.message}")
+                        }
+                    }
+                }
+            },
+            logWarning = { msg -> AppLogger.w(msg) },
+        )
+    }
+
     override fun onCreate() {
         super.onCreate()
         snirectClient = SnirectClient.from(this)
         repository = ConfigRepository(this)
         VpnStatusManager.attach(snirectClient)
         AppLogger.init(this)
-        isServiceRunning = true
         observeEngineState()
         registerDebugHook()
     }
@@ -154,9 +179,9 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     override fun onDestroy() {
         isDestroyed = true
-        isServiceRunning = false
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
+        defaultNetworkMonitor.unregister()
         // Close the TUN promptly. The engine stop is best-effort off the main
         // thread: NonCancellable keeps the blocking call running to completion
         // on its IO thread even after serviceScope is cancelled below.
@@ -274,6 +299,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                 if (outcome is EngineState.Running) {
                     AppLogger.i("VPN Setup Complete: engine running")
                     isRunning = true
+                    defaultNetworkMonitor.register()
                 } else {
                     throw IllegalStateException("engine startup did not complete: $outcome")
                 }
@@ -317,7 +343,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     private suspend fun runTeardown(callStopEngine: Boolean) {
         isRunning = false
-        isServiceRunning = false
+        defaultNetworkMonitor.unregister()
         startJob?.cancel()
         startJob = null
         if (callStopEngine) {
@@ -342,7 +368,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         }
         if (restart) {
             AppLogger.i("VPN Service: Restarting (START arrived during teardown)")
-            isServiceRunning = true
             startVpn()
             return
         }
@@ -359,7 +384,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         // startVpn is safe here.
         if (synchronized(lifecycleLock) { val r = deferredStart && !isDestroyed; deferredStart = false; r }) {
             AppLogger.i("VPN Service: START raced teardown tail, restarting")
-            isServiceRunning = true
             startVpn()
         }
     }
@@ -754,6 +778,97 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
             // Background start restriction: fall back to the teardown's
             // deferred-start flag, which the teardown tail honors the same way.
             synchronized(lifecycleLock) { deferredStart = true }
+        }
+    }
+}
+
+/**
+ * Manages [ConnectivityManager.NetworkCallback] lifecycle for [SnirectVpnService],
+ * guarding registration, unregistration, and [VpnService.setUnderlyingNetworks]
+ * against OEM/framework exceptions.
+ */
+internal class DefaultNetworkMonitor(
+    private val registerCallback: (ConnectivityManager.NetworkCallback) -> Unit,
+    private val unregisterCallback: (ConnectivityManager.NetworkCallback) -> Unit,
+    private val updateUnderlyingNetworks: (Array<Network>?) -> Unit,
+    private val notifyNetworkChange: () -> Unit,
+    private val logWarning: (String) -> Unit = {},
+) {
+    private val lock = Any()
+    private var callback: ConnectivityManager.NetworkCallback? = null
+    private var activeNetwork: Network? = null
+
+    val isRegistered: Boolean
+        get() = synchronized(lock) { callback != null }
+
+    fun register(): Boolean {
+        synchronized(lock) {
+            if (callback != null) return true
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    handleNetworkAvailable(network)
+                }
+
+                override fun onLost(network: Network) {
+                    handleNetworkLost(network)
+                }
+            }
+            return try {
+                registerCallback(cb)
+                callback = cb
+                true
+            } catch (t: Throwable) {
+                logWarning("VPN: Failed to register default network callback: ${t.message}")
+                false
+            }
+        }
+    }
+
+    fun unregister() {
+        val cb = synchronized(lock) {
+            val current = callback ?: return
+            callback = null
+            activeNetwork = null
+            current
+        }
+        try {
+            unregisterCallback(cb)
+        } catch (t: Throwable) {
+            logWarning("VPN: Failed to unregister default network callback: ${t.message}")
+        }
+    }
+
+    private fun handleNetworkAvailable(network: Network) {
+        val changed = synchronized(lock) {
+            if (callback == null) return
+            val prev = activeNetwork
+            activeNetwork = network
+            prev != network
+        }
+        safeSetUnderlyingNetworks(arrayOf(network))
+        if (changed) {
+            notifyNetworkChange()
+        }
+    }
+
+    private fun handleNetworkLost(network: Network) {
+        val lostActive = synchronized(lock) {
+            if (callback == null) return
+            if (activeNetwork != network) return
+            activeNetwork = null
+            true
+        }
+        if (lostActive) {
+            safeSetUnderlyingNetworks(null)
+            notifyNetworkChange()
+        }
+    }
+
+    private fun safeSetUnderlyingNetworks(networks: Array<Network>?) {
+        try {
+            updateUnderlyingNetworks(networks)
+        } catch (t: Throwable) {
+            logWarning("VPN: setUnderlyingNetworks failed: ${t.message}")
         }
     }
 }

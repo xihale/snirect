@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"syscall"
 	"time"
 
 	coreconfig "github.com/xihale/snirect/internal/config"
@@ -72,11 +73,12 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 
 	coreCfg := buildCoreConfig(config)
 
-	// protect() bypass dialer: the single source for all outbound sockets that
-	// must escape the VPN's own TUN. The resolver's upstream DNS queries and the
-	// proxy's upstream TCP dials both go through it.
-	bypass := bypassDialer(cb)
-	resolver := coredns.NewResolver(coreCfg, rules, coredns.WithDialer(bypass))
+	// protect() bypass dialers: all outbound sockets must escape the VPN's own
+	// TUN, but DNS upstreams disable TCP keepalive while proxy outbound tunnels
+	// use the long-idle keepalive profile.
+	proxyBypass := bypassDialer(cb)
+	dnsBypass := dnsBypassDialer(cb)
+	resolver := coredns.NewResolver(coreCfg, rules, coredns.WithDialer(dnsBypass))
 
 	// NewResolver eagerly builds its backend; a nil backend means every
 	// upstream failed to parse (the empty case was rejected above). Without
@@ -86,7 +88,42 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 	}
 
 	LogInfo("Engine: Initialized with built-in rules")
-	return coreCfg, resolver, rules, bypass, nil
+	return coreCfg, resolver, rules, proxyBypass, nil
+}
+
+// protectControl returns a net.Dialer Control hook that routes each outbound
+// socket through VpnService.protect(fd) so it escapes the VPN's own TUN.
+func protectControl(cb EngineCallbacks) func(network, address string, c syscall.RawConn) error {
+	return func(network, address string, c syscall.RawConn) error {
+		// Guard nil callbacks: calling Protect on a nil interface would
+		// panic inside the dial path and take down the process.
+		if cb == nil {
+			return fmt.Errorf("no engine callbacks: cannot protect socket out of the VPN")
+		}
+		var protectErr error
+		controlErr := c.Control(func(fd uintptr) {
+			if !cb.Protect(int(fd)) {
+				protectErr = fmt.Errorf("VpnService.protect failed for fd %d", fd)
+				return
+			}
+			// Through LogDebug, not log.Printf: stdout writes are
+			// invisible on Android, and this fires on every outbound
+			// socket (audit L3).
+			LogDebug("VPN: protected socket fd %d", fd)
+		})
+		if controlErr != nil {
+			return controlErr
+		}
+		return protectErr
+	}
+}
+
+// newProtectedDialer clones base and attaches the VpnService.protect Control
+// hook without altering the dialer's Timeout, KeepAlive, or KeepAliveConfig.
+func newProtectedDialer(cb EngineCallbacks, base *net.Dialer) *net.Dialer {
+	d := *base
+	d.Control = protectControl(cb)
+	return &d
 }
 
 func hasIPLiteralBootstrap(servers []string) bool {

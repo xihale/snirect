@@ -3,6 +3,7 @@ package com.xihale.snirect.service
 import com.xihale.snirect.ktlib.EngineState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -51,9 +52,9 @@ class VpnStatusManagerTest {
     }
 
     @Test
-    fun localFailedUpdateStatusPublishesFailedImmediately() {
+    fun localFailurePublishesFailedImmediately() {
         VpnStatusManager.onStarting()
-        VpnStatusManager.updateStatus(false, "FAILED:Failed to establish TUN interface")
+        VpnStatusManager.onFailed("Failed to establish TUN interface")
 
         assertEquals(
             VpnUiState.Failed("Failed to establish TUN interface"),
@@ -86,9 +87,6 @@ class VpnStatusManagerTest {
         assertEquals(VpnUiState.Failed("engine crashed"), VpnStatusManager.uiState.value)
 
         VpnStatusManager.onDisconnected()
-        assertEquals(VpnUiState.Failed("engine crashed"), VpnStatusManager.uiState.value)
-
-        VpnStatusManager.updateStatus(false, "DISCONNECTED")
         assertEquals(VpnUiState.Failed("engine crashed"), VpnStatusManager.uiState.value)
     }
 
@@ -134,39 +132,121 @@ class VpnStatusManagerTest {
         VpnStatusManager.markPendingChanges()
         assertFalse(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
     }
 
     @Test
     fun statusTransitions_clearPendingChangesOnStopRestartDisconnectOrFailure() {
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(false, "STOPPING")
+        VpnStatusManager.onStopping()
         assertFalse(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(false, "STARTING")
+        VpnStatusManager.onStarting()
         assertFalse(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
 
-        VpnStatusManager.updateStatus(false, "FAILED:boom")
+        VpnStatusManager.onDisconnected()
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.onRunning()
+        VpnStatusManager.markPendingChanges()
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+
+        VpnStatusManager.onFailed("boom")
         assertFalse(VpnStatusManager.hasPendingChanges.value)
 
         // Engine-side failure also clears the pending-changes flag.
-        VpnStatusManager.updateStatus(true, "ACTIVE")
+        VpnStatusManager.onRunning()
         VpnStatusManager.markPendingChanges()
         assertTrue(VpnStatusManager.hasPendingChanges.value)
         VpnStatusManager.onEngineState(EngineState.Failed("runtime error"))
         assertFalse(VpnStatusManager.hasPendingChanges.value)
+    }
+
+    @Test
+    fun sessionStartElapsedMs_setsOnceOnRunningAndStaysStableAcrossDuplicateRunningEvents() {
+        var fakeClock = 10_000L
+        VpnStatusManager.elapsedRealtimeProvider = { fakeClock }
+
+        assertNull(VpnStatusManager.sessionStartElapsedMs.value)
+
+        VpnStatusManager.onStarting()
+        assertNull(VpnStatusManager.sessionStartElapsedMs.value)
+
+        VpnStatusManager.onEngineState(EngineState.Running)
+        assertEquals(10_000L, VpnStatusManager.sessionStartElapsedMs.value)
+
+        // Duplicate Running signals must not overwrite the original session start time.
+        fakeClock = 25_000L
+        VpnStatusManager.onRunning()
+        assertEquals(10_000L, VpnStatusManager.sessionStartElapsedMs.value)
+
+        fakeClock = 40_000L
+        VpnStatusManager.onEngineState(EngineState.Running)
+        assertEquals(10_000L, VpnStatusManager.sessionStartElapsedMs.value)
+
+        fakeClock = 55_000L
+        VpnStatusManager.onRunning()
+        assertEquals(10_000L, VpnStatusManager.sessionStartElapsedMs.value)
+    }
+
+    @Test
+    fun sessionStartElapsedMs_clearsOnStartingStoppingDisconnectedFailedStoppedAndReset() {
+        var fakeClock = 1_000L
+        VpnStatusManager.elapsedRealtimeProvider = { fakeClock }
+
+        // Cleared on Starting
+        VpnStatusManager.onRunning()
+        assertEquals(1_000L, VpnStatusManager.sessionStartElapsedMs.value)
+        VpnStatusManager.onStarting()
+        assertNull(VpnStatusManager.sessionStartElapsedMs.value)
+
+        // Cleared on Stopping
+        fakeClock = 2_000L
+        VpnStatusManager.onRunning()
+        assertEquals(2_000L, VpnStatusManager.sessionStartElapsedMs.value)
+        VpnStatusManager.onStopping()
+        assertNull(VpnStatusManager.sessionStartElapsedMs.value)
+
+        // Cleared on Disconnected
+        fakeClock = 3_000L
+        VpnStatusManager.onRunning()
+        assertEquals(3_000L, VpnStatusManager.sessionStartElapsedMs.value)
+        VpnStatusManager.onDisconnected()
+        assertNull(VpnStatusManager.sessionStartElapsedMs.value)
+
+        // Cleared on Failed
+        fakeClock = 4_000L
+        VpnStatusManager.onRunning()
+        assertEquals(4_000L, VpnStatusManager.sessionStartElapsedMs.value)
+        VpnStatusManager.onFailed("proxy closed")
+        assertNull(VpnStatusManager.sessionStartElapsedMs.value)
+
+        // Cleared on EngineState.Stopped from Running
+        fakeClock = 5_000L
+        VpnStatusManager.onStarting()
+        VpnStatusManager.onEngineState(EngineState.Running)
+        assertEquals(5_000L, VpnStatusManager.sessionStartElapsedMs.value)
+        VpnStatusManager.onEngineState(EngineState.Stopped("unexpected"))
+        assertNull(VpnStatusManager.sessionStartElapsedMs.value)
+
+        // Cleared on resetForTest
+        fakeClock = 6_000L
+        VpnStatusManager.onRunning()
+        assertEquals(6_000L, VpnStatusManager.sessionStartElapsedMs.value)
+        VpnStatusManager.resetForTest()
+        assertNull(VpnStatusManager.sessionStartElapsedMs.value)
     }
 }

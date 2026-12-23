@@ -50,9 +50,7 @@ func (cm *CertificateManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.C
 
 	if cached, ok := cm.certCache.Load(host); ok {
 		entry := cached.(*cachedCert)
-		// The hourly cleanup ticker is monotonic-clock driven and does not
-		// advance across system suspend, so an expired leaf can outlive it.
-		// Re-check on every hit instead of serving a stale certificate.
+		// Expiration is enforced lazily on every hit so expired leaves are never served.
 		// A nil Leaf cannot happen via storeCert below; treat it as expired.
 		if isValidCachedCert(entry.cert, now) {
 			if !entry.used.Load() {

@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -565,16 +567,25 @@ func TestResolver_getCache_LRUUpdate(t *testing.T) {
 	}
 }
 
-// TestResolver_Close tests that Close stops the cleanCacheRoutine and returns nil.
+// TestResolver_Close tests that NewResolver starts no background cleanup goroutine
+// and Close is safe to call repeatedly without panicking.
 func TestResolver_Close(t *testing.T) {
 	r := NewResolver(&config.Config{}, (*ruleslib.Rules)(nil))
-	// Close should stop the background routine without panicking
-	err := r.Close()
-	if err != nil {
-		t.Errorf("Close returned error: %v", err)
+
+	// Verify no background cleanCacheRoutine goroutine is running.
+	buf := make([]byte, 1<<16)
+	n := runtime.Stack(buf, true)
+	if strings.Contains(string(buf[:n]), "cleanCacheRoutine") {
+		t.Fatalf("unexpected cleanCacheRoutine goroutine found in stack dump")
 	}
-	// After Close, cache operations should still be safe but routine stopped.
-	// No easy to verify without race detection; rely on -race in final test.
+
+	// Repeated Close calls should return nil without panicking.
+	if err := r.Close(); err != nil {
+		t.Errorf("first Close returned error: %v", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Errorf("second Close returned error: %v", err)
+	}
 }
 
 // TestNewBackend_Parsing tests that newBackend correctly parses upstream strings into appropriate backend types.
