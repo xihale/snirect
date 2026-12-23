@@ -144,11 +144,19 @@ const SampleConfigTOML = `# Snirect Configuration File
 # 日志级别: "DEBUG", "INFO", "WARN", "ERROR"。
 # loglevel = "INFO"
 
-# 日志文件路径。
-# 如果留空，将使用以下默认系统路径：
-#   Linux:   ~/.local/state/snirect/snirect.log
+# Path to log file. Relative paths are resolved against the Snirect config directory.
+# When left empty, foreground runs log to stdout, and background services log to:
+#   Linux:   systemd journald (unit: snirect)
 #   macOS:   ~/Library/Logs/snirect/snirect.log
 #   Windows: %LOCALAPPDATA%\snirect\Logs\snirect.log
+# View service logs with: snirect logs -f
+#
+# 日志文件路径（相对路径会基于 Snirect 配置目录解析）。
+# 如果留空，前台运行输出到标准输出 (stdout)，后台服务日志位置如下：
+#   Linux:   systemd journald (服务名: snirect)
+#   macOS:   ~/Library/Logs/snirect/snirect.log
+#   Windows: %LOCALAPPDATA%\snirect\Logs\snirect.log
+# 可使用 snirect logs -f 查看日志。
 # logfile = ""
 
 # [Server Settings]

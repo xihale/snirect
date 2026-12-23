@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/xihale/snirect/internal/logger"
@@ -151,4 +153,64 @@ func GetAppDataDir() (string, error) {
 	}
 	appDir := filepath.Join(configDir, "snirect")
 	return appDir, nil
+}
+
+// DefaultServiceLogPath returns the default background service log file path
+// for the current OS (macOS and Windows). On Linux (where systemd user units
+// log to journald) and other platforms, it returns an empty string.
+func DefaultServiceLogPath() (string, error) {
+	return DefaultServiceLogPathFor(runtime.GOOS)
+}
+
+// DefaultServiceLogPathFor returns the default background service log file path
+// for the specified GOOS ("darwin", "windows", etc.).
+func DefaultServiceLogPathFor(goos string) (string, error) {
+	return defaultServiceLogPathFor(goos, os.UserHomeDir, os.Getenv)
+}
+
+func defaultServiceLogPathFor(goos string, homeDirFn func() (string, error), getenv func(string) string) (string, error) {
+	switch goos {
+	case "darwin":
+		home, err := homeDirFn()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, "Library", "Logs", "snirect", "snirect.log"), nil
+	case "windows":
+		if localAppData := strings.TrimSpace(getenv("LOCALAPPDATA")); localAppData != "" {
+			return filepath.Join(localAppData, "snirect", "Logs", "snirect.log"), nil
+		}
+		home, err := homeDirFn()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(home, "AppData", "Local", "snirect", "Logs", "snirect.log"), nil
+	default:
+		return "", nil
+	}
+}
+
+// ResolveLogFile resolves cfg.Log.File consistently across CLI commands.
+// Empty values return "". Relative paths are resolved against appDir
+// (falling back to GetAppDataDir when appDir is empty).
+func ResolveLogFile(cfg *Config, appDir string) string {
+	if cfg == nil {
+		return ""
+	}
+	logPath := strings.TrimSpace(cfg.Log.File)
+	if logPath == "" {
+		return ""
+	}
+	if filepath.IsAbs(logPath) {
+		return filepath.Clean(logPath)
+	}
+	if appDir == "" {
+		if d, err := GetAppDataDir(); err == nil {
+			appDir = d
+		}
+	}
+	if appDir != "" {
+		return filepath.Join(appDir, logPath)
+	}
+	return filepath.Clean(logPath)
 }
