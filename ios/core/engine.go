@@ -73,11 +73,12 @@ type simpleResponse struct {
 }
 
 type statusResponse struct {
-	Running   bool   `json:"running"`
-	Port      int    `json:"port"`
-	Addr      string `json:"addr"`
-	UptimeSec int64  `json:"uptime_sec"`
-	LastError string `json:"last_error"`
+	Running       bool   `json:"running"`
+	Port          int    `json:"port"`
+	Addr          string `json:"addr"`
+	UptimeSec     int64  `json:"uptime_sec"`
+	StartedAtUnix int64  `json:"started_at_unix"`
+	LastError     string `json:"last_error"`
 }
 
 type certServerResponse struct {
@@ -448,6 +449,7 @@ func (e *coreEngine) getStatus() string {
 	}
 	if e.running && !e.startedAt.IsZero() {
 		resp.UptimeSec = int64(time.Since(e.startedAt).Seconds())
+		resp.StartedAtUnix = e.startedAt.Unix()
 	}
 	e.mu.Unlock()
 	return mustMarshalJSON(resp)
@@ -455,6 +457,10 @@ func (e *coreEngine) getStatus() string {
 
 func (e *coreEngine) getLogs(maxLines int) string {
 	return globalLogSink.getLogs(maxLines)
+}
+
+func (e *coreEngine) getLogsSince(afterSeq uint64, maxLines int) string {
+	return globalLogSink.getLogsSince(afterSeq, maxLines)
 }
 
 func (e *coreEngine) clearLogs() {

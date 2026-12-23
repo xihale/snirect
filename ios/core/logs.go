@@ -36,11 +36,25 @@ type logWriteItem struct {
 	done chan struct{}
 }
 
+type logEntry struct {
+	seq  uint64
+	line string
+}
+
+type logDeltaResponse struct {
+	NextSeq    uint64   `json:"next_seq"`
+	Generation uint64   `json:"generation"`
+	Reset      bool     `json:"reset"`
+	Lines      []string `json:"lines"`
+}
+
 type logSink struct {
 	mu            sync.Mutex
-	lines         []string
+	entries       []logEntry
 	head          int
 	count         int
+	nextSeq       uint64
+	generation    uint64
 	mirrorEnabled bool
 	writerStarted bool
 
@@ -54,8 +68,9 @@ type logSink struct {
 
 func newLogSink() *logSink {
 	return &logSink{
-		lines:   make([]string, maxLogRingSize),
-		writeCh: make(chan logWriteItem, logWriteQueueSize),
+		entries:    make([]logEntry, maxLogRingSize),
+		generation: 1,
+		writeCh:    make(chan logWriteItem, logWriteQueueSize),
 	}
 }
 
@@ -126,11 +141,16 @@ func (s *logSink) setDataDir(dir string) {
 
 func (s *logSink) appendLine(line string) {
 	s.mu.Lock()
+	s.nextSeq++
+	entry := logEntry{
+		seq:  s.nextSeq,
+		line: line,
+	}
 	if s.count < maxLogRingSize {
-		s.lines[(s.head+s.count)%maxLogRingSize] = line
+		s.entries[(s.head+s.count)%maxLogRingSize] = entry
 		s.count++
 	} else {
-		s.lines[s.head] = line
+		s.entries[s.head] = entry
 		s.head = (s.head + 1) % maxLogRingSize
 	}
 	mirror := s.mirrorEnabled
@@ -154,12 +174,8 @@ func (s *logSink) snapshotLinesLocked(maxLines int) []string {
 	}
 	out := make([]string, n)
 	start := (s.head + s.count - n) % maxLogRingSize
-	first := maxLogRingSize - start
-	if first >= n {
-		copy(out, s.lines[start:start+n])
-	} else {
-		copy(out, s.lines[start:])
-		copy(out[first:], s.lines[:n-first])
+	for i := 0; i < n; i++ {
+		out[i] = s.entries[(start+i)%maxLogRingSize].line
 	}
 	return out
 }
@@ -254,11 +270,60 @@ func (s *logSink) getLogs(maxLines int) string {
 	return strings.Join(lines, "\n")
 }
 
+func (s *logSink) getLogsSince(afterSeq uint64, maxLines int) string {
+	if maxLines <= 0 {
+		maxLines = defaultLogLines
+	}
+	if maxLines > maxLogRingSize {
+		maxLines = maxLogRingSize
+	}
+
+	s.mu.Lock()
+	resp := logDeltaResponse{
+		NextSeq:    s.nextSeq,
+		Generation: s.generation,
+		Lines:      []string{},
+	}
+
+	switch {
+	case afterSeq == 0:
+		resp.Reset = true
+		if lines := s.snapshotLinesLocked(maxLines); len(lines) > 0 {
+			resp.Lines = lines
+		}
+	case afterSeq == s.nextSeq:
+		resp.Reset = false
+	case afterSeq > s.nextSeq || s.count == 0:
+		resp.Reset = true
+		if lines := s.snapshotLinesLocked(maxLines); len(lines) > 0 {
+			resp.Lines = lines
+		}
+	default:
+		oldestSeq := s.entries[s.head].seq
+		unread := s.nextSeq - afterSeq
+		if afterSeq+1 < oldestSeq || unread > uint64(maxLines) {
+			resp.Reset = true
+			if lines := s.snapshotLinesLocked(maxLines); len(lines) > 0 {
+				resp.Lines = lines
+			}
+		} else {
+			resp.Reset = false
+			if lines := s.snapshotLinesLocked(int(unread)); len(lines) > 0 {
+				resp.Lines = lines
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	return mustMarshalJSON(resp)
+}
+
 func (s *logSink) reset() {
 	s.mu.Lock()
-	clear(s.lines)
+	clear(s.entries)
 	s.head = 0
 	s.count = 0
+	s.generation++
 	started := s.writerStarted
 	s.mu.Unlock()
 
@@ -298,9 +363,10 @@ func (s *logSink) flush() {
 
 func (s *logSink) clear() {
 	s.mu.Lock()
-	clear(s.lines)
+	clear(s.entries)
 	s.head = 0
 	s.count = 0
+	s.generation++
 	started := s.writerStarted
 	s.mu.Unlock()
 
