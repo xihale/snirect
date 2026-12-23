@@ -33,7 +33,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test lint check-ios-deps core app debug release install run clean help
+        test test-android lint check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -52,6 +52,7 @@ help:
 	@echo "  make check-ios-deps  - 检查 ./ios/core 是否意外引入 gVisor 依赖"
 	@echo ""
 	@echo "Android 指令:"
+	@echo "  make test-android    - 运行 Android Kotlin 单元测试 (./gradlew testDebugUnitTest)"
 	@echo "  make core            - 编译 Go runtime AAR (当前 ARCH=$(ARCH))"
 	@echo "  make app             - 编译 Android APK (当前 BUILD_TYPE=$(BUILD_TYPE), 可选 ABI=x86_64 覆盖默认 arm64)"
 	@echo "  make debug           - 一键编译 Debug 版 (全 ABI core.aar + Debug APK)"
@@ -120,6 +121,10 @@ clean-dist:
 test:
 	@echo ">>> 运行单元测试..."
 	go test -v -race ./...
+
+test-android:
+	@echo ">>> 运行 Android 单元测试..."
+	@cd $(ANDROID_DIR) && $(GRADLE) testDebugUnitTest
 
 # golangci-lint 2.12 的 staticcheck(v0.7.0) 只认到 Go 1.26 的 IR：本机装了
 # go 1.27（Arch extra 2:1.27.0）时 go/types 会拒绝加载 stdlib（"file requires

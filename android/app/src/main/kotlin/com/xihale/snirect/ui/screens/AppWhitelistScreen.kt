@@ -321,6 +321,54 @@ fun AppWhitelistScreen(
                     )
                 }
             }
+
+            // Batch Actions Bar: scoped to currently filtered apps
+            val canSelectAll = remember(whitelistPackages, filteredApps) {
+                canSelectAllFiltered(whitelistPackages, filteredApps)
+            }
+            val canClear = remember(whitelistPackages, filteredApps) {
+                canClearFiltered(whitelistPackages, filteredApps)
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+            ) {
+                TextButton(
+                    enabled = canSelectAll,
+                    onClick = {
+                        val newSet = selectAllFilteredPackages(whitelistPackages, filteredApps)
+                        if (newSet != whitelistPackages) {
+                            whitelistPackages = newSet
+                            scope.launch { repository.setWhitelistPackages(newSet) }
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_select_all),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                TextButton(
+                    enabled = canClear,
+                    onClick = {
+                        val newSet = clearFilteredPackages(whitelistPackages, filteredApps)
+                        if (newSet != whitelistPackages) {
+                            whitelistPackages = newSet
+                            scope.launch { repository.setWhitelistPackages(newSet) }
+                        }
+                    },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_clear_selection),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
         }
     ) { padding ->
         val listState = when {
@@ -378,9 +426,12 @@ fun AppWhitelistScreen(
                     ) {
                         items(filteredApps, key = { it.packageName }) { app ->
                             val isChecked = whitelistPackages.contains(app.packageName)
+                            val isAutoExcluded = autoExcludedPackages.contains(app.packageName)
                             AppSelectionItem(
                                 app = app,
                                 isChecked = isChecked,
+                                isAutoExcluded = isAutoExcluded,
+                                filterMode = filterMode,
                                 onToggle = {
                                     val newSet = if (isChecked) {
                                         whitelistPackages - app.packageName
@@ -441,6 +492,8 @@ private enum class AppListState { Loading, NoPermission, Ready }
 private fun AppSelectionItem(
     app: AppItem,
     isChecked: Boolean,
+    isAutoExcluded: Boolean,
+    filterMode: Int,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -521,7 +574,8 @@ private fun AppSelectionItem(
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     if (app.isSystem) {
                         Surface(
@@ -545,6 +599,23 @@ private fun AppSelectionItem(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+
+                if (isAutoExcludedConflict(isChecked, isAutoExcluded, filterMode)) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.padding(top = 2.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.badge_auto_excluded_conflict),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
             }
 
             Checkbox(
@@ -554,3 +625,35 @@ private fun AppSelectionItem(
         }
     }
 }
+
+internal fun selectAllFilteredPackages(
+    currentSelected: Set<String>,
+    filteredApps: List<AppItem>
+): Set<String> {
+    if (filteredApps.isEmpty()) return currentSelected
+    return currentSelected + filteredApps.map { it.packageName }
+}
+
+internal fun clearFilteredPackages(
+    currentSelected: Set<String>,
+    filteredApps: List<AppItem>
+): Set<String> {
+    if (filteredApps.isEmpty()) return currentSelected
+    return currentSelected - filteredApps.map { it.packageName }.toSet()
+}
+
+internal fun canSelectAllFiltered(
+    currentSelected: Set<String>,
+    filteredApps: List<AppItem>
+): Boolean = filteredApps.any { it.packageName !in currentSelected }
+
+internal fun canClearFiltered(
+    currentSelected: Set<String>,
+    filteredApps: List<AppItem>
+): Boolean = filteredApps.any { it.packageName in currentSelected }
+
+internal fun isAutoExcludedConflict(
+    isSelected: Boolean,
+    isAutoExcluded: Boolean,
+    filterMode: Int
+): Boolean = isSelected && isAutoExcluded && filterMode == ConfigRepository.FILTER_MODE_WHITELIST

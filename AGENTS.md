@@ -6,7 +6,7 @@ For repository architecture, module index, and entry points, see `CODEMAP.md`. F
 
 ## Local CI Verification Commands
 
-Before committing or opening a pull request, run the relevant local verification checks matching `.github/workflows/ci.yml` (`lint`, `test`, and `build` jobs):
+Before committing or opening a pull request, run the relevant local verification checks matching `.github/workflows/ci.yml` (`lint`, `test`, `build`, and `android-unit-tests` jobs):
 
 ```bash
 # Check Go formatting (must produce empty output)
@@ -20,6 +20,9 @@ go vet ./...
 
 # Run all Go unit tests with the race detector (runs `go test -v -race ./...`)
 make test
+
+# Run Android Kotlin unit tests (./gradlew testDebugUnitTest, JUnit + Robolectric)
+make test-android
 
 # Run golangci-lint (govet, ineffassign, staticcheck, unused, misspell, and gofmt)
 make lint
@@ -43,6 +46,13 @@ For iOS-focused changes, also run the targeted race tests from `.github/workflow
 go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
 make check-ios-deps
 ```
+
+### Android Unit Tests (`make test-android`)
+
+- Runs `./gradlew testDebugUnitTest` inside `android/` (JUnit + Robolectric tests under `android/app/src/test/kotlin/com/xihale/snirect/`).
+- Requires JDK 17+ and the Android SDK (`compileSdk 36`).
+- Does **not** require building `android/app/libs/core.aar` with `gomobile` first: when `core.aar` is absent, `android/app/build.gradle` adds a compile-only dependency on `:core-stub` (`android/core-stub/`), which provides the `core.Core`, `core.EngineCallbacks`, and `core.UpdateInfo` signatures and is never packaged into APKs. When `core.aar` is present (e.g. after `make core`), `:core-stub` is omitted automatically.
+- Keep `android/gradle.properties` build cache (`org.gradle.caching=true`) and configuration cache (`org.gradle.configuration-cache=true`) settings intact.
 
 ### Go Toolchain Note (`make lint`)
 
@@ -74,10 +84,20 @@ pre-commit install
 pre-commit run --all-files
 ```
 
+## CI Workflows
+
+- **`.github/workflows/ci.yml`** runs four parallel jobs on `ubuntu-latest` — triggered on pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags), pull requests targeting `main`, and `workflow_dispatch` (concurrency cancels in-progress runs on non-`main` refs):
+  - `lint`: `golangci-lint` (`v2.12.2`).
+  - `test`: `make test`.
+  - `build`: `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
+  - `android-unit-tests`: Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` in `android/`.
+- **`.github/workflows/release-android.yml`** runs on `android-v*` tags and `workflow_dispatch`:
+  - Runs Go unit tests (`make test`), enables `gradle/actions/setup-gradle@v4`, and runs `./gradlew testDebugUnitTest` before assembling `arm64` and `x86_64` release APKs, checksums, and GitHub Artifact Attestations.
+
 ## Guardrails
 
 - Do not weaken linter rules in `.golangci.yml` or remove `-race` from `make test` in `Makefile`.
-- Keep `.github/workflows/ci.yml` free of `paths-ignore` so required branch-protection checks (`Lint`, `Test`, `Build`) always report on pull requests.
+- Keep `.github/workflows/ci.yml` free of `paths-ignore` so required branch-protection checks (`Lint`, `Test`, `Build`, `Android Unit Tests`) always report on pull requests.
 - Keep `AGENTS.md`, `docs/build.md`, and `.github/workflows/ci.yml` aligned whenever CI triggers or checks change.
 
 ## Key Invariants

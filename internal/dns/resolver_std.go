@@ -10,19 +10,32 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/rules"
 	"golang.org/x/sync/singleflight"
 )
 
+const defaultHedgeDelay = 200 * time.Millisecond
+
 type stdBackend struct {
-	upstreams []stdUpstream
-	bootstrap io.Closer
-	timeout   time.Duration
+	upstreams  []stdUpstream
+	bootstrap  io.Closer
+	timeout    time.Duration
+	hedgeDelay time.Duration // Optional override for testing; defaults to defaultHedgeDelay
+	primary    atomic.Uint32 // Preferred primary upstream index
+}
+
+func (b *stdBackend) effectiveHedgeDelay() time.Duration {
+	if b.hedgeDelay > 0 {
+		return b.hedgeDelay
+	}
+	return defaultHedgeDelay
 }
 
 type stdUpstream interface {
@@ -113,6 +126,106 @@ func exchangeParallel(ctx context.Context, m *dns.Msg, upstreams []stdUpstream) 
 	return nil, "", fmt.Errorf("all upstreams failed")
 }
 
+func (b *stdBackend) exchangeHedged(ctx context.Context, m *dns.Msg) (*dns.Msg, string, error) {
+	n := len(b.upstreams)
+	if n == 0 {
+		return nil, "", fmt.Errorf("all upstreams failed")
+	}
+	if n == 1 {
+		reply, err := exchangeUpstream(ctx, b.upstreams[0], m)
+		if err != nil {
+			return nil, "", err
+		}
+		return reply, b.upstreams[0].Address(), nil
+	}
+
+	primaryIdx := int(b.primary.Load()) % n
+
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type hedgeResult struct {
+		idx   int
+		reply *dns.Msg
+		addr  string
+		err   error
+	}
+
+	resCh := make(chan hedgeResult, n)
+	launched := 0
+	hedged := false
+
+	launch := func(idx int) {
+		u := b.upstreams[idx]
+		launched++
+		go func() {
+			reply, err := exchangeUpstream(raceCtx, u, m)
+			resCh <- hedgeResult{idx: idx, reply: reply, addr: u.Address(), err: err}
+		}()
+	}
+
+	launchSecondaries := func() {
+		if hedged {
+			return
+		}
+		hedged = true
+		for i := 0; i < n; i++ {
+			if i == primaryIdx {
+				continue
+			}
+			launch(i)
+		}
+	}
+
+	launch(primaryIdx)
+
+	timer := time.NewTimer(b.effectiveHedgeDelay())
+	defer timer.Stop()
+	timerCh := timer.C
+
+	var lastErr error
+	received := 0
+	for received < launched || !hedged {
+		select {
+		case res := <-resCh:
+			received++
+			if res.err == nil && res.reply != nil {
+				if res.idx != primaryIdx {
+					b.primary.Store(uint32(res.idx))
+				}
+				return res.reply, res.addr, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+			if !hedged {
+				timer.Stop()
+				timerCh = nil
+				if ctx.Err() != nil {
+					if lastErr != nil {
+						return nil, "", lastErr
+					}
+					return nil, "", ctx.Err()
+				}
+				launchSecondaries()
+			}
+		case <-timerCh:
+			timerCh = nil
+			launchSecondaries()
+		case <-ctx.Done():
+			if lastErr != nil {
+				return nil, "", lastErr
+			}
+			return nil, "", ctx.Err()
+		}
+	}
+
+	if lastErr != nil {
+		return nil, "", lastErr
+	}
+	return nil, "", fmt.Errorf("all upstreams failed")
+}
+
 func (b *stdBackend) Exchange(m *dns.Msg) (*dns.Msg, string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
 	defer cancel()
@@ -125,7 +238,7 @@ func (b *stdBackend) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg,
 		ctx, cancel = context.WithTimeout(ctx, b.timeout)
 		defer cancel()
 	}
-	reply, addr, err := exchangeParallel(ctx, m, b.upstreams)
+	reply, addr, err := b.exchangeHedged(ctx, m)
 	if err != nil {
 		return nil, "", err
 	}
@@ -142,6 +255,20 @@ func (b *stdBackend) Close() error {
 		_ = b.bootstrap.Close()
 	}
 	return nil
+}
+
+func (b *stdBackend) CloseIdleConnections() {
+	if b == nil {
+		return
+	}
+	for _, u := range b.upstreams {
+		if c, ok := u.(idleConnCloser); ok {
+			c.CloseIdleConnections()
+		}
+	}
+	if c, ok := b.bootstrap.(idleConnCloser); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 // nameResolver maps a hostname to an IP literal using bootstrap DNS.
@@ -364,7 +491,7 @@ func dialResolved(ctx context.Context, network, address string, dialer *net.Dial
 	}
 	d := dialer
 	if d == nil {
-		d = &net.Dialer{Timeout: timeout}
+		d = keepalive.NewNoKeepAliveDialer(timeout)
 	}
 	return d.DialContext(ctx, network, address)
 }
@@ -552,6 +679,24 @@ func (u *dnsUpstream) putPooledConn(addr string, conn *dns.Conn) {
 	_ = conn.Close()
 }
 
+func (u *dnsUpstream) CloseIdleConnections() {
+	u.poolMu.Lock()
+	if u.idleTimer != nil {
+		u.idleTimer.Stop()
+		u.idleTimer = nil
+	}
+	u.idleTimerGen++
+	conns := u.pool
+	u.pool = nil
+	u.poolMu.Unlock()
+
+	for _, pc := range conns {
+		if pc.conn != nil {
+			_ = pc.conn.Close()
+		}
+	}
+}
+
 func (u *dnsUpstream) Close() error {
 	u.poolMu.Lock()
 	u.closed = true
@@ -609,6 +754,12 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 	}
 	if u.dialer != nil {
 		client.Dialer = u.dialer
+	} else {
+		dialTimeout := u.timeout
+		if dialTimeout <= 0 {
+			dialTimeout = 5 * time.Second
+		}
+		client.Dialer = keepalive.NewNoKeepAliveDialer(dialTimeout)
 	}
 	if u.network == "tcp-tls" {
 		client.TLSConfig = u.ensureTLSConfig(serverName)
@@ -687,10 +838,14 @@ type dohUpstream struct {
 
 func (u *dohUpstream) Address() string { return u.addr }
 
-func (u *dohUpstream) Close() error {
+func (u *dohUpstream) CloseIdleConnections() {
 	if u.client != nil {
 		u.client.CloseIdleConnections()
 	}
+}
+
+func (u *dohUpstream) Close() error {
+	u.CloseIdleConnections()
 	return nil
 }
 

@@ -28,6 +28,21 @@ func SnirectStopProxy() *C.char {
 	return C.CString(defaultEngine.stopProxy())
 }
 
+//export SnirectOnSleep
+func SnirectOnSleep() {
+	defaultEngine.onSleep()
+}
+
+//export SnirectOnWake
+func SnirectOnWake() {
+	defaultEngine.onWake()
+}
+
+//export SnirectOnNetworkChange
+func SnirectOnNetworkChange() {
+	defaultEngine.onNetworkChange()
+}
+
 //export SnirectGetCACertPEM
 func SnirectGetCACertPEM() *C.char {
 	return C.CString(defaultEngine.getCACertPEM())

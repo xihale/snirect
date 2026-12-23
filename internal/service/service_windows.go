@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 
+	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/sysproxy"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -84,6 +86,20 @@ func startPlatform() error {
 		HideWindow:    true,
 	}
 
+	logPath, err := config.DefaultServiceLogPath()
+	if err != nil {
+		return fmt.Errorf("resolving service log path: %w", err)
+	}
+	if logPath != "" {
+		logFile, err := openWindowsServiceLog(logPath)
+		if err != nil {
+			return fmt.Errorf("opening service log file: %w", err)
+		}
+		defer logFile.Close()
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
+
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("spawning background process: %w", err)
 	}
@@ -91,6 +107,31 @@ func startPlatform() error {
 		_ = cmd.Process.Release()
 	}
 	return nil
+}
+
+func openWindowsServiceLog(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return nil, fmt.Errorf("creating log dir: %w", err)
+	}
+	pathPtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	// Open with FILE_APPEND_DATA and full read/write/delete share access so
+	// `snirect logs -f` can read while the background service appends.
+	h, err := windows.CreateFile(
+		pathPtr,
+		windows.FILE_APPEND_DATA|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_ALWAYS,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), path), nil
 }
 
 func stopPlatform() error {

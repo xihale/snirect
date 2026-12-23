@@ -786,3 +786,53 @@ func BenchmarkLogSinkAppendLineParallel(b *testing.B) {
 	})
 	b.StopTimer()
 }
+
+func TestEngineQuiesceHooks(t *testing.T) {
+	dir := t.TempDir()
+	eng := &coreEngine{}
+	eng.setDataDir(dir)
+
+	// Safe no-ops when proxy is not running.
+	eng.onSleep()
+	eng.onWake()
+	eng.onNetworkChange()
+
+	rawStart := eng.startProxy("{}")
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil {
+		t.Fatalf("unmarshal start response: %v (raw=%s)", err, rawStart)
+	}
+	if !startResp.OK || startResp.Port <= 0 {
+		t.Fatalf("unexpected start response: %+v", startResp)
+	}
+	defer eng.stopProxy()
+
+	// Exercise sleep, wake, and network change hooks concurrently.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				eng.onSleep()
+				eng.onWake()
+				eng.onNetworkChange()
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Proxy must remain running and accepting connections on the same port.
+	var st statusResponse
+	if err := json.Unmarshal([]byte(eng.getStatus()), &st); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if !st.Running || st.Port != startResp.Port {
+		t.Fatalf("expected proxy to stay running on port %d after quiesce hooks, got %+v", startResp.Port, st)
+	}
+	conn, err := net.DialTimeout("tcp", startResp.Addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("proxy listener should stay bound after quiesce hooks: %v", err)
+	}
+	_ = conn.Close()
+}

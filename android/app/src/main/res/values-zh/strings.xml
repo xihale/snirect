@@ -1,6 +1,5 @@
 <resources>
     <string name="app_name">Snirect</string>
-    <string name="app_logo">SNIRECT</string>
 
     <!-- VPN Status -->
     <string name="vpn_status_starting">连接中...</string>
@@ -14,17 +13,11 @@
     <!-- Main Screen -->
     <string name="action_connect">连接</string>
     <string name="action_disconnect">断开</string>
-    <string name="action_activate">激活</string>
-    <string name="action_deactivate">断开</string>
-    <string name="https_decryption">HTTPS 解密</string>
-    <string name="https_decryption_desc">安装 CA 证书以开启 HTTPS 的 SNI 修改</string>
     <string name="ca_certificate">CA 根证书</string>
     <string name="action_required">需要处理</string>
     <string name="action_fix_now">立即处理</string>
     <string name="cert_installed_trusted">已安装并受信任</string>
     <string name="cert_checking">检测中...</string>
-    <string name="bytes_sent">发送字节</string>
-    <string name="bytes_received">接收字节</string>
     <string name="update_checking">正在检查更新…</string>
     <string name="update_available_title">发现新版本</string>
     <string name="update_available_msg">当前版本 %1$s。\n最新版本 %2$s。</string>
@@ -45,7 +38,6 @@
     <string name="toast_cert_install_required">请先安装 CA 证书！</string>
     <string name="toast_saved_to_downloads">已保存至 Downloads/snirect_ca.crt</string>
     <string name="toast_export_failed">导出失败: %1$s</string>
-    <string name="toast_auto_start_blocked">自动启动已拦截：请先安装 CA 证书</string>
     <string name="toast_boot_auto_start_blocked">开机自启已拦截：请先安装 CA 证书</string>
     <string name="toast_vpn_permission_denied">需要 VPN 权限才能激活</string>
     <string name="toast_error">错误: %1$s</string>
@@ -58,19 +50,14 @@
     <string name="group_high_risk">高危设置</string>
     <string name="group_dns_configuration">DNS 配置</string>
     <string name="setting_mtu">MTU 大小</string>
-    <string name="setting_mtu_desc">当前: %1$s</string>
     <string name="setting_check_hostname">检查主机名</string>
     <string name="setting_check_hostname_desc">验证 SSL 证书合法性</string>
     <string name="setting_check_hostname_warning">当前已关闭 (存在高危安全风险)</string>
-    <string name="setting_ipv6">IPv6 支持</string>
-    <string name="setting_ipv6_desc">开启 IPv6 路由</string>
     <string name="setting_ipv6_control">IPv6 控制</string>
     <string name="ipv6_only_v4">仅 IPv4</string>
     <string name="ipv6_exclude_v6">排除 IPv6</string>
     <string name="ipv6_full_v6">完整 IPv6</string>
-    <string name="group_automation_security">自动化与安全</string>
     <string name="setting_language">语言</string>
-    <string name="setting_dark_theme">深色模式</string>
     <string name="lang_en">English</string>
     <string name="lang_zh">简体中文</string>
     <string name="setting_active_startup">启动应用时激活</string>
@@ -80,12 +67,7 @@
     <string name="setting_skip_cert_check">跳过证书检查</string>
     <string name="setting_skip_cert_check_desc">启动时不检查是否已安装 CA 证书</string>
     <string name="setting_skip_cert_check_warning">容易受到中间人 (MITM) 攻击</string>
-    <string name="group_dns">DNS</string>
-    <string name="setting_dns_config">DNS 配置</string>
-    <string name="setting_dns_config_desc">DoH 与 Bootstrap DNS</string>
     <string name="setting_upstream_servers">上游服务器</string>
-    <string name="setting_whitelist">应用白名单</string>
-    <string name="setting_whitelist_desc">仅选中的应用使用 VPN</string>
     <string name="setting_whitelist_apps">已选应用</string>
     <string name="setting_whitelist_apps_count">已选中 %1$d 个应用</string>
     <string name="setting_filter_mode">应用过滤模式</string>
@@ -101,11 +83,8 @@
     <string name="setting_bypass_lan">绕过局域网</string>
     <string name="setting_bypass_lan_desc">不代理本地网络流量 (如 NAS/打印机)</string>
     <string name="dialog_select_apps">选择应用</string>
-    <string name="action_auto_select_browsers">自动选择浏览器</string>
-    <string name="group_logging_debug">日志与调试</string>
     <string name="group_advanced">高级设置</string>
     <string name="setting_log_level">日志级别</string>
-    <string name="setting_log_level_desc">当前: %1$s</string>
 
     <!-- About group (Settings) -->
     <string name="group_about">关于</string>
@@ -162,8 +141,6 @@
     <string name="action_return_home">返回主页</string>
     <string name="cert_verified_success">CA 证书验证成功，准备就绪！</string>
     <string name="cert_not_verified">尚未在用户凭据中检测到证书，请确认已完成第 2 步。</string>
-    <string name="next_step">下一步</string>
-    <string name="prev_step">上一步</string>
 
     <string name="help_faq_title">常见问题</string>
     <string name="help_section_1_title">为什么要安装 CA 证书？</string>
@@ -174,7 +151,6 @@
     <string name="help_section_3_content">在主界面点击“连接”。如果弹出 VPN 权限请求，请授权。激活后，您的流量将通过 Snirect 核心进行 SNI 修改。</string>
     <string name="help_section_4_title">DNS</string>
     <string name="help_section_4_content">您可以在设置中配置自定义 DNS 服务器 (DoH)。SNI 改写行为已经内置在应用中，并随每个版本一起发布，以确保各设备行为一致。</string>
-    <string name="help_note">注意：如果应用中出现证书错误，请确保 CA 证书已正确安装在“用户”信任存储中。</string>
 
     <!-- Logs Screen -->
     <string name="logs_title">技术日志</string>
@@ -201,9 +177,7 @@
     <string name="app_list_no_permission_hint">缺少「查询所有应用」权限，请重新安装应用以授予</string>
 
     <!-- Select Apps Screen -->
-    <string name="selected_count_format">已选择 %1$d 个</string>
     <string name="show_system_apps">显示系统应用</string>
-    <string name="action_sort">排序</string>
     <string name="sort_alphabetical">按名称字母</string>
     <string name="sort_selected_first">已选排前</string>
 
@@ -212,7 +186,6 @@
     <string name="action_save">保存</string>
     <string name="action_add_server">添加服务器</string>
     <string name="group_bootstrap">引导 DNS (Bootstrap)</string>
-    <string name="label_bootstrap_dns">引导 DNS</string>
     <string name="placeholder_bootstrap_dns">tls://223.5.5.5</string>
     <string name="group_upstream">上游服务器 (DoH/DoT)</string>
     <string name="no_custom_nameservers">暂无自定义上游服务器</string>
@@ -232,9 +205,7 @@
     <string name="placeholder_endpoint_url">https://dns.google/dns-query</string>
     <string name="action_add">添加</string>
     <string name="action_back">返回</string>
-    <string name="action_delete">删除</string>
     <string name="label_bytes">字节</string>
-    <string name="filter_system_apps">系统</string>
     <string name="label_system_short">系统</string>
 
     <!-- 待生效重启提示横幅 -->
@@ -279,4 +250,19 @@
     <string name="diag_export_desc">生成已脱敏的诊断报告，包含版本信息、配置摘要、CA 信任状态、DNS 延迟与脱敏日志。</string>
     <string name="diag_export_share">导出并分享诊断报告</string>
     <string name="diag_exporting">正在生成报告…</string>
+
+    <!-- 分流批量操作、冲突徽章与手动排除选择器 -->
+    <string name="action_select_all">全选</string>
+    <string name="action_clear_selection">清空</string>
+    <string name="badge_auto_excluded_conflict">已自动排除（已绕过）</string>
+    <string name="auto_exclude_add_dialog_title">手动添加自动排除应用</string>
+    <string name="auto_exclude_added">已将 %1$s 加入自动排除列表</string>
+    <string name="action_close">关闭</string>
+
+    <!-- 首页状态摘要卡片 -->
+    <string name="home_status_uptime">运行时长</string>
+    <string name="home_status_filter_mode">应用过滤</string>
+    <string name="home_filter_summary_whitelist">白名单（%1$d 个应用）</string>
+    <string name="home_filter_summary_blacklist">黑名单（%1$d 个应用）</string>
+    <string name="home_filter_auto_excluded_suffix"> · %1$d 个已自动排除</string>
 </resources>

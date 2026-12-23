@@ -114,6 +114,84 @@ func TestCheckHostnamePolicy(t *testing.T) {
 	}
 }
 
+func TestDefaultServiceLogPathFor(t *testing.T) {
+	homeFn := func() (string, error) { return "/Users/tester", nil }
+
+	t.Run("darwin uses ~/Library/Logs/snirect/snirect.log", func(t *testing.T) {
+		got, err := defaultServiceLogPathFor("darwin", homeFn, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := filepath.Join("/Users/tester", "Library", "Logs", "snirect", "snirect.log")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("windows uses LOCALAPPDATA when set", func(t *testing.T) {
+		got, err := defaultServiceLogPathFor("windows", homeFn, func(k string) string {
+			if k == "LOCALAPPDATA" {
+				return `C:\Users\tester\AppData\Local`
+			}
+			return ""
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := filepath.Join(`C:\Users\tester\AppData\Local`, "snirect", "Logs", "snirect.log")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("windows falls back to home AppData/Local when LOCALAPPDATA unset", func(t *testing.T) {
+		got, err := defaultServiceLogPathFor("windows", homeFn, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := filepath.Join("/Users/tester", "AppData", "Local", "snirect", "Logs", "snirect.log")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("linux returns empty path (uses journald)", func(t *testing.T) {
+		got, err := defaultServiceLogPathFor("linux", homeFn, func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "" {
+			t.Fatalf("got %q, want empty string", got)
+		}
+	})
+}
+
+func TestResolveLogFile(t *testing.T) {
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	absPath := filepath.Join(t.TempDir(), "custom.log")
+
+	tests := []struct {
+		name   string
+		cfg    *Config
+		appDir string
+		want   string
+	}{
+		{name: "nil config", cfg: nil, appDir: appDir, want: ""},
+		{name: "empty logfile", cfg: &Config{}, appDir: appDir, want: ""},
+		{name: "whitespace logfile", cfg: &Config{Log: LogConfig{File: "   "}}, appDir: appDir, want: ""},
+		{name: "relative logfile resolved against appDir", cfg: &Config{Log: LogConfig{File: "logs/proxy.log"}}, appDir: appDir, want: filepath.Join(appDir, "logs", "proxy.log")},
+		{name: "absolute logfile kept as-is", cfg: &Config{Log: LogConfig{File: absPath}}, appDir: appDir, want: filepath.Clean(absPath)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveLogFile(tc.cfg, tc.appDir); got != tc.want {
+				t.Fatalf("ResolveLogFile() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 const legacyDefaultPACFixture = `var domains = {
   "*audiomack.com": 1,
   "*google*": 1,
