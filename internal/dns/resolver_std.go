@@ -24,6 +24,7 @@ const defaultHedgeDelay = 200 * time.Millisecond
 
 type stdBackend struct {
 	upstreams  []stdUpstream
+	bootstrap  io.Closer
 	timeout    time.Duration
 	hedgeDelay time.Duration // Optional override for testing; defaults to defaultHedgeDelay
 	primary    atomic.Uint32 // Preferred primary upstream index
@@ -249,6 +250,9 @@ func (b *stdBackend) Close() error {
 			_ = c.Close()
 		}
 	}
+	if b.bootstrap != nil {
+		_ = b.bootstrap.Close()
+	}
 	return nil
 }
 
@@ -262,7 +266,7 @@ func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsB
 		timeout = 5 * time.Second
 	}
 
-	resolve := newBootstrapResolver(cfg.DNS.BootstrapDNS, timeout, dialer)
+	resolve, bootstrapCloser := newBootstrapResolver(cfg.DNS.BootstrapDNS, timeout, dialer)
 
 	var upstreams []stdUpstream
 	for _, ns := range cfg.DNS.Nameserver {
@@ -275,11 +279,15 @@ func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsB
 	}
 
 	if len(upstreams) == 0 {
+		if bootstrapCloser != nil {
+			_ = bootstrapCloser.Close()
+		}
 		return nil
 	}
 
 	return &stdBackend{
 		upstreams: upstreams,
+		bootstrap: bootstrapCloser,
 		timeout:   timeout,
 	}
 }
@@ -287,7 +295,9 @@ func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsB
 // newBootstrapResolver builds a hostname→IP helper from IP-literal bootstrap
 // servers. Hostname-based bootstrap entries are skipped: they would need a
 // resolver of their own (the chicken-and-egg the setting exists to break).
-func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.Dialer) nameResolver {
+// The returned io.Closer closes the underlying bootstrap backend and is nil
+// when no usable bootstrap servers are configured.
+func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.Dialer) (nameResolver, io.Closer) {
 	var upstreams []stdUpstream
 	for _, ns := range servers {
 		if IsHostnameEndpoint(ns) {
@@ -302,7 +312,7 @@ func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.D
 		upstreams = append(upstreams, u)
 	}
 	if len(upstreams) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	backend := &stdBackend{upstreams: upstreams, timeout: timeout}
@@ -368,7 +378,7 @@ func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.D
 			return "", err
 		}
 		return v.(string), nil
-	}
+	}, backend
 }
 
 func parseUpstream(addr string, timeout time.Duration, dialer *net.Dialer, resolve nameResolver) (stdUpstream, error) {
@@ -495,9 +505,11 @@ type dnsUpstream struct {
 	tlsInitOnce sync.Once
 	baseTLS     *tls.Config
 
-	poolMu sync.Mutex
-	closed bool
-	pool   []pooledDNSConn
+	poolMu       sync.Mutex
+	closed       bool
+	pool         []pooledDNSConn
+	idleTimer    *time.Timer
+	idleTimerGen uint64
 }
 
 func (u *dnsUpstream) Address() string { return u.addr }
@@ -551,6 +563,11 @@ func (u *dnsUpstream) getPooledConn(addr string) (*dns.Conn, bool) {
 		}
 		stale = append(stale, pc.conn)
 	}
+	if len(u.pool) == 0 && u.idleTimer != nil {
+		u.idleTimer.Stop()
+		u.idleTimer = nil
+		u.idleTimerGen++
+	}
 	u.poolMu.Unlock()
 
 	for _, c := range stale {
@@ -559,17 +576,87 @@ func (u *dnsUpstream) getPooledConn(addr string) (*dns.Conn, bool) {
 	return found, found != nil
 }
 
+func (u *dnsUpstream) armIdleTimerLocked(now time.Time) {
+	if u.closed || len(u.pool) == 0 {
+		if u.idleTimer != nil {
+			u.idleTimer.Stop()
+			u.idleTimer = nil
+		}
+		u.idleTimerGen++
+		return
+	}
+	ttl := u.idleTTL()
+	oldest := u.pool[0].lastUsed
+	for _, pc := range u.pool[1:] {
+		if pc.lastUsed.Before(oldest) {
+			oldest = pc.lastUsed
+		}
+	}
+	delay := oldest.Add(ttl).Sub(now)
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+	if u.idleTimer != nil {
+		u.idleTimer.Stop()
+	}
+	u.idleTimerGen++
+	gen := u.idleTimerGen
+	u.idleTimer = time.AfterFunc(delay, func() {
+		u.evictExpiredPooledConns(gen)
+	})
+}
+
+func (u *dnsUpstream) evictExpiredPooledConns(gen uint64) {
+	now := time.Now()
+	ttl := u.idleTTL()
+	var expired []*dns.Conn
+
+	u.poolMu.Lock()
+	if u.closed || u.idleTimerGen != gen {
+		u.poolMu.Unlock()
+		return
+	}
+	u.idleTimer = nil
+
+	kept := u.pool[:0]
+	for _, pc := range u.pool {
+		if now.Sub(pc.lastUsed) >= ttl {
+			expired = append(expired, pc.conn)
+		} else {
+			kept = append(kept, pc)
+		}
+	}
+	for i := len(kept); i < len(u.pool); i++ {
+		u.pool[i] = pooledDNSConn{}
+	}
+	u.pool = kept
+	if len(u.pool) > 0 {
+		u.armIdleTimerLocked(now)
+	}
+	u.poolMu.Unlock()
+
+	for _, c := range expired {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+}
+
 func (u *dnsUpstream) putPooledConn(addr string, conn *dns.Conn) {
 	if conn == nil {
 		return
 	}
+	now := time.Now()
 	u.poolMu.Lock()
 	if !u.closed && len(u.pool) < maxDNSConnPoolSize {
 		u.pool = append(u.pool, pooledDNSConn{
 			conn:     conn,
 			addr:     addr,
-			lastUsed: time.Now(),
+			lastUsed: now,
 		})
+		if u.idleTimer == nil {
+			u.armIdleTimerLocked(now)
+		}
 		u.poolMu.Unlock()
 		return
 	}
@@ -580,6 +667,11 @@ func (u *dnsUpstream) putPooledConn(addr string, conn *dns.Conn) {
 func (u *dnsUpstream) Close() error {
 	u.poolMu.Lock()
 	u.closed = true
+	if u.idleTimer != nil {
+		u.idleTimer.Stop()
+		u.idleTimer = nil
+	}
+	u.idleTimerGen++
 	conns := u.pool
 	u.pool = nil
 	u.poolMu.Unlock()

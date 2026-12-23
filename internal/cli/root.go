@@ -64,6 +64,7 @@ func init() {
 	rootCmd.AddCommand(
 		runCmd,
 		serviceCmd,
+		logsCmd,
 		certCmd,
 		proxyCmd,
 		configCmd,

@@ -33,8 +33,8 @@ sealed interface VpnUiState {
  * Settings tile.
  *
  * App-level intents ([onStarting], [onStopping], [onDisconnected], [onFailed],
- * [dismissFailure], and [updateStatus]) cover transient transitions around
- * service start/stop and local TUN/JNI errors; engine-derived states always win.
+ * and [dismissFailure]) cover transient transitions around service start/stop
+ * and local TUN/JNI errors; engine-derived states always win.
  */
 object VpnStatusManager {
     private val _uiState = MutableStateFlow<VpnUiState>(VpnUiState.Disconnected)
@@ -128,28 +128,6 @@ object VpnStatusManager {
     fun dismissFailure() {
         _uiState.update { current ->
             if (current is VpnUiState.Failed) VpnUiState.Disconnected else current
-        }
-    }
-
-    fun updateStatus(running: Boolean, text: String) {
-        when {
-            text.startsWith("FAILED:") -> {
-                clearPendingChanges()
-                onFailed(text.removePrefix("FAILED:"))
-            }
-            text == "STARTING" -> {
-                clearPendingChanges()
-                onStarting()
-            }
-            text == "STOPPING" -> {
-                clearPendingChanges()
-                onStopping()
-            }
-            running || text == "ACTIVE" -> onRunning()
-            else -> {
-                clearPendingChanges()
-                onDisconnected()
-            }
         }
     }
 

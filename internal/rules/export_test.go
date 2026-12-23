@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -132,5 +133,99 @@ func TestFormatClash(t *testing.T) {
 		"- DOMAIN,x.org,PROXY\n"
 	if got != want {
 		t.Errorf("FormatClash() =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestFormatPAC(t *testing.T) {
+	got := FormatPAC([]string{"x.com", "bsky.app"}, []string{"docker.io"}, "127.0.0.1", 7654)
+
+	for _, wantSubstr := range []string{
+		"var exactHosts = {\n  \"docker.io\": 1\n};",
+		"var suffixDomains = {\n  \"x.com\": 1,\n  \"bsky.app\": 1\n};",
+		`var proxy = "PROXY 127.0.0.1:7654";`,
+		`var direct = "DIRECT";`,
+		"var hasOwnProperty = Object.prototype.hasOwnProperty;",
+		"function FindProxyForURL(url, host)",
+	} {
+		if !strings.Contains(got, wantSubstr) {
+			t.Errorf("FormatPAC() missing %q\ngot:\n%s", wantSubstr, got)
+		}
+	}
+
+	// Ensure ES5 compatibility: no let/const/arrow functions.
+	for _, forbidden := range []string{"let ", "const ", "=>"} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("FormatPAC() contains non-ES5 syntax %q", forbidden)
+		}
+	}
+}
+
+func TestFormatPAC_IPv6Host(t *testing.T) {
+	got := FormatPAC(nil, []string{"docker.io"}, "::1", 8080)
+	if !strings.Contains(got, `var proxy = "PROXY [::1]:8080";`) {
+		t.Errorf("FormatPAC() IPv6 proxy formatting wrong:\n%s", got)
+	}
+	if !strings.Contains(got, "var suffixDomains = {};") {
+		t.Errorf("FormatPAC() empty suffixDomains wrong:\n%s", got)
+	}
+}
+
+func TestFormatPAC_BuiltinDomainsAndEval(t *testing.T) {
+	r, err := LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules() error = %v", err)
+	}
+	suffixes, exacts := r.ExportDomains()
+	pac := FormatPAC(suffixes, exacts, "127.0.0.1", 7654)
+
+	// Must include newer built-in domains.
+	for _, want := range []string{`"bsky.app": 1`, `"twitter.com": 1`, `"x.com": 1`, `"docker.io": 1`} {
+		if !strings.Contains(pac, want) {
+			t.Errorf("generated PAC missing %s", want)
+		}
+	}
+	// Must contain no wildcard keys and no broad TLDs.
+	for _, bad := range []string{`"*"`, `"*`, `"co.jp": 1`, `"co.uk": 1`, `"co.nz": 1`, `"com.tw": 1`} {
+		if strings.Contains(pac, bad) {
+			t.Errorf("generated PAC unexpectedly contains %s", bad)
+		}
+	}
+
+	// If node is available, execute FindProxyForURL directly to verify runtime routing logic.
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping JS execution check")
+	}
+
+	driver := pac + `
+var tests = [
+  ["https://docker.io/", "docker.io", "PROXY 127.0.0.1:7654"],
+  ["https://unrelated.docker.io/", "unrelated.docker.io", "DIRECT"],
+  ["https://x.com/", "x.com", "PROXY 127.0.0.1:7654"],
+  ["https://api.x.com/", "api.x.com", "PROXY 127.0.0.1:7654"],
+  ["https://a.b.x.com/", "a.b.x.com", "PROXY 127.0.0.1:7654"],
+  ["https://notx.com/", "notx.com", "DIRECT"],
+  ["https://bsky.app/", "bsky.app", "PROXY 127.0.0.1:7654"],
+  ["https://twitter.com/", "twitter.com", "PROXY 127.0.0.1:7654"],
+  ["https://GITHUB.COM./", "GITHUB.COM.", "PROXY 127.0.0.1:7654"],
+  ["https://example.co.jp/", "example.co.jp", "DIRECT"],
+  ["https://example.co.uk/", "example.co.uk", "DIRECT"],
+  ["https://constructor/", "constructor", "DIRECT"],
+  ["https://toString/", "toString", "DIRECT"],
+  ["https://localhost/", "localhost", "DIRECT"],
+  ["", "", "DIRECT"]
+];
+for (var i = 0; i < tests.length; i++) {
+  var got = FindProxyForURL(tests[i][0], tests[i][1]);
+  if (got !== tests[i][2]) {
+    console.error("FAIL host=" + tests[i][1] + " got=" + got + " want=" + tests[i][2]);
+    process.exit(1);
+  }
+}
+`
+	cmd := exec.Command(nodePath, "-e", driver)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node PAC evaluation failed: %v\noutput:\n%s", err, string(out))
 	}
 }

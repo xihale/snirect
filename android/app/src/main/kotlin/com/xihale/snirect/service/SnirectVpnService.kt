@@ -53,9 +53,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         private const val CERT_REJECT_THRESHOLD = 3
         private const val CERT_REJECT_WINDOW_MS = 120_000L
 
-        var isServiceRunning = false
-            private set
-
         /**
          * Parses an `ip:port` or bracketed IPv6 `[ip]:port` source tuple from
          * `X-Snirect-Src`. Returns null for malformed inputs or out-of-range ports.
@@ -118,7 +115,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         repository = ConfigRepository(this)
         VpnStatusManager.attach(snirectClient)
         AppLogger.init(this)
-        isServiceRunning = true
         observeEngineState()
         registerDebugHook()
     }
@@ -154,7 +150,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     override fun onDestroy() {
         isDestroyed = true
-        isServiceRunning = false
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
         // Close the TUN promptly. The engine stop is best-effort off the main
@@ -317,7 +312,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     private suspend fun runTeardown(callStopEngine: Boolean) {
         isRunning = false
-        isServiceRunning = false
         startJob?.cancel()
         startJob = null
         if (callStopEngine) {
@@ -342,7 +336,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         }
         if (restart) {
             AppLogger.i("VPN Service: Restarting (START arrived during teardown)")
-            isServiceRunning = true
             startVpn()
             return
         }
@@ -359,7 +352,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         // startVpn is safe here.
         if (synchronized(lifecycleLock) { val r = deferredStart && !isDestroyed; deferredStart = false; r }) {
             AppLogger.i("VPN Service: START raced teardown tail, restarting")
-            isServiceRunning = true
             startVpn()
         }
     }
