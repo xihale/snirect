@@ -53,7 +53,10 @@ func TestCAAndMobileConfigGeneration(t *testing.T) {
 		t.Fatalf("expected persisted CA PEM to remain identical across calls")
 	}
 
-	mc1 := eng.getMobileConfig()
+	mc1, err := buildMobileConfig([]byte(pemStr))
+	if err != nil {
+		t.Fatalf("buildMobileConfig failed: %v", err)
+	}
 	if mc1 == "" {
 		t.Fatalf("expected non-empty .mobileconfig")
 	}
@@ -70,7 +73,10 @@ func TestCAAndMobileConfigGeneration(t *testing.T) {
 	}
 
 	// Deterministic UUIDs for the same CA.
-	mc2 := eng.getMobileConfig()
+	mc2, err := buildMobileConfig([]byte(pemStr))
+	if err != nil {
+		t.Fatalf("second buildMobileConfig failed: %v", err)
+	}
 	if mc1 != mc2 {
 		t.Fatalf("expected deterministic .mobileconfig output")
 	}
