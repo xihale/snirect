@@ -11,7 +11,7 @@ import (
 )
 
 func collectTOMLPaths(t reflect.Type, prefix string, tables, keys *[]string) {
-	if t.Kind() == reflect.Ptr {
+	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {
@@ -33,7 +33,7 @@ func collectTOMLPaths(t reflect.Type, prefix string, tables, keys *[]string) {
 		}
 
 		ft := field.Type
-		if ft.Kind() == reflect.Ptr {
+		if ft.Kind() == reflect.Pointer {
 			ft = ft.Elem()
 		}
 		if ft.Kind() == reflect.Struct {
