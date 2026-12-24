@@ -39,9 +39,9 @@ var testCmd = &cobra.Command{
 	Use:   "test <host>",
 	Short: "Run staged connectivity test (rules, DNS, SNI/TLS, cert)",
 	Long: `Run a 4-stage connectivity diagnostic for a target domain:
-  1. Active layered routing & SNI rule evaluation
+  1. Active layered routing, SNI, and exclusion rule evaluation
   2. Configured DNS upstream resolution
-  3. TCP dial & TLS handshake with effective SNI
+  3. TCP dial (direct or via configured upstream proxy) & TLS handshake with effective SNI
   4. Upstream certificate verification`,
 	Args:          cobra.ExactArgs(1),
 	SilenceUsage:  true,
@@ -77,22 +77,14 @@ func runTestCmd(cmd *cobra.Command, args []string) error {
 		target = fmt.Sprintf("%s:%d", target, testPortFlag)
 	}
 
-	cfg, appDir, err := loadAppConfigFn()
-	if err != nil {
-		cfgCopy := config.PreparsedDefaultConfig
-		cfg = &cfgCopy
-	}
-	r, err := loadActiveRules(cfg, appDir)
-	if err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to load layered rules, falling back to built-in rules: %v\n", err)
-	}
+	prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{loadRules: true})
 
 	timeout := time.Duration(testTimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = diag.DefaultDNSTimeout
 	}
 
-	res := diag.TestHost(cmd.Context(), target, cfg, r, diag.Options{
+	res := diag.TestHost(cmd.Context(), target, prof.cfg, prof.rules, diag.Options{
 		DNSTimeout:  timeout,
 		DialTimeout: timeout,
 		TLSTimeout:  timeout,
@@ -174,21 +166,10 @@ func renderHostTestResult(w io.Writer, res diag.HostTestResult) {
 }
 
 func runDoctorCmd(cmd *cobra.Command, args []string) error {
-	appDir, err := getAppDataDirFn()
-	if err != nil {
-		appDir = "unknown"
-	}
-	cfgPath := resolveConfigPath(appDir)
-	statusCfg, statusCfgErr := loadConfigFn(cfgPath)
-
-	var cfg *config.Config
-	if statusCfgErr == nil {
-		cfg = statusCfg
-	}
-	if cfg == nil {
-		cfgCopy := config.PreparsedDefaultConfig
-		cfg = &cfgCopy
-	}
+	prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{
+		loadRules:   true,
+		resolveLogs: true,
+	})
 
 	timeout := time.Duration(doctorTimeout) * time.Second
 	if timeout <= 0 {
@@ -198,11 +179,6 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()
-	}
-
-	logFile := ""
-	if statusCfgErr == nil && statusCfg != nil {
-		logFile = statusCfg.Log.File
 	}
 	opts := diag.Options{
 		DNSTimeout: timeout,
@@ -219,22 +195,22 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 
 	go func() {
 		defer wg.Done()
-		status = gatherStatusWithConfig(appDir, cfgPath, statusCfg, statusCfgErr)
+		status = gatherStatusFor(prof.cfg, prof.appDir, prof.configErr)
 	}()
 
 	go func() {
 		defer wg.Done()
-		recentLogs = readTailLinesFn(logFile, 100)
+		recentLogs = collectRecentLogs(ctx, prof.logSource, 100)
 	}()
 
 	go func() {
 		defer wg.Done()
-		dnsProbes = probeDNSFn(ctx, cfg, opts)
+		dnsProbes = probeDNSFn(ctx, prof.cfg, opts)
 	}()
 
 	wg.Wait()
 
-	report := buildDoctorReportWithDNS(ctx, status, cfg, recentLogs, &dnsProbes, opts)
+	report := buildDoctorReportWithRulesAndDNS(ctx, status, prof.cfg, prof.ruleMeta, recentLogs, &dnsProbes, opts)
 
 	var formatted string
 	if doctorJSONFlag {
@@ -268,10 +244,10 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 }
 
 func buildDoctorReport(ctx context.Context, v statusView, cfg *config.Config, recentLogs []string, opts diag.Options) diag.DiagnosticReport {
-	return buildDoctorReportWithDNS(ctx, v, cfg, recentLogs, nil, opts)
+	return buildDoctorReportWithRulesAndDNS(ctx, v, cfg, nil, recentLogs, nil, opts)
 }
 
-func buildDoctorReportWithDNS(ctx context.Context, v statusView, cfg *config.Config, recentLogs []string, dnsProbes *diag.DNSProbeSummary, opts diag.Options) diag.DiagnosticReport {
+func buildDoctorReportWithRulesAndDNS(ctx context.Context, v statusView, cfg *config.Config, ruleMeta *diag.RuleLayerSummary, recentLogs []string, dnsProbes *diag.DNSProbeSummary, opts diag.Options) diag.DiagnosticReport {
 	trust := diag.TrustSummary{
 		CertExists: v.trustReport.CertExists,
 	}
@@ -323,6 +299,7 @@ func buildDoctorReportWithDNS(ctx context.Context, v statusView, cfg *config.Con
 		PortOwner:      v.portOwner,
 		SystemProxySet: &sysProxy,
 		ServiceStatus:  svcStatus,
+		RuleLayers:     ruleMeta,
 		RecentLogs:     recentLogs,
 		DNSProbes:      dnsProbes,
 	}, opts)

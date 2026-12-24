@@ -51,6 +51,13 @@ type cacheEntry struct {
 	lastAccessed atomic.Int64 // UnixNano, updated lock-free under RLock
 }
 
+type msgCacheEntry struct {
+	msg          *dns.Msg
+	cachedAt     time.Time
+	expiresAt    time.Time
+	lastAccessed atomic.Int64 // UnixNano, updated lock-free under RLock
+}
+
 type ipRecord struct {
 	ip  string
 	ttl uint32
@@ -73,6 +80,7 @@ type Resolver struct {
 	backend dnsBackend
 
 	cache      map[dnsCacheKey]*cacheEntry
+	msgCache   map[dnsCacheKey]*msgCacheEntry
 	cacheMu    sync.RWMutex
 	cacheEpoch atomic.Uint64
 
@@ -131,10 +139,11 @@ func withAutoECSTransport(rt http.RoundTripper) ResolverOption {
 func NewResolver(cfg *config.Config, ruleSet *rules.Rules, opts ...ResolverOption) *Resolver {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Resolver{
-		Config: cfg,
-		cache:  make(map[dnsCacheKey]*cacheEntry),
-		ctx:    ctx,
-		cancel: cancel,
+		Config:   cfg,
+		cache:    make(map[dnsCacheKey]*cacheEntry),
+		msgCache: make(map[dnsCacheKey]*msgCacheEntry),
+		ctx:      ctx,
+		cancel:   cancel,
 	}
 	r.rules.Store(ruleSet)
 
@@ -580,6 +589,168 @@ func sfLookupKey(host string, qType uint16) string {
 	return host + ":" + strconv.FormatUint(uint64(qType), 10)
 }
 
+func sfMsgLookupKey(host string, qType uint16) string {
+	return "msg:" + sfLookupKey(host, qType)
+}
+
+type msgFlightResult struct {
+	msg      *dns.Msg
+	cachedAt time.Time
+}
+
+func (r *Resolver) exchangeBackend(ctx context.Context, m *dns.Msg) (*dns.Msg, string, error) {
+	if cb, ok := r.backend.(dnsContextBackend); ok {
+		return cb.ExchangeContext(ctx, m)
+	}
+	return r.backend.Exchange(m)
+}
+
+// ExchangeCached forwards a DNS query through the configured upstream backend,
+// caching single-question ClassINET responses (with bounded sampled LRU
+// eviction and singleflight coalescing) and returning a cloned message with
+// restored request ID/question and decremented remaining TTLs on non-OPT records.
+func (r *Resolver) ExchangeCached(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
+	if r == nil || r.backend == nil {
+		return nil, fmt.Errorf("dns backend not configured")
+	}
+	if req == nil {
+		return nil, fmt.Errorf("dns request is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if len(req.Question) != 1 || req.Question[0].Qclass != dns.ClassINET {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		reply, _, err := r.exchangeBackend(ctx, req)
+		return reply, err
+	}
+
+	q := req.Question[0]
+	target := strings.ToLower(strings.TrimSuffix(q.Name, "."))
+	qType := q.Qtype
+
+	if cached, ok := r.getMsgCache(target, qType, req); ok {
+		return cached, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	sfKey := sfMsgLookupKey(target, qType)
+	ch := r.lookupSF.DoChan(sfKey, func() (any, error) {
+		r.trackLookupSF(sfKey)
+		defer r.untrackLookupSF(sfKey)
+
+		epoch := r.cacheEpoch.Load()
+		if entry, ok := r.getMsgCacheEntry(target, qType); ok {
+			return msgFlightResult{msg: entry.msg, cachedAt: entry.cachedAt}, nil
+		}
+
+		// Detached bounded timeout prevents one caller's cancellation from aborting peers.
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.queryTimeout())
+		defer cancel()
+
+		reply, _, err := r.exchangeBackend(flightCtx, req.Copy())
+		if err != nil {
+			return nil, err
+		}
+		if reply == nil {
+			return nil, fmt.Errorf("empty dns reply")
+		}
+
+		now := time.Now()
+		if ttl, cacheable := r.cacheableMsgTTL(reply); cacheable && r.cacheEpoch.Load() == epoch {
+			r.putMsgCacheEntry(dnsCacheKey{host: target, qType: qType}, reply, now, ttl)
+		}
+		return msgFlightResult{msg: reply, cachedAt: now}, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		flight := res.Val.(msgFlightResult)
+		return cloneCachedMsg(flight.msg, req, flight.cachedAt, time.Now()), nil
+	}
+}
+
+func (r *Resolver) cacheableMsgTTL(reply *dns.Msg) (time.Duration, bool) {
+	if reply == nil || reply.Truncated {
+		return 0, false
+	}
+	switch reply.Rcode {
+	case dns.RcodeSuccess:
+		if len(reply.Answer) == 0 {
+			return r.negativeTTLFromMsg(reply), true
+		}
+		var minTTL uint32
+		hasTTL := false
+		for _, rr := range reply.Answer {
+			if rr == nil {
+				continue
+			}
+			hdr := rr.Header()
+			if hdr == nil || hdr.Rrtype == dns.TypeOPT {
+				continue
+			}
+			if !hasTTL || hdr.Ttl < minTTL {
+				minTTL = hdr.Ttl
+				hasTTL = true
+			}
+		}
+		if !hasTTL {
+			return r.negativeTTLFromMsg(reply), true
+		}
+		return time.Duration(normalizeCacheTTL(minTTL)) * time.Second, true
+	case dns.RcodeNameError:
+		return r.negativeTTLFromMsg(reply), true
+	default:
+		return 0, false
+	}
+}
+
+func cloneCachedMsg(orig, req *dns.Msg, cachedAt, now time.Time) *dns.Msg {
+	clone := orig.Copy()
+	if req != nil {
+		clone.Id = req.Id
+		if len(req.Question) > 0 {
+			clone.Question = make([]dns.Question, len(req.Question))
+			copy(clone.Question, req.Question)
+		}
+	}
+	if !cachedAt.IsZero() && now.After(cachedAt) {
+		if elapsedSec := uint32(now.Sub(cachedAt) / time.Second); elapsedSec > 0 {
+			decrementRRSectionTTLs(clone.Answer, elapsedSec)
+			decrementRRSectionTTLs(clone.Ns, elapsedSec)
+			decrementRRSectionTTLs(clone.Extra, elapsedSec)
+		}
+	}
+	return clone
+}
+
+func decrementRRSectionTTLs(rrs []dns.RR, elapsedSec uint32) {
+	for _, rr := range rrs {
+		if rr == nil {
+			continue
+		}
+		hdr := rr.Header()
+		if hdr == nil || hdr.Rrtype == dns.TypeOPT {
+			continue
+		}
+		if hdr.Ttl > elapsedSec {
+			hdr.Ttl -= elapsedSec
+		} else if hdr.Ttl > 0 {
+			hdr.Ttl = 1
+		}
+	}
+}
+
 // LookupRecord resolves a single A or AAAA record through the shared DNS cache
 // and singleflight group, returning the resolved IP, remaining record TTL, and
 // DNS response code (RcodeSuccess for positive or NODATA, RcodeNameError for
@@ -815,6 +986,107 @@ func (r *Resolver) setNegativeCacheWithRcode(host string, qType uint16, ttl time
 	r.putCacheEntry(dnsCacheKey{host: host, qType: qType}, "", true, rcode, ttl)
 }
 
+func (r *Resolver) cacheLimit() int {
+	if r.Config != nil && r.Config.Limit.DNSCacheSize > 0 {
+		return r.Config.Limit.DNSCacheSize
+	}
+	return 10000
+}
+
+func (r *Resolver) getMsgCacheEntry(host string, qType uint16) (*msgCacheEntry, bool) {
+	key := dnsCacheKey{host: host, qType: qType}
+	now := time.Now()
+
+	r.cacheMu.RLock()
+	entry := r.msgCache[key]
+	if entry != nil && now.Before(entry.expiresAt) {
+		entry.lastAccessed.Store(now.UnixNano())
+		r.cacheMu.RUnlock()
+		return entry, true
+	}
+	r.cacheMu.RUnlock()
+	return nil, false
+}
+
+func (r *Resolver) getMsgCache(host string, qType uint16, req *dns.Msg) (*dns.Msg, bool) {
+	key := dnsCacheKey{host: host, qType: qType}
+	now := time.Now()
+
+	r.cacheMu.RLock()
+	entry := r.msgCache[key]
+	if entry != nil && now.Before(entry.expiresAt) {
+		entry.lastAccessed.Store(now.UnixNano())
+		msg := entry.msg
+		cachedAt := entry.cachedAt
+		r.cacheMu.RUnlock()
+		return cloneCachedMsg(msg, req, cachedAt, now), true
+	}
+	r.cacheMu.RUnlock()
+	return nil, false
+}
+
+func (r *Resolver) putMsgCacheEntry(key dnsCacheKey, msg *dns.Msg, now time.Time, ttl time.Duration) {
+	entry := &msgCacheEntry{
+		msg:       msg.Copy(),
+		cachedAt:  now,
+		expiresAt: now.Add(ttl),
+	}
+	entry.lastAccessed.Store(now.UnixNano())
+
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+
+	if r.msgCache == nil {
+		r.msgCache = make(map[dnsCacheKey]*msgCacheEntry)
+	}
+
+	limit := r.cacheLimit()
+	if _, exists := r.msgCache[key]; !exists && len(r.msgCache) >= limit {
+		r.evictMsgSampledLocked(now, limit)
+	}
+
+	r.msgCache[key] = entry
+}
+
+// evictMsgSampledLocked performs bounded O(1) sampled LRU eviction on msgCache under cacheMu.Lock.
+func (r *Resolver) evictMsgSampledLocked(now time.Time, limit int) {
+	const sampleLimit = 32
+	const maxIter = 64
+
+	var oldestKey dnsCacheKey
+	var oldestTime int64
+	hasOldest := false
+	sampled := 0
+	iters := 0
+
+	for k, v := range r.msgCache {
+		iters++
+		if !now.Before(v.expiresAt) {
+			delete(r.msgCache, k)
+			if len(r.msgCache) < limit {
+				return
+			}
+			if iters >= maxIter {
+				break
+			}
+			continue
+		}
+		t := v.lastAccessed.Load()
+		if !hasOldest || t < oldestTime {
+			oldestKey = k
+			oldestTime = t
+			hasOldest = true
+		}
+		sampled++
+		if sampled >= sampleLimit || iters >= maxIter {
+			break
+		}
+	}
+	if hasOldest {
+		delete(r.msgCache, oldestKey)
+	}
+}
+
 func (r *Resolver) putCacheEntry(key dnsCacheKey, ip string, negative bool, rcode int, ttl time.Duration) {
 	now := time.Now()
 	entry := &cacheEntry{
@@ -832,10 +1104,7 @@ func (r *Resolver) putCacheEntry(key dnsCacheKey, ip string, negative bool, rcod
 		r.cache = make(map[dnsCacheKey]*cacheEntry)
 	}
 
-	limit := 10000
-	if r.Config != nil && r.Config.Limit.DNSCacheSize > 0 {
-		limit = r.Config.Limit.DNSCacheSize
-	}
+	limit := r.cacheLimit()
 
 	if _, exists := r.cache[key]; !exists && len(r.cache) >= limit {
 		r.evictSampledLocked(now, limit)
@@ -945,6 +1214,7 @@ func (r *Resolver) FlushCache() {
 
 	r.cacheMu.Lock()
 	clear(r.cache)
+	clear(r.msgCache)
 	r.cacheMu.Unlock()
 
 	r.autoECSNetMu.Lock()

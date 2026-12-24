@@ -27,14 +27,18 @@ func resolveConfigPath(appDir string) string {
 // operating on a half-parsed config is how subtle misbehavior sneaks in. So we
 // fall back to the (possibly partial) config but log a clear warning first.
 func loadAppConfig() (*config.Config, string, error) {
-	appDir, err := config.EnsureConfig(false)
+	if _, err := config.EnsureConfig(false); err != nil {
+		return nil, "", fmt.Errorf("failed to initialize configuration: %w", err)
+	}
+
+	appDir, err := getAppDataDirFn()
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to initialize configuration: %w", err)
 	}
 
 	targetConfig := resolveConfigPath(appDir)
 
-	cfg, err := config.LoadConfig(targetConfig)
+	cfg, err := loadConfigFn(targetConfig)
 	if err != nil {
 		// cfg may still be non-nil (defaults + partial parse); surface the error
 		// loudly and proceed with the degraded config rather than crashing.

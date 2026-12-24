@@ -50,6 +50,7 @@ import com.xihale.snirect.ui.screens.HelpScreen
 import com.xihale.snirect.ui.screens.HomeScreen
 import com.xihale.snirect.ui.screens.LogsScreen
 import com.xihale.snirect.ui.screens.RiskSettingsScreen
+import com.xihale.snirect.ui.screens.RulesScreen
 import com.xihale.snirect.ui.screens.SettingsScreen
 import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectTheme
@@ -565,6 +566,9 @@ class MainActivity : AppCompatActivity() {
                         }
                         composable("dns") {
                             DnsScreen(navController = navController, repository = repository)
+                        }
+                        composable("rules") {
+                            RulesScreen(navController = navController, repository = repository)
                         }
                         composable("diagnostics") {
                             DiagnosticsScreen(navController = navController, repository = repository)

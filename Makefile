@@ -35,7 +35,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test test-android test-ios lint lint-android check-ios-deps core app debug release install run clean help
+        test test-android test-ios test-ios-go lint lint-workflows lint-scripts lint-android lint-ios check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -51,6 +51,8 @@ help:
 	@echo "  make release-cli     - 完整发布流程: 清理 -> 交叉编译 -> 生成校验和 (UPX=1 才压缩)"
 	@echo "  make test            - 运行全部 Go 单元测试"
 	@echo "  make lint            - 运行 golangci-lint 代码检查"
+	@echo "  make lint-workflows  - 运行 actionlint + shellcheck 检查 GitHub Actions workflow"
+	@echo "  make lint-scripts    - 运行 shellcheck 检查 scripts/*.sh"
 	@echo "  make check-ios-deps  - 检查 ./ios/core 是否意外引入 gVisor 依赖"
 	@echo ""
 	@echo "Android 指令:"
@@ -64,6 +66,8 @@ help:
 	@echo "  make run             - 安装并启动 Android 应用"
 	@echo ""
 	@echo "iOS 指令:"
+	@echo "  make test-ios-go     - 动态解析并运行 $(IOS_CORE_PKG) 依赖的全部仓库 Go 单元测试 (-race)"
+	@echo "  make lint-ios        - 运行 iOS SwiftLint 严格模式静态检查 (swiftlint lint --strict，需安装 swiftlint)"
 	@echo "  make test-ios        - 构建 Simulator XCFramework 并运行 iOS Swift 单元测试 (仅 macOS/Xcode)"
 	@echo ""
 	@echo "通用指令:"
@@ -136,6 +140,25 @@ lint-android:
 	@echo ">>> 运行 Android Lint..."
 	@cd $(ANDROID_DIR) && $(GRADLE) lintDebug
 
+lint-ios:
+	@if ! command -v swiftlint >/dev/null 2>&1; then \
+		echo "ERROR: swiftlint is not installed or not on PATH." >&2; \
+		echo "Install it on macOS with 'brew install swiftlint' or download portable_swiftlint.zip from https://github.com/realm/SwiftLint/releases." >&2; \
+		exit 1; \
+	fi
+	@echo ">>> 运行 iOS SwiftLint (strict)..."
+	swiftlint lint --strict --config .swiftlint.yml
+
+test-ios-go:
+	@echo ">>> 解析并运行 $(IOS_CORE_PKG) 依赖的全部仓库 Go 单元测试 (-race)..."
+	@deps=$$(go list -deps $(IOS_CORE_PKG)) || exit 1; \
+	pkgs=$$(printf '%s\n' "$$deps" | awk -v mod="$(MODULE)" '$$0 == mod || index($$0, mod "/") == 1') || exit 1; \
+	if [ -z "$$pkgs" ]; then \
+		echo "ERROR: failed to resolve Go packages for $(IOS_CORE_PKG) under $(MODULE)." >&2; \
+		exit 1; \
+	fi; \
+	go test -v -race $$pkgs
+
 test-ios:
 	@if [ "$$(uname -s)" != "Darwin" ]; then \
 		echo "ERROR: make test-ios requires macOS with Xcode and an iOS Simulator runtime." >&2; \
@@ -162,6 +185,17 @@ test-ios:
 lint:
 	@echo ">>> 运行 golangci-lint..."
 	GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
+
+lint-workflows:
+	@echo ">>> 运行 actionlint..."
+	@command -v actionlint >/dev/null 2>&1 || { echo "ERROR: actionlint not found in PATH" >&2; exit 1; }
+	@command -v shellcheck >/dev/null 2>&1 || { echo "ERROR: shellcheck not found in PATH (required by actionlint)" >&2; exit 1; }
+	actionlint -shellcheck "$$(command -v shellcheck)"
+
+lint-scripts:
+	@echo ">>> 运行 shellcheck..."
+	@command -v shellcheck >/dev/null 2>&1 || { echo "ERROR: shellcheck not found in PATH" >&2; exit 1; }
+	shellcheck scripts/*.sh
 
 check-ios-deps:
 	@echo ">>> 检查 $(IOS_CORE_PKG) zero-gVisor 依赖约束..."

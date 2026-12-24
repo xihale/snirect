@@ -907,7 +907,7 @@ struct DNSSettingsView: View {
     }
 }
 
-fileprivate struct EditorRequest: Identifiable {
+private struct EditorRequest: Identifiable {
     let id = UUID()
     let index: Int?
     let initialValue: String
@@ -921,12 +921,12 @@ fileprivate extension Array {
     }
 }
 
-fileprivate enum EditorInputStyle {
+private enum EditorInputStyle {
     case numeric
     case monospaced(UIKeyboardType)
 }
 
-fileprivate struct ValidatedEditorOutcome<Value> {
+private struct ValidatedEditorOutcome<Value> {
     let value: Value?
     let errorMessage: String?
 
@@ -950,7 +950,7 @@ extension ValidatedEditorOutcome where Value == String {
     }
 }
 
-fileprivate struct ValidatedTextEditorSheet<Value>: View {
+private struct ValidatedTextEditorSheet<Value>: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
     @FocusState private var isFocused: Bool
