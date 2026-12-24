@@ -127,12 +127,11 @@ var certRemoveCmd = &cobra.Command{
 	Aliases: []string{"remove"},
 	Short:   "Remove root CA from system trust store",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		_, appDir, err := loadAppConfigFn()
+		_, _, err := loadAppConfigFn()
 		if err != nil {
 			return err
 		}
-		p := certPath(appDir)
-		if err := sysproxy.UninstallCert(p); err != nil {
+		if err := sysproxy.UninstallCert(); err != nil {
 			return fmt.Errorf("remove failed: %w\n\nYou may need to remove it manually via system certificate manager", err)
 		}
 

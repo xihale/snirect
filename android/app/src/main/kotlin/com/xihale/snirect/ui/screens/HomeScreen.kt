@@ -46,6 +46,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavController
 import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.MainViewModel
@@ -229,19 +232,6 @@ fun HomeScreen(
             val filterMode by repository.filterMode.collectAsState(initial = ConfigRepository.FILTER_MODE_NONE)
             val whitelistPackages by repository.whitelistPackages.collectAsState(initial = emptySet())
             val autoExcludedPackages by repository.autoExcludedPackages.collectAsState(initial = emptySet())
-            var uptimeElapsedMs by remember { mutableStateOf<Long?>(null) }
-
-            LaunchedEffect(vpnUiState, sessionStartElapsedMs) {
-                val startMs = sessionStartElapsedMs
-                if (vpnUiState is VpnUiState.Running && startMs != null) {
-                    while (true) {
-                        uptimeElapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
-                        delay(1_000L)
-                    }
-                } else {
-                    uptimeElapsedMs = null
-                }
-            }
 
             val failedReason = (vpnUiState as? VpnUiState.Failed)?.reason
             var lastFailedReason by remember { mutableStateOf("") }
@@ -285,7 +275,8 @@ fun HomeScreen(
             HomeStatusSummaryCard(
                 runMode = effectiveMode,
                 proxyEndpoint = proxyEndpoint,
-                uptimeElapsedMs = uptimeElapsedMs,
+                isVpnRunning = vpnUiState is VpnUiState.Running,
+                sessionStartElapsedMs = sessionStartElapsedMs,
                 filterMode = filterMode,
                 whitelistPackages = whitelistPackages,
                 autoExcludedPackages = autoExcludedPackages,
@@ -646,7 +637,8 @@ private fun CaCertificateCard(
 private fun HomeStatusSummaryCard(
     runMode: String,
     proxyEndpoint: String,
-    uptimeElapsedMs: Long?,
+    isVpnRunning: Boolean,
+    sessionStartElapsedMs: Long?,
     filterMode: Int,
     whitelistPackages: Set<String>,
     autoExcludedPackages: Set<String>,
@@ -659,13 +651,10 @@ private fun HomeStatusSummaryCard(
     } else {
         stringResource(R.string.option_mode_vpn)
     }
-    val uptimeText = uptimeElapsedMs?.let(::formatSessionUptime) ?: "—"
-    val effectiveCount = effectiveWhitelistCount(whitelistPackages, autoExcludedPackages)
-    val whitelistFallback = isWhitelistGlobalFallback(
-        filterMode = filterMode,
-        whitelistPackages = whitelistPackages,
-        autoExcludedPackages = autoExcludedPackages
-    )
+    val effectiveCount = remember(whitelistPackages, autoExcludedPackages) {
+        effectiveWhitelistCount(whitelistPackages, autoExcludedPackages)
+    }
+    val whitelistFallback = filterMode == ConfigRepository.FILTER_MODE_WHITELIST && effectiveCount == 0
     val baseFilterSummary = when {
         whitelistFallback -> stringResource(R.string.home_filter_summary_whitelist_fallback)
         filterMode == ConfigRepository.FILTER_MODE_WHITELIST -> stringResource(
@@ -729,15 +718,9 @@ private fun HomeStatusSummaryCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Text(
-                    text = uptimeText,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    fontWeight = FontWeight.Medium,
-                    color = if (uptimeElapsedMs != null) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                SessionUptimeText(
+                    isVpnRunning = isVpnRunning,
+                    sessionStartElapsedMs = sessionStartElapsedMs
                 )
             }
 
@@ -812,6 +795,61 @@ private fun HomeStatusSummaryCard(
     }
 }
 
+@Composable
+private fun SessionUptimeText(
+    isVpnRunning: Boolean,
+    sessionStartElapsedMs: Long?
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var uptimeElapsedMs by remember(isVpnRunning, sessionStartElapsedMs) {
+        mutableStateOf(
+            if (isVpnRunning && sessionStartElapsedMs != null) {
+                (SystemClock.elapsedRealtime() - sessionStartElapsedMs).coerceAtLeast(0L)
+            } else {
+                null
+            }
+        )
+    }
+
+    LaunchedEffect(lifecycleOwner, isVpnRunning, sessionStartElapsedMs) {
+        if (!isVpnRunning || sessionStartElapsedMs == null) {
+            uptimeElapsedMs = null
+            return@LaunchedEffect
+        }
+        collectSessionUptimeTicks(
+            lifecycle = lifecycleOwner.lifecycle,
+            sessionStartElapsedMs = sessionStartElapsedMs,
+            onTick = { uptimeElapsedMs = it }
+        )
+    }
+
+    Text(
+        text = uptimeElapsedMs?.let(::formatSessionUptime) ?: "—",
+        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+        fontWeight = FontWeight.Medium,
+        color = if (uptimeElapsedMs != null) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    )
+}
+
+internal suspend fun collectSessionUptimeTicks(
+    lifecycle: Lifecycle,
+    sessionStartElapsedMs: Long,
+    elapsedRealtimeProvider: () -> Long = SystemClock::elapsedRealtime,
+    tickIntervalMs: Long = 1_000L,
+    onTick: (Long) -> Unit
+) {
+    lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+        while (true) {
+            onTick((elapsedRealtimeProvider() - sessionStartElapsedMs).coerceAtLeast(0L))
+            delay(tickIntervalMs)
+        }
+    }
+}
+
 internal fun formatSessionUptime(elapsedMs: Long): String {
     val totalSeconds = elapsedMs.coerceAtLeast(0L) / 1_000L
     val hours = totalSeconds / 3_600L
@@ -827,7 +865,7 @@ internal fun formatSessionUptime(elapsedMs: Long): String {
 internal fun effectiveWhitelistCount(
     whitelistPackages: Set<String>,
     autoExcludedPackages: Set<String>
-): Int = (whitelistPackages - autoExcludedPackages).size
+): Int = whitelistPackages.count { it !in autoExcludedPackages }
 
 internal fun isWhitelistGlobalFallback(
     filterMode: Int,
