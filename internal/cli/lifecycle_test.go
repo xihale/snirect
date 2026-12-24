@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/xihale/snirect/internal/cert"
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
 )
@@ -347,5 +350,38 @@ func TestRunProxyLoop_RealProxyServer_LifecycleHooksAndZeroIdleWakeups(t *testin
 		}
 	case <-time.After(time.Second):
 		t.Fatal("runProxyLoop did not exit on SIGTERM")
+	}
+}
+
+func TestProxyEnvCleanup_FlushesShutdownLogs(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "shutdown.log")
+	logger.SetConsoleEnabled(false)
+	t.Cleanup(func() {
+		_ = logger.Close()
+		logger.SetConsoleEnabled(true)
+	})
+	if err := logger.SetOutput(logPath); err != nil {
+		t.Fatalf("logger.SetOutput() error = %v", err)
+	}
+
+	srv := &fakeLifecycleProxy{}
+	proxyErr := make(chan error, 1)
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+
+	stopSig <- syscall.SIGTERM
+	if err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, 0); err != nil {
+		t.Fatalf("runProxyLoop() error = %v", err)
+	}
+
+	env := &ProxyEnv{}
+	env.Cleanup()
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", logPath, err)
+	}
+	if !strings.Contains(string(data), "shutting down") {
+		t.Fatalf("expected shutdown log line to be flushed to %s, got %q", logPath, string(data))
 	}
 }

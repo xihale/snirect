@@ -39,8 +39,9 @@ func New() *Client {
 		Rules:   r,
 		APIBase: defaultAPIBase,
 		HTTP: &http.Client{
-			Timeout:   0, // callers bound the whole op with context
-			Transport: newTransport(r),
+			Timeout:       0, // callers bound the whole op with context
+			Transport:     newTransport(r),
+			CheckRedirect: checkHTTPSRedirect,
 		},
 	}
 }
@@ -49,7 +50,7 @@ func newTransport(r *rules.Rules) *http.Transport {
 	return &http.Transport{
 		Proxy:             nil, // never inherit HTTP_PROXY (loop / chicken-egg)
 		ForceAttemptHTTP2: false,
-		DialContext:       keepalive.NewNoKeepAliveDialer(30 * time.Second).DialContext,
+		DialContext:       rejectPlaintextDial,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialTLS(ctx, r, addr)
 		},
@@ -106,6 +107,9 @@ func (c *Client) roundTrip(req *http.Request) (*http.Response, error) {
 func (c *Client) get(ctx context.Context, rawURL, userAgent string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireHTTPSURL(req.URL); err != nil {
 		return nil, err
 	}
 	if userAgent == "" {

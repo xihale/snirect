@@ -57,6 +57,7 @@ func (env *ProxyEnv) Cleanup() {
 	if env.certMgr != nil {
 		env.certMgr.Close()
 	}
+	_ = logger.Flush()
 }
 
 func (env *ProxyEnv) enableSystemProxy(cmd *cobra.Command, port int) {
