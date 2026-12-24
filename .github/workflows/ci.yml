@@ -134,11 +134,4 @@ jobs:
         run: go mod download
 
       - name: Run iOS Unit Tests
-        run: |
-          set -o pipefail
-          if ! make test-ios 2>&1 | tee /tmp/test-ios.log; then
-            { grep -E "(error:|FAILED|Executed |fatal|dyld|Library not loaded|ld:)" /tmp/test-ios.log || true; tail -n 25 /tmp/test-ios.log; } | tail -n 30 | while IFS= read -r line; do
-              echo "::error::${line}"
-            done
-            exit 1
-          fi
+        run: make test-ios
