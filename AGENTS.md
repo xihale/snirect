@@ -6,7 +6,7 @@ For repository architecture, module index, and entry points, see `CODEMAP.md`. F
 
 ## Local CI Verification Commands
 
-Before committing or opening a pull request, run the relevant local verification checks matching `.github/workflows/ci.yml` (`lint`, `test`, `build`, and `android-unit-tests` jobs):
+Before committing or opening a pull request, run the relevant local verification checks matching `.github/workflows/ci.yml` (`lint`, `test`, `build`, `android-unit-tests`, and `ios-unit-tests` jobs):
 
 ```bash
 # Check Go formatting (must produce empty output)
@@ -24,6 +24,9 @@ make test
 # Run Android Kotlin unit tests (./gradlew testDebugUnitTest, JUnit + Robolectric)
 make test-android
 
+# Run iOS Swift unit tests on an iOS Simulator (macOS + Xcode only)
+make test-ios
+
 # Run golangci-lint (govet, ineffassign, staticcheck, unused, misspell, and gofmt)
 make lint
 
@@ -40,11 +43,12 @@ GOOS=android GOARCH=arm64 go build ./android/bindings/...
 - `make crossAll` cross-compiles all 6 desktop CLI targets (`linux`/`darwin`/`windows` × `amd64`/`arm64`) into `dist/`. Run `make clean-dist` afterwards if you do not want to leave build artifacts in `dist/`.
 - The `build` job also runs `make check-ios-deps` (iOS zero-gVisor dependency check) and the Android bindings compile check above.
 
-For iOS-focused changes, also run the targeted race tests from `.github/workflows/release-ios.yml`:
+For iOS-focused changes, also run the targeted race tests and Swift unit tests from `.github/workflows/release-ios.yml`:
 
 ```bash
 go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
 make check-ios-deps
+make test-ios # macOS + Xcode only
 ```
 
 ### Android Unit Tests (`make test-android`)
@@ -53,6 +57,12 @@ make check-ios-deps
 - Requires JDK 17+ and the Android SDK (`compileSdk 36`).
 - Does **not** require building `android/app/libs/core.aar` with `gomobile` first: when `core.aar` is absent, `android/app/build.gradle` adds a compile-only dependency on `:core-stub` (`android/core-stub/`), which provides the `core.Core`, `core.EngineCallbacks`, and `core.UpdateInfo` signatures and is never packaged into APKs. When `core.aar` is present (e.g. after `make core`), `:core-stub` is omitted automatically.
 - Keep `android/gradle.properties` build cache (`org.gradle.caching=true`) and configuration cache (`org.gradle.configuration-cache=true`) settings intact.
+
+### iOS Unit Tests (`make test-ios`)
+
+- Runs `./scripts/build_ios_core.sh --simulator` to build the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework`, then executes `xcodebuild test -scheme SnirectApp-Package` against an available iOS 17+ iPhone Simulator (running both `SnirectCoreTests` and `SnirectTests`).
+- Requires macOS with Xcode, the `iphonesimulator` SDK, an available iOS 17+ iPhone Simulator runtime, Go (matching `go.mod`), and `python3`. Override the auto-selected simulator with `IOS_SIMULATOR_DESTINATION='platform=iOS Simulator,name=...'`.
+- Does **not** affect release IPA packaging: `scripts/build_ios_core.sh` defaults to building only the `ios-arm64` device slice, and `scripts/package_ios_ipa.sh` rebuilds the device-only `SnirectCoreGo.xcframework` before packaging.
 
 ### Go Toolchain Note (`make lint`)
 
@@ -86,18 +96,21 @@ pre-commit run --all-files
 
 ## CI Workflows
 
-- **`.github/workflows/ci.yml`** runs four parallel jobs on `ubuntu-latest` — triggered on pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags), pull requests targeting `main`, and `workflow_dispatch` (concurrency cancels in-progress runs on non-`main` refs):
-  - `lint`: `golangci-lint` (`v2.12.2`).
-  - `test`: `make test`.
-  - `build`: `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
-  - `android-unit-tests`: Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` in `android/`.
+- **`.github/workflows/ci.yml`** runs five parallel jobs — four on `ubuntu-latest` and one on `macos-15` — triggered on pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags), pull requests targeting `main`, and `workflow_dispatch` (concurrency cancels in-progress runs on non-`main` refs):
+  - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`).
+  - `test` (`ubuntu-latest`): `make test`.
+  - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
+  - `android-unit-tests` (`ubuntu-latest`): Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` in `android/`.
+  - `ios-unit-tests` (`macos-15`): Go setup with module caching and `make test-ios` (builds the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework` and runs `xcodebuild test -scheme SnirectApp-Package` for `SnirectCoreTests` and `SnirectTests`).
 - **`.github/workflows/release-android.yml`** runs on `android-v*` tags and `workflow_dispatch`:
   - Runs Go unit tests (`make test`), enables `gradle/actions/setup-gradle@v4`, and runs `./gradlew testDebugUnitTest` before assembling `arm64` and `x86_64` release APKs, checksums, and GitHub Artifact Attestations.
+- **`.github/workflows/release-ios.yml`** runs on `ios-v*` tags and `workflow_dispatch`:
+  - Runs on `macos-15` with read-only permissions on `build` (`contents: read`): executes targeted Go race tests (`./internal/update ./internal/cert ./internal/proxy ./ios/core`), `make check-ios-deps`, and `make test-ios` before installing `xtool` and packaging the unsigned `arm64` IPA via `./scripts/package_ios_ipa.sh`.
 
 ## Guardrails
 
 - Do not weaken linter rules in `.golangci.yml` or remove `-race` from `make test` in `Makefile`.
-- Keep `.github/workflows/ci.yml` free of `paths-ignore` so required branch-protection checks (`Lint`, `Test`, `Build`, `Android Unit Tests`) always report on pull requests.
+- Keep `.github/workflows/ci.yml` free of `paths-ignore` so required branch-protection checks (`Lint`, `Test`, `Build`, `Android Unit Tests`, and `iOS Unit Tests`) always report on pull requests.
 - Keep `AGENTS.md`, `docs/build.md`, and `.github/workflows/ci.yml` aligned whenever CI triggers or checks change.
 
 ## Key Invariants

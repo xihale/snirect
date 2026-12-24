@@ -37,6 +37,9 @@ jobs:
           go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
           make check-ios-deps
 
+      - name: Run iOS Unit Tests
+        run: make test-ios
+
       - name: Install xtool
         run: |
           brew install xtool-org/tap/xtool

@@ -115,3 +115,23 @@ jobs:
       - name: Run Android Unit Tests
         working-directory: android
         run: ./gradlew testDebugUnitTest
+
+  ios-unit-tests:
+    name: iOS Unit Tests
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: Run iOS Unit Tests
+        run: make test-ios

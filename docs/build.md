@@ -41,14 +41,17 @@ Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 
 
 ## iOS
 
-前置：Go 1.25.5+、[`xtool`](https://xtool.sh)（macOS 可通过 `brew install xtool-org/tap/xtool` 安装）、`zip`、`strip`（macOS 由 `xcrun` 提供，Linux 使用 `llvm-strip`）以及 `python3`（用于写入 `CFBundleShortVersionString`）。
+前置：Go 1.25.5+、[`xtool`](https://xtool.sh)（macOS 可通过 `brew install xtool-org/tap/xtool` 安装）、`zip`、`strip`（macOS 由 `xcrun` 提供，Linux 使用 `llvm-strip`）以及 `python3`（用于写入 `CFBundleShortVersionString` 与选择 iOS Simulator）。运行 Swift 单元测试（`make test-ios`）还需 macOS、Xcode（含 `iphonesimulator` SDK）与可用的 iOS 17+ iPhone Simulator 运行时。
 
 本地测试与 zero-gVisor 依赖检查（确保 `ios/core` 不引入 gVisor）：
 
 ```bash
 go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
 make check-ios-deps
+make test-ios  # 仅 macOS/Xcode：构建 ios-arm64-simulator XCFramework 并运行 SnirectCoreTests 与 SnirectTests
 ```
+
+`make test-ios` 会自动选择可用的 iOS 17+ iPhone Simulator（也可通过 `IOS_SIMULATOR_DESTINATION='platform=iOS Simulator,name=...'` 覆盖）；底层调用 `./scripts/build_ios_core.sh --simulator`（另支持 `--with-simulator` 同时产出真机与模拟器双 slice，默认无参数仍仅构建 `ios-arm64` 真机 slice）。
 
 本地构建并打包未签名 `arm64` IPA（自动先执行 `scripts/build_ios_core.sh` 编译 `SnirectCoreGo.xcframework`，再用 `xtool dev build -c release` 构建 `Snirect.app`、剥离符号、校验 `@rpath` 并产出 `dist/snirect-ios-arm64-*.ipa` 与 `.sha256`）：
 
@@ -64,8 +67,8 @@ make check-ios-deps
 
 - **CLI**：推送 `v*`（如 `v0.5.0`）→ [release-cli.yml](../.github/workflows/release-cli.yml)：运行测试、交叉编译 6 平台二进制、生成 `checksums.txt`、签发 GitHub Artifact Attestations 构建溯源证明并发布到 GitHub Releases，随后同步更新 AUR（`snirect` / `snirect-bin`）。默认关闭 UPX，手动触发 workflow 时可勾选启用。
 - **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：先运行 Go 单元测试（`make test`）和 Android 单元测试（`./gradlew testDebugUnitTest`，启用 Gradle 缓存），通过后再分别构建 `arm64` 与 `x86_64` Release APK（配置了仓库签名 Secrets 时自动签名）、生成校验和与 GitHub Artifact Attestations 后挂到 Releases。
-- **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上运行 Go 核心测试与 zero-gVisor 检查，安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 构建未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256`，签发 GitHub Artifact Attestations 后发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
-- **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`）、`test`（单元测试）、`build`（`make check-ios-deps`（iOS zero-gVisor 依赖检查）、6 平台交叉编译及 `android/bindings` 编译检查）与 `android-unit-tests`（`./gradlew testDebugUnitTest`，启用 Gradle 缓存）四个 job。
+- **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上依次运行 Go 核心测试、zero-gVisor 检查与 Swift 单元测试（`make test-ios`），全部通过后再安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 重新构建仅含 `ios-arm64` 真机 slice 的未签名 IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256`，签发 GitHub Artifact Attestations 后发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
+- **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`）、`test`（Go 单元测试）、`build`（`make check-ios-deps`、6 平台交叉编译及 `android/bindings` 编译检查）、`android-unit-tests`（`./gradlew testDebugUnitTest`，启用 Gradle 缓存）与 `ios-unit-tests`（`macos-15`，`make test-ios` 运行 `SnirectCoreTests` 与 `SnirectTests`）五个 job。
 
 三端分别通过 `scripts/git_version.sh 'v*'`、`scripts/git_version.sh 'android-v*'` 与 `ios-v*` tag（由 `scripts/package_ios_ipa.sh` 解析）推导版本号，互不干扰。
 
