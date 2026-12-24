@@ -35,7 +35,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test test-android test-ios lint lint-android check-ios-deps core app debug release install run clean help
+        test test-android test-ios lint lint-android lint-ios check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -64,6 +64,7 @@ help:
 	@echo "  make run             - 安装并启动 Android 应用"
 	@echo ""
 	@echo "iOS 指令:"
+	@echo "  make lint-ios        - 运行 iOS SwiftLint 严格模式静态检查 (swiftlint lint --strict，需安装 swiftlint)"
 	@echo "  make test-ios        - 构建 Simulator XCFramework 并运行 iOS Swift 单元测试 (仅 macOS/Xcode)"
 	@echo ""
 	@echo "通用指令:"
@@ -135,6 +136,15 @@ test-android:
 lint-android:
 	@echo ">>> 运行 Android Lint..."
 	@cd $(ANDROID_DIR) && $(GRADLE) lintDebug
+
+lint-ios:
+	@if ! command -v swiftlint >/dev/null 2>&1; then \
+		echo "ERROR: swiftlint is not installed or not on PATH." >&2; \
+		echo "Install it on macOS with 'brew install swiftlint' or download portable_swiftlint.zip from https://github.com/realm/SwiftLint/releases." >&2; \
+		exit 1; \
+	fi
+	@echo ">>> 运行 iOS SwiftLint (strict)..."
+	swiftlint lint --strict --config .swiftlint.yml
 
 test-ios:
 	@if [ "$$(uname -s)" != "Darwin" ]; then \
