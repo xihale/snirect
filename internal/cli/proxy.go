@@ -65,7 +65,7 @@ var proxyOnCmd = &cobra.Command{
 				if probe.err != "" {
 					fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: unable to verify listener on port %d (%s); proceeding\n", port, probe.err)
 				} else if !probe.occupied {
-					return fmt.Errorf("Snirect is not listening on port %d; refusing to enable system proxy to avoid breaking traffic (start Snirect with `snirect run` or pass `--force` to override)", port)
+					return fmt.Errorf("snirect is not listening on port %d; refusing to enable system proxy to avoid breaking traffic (start Snirect with `snirect run` or pass `--force` to override)", port)
 				} else if probe.owner != "" && !looksLikeSnirect(probe.owner) {
 					return fmt.Errorf("port %d is in use by %q, not snirect; refusing to enable system proxy (stop the conflicting process, change server.port, or pass `--force` to override)", port, probe.owner)
 				}
