@@ -39,9 +39,21 @@ func IsLegacyDefaultPAC(data []byte) bool {
 	return hex.EncodeToString(sum[:]) == legacyDefaultPACSHA256
 }
 
+// cloneDefaultConfig returns a deep copy of PreparsedDefaultConfig so that
+// TOML decoding cannot overwrite elements of the shared default slices.
+func cloneDefaultConfig() Config {
+	cfg := PreparsedDefaultConfig
+	cfg.CheckHostnameAllow = append([]string(nil), cfg.CheckHostnameAllow...)
+	cfg.DNS.Nameserver = append([]string(nil), cfg.DNS.Nameserver...)
+	cfg.DNS.BootstrapDNS = append([]string(nil), cfg.DNS.BootstrapDNS...)
+	cfg.Rules.Exclude = append([]string(nil), cfg.Rules.Exclude...)
+	cfg.Rules.UpstreamURLs = append([]string(nil), cfg.Rules.UpstreamURLs...)
+	return cfg
+}
+
 // LoadConfig loads configuration from a file.
 func LoadConfig(path string) (*Config, error) {
-	cfg := PreparsedDefaultConfig
+	cfg := cloneDefaultConfig()
 
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
