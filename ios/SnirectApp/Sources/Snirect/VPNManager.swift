@@ -748,7 +748,6 @@ final class VPNManager: ObservableObject {
     private var hasTunnelIPCChannel: Bool {
         providerMessageSender != nil || (manager?.connection is NETunnelProviderSession)
     }
-
     private func sendTunnelCommand(_ command: String, timeoutSeconds: TimeInterval? = nil) async -> Data? {
         if let providerMessageSender {
             guard let timeoutSeconds, timeoutSeconds > 0 else {
