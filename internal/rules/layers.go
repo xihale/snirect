@@ -607,8 +607,16 @@ func mergeOverlays(base, top *Overlay) *Overlay {
 	return out
 }
 
-// Reload atomically replaces the rule maps and rebuilds tries under r.mu.
-// Active readers (ProxyServer, DNS Resolver) immediately observe the new rules.
+// Reload atomically replaces the rule maps, layer metadata, and lookup tries
+// under r.mu so active readers (ProxyServer, DNS Resolver) immediately observe
+// the new rules without stalling on trie construction.
+//
+// When next has already been initialized (e.g. returned by Compose or
+// LoadLayered), Reload reuses its pre-built tries directly. Otherwise, tries
+// are built and nil maps normalized before acquiring r.mu.
+//
+// Callers must treat next as transferred and immutable after calling Reload,
+// as r aliases next's rule maps, slices, layer maps, and pre-built tries.
 func (r *Rules) Reload(next *Rules) {
 	if r == nil || next == nil || r == next {
 		return
@@ -618,13 +626,30 @@ func (r *Rules) Reload(next *Rules) {
 	hosts := next.Hosts
 	cert := next.CertVerify
 	ignore := next.IgnoreExpiry
-	exclude := append([]string(nil), next.Exclude...)
+	exclude := next.Exclude
 	alterLayers := next.alterLayers
 	hostsLayers := next.hostsLayers
 	certLayers := next.certLayers
 	ignoreLayers := next.ignoreLayers
-	activeLayers := append([]RuleLayer(nil), next.activeLayers...)
+	activeLayers := next.activeLayers
+	initialized := next.initialized
+	var idx compiledIndexes
+	if initialized {
+		idx = compiledIndexes{
+			alterIdx:    next.alterIdx,
+			certIdx:     next.certIdx,
+			hostsIdx:    next.hostsIdx,
+			ignoreIdx:   next.ignoreIdx,
+			excludeIdx:  next.excludeIdx,
+			hasExcludes: next.hasExcludes,
+		}
+	}
 	next.mu.RUnlock()
+
+	if !initialized {
+		alter, cert, hosts, ignore = normalizeRuleMaps(alter, cert, hosts, ignore)
+		idx = buildRuleIndexes(alter, cert, hosts, ignore, exclude)
+	}
 
 	r.mu.Lock()
 	r.AlterHostname = alter
@@ -637,7 +662,13 @@ func (r *Rules) Reload(next *Rules) {
 	r.certLayers = certLayers
 	r.ignoreLayers = ignoreLayers
 	r.activeLayers = activeLayers
-	r.initLocked()
+	r.alterIdx = idx.alterIdx
+	r.certIdx = idx.certIdx
+	r.hostsIdx = idx.hostsIdx
+	r.ignoreIdx = idx.ignoreIdx
+	r.excludeIdx = idx.excludeIdx
+	r.hasExcludes = idx.hasExcludes
+	r.initialized = true
 	r.mu.Unlock()
 }
 
@@ -698,54 +729,6 @@ func (r *Rules) Snapshot() RulesSnapshot {
 		snap.IgnoreLayers[k] = v
 	}
 	return snap
-}
-
-func (idx *ruleIndex[T]) lookupWithPattern(host string) (T, string, bool) {
-	var zero T
-	if host == "" {
-		return zero, "", false
-	}
-	if v, ok := idx.exact[host]; ok {
-		return v, host, true
-	}
-	if idx.root == nil {
-		return zero, "", false
-	}
-
-	node := idx.root
-	bestRank := len(idx.items)
-	if node.anyRank >= 0 && node.anyRank < bestRank {
-		bestRank = node.anyRank
-	}
-	if node.dotRank >= 0 && host[len(host)-1] == '.' && node.dotRank < bestRank {
-		bestRank = node.dotRank
-	}
-
-	for k := len(host) - 1; k >= 0; k-- {
-		c := host[k]
-		if node.oneChild != nil && node.oneByte == c {
-			node = node.oneChild
-		} else if node.ascii != nil && c < 128 {
-			node = node.ascii[c]
-		} else {
-			node = node.findNonASCII(c)
-		}
-		if node == nil {
-			break
-		}
-		if node.anyRank >= 0 && node.anyRank < bestRank {
-			bestRank = node.anyRank
-		}
-		if node.dotRank >= 0 && (k == 0 || host[k-1] == '.') && node.dotRank < bestRank {
-			bestRank = node.dotRank
-		}
-	}
-
-	if bestRank < len(idx.items) {
-		item := idx.items[bestRank]
-		return item.value, item.pattern, true
-	}
-	return zero, "", false
 }
 
 func layerRank(l RuleLayer) int {

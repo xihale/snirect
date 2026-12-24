@@ -48,21 +48,11 @@ object SnirectServiceController {
         }
 
     fun startServiceForMode(context: Context, mode: String) {
-        val intent = startIntent(context, mode)
-        if (isProxyMode(mode)) {
-            ContextCompat.startForegroundService(context, intent)
-        } else {
-            context.startService(intent)
-        }
+        ContextCompat.startForegroundService(context, startIntent(context, mode))
     }
 
     fun restartServiceForMode(context: Context, mode: String) {
-        val intent = restartIntent(context, mode)
-        if (isProxyMode(mode)) {
-            ContextCompat.startForegroundService(context, intent)
-        } else {
-            context.startService(intent)
-        }
+        ContextCompat.startForegroundService(context, restartIntent(context, mode))
     }
 
     fun stopServiceForMode(context: Context, mode: String) {
