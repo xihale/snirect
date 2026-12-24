@@ -10,6 +10,13 @@
     <string name="action_view_logs">View Logs</string>
     <string name="action_dismiss_error">Dismiss error</string>
 
+    <!-- VPN Notification -->
+    <string name="notification_channel_vpn">VPN Service</string>
+    <string name="notification_vpn_active">VPN is active</string>
+    <string name="notification_vpn_paused">VPN is paused</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+
     <!-- Main Screen -->
     <string name="action_connect">Connect</string>
     <string name="action_disconnect">Disconnect</string>

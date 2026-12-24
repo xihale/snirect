@@ -10,6 +10,13 @@
     <string name="action_view_logs">查看日志</string>
     <string name="action_dismiss_error">关闭错误提示</string>
 
+    <!-- VPN 通知 -->
+    <string name="notification_channel_vpn">VPN 服务</string>
+    <string name="notification_vpn_active">VPN 正在运行</string>
+    <string name="notification_vpn_paused">VPN 已暂停</string>
+    <string name="action_pause">暂停</string>
+    <string name="action_resume">恢复</string>
+
     <!-- Main Screen -->
     <string name="action_connect">连接</string>
     <string name="action_disconnect">断开</string>
