@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -341,74 +340,6 @@ func runClashExport(cmd *cobra.Command, args []string) error {
 	suffixes, exacts := r.ExportDomains()
 	fmt.Fprint(cmd.OutOrStdout(), rules.FormatClash(suffixes, exacts, rulesClashPolicy))
 	return nil
-}
-
-func printMatchResult(w io.Writer, r *rules.Rules, host string) {
-	res := r.Inspect(host)
-
-	if res.Excluded {
-		fmt.Fprintf(w, "Host:         <excluded>\n")
-		fmt.Fprintf(w, "SNI:          <unchanged>\n")
-		fmt.Fprintf(w, "CertVerify:   default (true)\n")
-		fmt.Fprintf(w, "IgnoreExpiry: false\n")
-		fmt.Fprintf(w, "Layer:        %s (pattern: %s)\n", rules.LayerExcluded, res.ExcludePattern)
-		return
-	}
-
-	var hostTarget string
-	if res.IP.Matched {
-		hostTarget = fmt.Sprintf("%s [%s]", res.IP.Value, res.IP.Layer)
-	} else if ips, err := net.LookupHost(host); err == nil && len(ips) > 0 {
-		hostTarget = fmt.Sprintf("%s (dns)", ips[0])
-	} else {
-		hostTarget = "<unresolved>"
-	}
-
-	var sniTarget string
-	if res.SNI.Matched {
-		val := res.SNI.Value
-		if val == "" {
-			val = "<stripped>"
-		}
-		sniTarget = fmt.Sprintf("%s [%s]", val, res.SNI.Layer)
-	} else {
-		sniTarget = "<unchanged>"
-	}
-
-	var certVerifyTarget string
-	if res.CertVerify.Matched {
-		pol := res.CertVerify.Value
-		var val string
-		switch {
-		case pol.Strict:
-			val = "strict"
-		case len(pol.Allowed) > 0:
-			val = strings.Join(pol.Allowed, ", ")
-		case pol.Enabled:
-			val = "true"
-		default:
-			val = "false"
-		}
-		certVerifyTarget = fmt.Sprintf("%s [%s]", val, res.CertVerify.Layer)
-	} else {
-		certVerifyTarget = "default (true)"
-	}
-
-	ignoreStr := fmt.Sprintf("%v", res.IgnoreExpiry.Value)
-	if res.IgnoreExpiry.Matched {
-		ignoreStr = fmt.Sprintf("%v [%s]", res.IgnoreExpiry.Value, res.IgnoreExpiry.Layer)
-	}
-
-	winningLayer := string(res.WinningLayer)
-	if winningLayer == "" {
-		winningLayer = "none"
-	}
-
-	fmt.Fprintf(w, "Host:         %s\n", hostTarget)
-	fmt.Fprintf(w, "SNI:          %s\n", sniTarget)
-	fmt.Fprintf(w, "CertVerify:   %s\n", certVerifyTarget)
-	fmt.Fprintf(w, "IgnoreExpiry: %s\n", ignoreStr)
-	fmt.Fprintf(w, "Layer:        %s\n", winningLayer)
 }
 
 func runPACExport(cmd *cobra.Command, args []string) error {

@@ -252,11 +252,11 @@ func loadLinuxSystemRoots() *x509.CertPool {
 func forceInstallCertPlatform(certPath string) (bool, error) {
 	logger.System().Info("force installing certificate", "path", certPath)
 
-	_ = uninstallCertPlatform(certPath)
+	_ = uninstallCertPlatform()
 	return installCertPlatform(certPath)
 }
 
-func uninstallCertPlatform(certPath string) error {
+func uninstallCertPlatform() error {
 	logger.System().Info("trying to uninstall certificate")
 
 	// Clean p11-kit trust source entries

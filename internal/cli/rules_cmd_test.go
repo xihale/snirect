@@ -41,33 +41,6 @@ exclude = ["excluded.github.com"]
 	}
 
 	var buf bytes.Buffer
-	printMatchResult(&buf, r, "custom.example")
-	out := buf.String()
-	for _, want := range []string{"8.8.4.4 [custom]", "sni.custom [custom]", "Layer:        custom"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(custom.example) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
-	printMatchResult(&buf, r, "upstream.example")
-	out = buf.String()
-	for _, want := range []string{"9.9.9.9 [upstream]", "Layer:        upstream"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(upstream.example) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
-	printMatchResult(&buf, r, "excluded.github.com")
-	out = buf.String()
-	for _, want := range []string{"<excluded>", "Layer:        excluded"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(excluded.github.com) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
 	printRulesTo(&buf, r)
 	listOut := buf.String()
 	for _, want := range []string{"layers: built-in, upstream, custom, excluded", "custom.example", "[exclude]", "excluded.github.com"} {

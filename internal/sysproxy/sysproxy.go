@@ -61,8 +61,8 @@ func ForceInstallCert(certPath string) (bool, error) {
 }
 
 // UninstallCert removes the CA certificate from the system trust store.
-func UninstallCert(certPath string) error {
-	return uninstallCertPlatform(certPath)
+func UninstallCert() error {
+	return uninstallCertPlatform()
 }
 
 // CheckCertStatus checks if the CA certificate is installed in the system trust store.

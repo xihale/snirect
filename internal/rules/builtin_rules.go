@@ -762,7 +762,7 @@ var builtinRules = &Rules{
 		"cdn5.cdn-telegram.org": true,
 	},
 	// Pre-sorted key indexes are NOT populated here. LoadRules() calls Init(),
-	// which rebuilds them from the maps above via getSortedKeys — the maps are
+	// which rebuilds them from the maps above via buildRuleIndex — the maps are
 	// the single source of truth. Hardcoding the slices here was a latent bug:
 	// any map edit that wasn't mirrored into the slice became invisible to the
 	// pattern-matching accessors (GetAlterHostname/GetCertVerify/GetHost).

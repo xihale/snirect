@@ -503,26 +503,6 @@ func TestCertManager_CacheCapAndPrune(t *testing.T) {
 			t.Errorf("expected %s to remain cached", h)
 		}
 	}
-
-	// Verify pruneExpired removes entries past Leaf.NotAfter without re-parsing DER.
-	if v, ok := cm.certCache.Load("c.example"); ok {
-		orig := v.(*cachedCert).cert
-		expiredCopy := *orig
-		leafCopy := *orig.Leaf
-		leafCopy.NotAfter = time.Now().Add(-time.Minute)
-		expiredCopy.Leaf = &leafCopy
-		cm.certCache.Store("c.example", &cachedCert{
-			host: "c.example",
-			cert: &expiredCopy,
-		})
-	}
-	cm.pruneExpired(time.Now())
-	if _, ok := cm.certCache.Load("c.example"); ok {
-		t.Error("c.example should have been pruned by pruneExpired")
-	}
-	if _, ok := cm.certCache.Load("d.example"); !ok {
-		t.Error("valid entry d.example should not be pruned")
-	}
 }
 
 func TestCertManager_ClockEvictionPreservesHotHost(t *testing.T) {

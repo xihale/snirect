@@ -390,22 +390,6 @@ func (r *Rules) isExcludedLocked(norm string) bool {
 	return false
 }
 
-// getSortedKeys returns keys sorted by length (longest first), with
-// deterministic lexicographical tie-breaking for equal lengths.
-func getSortedKeys[T any](m map[string]T) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if len(keys[j]) != len(keys[i]) {
-			return len(keys[j]) < len(keys[i])
-		}
-		return keys[i] < keys[j]
-	})
-	return keys
-}
-
 // GetAlterHostname returns the target SNI for a host, or false if no rule matches.
 func (r *Rules) GetAlterHostname(host string) (string, bool) {
 	if r == nil {
