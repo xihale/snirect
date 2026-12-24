@@ -328,21 +328,43 @@ func (r *Rules) Init() {
 	r.initLocked()
 }
 
-// initLocked rebuilds exact maps and wildcard tries. Caller must hold r.mu.
-func (r *Rules) initLocked() {
-	if r.AlterHostname == nil {
-		r.AlterHostname = make(map[string]string)
-	}
-	if r.CertVerify == nil {
-		r.CertVerify = make(map[string]interface{})
-	}
-	if r.Hosts == nil {
-		r.Hosts = make(map[string]string)
-	}
-	if r.IgnoreExpiry == nil {
-		r.IgnoreExpiry = make(map[string]bool)
-	}
+type compiledIndexes struct {
+	alterIdx    ruleIndex[string]
+	certIdx     ruleIndex[CertPolicy]
+	hostsIdx    ruleIndex[string]
+	ignoreIdx   ruleIndex[bool]
+	excludeIdx  ruleIndex[bool]
+	hasExcludes bool
+}
 
+func normalizeRuleMaps(
+	alter map[string]string,
+	cert map[string]interface{},
+	hosts map[string]string,
+	ignore map[string]bool,
+) (map[string]string, map[string]interface{}, map[string]string, map[string]bool) {
+	if alter == nil {
+		alter = make(map[string]string)
+	}
+	if cert == nil {
+		cert = make(map[string]interface{})
+	}
+	if hosts == nil {
+		hosts = make(map[string]string)
+	}
+	if ignore == nil {
+		ignore = make(map[string]bool)
+	}
+	return alter, cert, hosts, ignore
+}
+
+func buildRuleIndexes(
+	alter map[string]string,
+	cert map[string]interface{},
+	hosts map[string]string,
+	ignore map[string]bool,
+	exclude []string,
+) compiledIndexes {
 	idStr := func(v string) string { return v }
 	idBool := func(v bool) bool { return v }
 	parseCert := func(v interface{}) CertPolicy {
@@ -350,24 +372,38 @@ func (r *Rules) initLocked() {
 		return p
 	}
 
-	r.alterIdx = buildRuleIndex(r.AlterHostname, idStr)
-	r.certIdx = buildRuleIndex(r.CertVerify, parseCert)
-	r.hostsIdx = buildRuleIndex(r.Hosts, idStr)
-	r.ignoreIdx = buildRuleIndex(r.IgnoreExpiry, idBool)
+	out := compiledIndexes{
+		alterIdx:  buildRuleIndex(alter, idStr),
+		certIdx:   buildRuleIndex(cert, parseCert),
+		hostsIdx:  buildRuleIndex(hosts, idStr),
+		ignoreIdx: buildRuleIndex(ignore, idBool),
+	}
 
-	if len(r.Exclude) > 0 {
-		exMap := make(map[string]bool, len(r.Exclude))
-		for _, p := range r.Exclude {
+	if len(exclude) > 0 {
+		exMap := make(map[string]bool, len(exclude))
+		for _, p := range exclude {
 			if norm := normalizeHost(p); norm != "" {
 				exMap[norm] = true
 			}
 		}
-		r.excludeIdx = buildRuleIndex(exMap, idBool)
-		r.hasExcludes = len(exMap) > 0
-	} else {
-		r.excludeIdx = ruleIndex[bool]{}
-		r.hasExcludes = false
+		out.excludeIdx = buildRuleIndex(exMap, idBool)
+		out.hasExcludes = len(exMap) > 0
 	}
+	return out
+}
+
+// initLocked rebuilds exact maps and wildcard tries. Caller must hold r.mu.
+func (r *Rules) initLocked() {
+	r.AlterHostname, r.CertVerify, r.Hosts, r.IgnoreExpiry = normalizeRuleMaps(
+		r.AlterHostname, r.CertVerify, r.Hosts, r.IgnoreExpiry,
+	)
+	idx := buildRuleIndexes(r.AlterHostname, r.CertVerify, r.Hosts, r.IgnoreExpiry, r.Exclude)
+	r.alterIdx = idx.alterIdx
+	r.certIdx = idx.certIdx
+	r.hostsIdx = idx.hostsIdx
+	r.ignoreIdx = idx.ignoreIdx
+	r.excludeIdx = idx.excludeIdx
+	r.hasExcludes = idx.hasExcludes
 	r.initialized = true
 }
 
