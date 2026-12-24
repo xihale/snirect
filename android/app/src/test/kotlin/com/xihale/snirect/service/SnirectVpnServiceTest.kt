@@ -1,13 +1,17 @@
 package com.xihale.snirect.service
 
+import android.content.BroadcastReceiver
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.PowerManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 
 class SnirectVpnServiceTest {
 
@@ -139,5 +143,143 @@ class SnirectVpnServiceTest {
         monitor.unregister()
         assertFalse(monitor.isRegistered)
         assertTrue(warnings.size >= 3)
+    }
+
+    @Test
+    fun deviceIdleMonitor_registersHandlesTransitionsAndUnregisters() {
+        var registeredReceiver: BroadcastReceiver? = null
+        var registerCount = 0
+        var unregisterCount = 0
+        var deviceIdle = false
+        var sleepCount = 0
+        var wakeCount = 0
+
+        val monitor = DeviceIdleMonitor(
+            registerReceiver = { receiver ->
+                registerCount++
+                registeredReceiver = receiver
+            },
+            unregisterReceiver = { receiver ->
+                unregisterCount++
+                assertEquals(registeredReceiver, receiver)
+            },
+            isDeviceIdleMode = { deviceIdle },
+            onSleep = { sleepCount++ },
+            onWake = { wakeCount++ },
+        )
+
+        val idleIntent = mock(Intent::class.java).also {
+            `when`(it.action).thenReturn(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        val otherIntent = mock(Intent::class.java).also {
+            `when`(it.action).thenReturn(Intent.ACTION_SCREEN_OFF)
+        }
+
+        assertTrue(monitor.register())
+        assertTrue(monitor.isRegistered)
+        // Idempotent second register must not re-register.
+        assertTrue(monitor.register())
+        assertEquals(1, registerCount)
+
+        // Initial false broadcast without prior sleep is ignored.
+        val receiver = registeredReceiver!!
+        deviceIdle = false
+        receiver.onReceive(null, idleIntent)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Unrelated intent action is ignored even if idle state changed.
+        deviceIdle = true
+        receiver.onReceive(null, otherIntent)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Deep Doze entry invokes onSleep once.
+        receiver.onReceive(null, idleIntent)
+        assertEquals(1, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Duplicate true broadcast is suppressed.
+        receiver.onReceive(null, idleIntent)
+        assertEquals(1, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Deep Doze exit after sleep invokes onWake once.
+        deviceIdle = false
+        receiver.onReceive(null, idleIntent)
+        assertEquals(1, sleepCount)
+        assertEquals(1, wakeCount)
+
+        // Duplicate false broadcast is suppressed.
+        receiver.onReceive(null, idleIntent)
+        assertEquals(1, sleepCount)
+        assertEquals(1, wakeCount)
+
+        // Subsequent Doze cycle invokes onSleep and onWake again.
+        deviceIdle = true
+        receiver.onReceive(null, idleIntent)
+        assertEquals(2, sleepCount)
+        deviceIdle = false
+        receiver.onReceive(null, idleIntent)
+        assertEquals(2, wakeCount)
+
+        // Unregister cleans up once and is idempotent.
+        monitor.unregister()
+        assertFalse(monitor.isRegistered)
+        assertEquals(1, unregisterCount)
+        monitor.unregister()
+        assertEquals(1, unregisterCount)
+
+        // Late callback after unregister is ignored.
+        deviceIdle = true
+        receiver.onReceive(null, idleIntent)
+        assertEquals(2, sleepCount)
+        assertEquals(2, wakeCount)
+
+        // Late callback on old receiver after re-registration is also ignored.
+        assertTrue(monitor.register())
+        assertEquals(2, registerCount)
+        receiver.onReceive(null, idleIntent)
+        assertEquals(2, sleepCount)
+        registeredReceiver.onReceive(null, idleIntent)
+        assertEquals(3, sleepCount)
+    }
+
+    @Test
+    fun deviceIdleMonitor_guardsFrameworkExceptions() {
+        val warnings = mutableListOf<String>()
+        var registeredReceiver: BroadcastReceiver? = null
+        var sleepCount = 0
+        var wakeCount = 0
+
+        val failingRegisterMonitor = DeviceIdleMonitor(
+            registerReceiver = { throw SecurityException("register denied") },
+            unregisterReceiver = {},
+            isDeviceIdleMode = { true },
+            onSleep = { sleepCount++ },
+            onWake = { wakeCount++ },
+            logWarning = { warnings.add(it) },
+        )
+        assertFalse(failingRegisterMonitor.register())
+        assertFalse(failingRegisterMonitor.isRegistered)
+        assertEquals(1, warnings.size)
+
+        val monitor = DeviceIdleMonitor(
+            registerReceiver = { receiver -> registeredReceiver = receiver },
+            unregisterReceiver = { throw IllegalArgumentException("receiver not registered") },
+            isDeviceIdleMode = { throw SecurityException("power service unavailable") },
+            onSleep = { sleepCount++ },
+            onWake = { wakeCount++ },
+            logWarning = { warnings.add(it) },
+        )
+        assertTrue(monitor.register())
+        registeredReceiver!!.onReceive(null, null)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+        assertEquals(2, warnings.size)
+
+        monitor.unregister()
+        assertFalse(monitor.isRegistered)
+        assertEquals(3, warnings.size)
     }
 }
