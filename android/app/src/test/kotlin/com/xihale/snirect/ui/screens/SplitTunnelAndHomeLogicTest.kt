@@ -191,6 +191,45 @@ class SplitTunnelAndHomeLogicTest {
     }
 
     @Test
+    fun isWhitelistGlobalFallback_trueOnlyWhenWhitelistHasZeroEffectiveApps() {
+        assertTrue(
+            isWhitelistGlobalFallback(
+                filterMode = ConfigRepository.FILTER_MODE_WHITELIST,
+                whitelistPackages = emptySet(),
+                autoExcludedPackages = emptySet()
+            )
+        )
+        assertTrue(
+            isWhitelistGlobalFallback(
+                filterMode = ConfigRepository.FILTER_MODE_WHITELIST,
+                whitelistPackages = setOf("a"),
+                autoExcludedPackages = setOf("a")
+            )
+        )
+        assertFalse(
+            isWhitelistGlobalFallback(
+                filterMode = ConfigRepository.FILTER_MODE_WHITELIST,
+                whitelistPackages = setOf("a", "b"),
+                autoExcludedPackages = setOf("a")
+            )
+        )
+        assertFalse(
+            isWhitelistGlobalFallback(
+                filterMode = ConfigRepository.FILTER_MODE_BLACKLIST,
+                whitelistPackages = emptySet(),
+                autoExcludedPackages = emptySet()
+            )
+        )
+        assertFalse(
+            isWhitelistGlobalFallback(
+                filterMode = ConfigRepository.FILTER_MODE_NONE,
+                whitelistPackages = emptySet(),
+                autoExcludedPackages = emptySet()
+            )
+        )
+    }
+
+    @Test
     fun batchSelectionHelpers_scopeToFilteredAppsAndDetectNoOps() {
         val filtered = listOf(appChrome, appFirefox)
         val outside = "com.example.outside"

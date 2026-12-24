@@ -765,8 +765,25 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 		client.TLSConfig = u.ensureTLSConfig(serverName)
 	}
 
+	exchangeConn := func(c *dns.Conn) (*dns.Msg, bool, error) {
+		stop := context.AfterFunc(ctx, func() {
+			_ = c.SetDeadline(time.Now())
+		})
+		reply, _, err := client.ExchangeWithConnContext(ctx, m, c)
+		stopped := stop()
+		if err != nil && ctx.Err() != nil {
+			return nil, stopped, ctx.Err()
+		}
+		return reply, stopped, err
+	}
+
 	if u.network != "tcp" && u.network != "tcp-tls" {
-		reply, _, err := client.ExchangeContext(ctx, m, addr)
+		conn, err := client.DialContext(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		reply, _, err := exchangeConn(conn)
 		return reply, err
 	}
 
@@ -779,9 +796,13 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 		}
 	}
 
-	reply, _, err := client.ExchangeWithConnContext(ctx, m, conn)
+	reply, stopped, err := exchangeConn(conn)
 	if err == nil {
-		u.putPooledConn(addr, conn)
+		if stopped {
+			u.putPooledConn(addr, conn)
+		} else {
+			_ = conn.Close()
+		}
 		return reply, nil
 	}
 
@@ -794,9 +815,13 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		reply, _, err = client.ExchangeWithConnContext(ctx, m, freshConn)
+		reply, stopped, err = exchangeConn(freshConn)
 		if err == nil {
-			u.putPooledConn(addr, freshConn)
+			if stopped {
+				u.putPooledConn(addr, freshConn)
+			} else {
+				_ = freshConn.Close()
+			}
 			return reply, nil
 		}
 		_ = freshConn.Close()

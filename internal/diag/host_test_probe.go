@@ -86,6 +86,9 @@ func formatTLSVersion(v uint16) string {
 	}
 }
 
+// newResolverFn is overridden in unit tests to observe resolver construction.
+var newResolverFn = coredns.NewResolver
+
 func parseIPLiteral(s string) net.IP {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
@@ -186,21 +189,6 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 
 	// --- Stage 2: DNS resolution via configured internal/dns.Resolver ---
 	s2Start := time.Now()
-	dnsTimeout := opts.dnsTimeout()
-	dnsCfg := *cfg
-	dnsTimeoutSec := int(dnsTimeout / time.Second)
-	if dnsTimeoutSec <= 0 {
-		dnsTimeoutSec = 1
-	}
-	dnsCfg.Timeout.DNS = dnsTimeoutSec
-
-	var resolverOpts []coredns.ResolverOption
-	if opts.Dialer != nil {
-		resolverOpts = append(resolverOpts, coredns.WithDialer(opts.Dialer))
-	}
-	resolver := coredns.NewResolver(&dnsCfg, r, resolverOpts...)
-	defer func() { _ = resolver.Close() }()
-
 	dnsTarget := host
 	if hasRuleHost && ruleHost != "" {
 		dnsTarget = ruleHost
@@ -218,6 +206,24 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 			dnsSource = "literal"
 		}
 	} else {
+		dnsTimeout := opts.dnsTimeout()
+		resolver := opts.Resolver
+		if resolver == nil {
+			dnsCfg := *cfg
+			dnsTimeoutSec := int(dnsTimeout / time.Second)
+			if dnsTimeoutSec <= 0 {
+				dnsTimeoutSec = 1
+			}
+			dnsCfg.Timeout.DNS = dnsTimeoutSec
+
+			resolverOpts := []coredns.ResolverOption{coredns.WithDisableAutoECS()}
+			if opts.Dialer != nil {
+				resolverOpts = append(resolverOpts, coredns.WithDialer(opts.Dialer))
+			}
+			resolver = newResolverFn(&dnsCfg, r, resolverOpts...)
+			defer func() { _ = resolver.Close() }()
+		}
+
 		dnsCtx, dnsCancel := context.WithTimeout(ctx, dnsTimeout)
 		if resolver.Backend() != nil {
 			ips, upstream, err := resolver.ResolveUpstreamOnly(dnsCtx, dnsTarget)
