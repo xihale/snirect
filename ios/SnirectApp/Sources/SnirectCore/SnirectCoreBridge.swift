@@ -5,8 +5,10 @@ import os
 public enum SnirectConstants {
     public static let appBundleID = "com.xihale.snirect"
     public static let tunnelBundleID = "com.xihale.snirect.tunnel"
+    public static let widgetsBundleID = "com.xihale.snirect.widgets"
     public static let appGroupID = "group.com.xihale.snirect"
     public static let tunnelLogFilename = "tunnel.log"
+    public static let tunnelControlWidgetKind = "com.xihale.snirect.control.tunnel"
 }
 
 public struct StartProxyResult: Codable, Sendable {

@@ -91,6 +91,7 @@ jobs:
             This release provides an **unsigned** `arm64` IPA (`snirect-ios-arm64-*.ipa`) for iOS 17+:
 
             - **TrollStore**: Install the IPA directly with TrollStore (no re-signing required).
-            - **Self-sign (Paid Apple Developer Certificate)**: Re-sign the IPA — including `PlugIns/SnirectTunnel.appex` with the Network Extension (`packet-tunnel-provider`) entitlement and shared App Group — using your own paid Apple Developer certificate and provisioning profiles (e.g. AltStore, SideStore, Feather, ESign, or `ios-app-signer`). Free Apple IDs do not support the `packet-tunnel-provider` Network Extension entitlement.
+            - **Self-sign (Paid Apple Developer Certificate)**: Re-sign the IPA — including `PlugIns/SnirectTunnel.appex` (`com.xihale.snirect.tunnel`) and `PlugIns/SnirectWidgets.appex` (`com.xihale.snirect.widgets`) with the Network Extension (`packet-tunnel-provider`) entitlement and shared App Group (`group.com.xihale.snirect`) — using your own paid Apple Developer certificate and provisioning profiles (e.g. AltStore, SideStore, Feather, ESign, or `ios-app-signer`).
+            - **Free Apple ID / AltStore / SideStore Note**: Bundling the iOS 18 Control Center widget extension adds a third App ID (`com.xihale.snirect.widgets`) alongside `com.xihale.snirect` and `com.xihale.snirect.tunnel` (3 App IDs total), which consumes the 3-App-ID free sideloading quota in AltStore/SideStore; additionally, free Apple IDs do not support the `packet-tunnel-provider` Network Extension entitlement.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

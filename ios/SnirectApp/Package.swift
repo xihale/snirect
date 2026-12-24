@@ -18,6 +18,7 @@ let package = Package(
     products: [
         .library(name: "Snirect", targets: ["Snirect"]),
         .library(name: "SnirectTunnel", targets: ["SnirectTunnel"]),
+        .library(name: "SnirectWidgets", targets: ["SnirectWidgets"]),
     ],
     targets: [
         .binaryTarget(
@@ -35,6 +36,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("NetworkExtension"),
                 .linkedFramework("Security"),
+                .linkedFramework("WidgetKit"),
             ] + releaseDeadStripSettings
         ),
         .target(
@@ -45,7 +47,9 @@ let package = Package(
                 .process("Resources"),
             ],
             swiftSettings: releaseSwiftSettings,
-            linkerSettings: releaseDeadStripSettings
+            linkerSettings: [
+                .linkedFramework("AppIntents"),
+            ] + releaseDeadStripSettings
         ),
         .target(
             name: "SnirectTunnel",
@@ -53,6 +57,20 @@ let package = Package(
             path: "Sources/SnirectTunnel",
             swiftSettings: releaseSwiftSettings,
             linkerSettings: releaseDeadStripSettings
+        ),
+        .target(
+            name: "SnirectWidgets",
+            dependencies: ["SnirectCore"],
+            path: "Sources/SnirectWidgets",
+            resources: [
+                .process("Resources"),
+            ],
+            swiftSettings: releaseSwiftSettings,
+            linkerSettings: [
+                .linkedFramework("AppIntents"),
+                .linkedFramework("NetworkExtension"),
+                .linkedFramework("WidgetKit"),
+            ] + releaseDeadStripSettings
         ),
         .testTarget(
             name: "SnirectCoreTests",

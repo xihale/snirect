@@ -57,7 +57,7 @@ Android 7.0（`targetSdk` ≥ 24）起，应用默认只信任系统证书库，
 
 ## iOS 证书安装与完全信任
 
-iOS 客户端（iOS 17+，`ios-v*`）发布的是未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`），安装前需满足签名条件：使用 **TrollStore** 直接安装，或使用**付费 Apple Developer 证书**重签主程序与 `PlugIns/SnirectTunnel.appex`（需包含 `packet-tunnel-provider` Network Extension 权限与共享 App Group；免费 Apple ID 不支持该权限）。
+iOS 客户端（iOS 17+，控制中心开关需 iOS 18+，`ios-v*`）发布的是未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`），安装前需满足签名条件：使用 **TrollStore** 直接安装，或使用**付费 Apple Developer 证书**重签主程序（`com.xihale.snirect`）、`PlugIns/SnirectTunnel.appex`（`com.xihale.snirect.tunnel`）与 `PlugIns/SnirectWidgets.appex`（`com.xihale.snirect.widgets`），均需包含 `packet-tunnel-provider` Network Extension 权限与共享 App Group（`group.com.xihale.snirect`）。注意：包含小组件扩展共占用 3 个 App ID，使用免费 Apple ID 通过 AltStore / SideStore 侧载时不仅不支持 `packet-tunnel-provider` 权限，还会占满免费账号的 3 个活跃 App ID 配额。
 
 应用安装后，需导入并完全信任本机根 CA（`Snirect Root CA`），否则命中规则的 HTTPS 站点将无法完成本地 MITM 握手：
 

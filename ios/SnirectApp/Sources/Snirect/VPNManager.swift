@@ -606,9 +606,12 @@ final class VPNManager: ObservableObject {
         isSceneActive = active
         if active {
             Task { await refreshCATrustStatus() }
-            Task { await refreshStatus(includeLogs: isLogsVisible) }
-            if vpnStatus == .connected && isLogsVisible {
-                startPolling(delayFirstTick: true)
+            Task {
+                await syncManagerStatus()
+                await refreshStatus(includeLogs: isLogsVisible)
+                if vpnStatus == .connected && isLogsVisible {
+                    startPolling(delayFirstTick: true)
+                }
             }
         } else {
             stopPolling()
@@ -787,6 +790,17 @@ final class VPNManager: ObservableObject {
         logEntries = parsed
     }
 
+    private func syncManagerStatus() async {
+        if let existing = manager {
+            try? await existing.loadFromPreferences()
+            if existing.connection.status != vpnStatus {
+                handleStatusChange(existing.connection.status, connection: existing.connection)
+            }
+        } else {
+            await loadManager()
+        }
+    }
+
     private func loadManager() async {
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -836,6 +850,16 @@ final class VPNManager: ObservableObject {
     private func handleStatusChange(_ newStatus: NEVPNStatus, connection: NEVPNConnection? = nil) {
         let previousStatus = vpnStatus
         vpnStatus = newStatus
+
+        if newStatus != previousStatus {
+            TunnelControlReloader.reloadTunnelControl()
+        }
+
+        if manager == nil, newStatus == .connected || newStatus == .connecting || newStatus == .reasserting {
+            Task { [weak self] in
+                await self?.loadManager()
+            }
+        }
 
         if newStatus == .connected {
             isUserInitiatedDisconnect = false
