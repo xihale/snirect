@@ -67,9 +67,25 @@ struct SettingsView: View {
         .animation(.easeInOut(duration: 0.2), value: vpn.hasPendingConfigChanges && vpn.isConnected)
         .navigationTitle(L10n.string("tab.settings", locale: locale))
         .sheet(isPresented: $showPort) {
-            PortEditorSheet(initialPort: vpn.settings.port) { port in
-                vpn.updateSettings { $0.port = port }
-            }
+            ValidatedTextEditorSheet<Int>(
+                title: L10n.string("settings.proxyPort", locale: locale),
+                sectionHeader: L10n.string("portEditor.sectionHeader", locale: locale),
+                placeholder: L10n.string("portEditor.placeholder", locale: locale),
+                initialText: vpn.settings.port == 0 ? "" : String(vpn.settings.port),
+                footerHint: L10n.string("portEditor.footer", locale: locale),
+                inputStyle: .numeric,
+                suppressEmptyError: false,
+                validate: { raw, locale in
+                    let result = SettingsValidator.validatePort(raw, locale: locale)
+                    if result.isValid, let port = result.port {
+                        return .valid(port)
+                    }
+                    return .invalid(result.errorMessage)
+                },
+                onSave: { port in
+                    vpn.updateSettings { $0.port = port }
+                }
+            )
             .presentationDetents([.medium])
         }
         .alert(updateTitle, isPresented: $showUpdate) {
@@ -268,7 +284,7 @@ struct SettingsView: View {
                 Spacer(minLength: 12)
                 Text(vpn.caTrustStatus.displayName(locale: locale))
                     .font(.subheadline)
-                    .foregroundStyle(caTrustColor)
+                    .foregroundStyle(vpn.caTrustStatus.statusColor)
                     .lineLimit(1)
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
@@ -298,14 +314,6 @@ struct SettingsView: View {
         } label: {
             Label(L10n.string("settings.certificate.help", locale: locale), systemImage: "questionmark.circle")
                 .foregroundStyle(Color.primary)
-        }
-    }
-
-    private var caTrustColor: Color {
-        switch vpn.caTrustStatus {
-        case .trusted: return Theme.success
-        case .untrusted, .notGenerated: return Theme.warning
-        case .unknown: return Theme.secondary
         }
     }
 
@@ -540,12 +548,6 @@ struct HostnameCheckView: View {
 // MARK: - DNS
 
 struct DNSSettingsView: View {
-    private struct EditorRequest: Identifiable {
-        let id = UUID()
-        let index: Int?
-        let initialValue: String
-    }
-
     @EnvironmentObject private var vpn: VPNManager
     @Environment(\.locale) private var locale
 
@@ -738,21 +740,29 @@ struct DNSSettingsView: View {
         }
         .onDisappear(perform: saveBootstrap)
         .sheet(item: $editorRequest) { request in
-            DNSUpstreamEditorSheet(
+            ValidatedTextEditorSheet<String>(
                 title: L10n.string(
                     request.index == nil ? "dns.action.addUpstream" : "dns.action.editUpstream",
                     locale: locale
                 ),
-                initialValue: request.initialValue
-            ) { value in
-                vpn.updateSettings { s in
-                    if let i = request.index, i < s.nameservers.count {
-                        s.nameservers[i] = value
-                    } else {
-                        s.nameservers.append(value)
+                sectionHeader: L10n.string("dnsEditor.sectionHeader", locale: locale),
+                placeholder: "https://dns.alidns.com/dns-query",
+                initialText: request.initialValue,
+                footerHint: SettingsValidator.dnsFormatHint(locale: locale),
+                inputStyle: .monospaced(.URL),
+                validate: { raw, locale in
+                    .from(SettingsValidator.validateDNSUpstream(raw, locale: locale))
+                },
+                onSave: { value in
+                    vpn.updateSettings { s in
+                        if let i = request.index, i < s.nameservers.count {
+                            s.nameservers[i] = value
+                        } else {
+                            s.nameservers.append(value)
+                        }
                     }
                 }
-            }
+            )
             .presentationDetents([.medium])
         }
         .confirmationDialog(
@@ -797,9 +807,7 @@ struct DNSSettingsView: View {
             return
         }
         vpn.updateSettings { s in
-            for i in offsets.sorted(by: >) where i < s.nameservers.count {
-                s.nameservers.remove(at: i)
-            }
+            s.nameservers.removeSafely(at: offsets)
         }
     }
 
@@ -899,112 +907,128 @@ struct DNSSettingsView: View {
     }
 }
 
-private struct PortEditorSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.locale) private var locale
-    @FocusState private var isFocused: Bool
-    @State private var draft: String
+fileprivate struct EditorRequest: Identifiable {
+    let id = UUID()
+    let index: Int?
+    let initialValue: String
+}
 
-    let onSave: (Int) -> Void
-
-    init(initialPort: Int, onSave: @escaping (Int) -> Void) {
-        _draft = State(initialValue: initialPort == 0 ? "" : String(initialPort))
-        self.onSave = onSave
-    }
-
-    private var validation: PortValidationResult {
-        SettingsValidator.validatePort(draft, locale: locale)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField(L10n.string("portEditor.placeholder", locale: locale), text: $draft)
-                        .keyboardType(.numberPad)
-                        .monospacedDigit()
-                        .focused($isFocused)
-                        .submitLabel(.done)
-                        .onSubmit(commit)
-                } header: {
-                    SectionTitle(L10n.string("portEditor.sectionHeader", locale: locale))
-                } footer: {
-                    if let error = validation.errorMessage {
-                        Text(error)
-                            .foregroundStyle(Theme.danger)
-                    } else {
-                        Text(L10n.string("portEditor.footer", locale: locale))
-                            .foregroundStyle(Theme.secondary)
-                    }
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(Theme.background)
-            .navigationTitle(L10n.string("settings.proxyPort", locale: locale))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.string("action.save", locale: locale), action: commit)
-                        .disabled(!validation.isValid)
-                }
-            }
-            .onAppear { isFocused = true }
+fileprivate extension Array {
+    mutating func removeSafely(at offsets: IndexSet) {
+        for index in offsets.sorted(by: >) where index < count {
+            remove(at: index)
         }
-    }
-
-    private func commit() {
-        guard let port = validation.port else { return }
-        onSave(port)
-        dismiss()
     }
 }
 
-private struct DNSUpstreamEditorSheet: View {
+fileprivate enum EditorInputStyle {
+    case numeric
+    case monospaced(UIKeyboardType)
+}
+
+fileprivate struct ValidatedEditorOutcome<Value> {
+    let value: Value?
+    let errorMessage: String?
+
+    var isValid: Bool { value != nil }
+
+    static func valid(_ value: Value) -> Self {
+        Self(value: value, errorMessage: nil)
+    }
+
+    static func invalid(_ message: String?) -> Self {
+        Self(value: nil, errorMessage: message)
+    }
+}
+
+extension ValidatedEditorOutcome where Value == String {
+    fileprivate static func from(_ result: StringValidationResult) -> Self {
+        if result.isValid, let normalized = result.normalized {
+            return .valid(normalized)
+        }
+        return .invalid(result.errorMessage)
+    }
+}
+
+fileprivate struct ValidatedTextEditorSheet<Value>: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
     @FocusState private var isFocused: Bool
     @State private var draft: String
 
     let title: String
-    let onSave: (String) -> Void
+    let sectionHeader: String
+    let placeholder: String
+    let footerHint: String
+    let inputStyle: EditorInputStyle
+    let suppressEmptyError: Bool
+    let validate: (String, Locale) -> ValidatedEditorOutcome<Value>
+    let onSave: (Value) -> Void
 
-    init(title: String, initialValue: String, onSave: @escaping (String) -> Void) {
+    init(
+        title: String,
+        sectionHeader: String,
+        placeholder: String,
+        initialText: String,
+        footerHint: String,
+        inputStyle: EditorInputStyle,
+        suppressEmptyError: Bool = true,
+        validate: @escaping (String, Locale) -> ValidatedEditorOutcome<Value>,
+        onSave: @escaping (Value) -> Void
+    ) {
         self.title = title
-        _draft = State(initialValue: initialValue)
+        self.sectionHeader = sectionHeader
+        self.placeholder = placeholder
+        _draft = State(initialValue: initialText)
+        self.footerHint = footerHint
+        self.inputStyle = inputStyle
+        self.suppressEmptyError = suppressEmptyError
+        self.validate = validate
         self.onSave = onSave
     }
 
-    private var validation: DNSValidationResult {
-        SettingsValidator.validateDNSUpstream(draft, locale: locale)
+    private var validation: ValidatedEditorOutcome<Value> {
+        validate(draft, locale)
     }
 
-    private var showInlineError: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validation.isValid
+    private var displayedError: String? {
+        if suppressEmptyError && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return nil
+        }
+        return validation.errorMessage
+    }
+
+    @ViewBuilder private var inputField: some View {
+        switch inputStyle {
+        case .numeric:
+            TextField(placeholder, text: $draft)
+                .keyboardType(.numberPad)
+                .monospacedDigit()
+        case .monospaced(let keyboardType):
+            TextField(placeholder, text: $draft)
+                .font(.footnote.monospaced())
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(keyboardType)
+        }
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("https://dns.alidns.com/dns-query", text: $draft)
-                        .font(.footnote.monospaced())
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
+                    inputField
                         .focused($isFocused)
                         .submitLabel(.done)
                         .onSubmit(commit)
                 } header: {
-                    SectionTitle(L10n.string("dnsEditor.sectionHeader", locale: locale))
+                    SectionTitle(sectionHeader)
                 } footer: {
-                    if showInlineError, let error = validation.errorMessage {
+                    if let error = displayedError {
                         Text(error)
                             .foregroundStyle(Theme.danger)
                     } else {
-                        Text(SettingsValidator.dnsFormatHint(locale: locale))
+                        Text(footerHint)
                             .foregroundStyle(Theme.secondary)
                     }
                 }
@@ -1027,8 +1051,8 @@ private struct DNSUpstreamEditorSheet: View {
     }
 
     private func commit() {
-        guard let normalized = validation.normalized else { return }
-        onSave(normalized)
+        guard let value = validation.value else { return }
+        onSave(value)
         dismiss()
     }
 }
@@ -1054,12 +1078,6 @@ private struct SettingsBackupDocument: FileDocument {
 // MARK: - Bypass Rules
 
 struct BypassSettingsView: View {
-    private struct EditorRequest: Identifiable {
-        let id = UUID()
-        let index: Int?
-        let initialValue: String
-    }
-
     @EnvironmentObject private var vpn: VPNManager
     @Environment(\.locale) private var locale
     @State private var editorRequest: EditorRequest?
@@ -1131,22 +1149,34 @@ struct BypassSettingsView: View {
             }
         }
         .sheet(item: $editorRequest) { request in
-            BypassDomainEditorSheet(
+            let existing = existingDomains(excluding: request.index)
+            ValidatedTextEditorSheet<String>(
                 title: L10n.string(
                     request.index == nil ? "bypass.action.addBypassRule" : "bypass.action.editBypassRule",
                     locale: locale
                 ),
-                initialValue: request.initialValue,
-                existingDomains: existingDomains(excluding: request.index)
-            ) { value in
-                vpn.updateSettings { s in
-                    if let i = request.index, i < s.bypassDomains.count {
-                        s.bypassDomains[i] = value
-                    } else {
-                        s.bypassDomains.append(value)
+                sectionHeader: L10n.string("bypassEditor.sectionHeader", locale: locale),
+                placeholder: "*.example.com",
+                initialText: request.initialValue,
+                footerHint: SettingsValidator.bypassFormatHint(locale: locale),
+                inputStyle: .monospaced(.URL),
+                validate: { raw, locale in
+                    let result = SettingsValidator.validateBypassDomain(raw, locale: locale)
+                    if let normalized = result.normalized, existing.contains(normalized) {
+                        return .invalid(L10n.string("bypass.error.duplicate", locale: locale))
+                    }
+                    return .from(result)
+                },
+                onSave: { value in
+                    vpn.updateSettings { s in
+                        if let i = request.index, i < s.bypassDomains.count {
+                            s.bypassDomains[i] = value
+                        } else {
+                            s.bypassDomains.append(value)
+                        }
                     }
                 }
-            }
+            )
             .presentationDetents([.medium])
         }
     }
@@ -1161,9 +1191,7 @@ struct BypassSettingsView: View {
 
     private func handleDeleteBypassDomains(at offsets: IndexSet) {
         vpn.updateSettings { s in
-            for i in offsets.sorted(by: >) where i < s.bypassDomains.count {
-                s.bypassDomains.remove(at: i)
-            }
+            s.bypassDomains.removeSafely(at: offsets)
         }
     }
 
@@ -1177,108 +1205,9 @@ struct BypassSettingsView: View {
     }
 }
 
-private struct BypassDomainEditorSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.locale) private var locale
-    @FocusState private var isFocused: Bool
-    @State private var draft: String
-
-    let title: String
-    let existingDomains: Set<String>
-    let onSave: (String) -> Void
-
-    init(
-        title: String,
-        initialValue: String,
-        existingDomains: Set<String>,
-        onSave: @escaping (String) -> Void
-    ) {
-        self.title = title
-        self.existingDomains = existingDomains
-        _draft = State(initialValue: initialValue)
-        self.onSave = onSave
-    }
-
-    private var validation: BypassDomainValidationResult {
-        SettingsValidator.validateBypassDomain(draft, locale: locale)
-    }
-
-    private var isDuplicate: Bool {
-        guard let normalized = validation.normalized else { return false }
-        return existingDomains.contains(normalized)
-    }
-
-    private var canSave: Bool {
-        validation.isValid && !isDuplicate
-    }
-
-    private var inlineErrorMessage: String? {
-        if isDuplicate {
-            return L10n.string("bypass.error.duplicate", locale: locale)
-        }
-        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validation.isValid {
-            return validation.errorMessage
-        }
-        return nil
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("*.example.com", text: $draft)
-                        .font(.footnote.monospaced())
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .focused($isFocused)
-                        .submitLabel(.done)
-                        .onSubmit(commit)
-                } header: {
-                    SectionTitle(L10n.string("bypassEditor.sectionHeader", locale: locale))
-                } footer: {
-                    if let error = inlineErrorMessage {
-                        Text(error)
-                            .foregroundStyle(Theme.danger)
-                    } else {
-                        Text(SettingsValidator.bypassFormatHint(locale: locale))
-                            .foregroundStyle(Theme.secondary)
-                    }
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(Theme.background)
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.string("action.save", locale: locale), action: commit)
-                        .disabled(!canSave)
-                }
-            }
-            .onAppear { isFocused = true }
-        }
-    }
-
-    private func commit() {
-        guard canSave, let normalized = validation.normalized else { return }
-        onSave(normalized)
-        dismiss()
-    }
-}
-
 // MARK: - Connect On Demand
 
 struct OnDemandSettingsView: View {
-    private struct EditorRequest: Identifiable {
-        let id = UUID()
-        let index: Int?
-        let initialValue: String
-    }
-
     @EnvironmentObject private var vpn: VPNManager
     @Environment(\.locale) private var locale
     @State private var editorRequest: EditorRequest?
@@ -1420,22 +1349,30 @@ struct OnDemandSettingsView: View {
             CASetupSheet()
         }
         .sheet(item: $editorRequest) { request in
-            SSIDEditorSheet(
+            let existing = existingSSIDs(excluding: request.index)
+            ValidatedTextEditorSheet<String>(
                 title: L10n.string(
                     request.index == nil ? "onDemand.action.addSSIDTitle" : "onDemand.action.editSSIDTitle",
                     locale: locale
                 ),
-                initialValue: request.initialValue,
-                existingSSIDs: existingSSIDs(excluding: request.index)
-            ) { value in
-                vpn.updateSettings { s in
-                    if let i = request.index, i < s.onDemandSSIDs.count {
-                        s.onDemandSSIDs[i] = value
-                    } else {
-                        s.onDemandSSIDs.append(value)
+                sectionHeader: L10n.string("onDemand.ssidEditor.sectionHeader", locale: locale),
+                placeholder: L10n.string("onDemand.ssidEditor.placeholder", locale: locale),
+                initialText: request.initialValue,
+                footerHint: SettingsValidator.ssidFormatHint(locale: locale),
+                inputStyle: .monospaced(.default),
+                validate: { raw, locale in
+                    .from(SettingsValidator.validateSSID(raw, existingSSIDs: existing, locale: locale))
+                },
+                onSave: { value in
+                    vpn.updateSettings { s in
+                        if let i = request.index, i < s.onDemandSSIDs.count {
+                            s.onDemandSSIDs[i] = value
+                        } else {
+                            s.onDemandSSIDs.append(value)
+                        }
                     }
                 }
-            }
+            )
             .presentationDetents([.medium])
         }
     }
@@ -1459,86 +1396,7 @@ struct OnDemandSettingsView: View {
 
     private func handleDeleteSSIDs(at offsets: IndexSet) {
         vpn.updateSettings { s in
-            for i in offsets.sorted(by: >) where i < s.onDemandSSIDs.count {
-                s.onDemandSSIDs.remove(at: i)
-            }
+            s.onDemandSSIDs.removeSafely(at: offsets)
         }
-    }
-}
-
-private struct SSIDEditorSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.locale) private var locale
-    @FocusState private var isFocused: Bool
-    @State private var draft: String
-
-    let title: String
-    let existingSSIDs: Set<String>
-    let onSave: (String) -> Void
-
-    init(
-        title: String,
-        initialValue: String,
-        existingSSIDs: Set<String>,
-        onSave: @escaping (String) -> Void
-    ) {
-        self.title = title
-        self.existingSSIDs = existingSSIDs
-        _draft = State(initialValue: initialValue)
-        self.onSave = onSave
-    }
-
-    private var validation: SSIDValidationResult {
-        SettingsValidator.validateSSID(draft, existingSSIDs: existingSSIDs, locale: locale)
-    }
-
-    private var showInlineError: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validation.isValid
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField(L10n.string("onDemand.ssidEditor.placeholder", locale: locale), text: $draft)
-                        .font(.footnote.monospaced())
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($isFocused)
-                        .submitLabel(.done)
-                        .onSubmit(commit)
-                } header: {
-                    SectionTitle(L10n.string("onDemand.ssidEditor.sectionHeader", locale: locale))
-                } footer: {
-                    if showInlineError, let error = validation.errorMessage {
-                        Text(error)
-                            .foregroundStyle(Theme.danger)
-                    } else {
-                        Text(SettingsValidator.ssidFormatHint(locale: locale))
-                            .foregroundStyle(Theme.secondary)
-                    }
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(Theme.background)
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.string("action.save", locale: locale), action: commit)
-                        .disabled(!validation.isValid)
-                }
-            }
-            .onAppear { isFocused = true }
-        }
-    }
-
-    private func commit() {
-        guard validation.isValid, let normalized = validation.normalized else { return }
-        onSave(normalized)
-        dismiss()
     }
 }
