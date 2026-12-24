@@ -1,4 +1,61 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+struct LogExportDocument: Transferable, Sendable {
+    let makeText: @MainActor @Sendable () -> String
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .plainText) { document in
+            let text = await document.makeText()
+            return Data(text.utf8)
+        }
+    }
+}
+
+struct LogFilterCache: Equatable {
+    private(set) var filteredEntries: [LogEntry] = []
+    private(set) var recomputationCount: Int = 0
+    private(set) var hasComputed: Bool = false
+    private var lastSourceEntries: [LogEntry] = []
+    private var lastQuery: String = ""
+    private var lastFilter: LogLevel?
+
+    @discardableResult
+    mutating func update(
+        entries: [LogEntry],
+        query: String,
+        filter: LogLevel?
+    ) -> [LogEntry] {
+        if hasComputed,
+           lastSourceEntries == entries,
+           lastQuery == query,
+           lastFilter == filter
+        {
+            return filteredEntries
+        }
+        lastSourceEntries = entries
+        lastQuery = query
+        lastFilter = filter
+        hasComputed = true
+        recomputationCount += 1
+        filteredEntries = Self.filterEntries(entries, query: query, filter: filter)
+        return filteredEntries
+    }
+
+    static func filterEntries(
+        _ entries: [LogEntry],
+        query: String,
+        filter: LogLevel?
+    ) -> [LogEntry] {
+        guard filter != nil || !query.isEmpty else {
+            return entries
+        }
+        return entries.filter { entry in
+            (filter == nil || entry.level == filter)
+                && (query.isEmpty || entry.rawLine.localizedCaseInsensitiveContains(query))
+        }
+    }
+}
 
 struct LogsView: View {
     @EnvironmentObject private var vpn: VPNManager
@@ -10,20 +67,22 @@ struct LogsView: View {
     @State private var copyTrigger = 0
     @State private var showCopiedCheckmark = false
     @State private var copyResetTask: Task<Void, Never>?
+    @State private var filterCache = LogFilterCache()
 
     private var entries: [LogEntry] {
-        vpn.logEntries.filter { entry in
-            (filter == nil || entry.level == filter)
-                && (query.isEmpty || entry.rawLine.localizedCaseInsensitiveContains(query))
-        }
+        filterCache.hasComputed ? filterCache.filteredEntries : vpn.logEntries
     }
 
     private var hasActiveFilters: Bool {
         filter != nil || !query.isEmpty
     }
 
-    private var exportText: String {
-        Self.exportText(entries: entries, allLogsText: vpn.logsText, hasActiveFilters: hasActiveFilters)
+    private func makeExportText() -> String {
+        Self.exportText(
+            entries: entries,
+            allLogsText: hasActiveFilters ? "" : vpn.exportLogsText(),
+            hasActiveFilters: hasActiveFilters
+        )
     }
 
     static func exportText(
@@ -70,7 +129,15 @@ struct LogsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: L10n.string("logs.search.prompt", locale: locale))
         .refreshable { await vpn.refreshStatusAndLogs() }
-        .task { await vpn.refreshStatusAndLogs() }
+        .onChange(of: vpn.logEntries, initial: true) { _, newEntries in
+            filterCache.update(entries: newEntries, query: query, filter: filter)
+        }
+        .onChange(of: query) { _, newQuery in
+            filterCache.update(entries: vpn.logEntries, query: newQuery, filter: filter)
+        }
+        .onChange(of: filter) { _, newFilter in
+            filterCache.update(entries: vpn.logEntries, query: query, filter: newFilter)
+        }
         .onDisappear { copyResetTask?.cancel() }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -88,7 +155,7 @@ struct LogsView: View {
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    UIPasteboard.general.string = exportText
+                    UIPasteboard.general.string = makeExportText()
                     copyTrigger += 1
                     showCopiedCheckmark = true
                     copyResetTask?.cancel()
@@ -106,10 +173,21 @@ struct LogsView: View {
                     }
                 }
                     .accessibilityLabel(L10n.string(showCopiedCheckmark ? "logs.a11y.copied" : "logs.a11y.copy", locale: locale))
-                    .disabled(exportText.isEmpty)
-                ShareLink(item: exportText) { Image(systemName: "square.and.arrow.up") }
+                    .disabled(entries.isEmpty)
+                ShareLink(
+                    item: LogExportDocument { [vpn, currentEntries = entries, isFiltered = hasActiveFilters] in
+                        Self.exportText(
+                            entries: currentEntries,
+                            allLogsText: isFiltered ? "" : vpn.exportLogsText(),
+                            hasActiveFilters: isFiltered
+                        )
+                    },
+                    preview: SharePreview(L10n.string("tab.logs", locale: locale))
+                ) {
+                    Image(systemName: "square.and.arrow.up")
+                }
                     .accessibilityLabel(L10n.string("logs.a11y.share", locale: locale))
-                    .disabled(exportText.isEmpty)
+                    .disabled(entries.isEmpty)
                 Button {
                     Task { await vpn.refreshStatusAndLogs() }
                 } label: { Image(systemName: "arrow.clockwise") }

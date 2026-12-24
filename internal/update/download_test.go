@@ -39,7 +39,7 @@ func downloadServer(t *testing.T, payload []byte, asset func(w http.ResponseWrit
 		mu.Unlock()
 		asset(w, r, n)
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
 }

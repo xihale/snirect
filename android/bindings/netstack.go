@@ -69,6 +69,7 @@ type tunFile interface {
 const (
 	quicRejectRatePerSec = 50
 	quicRejectBurst      = 20
+	dnsMaxConcurrent     = 64
 )
 
 // icmpRateLimiter is a lightweight token bucket that caps ICMP Port Unreachable
@@ -129,6 +130,10 @@ type netstackBridge struct {
 	ep                *channel.Endpoint
 	quicRejectLimiter *icmpRateLimiter
 
+	ctx    context.Context
+	cancel context.CancelFunc
+	dnsSem chan struct{}
+
 	mu sync.Mutex
 	// closed is set by Close (external stop or our own fatal path);
 	// fatalReason is set only when the bridge died on its own, making Run
@@ -179,6 +184,7 @@ func newNetstackBridge(f tunFile, proxyServer *proxy.ProxyServer, mtu int, cfg *
 		{Destination: header.IPv6EmptySubnet, NIC: 1},
 	})
 
+	ctx, cancel := context.WithCancel(context.Background())
 	b := &netstackBridge{
 		f:                 f,
 		proxyServer:       proxyServer,
@@ -188,6 +194,9 @@ func newNetstackBridge(f tunFile, proxyServer *proxy.ProxyServer, mtu int, cfg *
 		stk:               s,
 		ep:                ep,
 		quicRejectLimiter: newICMPRateLimiter(quicRejectRatePerSec, quicRejectBurst, nil),
+		ctx:               ctx,
+		cancel:            cancel,
+		dnsSem:            make(chan struct{}, dnsMaxConcurrent),
 		done:              make(chan struct{}),
 	}
 
@@ -242,12 +251,20 @@ func (b *netstackBridge) installForwarders() {
 		}()
 		switch r.ID().LocalPort {
 		case 53:
+			if !b.tryAcquireDNSSlot() {
+				return true
+			}
 			var wq waiter.Queue
 			uep, err := r.CreateEndpoint(&wq)
 			if err != nil {
+				b.releaseDNSSlot()
 				return true
 			}
-			go b.handleDNS(gonet.NewUDPConn(&wq, uep))
+			conn := gonet.NewUDPConn(&wq, uep)
+			go func() {
+				defer b.releaseDNSSlot()
+				b.handleDNS(conn)
+			}()
 			return true
 		case 443:
 			// Returning false tells gVisor the UDP port is unhandled, which
@@ -267,6 +284,41 @@ func (b *netstackBridge) allowQUICReject() bool {
 		return true
 	}
 	return b.quicRejectLimiter.Allow()
+}
+
+func (b *netstackBridge) bridgeContext() context.Context {
+	if b.ctx != nil {
+		return b.ctx
+	}
+	return context.Background()
+}
+
+// tryAcquireDNSSlot performs a non-blocking check against bridge cancellation
+// and the bounded DNS concurrency semaphore so the gVisor packet delivery loop
+// never blocks during DNS bursts or teardown.
+func (b *netstackBridge) tryAcquireDNSSlot() bool {
+	if b.bridgeContext().Err() != nil {
+		return false
+	}
+	if b.dnsSem == nil {
+		return true
+	}
+	select {
+	case b.dnsSem <- struct{}{}:
+		if b.bridgeContext().Err() != nil {
+			<-b.dnsSem
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *netstackBridge) releaseDNSSlot() {
+	if b.dnsSem != nil {
+		<-b.dnsSem
+	}
 }
 
 // handleTCPFlow hands an accepted TUN TCP connection directly to ProxyServer
@@ -322,7 +374,15 @@ func (b *netstackBridge) handleDNS(conn net.Conn) {
 		_ = conn.Close()
 	}()
 
+	ctx := b.bridgeContext()
+	if ctx.Err() != nil {
+		return
+	}
+
 	servfail := func(q *dns.Msg) {
+		if ctx.Err() != nil {
+			return
+		}
 		reply := new(dns.Msg)
 		reply.SetRcode(q, dns.RcodeServerFailure)
 		writeDNS(conn, reply)
@@ -393,10 +453,16 @@ func (b *netstackBridge) handleDNS(conn net.Conn) {
 	if len(msg.Question) == 1 && (msg.Question[0].Qtype == dns.TypeA || msg.Question[0].Qtype == dns.TypeAAAA) {
 		q := msg.Question[0]
 		qName := strings.TrimSuffix(q.Name, ".")
-		ipStr, ttl, rcode, err := b.resolver.LookupRecord(context.Background(), qName, q.Qtype)
+		ipStr, ttl, rcode, err := b.resolver.LookupRecord(ctx, qName, q.Qtype)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			LogWarn("netstack: dns lookup failed for %s: %v", qnameOf(msg), err)
 			servfail(msg)
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		reply := new(dns.Msg)
@@ -437,16 +503,21 @@ func (b *netstackBridge) handleDNS(conn net.Conn) {
 		return
 	}
 
-	// Fall back to direct backend exchange for non-A/AAAA record types.
-	// stdBackend already handles staggered hedging and upstream failover.
-	backend := b.resolver.Backend()
-	if backend == nil {
+	// Fall back to context-aware backend exchange for non-A/AAAA record types.
+	// stdBackend already handles staggered hedging, upstream failover, and ctx cancellation.
+	reply, _, err := b.resolver.ExchangeContext(ctx, msg)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		LogWarn("netstack: dns exchange failed for %s: %v", qnameOf(msg), err)
 		servfail(msg)
 		return
 	}
-	reply, _, err := backend.Exchange(msg)
-	if err != nil {
-		LogWarn("netstack: dns exchange failed for %s: %v", qnameOf(msg), err)
+	if ctx.Err() != nil {
+		return
+	}
+	if reply == nil {
 		servfail(msg)
 		return
 	}
@@ -605,13 +676,22 @@ func (b *netstackBridge) Close() error {
 		return nil
 	}
 	b.closed = true
-	close(b.done)
+	if b.cancel != nil {
+		b.cancel()
+	}
+	if b.done != nil {
+		close(b.done)
+	}
 	stk := b.stk
 	ep := b.ep
 	b.mu.Unlock()
 
-	stk.Close()
-	ep.Close()
+	if stk != nil {
+		stk.Close()
+	}
+	if ep != nil {
+		ep.Close()
+	}
 	// Close our Dup'd TUN fd (see newTunFile). Unblocks a blocked Read in
 	// readLoop. Idempotent at this layer: a second Close returns above.
 	//
@@ -622,7 +702,9 @@ func (b *netstackBridge) Close() error {
 	// the whole process with a nil-interface SIGSEGV at the Write. A closed
 	// *os.File only ever returns ErrClosed from these calls, never panics,
 	// and both pumps check isClosed() on that error path and exit.
-	_ = b.f.Close()
+	if b.f != nil {
+		_ = b.f.Close()
+	}
 	return nil
 }
 
