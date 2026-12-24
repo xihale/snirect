@@ -92,7 +92,8 @@ pre-commit run --all-files
   - `build`: `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
   - `android-unit-tests`: Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` in `android/`.
 - **`.github/workflows/release-android.yml`** runs on `android-v*` tags and `workflow_dispatch`:
-  - Runs Go unit tests (`make test`), enables `gradle/actions/setup-gradle@v4`, and runs `./gradlew testDebugUnitTest` before assembling `arm64` and `x86_64` release APKs, checksums, and GitHub Artifact Attestations.
+  - Validates Android signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) at the start of the `build` job before SDK/NDK/Gradle setup: `android-v*` tag releases require all four secrets (with valid base64 keystore), partial secret configurations fail on all triggers, and `workflow_dispatch` runs with all four secrets omitted run as unsigned dry-runs (`-unsigned.apk` filenames, skipping `apksigner verify` and `publish`).
+  - Runs Go unit tests (`make test`), enables `gradle/actions/setup-gradle@v4`, and runs `./gradlew testDebugUnitTest` before assembling `arm64` and `x86_64` release APKs (requiring exactly one APK per ABI and rejecting `*-unsigned.apk` when signing is enabled), verifying signed APKs with `apksigner verify` and confirming both ABIs exist in `dist/` before checksums, artifact upload, GitHub Artifact Attestations, and GitHub Release publication.
 
 ## Guardrails
 

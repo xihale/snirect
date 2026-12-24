@@ -15,6 +15,85 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - name: Validate signing configuration
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import binascii
+          import os
+          import sys
+          from pathlib import Path
+
+          secret_names = [
+              "ANDROID_KEYSTORE_BASE64",
+              "ANDROID_KEYSTORE_PASSWORD",
+              "ANDROID_KEY_ALIAS",
+              "ANDROID_KEY_PASSWORD",
+          ]
+
+          def is_present(name: str) -> bool:
+              val = os.environ.get(name, "")
+              if name in ("ANDROID_KEYSTORE_BASE64", "ANDROID_KEY_ALIAS"):
+                  return val.strip() != ""
+              return val != ""
+
+          present = [name for name in secret_names if is_present(name)]
+          missing = [name for name in secret_names if not is_present(name)]
+
+          ref = os.environ.get("GITHUB_REF", "")
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          is_tag_release = ref.startswith("refs/tags/")
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          if is_tag_release:
+              if missing:
+                  fail(
+                      "Android tag release requires all signing secrets; missing: "
+                      + ", ".join(missing)
+                  )
+              signing_enabled = True
+          else:
+              if not present:
+                  print(
+                      f"Signing secrets not configured on {event_name or 'non-tag'} run; "
+                      "proceeding with unsigned dry-run build."
+                  )
+                  signing_enabled = False
+              elif missing:
+                  fail(
+                      "Partial Android signing secret configuration is not allowed. "
+                      "Either configure all four signing secrets or omit all four for an "
+                      "unsigned workflow_dispatch dry-run. Missing: "
+                      + ", ".join(missing)
+                  )
+              else:
+                  signing_enabled = True
+
+          if signing_enabled:
+              raw_b64 = "".join(os.environ["ANDROID_KEYSTORE_BASE64"].split())
+              try:
+                  decoded = base64.b64decode(raw_b64, validate=True)
+              except (binascii.Error, ValueError):
+                  fail("ANDROID_KEYSTORE_BASE64 is not valid base64.")
+              if not decoded:
+                  fail("ANDROID_KEYSTORE_BASE64 decoded to empty content.")
+              print("Signing configuration validated (signed release build enabled).")
+
+          github_env = os.environ.get("GITHUB_ENV")
+          if not github_env:
+              fail("GITHUB_ENV is not set.")
+          with Path(github_env).open("a", encoding="utf-8") as f:
+              f.write(f"SIGNING_ENABLED={'true' if signing_enabled else 'false'}\n")
+          PY
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -69,7 +148,7 @@ jobs:
           gomobile init
 
       - name: Import release signing key
-        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        if: env.SIGNING_ENABLED == 'true'
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -78,41 +157,131 @@ jobs:
         run: |
           export KEYSTORE="$GITHUB_WORKSPACE/android/release.jks"
           python3 - <<'PY'
-          import base64, os
+          import base64
+          import os
           from pathlib import Path
+
           keystore = Path(os.environ["KEYSTORE"])
-          keystore.write_bytes(base64.b64decode(os.environ["ANDROID_KEYSTORE_BASE64"]))
+          raw_b64 = "".join(os.environ["ANDROID_KEYSTORE_BASE64"].split())
+          keystore.write_bytes(base64.b64decode(raw_b64, validate=True))
+          os.chmod(keystore, 0o600)
+
           props = keystore.parent / "keystore.properties"
           props.write_text(
               f"storeFile={keystore}\n"
               f"storePassword={os.environ['ANDROID_KEYSTORE_PASSWORD']}\n"
               f"keyAlias={os.environ['ANDROID_KEY_ALIAS']}\n"
-              f"keyPassword={os.environ['ANDROID_KEY_PASSWORD']}\n"
+              f"keyPassword={os.environ['ANDROID_KEY_PASSWORD']}\n",
+              encoding="utf-8",
           )
+          os.chmod(props, 0o600)
           PY
 
       - name: Build Android Release APKs
+        shell: bash
         run: |
-          set -e
-          # 本线不跑 make release-cli, dist/ 不会自动创建。
+          set -euo pipefail
+          # 本线不跑 make release-cli, dist/ 不会自动创建；每次清理确保无残留产物。
+          rm -rf dist
           mkdir -p dist
+          version="${GITHUB_REF_NAME#android-}"
+          version="${version//\//-}"
+          apk_dir="android/app/build/outputs/apk/release"
+
           # 依次产出 arm64 与 x86_64 (模拟器) 两个 release 包。
           # 换 ABI 前 gradle clean, 防止上一个架构的 libgojni.so 残留进 APK。
-          # asset 文件名去掉 android- 前缀 (update.AssetName 依赖 snirect-android-<abi>-vX.Y.Z.apk 形状)。
+          # 签名发布 asset 文件名去掉 android- 前缀 (update.AssetName 依赖 snirect-android-<abi>-vX.Y.Z.apk 形状)；
+          # workflow_dispatch 未签名 dry-run 保留 -unsigned.apk 后缀避免与正式签名包混淆。
           build_apk() {
-            arch="$1"  # gomobile -target 架构
-            abi="$2"   # gradle abiFilters
-            name="$3"  # release asset 文件名段 (update.AssetName 依赖)
+            local arch="$1"  # gomobile -target 架构
+            local abi="$2"   # gradle abiFilters
+            local name="$3"  # release asset 文件名段 (update.AssetName 依赖)
             ( cd android && ./gradlew clean >/dev/null )
             make core ARCH="android/${arch}"
             make app BUILD_TYPE=Release ABI="${abi}"
-            apk="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n1)"
-            if [ -n "$apk" ]; then
-              cp "$apk" "dist/snirect-android-${name}-${GITHUB_REF_NAME#android-}.apk"
+
+            if [ ! -d "$apk_dir" ]; then
+              echo "::error::APK output directory missing for ${name} (${abi}): ${apk_dir}" >&2
+              exit 1
             fi
+
+            local apks=()
+            while IFS= read -r -d '' file; do
+              apks+=("$file")
+            done < <(find "$apk_dir" -type f -name '*.apk' -print0 | sort -z)
+
+            if [ "${#apks[@]}" -eq 0 ]; then
+              echo "::error::No APK produced for ${name} (${abi}) in ${apk_dir}" >&2
+              exit 1
+            fi
+            if [ "${#apks[@]}" -gt 1 ]; then
+              echo "::error::Expected exactly 1 APK for ${name} (${abi}), found ${#apks[@]}: ${apks[*]}" >&2
+              exit 1
+            fi
+
+            local apk="${apks[0]}"
+            local base
+            base="$(basename "$apk")"
+            local dest
+
+            if [ "${SIGNING_ENABLED:-false}" = "true" ]; then
+              if [[ "$base" == *-unsigned.apk ]]; then
+                echo "::error::Unsigned APK produced while signing is enabled for ${name} (${abi}): ${apk}" >&2
+                exit 1
+              fi
+              dest="dist/snirect-android-${name}-${version}.apk"
+            else
+              dest="dist/snirect-android-${name}-${version}-unsigned.apk"
+            fi
+
+            cp "$apk" "$dest"
+            echo "Staged ${name} (${abi}) APK -> ${dest}"
           }
           build_apk arm64 arm64-v8a arm64
           build_apk amd64 x86_64 x86_64
+
+      - name: Verify Release APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#android-}"
+          version="${version//\//-}"
+          if [ "${SIGNING_ENABLED:-false}" = "true" ]; then
+            suffix=""
+          else
+            suffix="-unsigned"
+          fi
+
+          expected_apks=(
+            "dist/snirect-android-arm64-${version}${suffix}.apk"
+            "dist/snirect-android-x86_64-${version}${suffix}.apk"
+          )
+
+          for apk in "${expected_apks[@]}"; do
+            if [ ! -s "$apk" ]; then
+              echo "::error::Expected staged APK missing or empty: ${apk}" >&2
+              exit 1
+            fi
+          done
+
+          if [ "${SIGNING_ENABLED:-false}" = "true" ]; then
+            if [ -z "${ANDROID_HOME:-}" ] || [ ! -d "${ANDROID_HOME}/build-tools" ]; then
+              echo "::error::Android SDK build-tools directory missing under ANDROID_HOME=${ANDROID_HOME:-unset}" >&2
+              exit 1
+            fi
+            apksigner="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 \( -type f -o -type l \) -name apksigner 2>/dev/null | sort -V | tail -n1)"
+            if [ -z "$apksigner" ] || [ ! -x "$apksigner" ]; then
+              echo "::error::apksigner not found under ${ANDROID_HOME}/build-tools" >&2
+              exit 1
+            fi
+            echo "Using apksigner: ${apksigner}"
+            for apk in "${expected_apks[@]}"; do
+              echo "Verifying APK signature: ${apk}"
+              "$apksigner" verify --verbose "$apk"
+            done
+          else
+            echo "Unsigned workflow_dispatch dry-run: verified both expected unsigned APKs exist; skipping apksigner verify."
+          fi
 
       - name: Generate Checksums
         run: make checksum
@@ -139,6 +308,25 @@ jobs:
         with:
           name: snirect-android-dist
           path: dist
+
+      - name: Verify release artifacts before publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#android-}"
+          for f in \
+            "dist/snirect-android-arm64-${version}.apk" \
+            "dist/snirect-android-x86_64-${version}.apk" \
+            "dist/checksums.txt"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Required release artifact missing or empty: ${f}" >&2
+              exit 1
+            fi
+          done
+          if find dist -maxdepth 1 -type f -name '*-unsigned.apk' | grep -q .; then
+            echo "::error::Refusing to publish unsigned APK artifacts." >&2
+            exit 1
+          fi
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@v2
