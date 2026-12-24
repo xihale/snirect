@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snirect — Local proxy that rewrites TLS SNI</title>
+<meta name="description" content="Local HTTP/HTTPS proxy: rewrites SNI and relays matched hosts through a local root CA, while passing all other traffic through untouched.">
+<meta name="theme-color" content="#FBF9EB">
+<meta name="color-scheme" content="light">
+<link rel="icon" type="image/svg+xml" href="../assets/snirect_icon_light.svg">
+<link rel="stylesheet" href="../styles.css">
+<script src="../script.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+
+<header class="top">
+  <a class="brand" href="#main">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span class="brand-name">SNIRECT</span>
+  </a>
+  <nav class="top-nav" aria-label="Primary navigation">
+    <div class="nav-links">
+      <a href="https://github.com/xihale/snirect/blob/main/docs/cli.md">CLI</a>
+      <a href="https://github.com/xihale/snirect/blob/main/docs/rules.md">Rules</a>
+      <a href="https://github.com/xihale/snirect/releases">Releases</a>
+    </div>
+    <a class="lang-switch" href="../index.html" lang="zh-CN" hreflang="zh-CN" aria-label="切换到中文">中文</a>
+    <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="mobile-nav-drawer" aria-label="Toggle navigation menu">
+      <svg class="menu-icon-open" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.5">
+        <path d="M2 4h12M2 8h12M2 12h12" stroke-linecap="square"/>
+      </svg>
+      <svg class="menu-icon-close" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.5">
+        <path d="M3 3l10 10M13 3L3 13" stroke-linecap="square"/>
+      </svg>
+      <span>MENU</span>
+    </button>
+    <a class="btn" href="#install">Download</a>
+  </nav>
+</header>
+
+<nav id="mobile-nav-drawer" class="mobile-drawer" aria-label="Mobile navigation" hidden>
+  <ul class="mobile-drawer-list">
+    <li>
+      <a href="https://github.com/xihale/snirect/blob/main/docs/cli.md">
+        <span>CLI</span>
+        <span class="drawer-arrow" aria-hidden="true">→</span>
+      </a>
+    </li>
+    <li>
+      <a href="https://github.com/xihale/snirect/blob/main/docs/rules.md">
+        <span>Rules</span>
+        <span class="drawer-arrow" aria-hidden="true">→</span>
+      </a>
+    </li>
+    <li>
+      <a href="https://github.com/xihale/snirect/releases">
+        <span>Releases</span>
+        <span class="drawer-arrow" aria-hidden="true">→</span>
+      </a>
+    </li>
+  </ul>
+</nav>
+
+<main id="main">
+  <section class="hero">
+    <div class="hero-copy">
+      <p class="eyebrow">Local HTTP/HTTPS Proxy</p>
+      <h1>Rewrite<br><span class="hl">TLS SNI</span></h1>
+      <p class="lede">MITM only on matched rules; everything else passes through untouched.</p>
+    </div>
+
+    <div class="hero-visual">
+      <div class="packet">
+        <p class="packet-title">ClientHello · SNI</p>
+        <div class="packet-row is-in">
+          <span class="tag">in</span>
+          <code>zh.wikipedia.org</code>
+        </div>
+        <div class="packet-arrow" aria-hidden="true">↓</div>
+        <div class="packet-row is-out">
+          <span class="tag">out</span>
+          <code>&lt;stripped&gt;</code>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="results">
+    <div class="term">
+      <p class="term-bar">snirect rules match zh.wikipedia.org</p>
+      <pre><span class="c-dim">Host:         </span>185.15.59.224
+<span class="c-dim">SNI:          </span><span class="c-hi">&lt;stripped&gt;</span>
+<span class="c-dim">CertVerify:   </span>default (true)
+<span class="c-dim">IgnoreExpiry: </span>false</pre>
+      <p class="term-bar">snirect rules list</p>
+      <pre><span class="c-dim">=== Built-in Rules ===</span>
+<span class="c-hi">[alter_hostname]</span>
+  <span class="c-dim">...</span>
+  *wikipedia.org <span class="c-dim">-&gt;</span> None
+  <span class="c-dim">...</span>
+
+<span class="c-hi">[hosts]</span>
+  <span class="c-dim">...</span>
+  *wikipedia.org <span class="c-dim">-&gt;</span> 185.15.59.224
+  <span class="c-dim">...</span>
+
+<span class="c-hi">[cert_verify]</span>
+  <span class="c-dim">...</span></pre>
+    </div>
+
+    <div class="term">
+      <p class="term-bar">snirect status</p>
+      <pre><span class="c-dim">Config</span>
+  <span class="c-dim">...</span>
+  <span class="c-dim">Status:    </span><span class="c-ok">loaded</span>
+  <span class="c-dim">Port:      </span>7654
+
+<span class="c-dim">Daemon</span>
+  <span class="c-dim">Port:      </span><span class="c-ok">7654 in use by snirect</span>  (proxy running)
+
+<span class="c-dim">Certificate</span>
+  <span class="c-dim">File:      </span><span class="c-ok">exists</span>
+  <span class="c-dim">Trust:     </span><span class="c-ok">installed</span>
+
+<span class="c-dim">Proxy</span>
+  <span class="c-dim">System:    </span><span class="c-ok">enabled</span>
+
+<span class="c-dim">...</span></pre>
+    </div>
+  </section>
+
+  <section class="block">
+    <p class="block-label">GFW Scenario · Two Paths</p>
+    <div class="flow">
+      <div class="lane is-blocked">
+        <span class="badge is-block">OLD SNI</span>
+        <div class="node">
+          <span class="k">ClientHello</span>
+          <b class="strike">zh.wikipedia.org</b>
+        </div>
+        <span class="arrow" aria-hidden="true"></span>
+        <div class="node">
+          <span class="k">Target IP</span>
+          <b>185.15.59.224</b>
+        </div>
+        <span class="arrow" aria-hidden="true"></span>
+        <div class="node is-fail">
+          <span class="k">Result</span>
+          <b>✕ Handshake reset</b>
+        </div>
+      </div>
+
+      <div class="lane">
+        <span class="badge is-ok">NEW SNI</span>
+        <div class="node">
+          <span class="k">Match *wikipedia.org</span>
+          <b class="val">&lt;stripped&gt;</b>
+        </div>
+        <span class="arrow" aria-hidden="true"></span>
+        <div class="node">
+          <span class="k">Direct Target IP</span>
+          <b>185.15.59.224</b>
+          <em>Direct to Wikimedia · No relay</em>
+        </div>
+        <span class="arrow" aria-hidden="true"></span>
+        <div class="node is-ok-node">
+          <span class="k">Result</span>
+          <b>✓ Allowed</b>
+        </div>
+      </div>
+    </div>
+    <p class="block-foot">Connects directly to 185.15.59.224 with no third-party relay server; the only difference is stripping the plaintext SNI so the TLS handshake is not reset.</p>
+  </section>
+
+  <section class="block">
+    <p class="block-label">Privacy Boundary</p>
+    <div class="privacy">
+      <article class="path">
+        <span class="badge is-ok">RULE MATCH</span>
+        <h2>Local decryption</h2>
+        <p class="kv"><span>Cert</span> <b>Local root CA</b><br><span>Traffic</span> <b>Visible locally</b></p>
+        <p class="path-note">Applies only to port 443 hosts matching a rule.</p>
+      </article>
+      <article class="path">
+        <span class="badge is-block">NO MATCH</span>
+        <h2>End-to-end TLS</h2>
+        <p class="kv"><span>Cert</span> <b>Remote origin cert</b><br><span>Traffic</span> <b>Invisible to snirect</b></p>
+        <p class="path-note">Raw TCP passthrough; handshakes are neither logged nor decrypted.</p>
+      </article>
+    </div>
+    <p class="block-foot">Root CA stays on your device · Rules compiled into binary · No runtime rule fetches</p>
+  </section>
+
+  <section id="install" class="install-section" aria-label="Install and download">
+    <div class="platform-tabs" role="tablist" aria-label="Select platform">
+      <button id="tab-linux" class="platform-tab" role="tab" type="button" aria-selected="true" aria-controls="panel-linux" data-platform="linux" tabindex="0">Linux</button>
+      <button id="tab-macos" class="platform-tab" role="tab" type="button" aria-selected="false" aria-controls="panel-macos" data-platform="macos" tabindex="-1">macOS</button>
+      <button id="tab-windows" class="platform-tab" role="tab" type="button" aria-selected="false" aria-controls="panel-windows" data-platform="windows" tabindex="-1">Windows</button>
+      <button id="tab-android" class="platform-tab" role="tab" type="button" aria-selected="false" aria-controls="panel-android" data-platform="android" tabindex="-1">Android</button>
+      <button id="tab-ios" class="platform-tab" role="tab" type="button" aria-selected="false" aria-controls="panel-ios" data-platform="ios" tabindex="-1">iOS (Beta)</button>
+    </div>
+
+    <div id="panel-linux" class="install-panel" role="tabpanel" aria-labelledby="tab-linux">
+      <div class="install-term">
+        <p class="install-head">Linux · v* Binary / AUR</p>
+        <ol class="install-steps">
+          <li>1. Download <code>snirect-linux-amd64</code> (swap for <code>snirect-linux-arm64</code> on ARM64), or install <code>snirect</code> / <code>snirect-bin</code> via AUR on Arch Linux</li>
+          <li>2. Make it executable, install the local root CA (automatically updates NSS trust store when <code>certutil</code> is present), and start the system PAC proxy</li>
+        </ol>
+        <div class="install-cmd">
+          <code>chmod +x ./snirect-linux-amd64 &amp;&amp; ./snirect-linux-amd64 cert install &amp;&amp; ./snirect-linux-amd64 run -s</code>
+          <button class="copy" type="button" data-copy="chmod +x ./snirect-linux-amd64 &amp;&amp; ./snirect-linux-amd64 cert install &amp;&amp; ./snirect-linux-amd64 run -s">Copy</button>
+        </div>
+        <p class="install-cmd-label">Background autostart service (systemd --user)</p>
+        <div class="install-cmd">
+          <code>./snirect-linux-amd64 service install -s</code>
+          <button class="copy" type="button" data-copy="./snirect-linux-amd64 service install -s">Copy</button>
+        </div>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases">Download Linux binary</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md">Certificate trust guide (docs/cert.md)</a>
+      </div>
+    </div>
+
+    <div id="panel-macos" class="install-panel" role="tabpanel" aria-labelledby="tab-macos" hidden>
+      <div class="install-term">
+        <p class="install-head">macOS · v* Binary (arm64 / amd64)</p>
+        <ol class="install-steps">
+          <li>1. Download <code>snirect-darwin-arm64</code> (Apple Silicon; swap for <code>snirect-darwin-amd64</code> on Intel) from Releases</li>
+          <li>2. Make it executable, install the root CA into the system Keychain, and start the local proxy</li>
+        </ol>
+        <div class="install-cmd">
+          <code>chmod +x ./snirect-darwin-arm64 &amp;&amp; ./snirect-darwin-arm64 cert install &amp;&amp; ./snirect-darwin-arm64 run -s</code>
+          <button class="copy" type="button" data-copy="chmod +x ./snirect-darwin-arm64 &amp;&amp; ./snirect-darwin-arm64 cert install &amp;&amp; ./snirect-darwin-arm64 run -s">Copy</button>
+        </div>
+        <p class="install-cmd-label">Background autostart service (LaunchAgent)</p>
+        <div class="install-cmd">
+          <code>./snirect-darwin-arm64 service install -s</code>
+          <button class="copy" type="button" data-copy="./snirect-darwin-arm64 service install -s">Copy</button>
+        </div>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases">Download macOS binary</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md">Certificate trust guide (docs/cert.md)</a>
+      </div>
+    </div>
+
+    <div id="panel-windows" class="install-panel" role="tabpanel" aria-labelledby="tab-windows" hidden>
+      <div class="install-term">
+        <p class="install-head">Windows · v* Binary (amd64 / arm64)</p>
+        <ol class="install-steps">
+          <li>1. Download <code>snirect-windows-amd64.exe</code> (swap for <code>snirect-windows-arm64.exe</code> on ARM64) from Releases</li>
+          <li>2. In PowerShell, install the root CA into the Current User Trusted Root Certification Authorities store and start the system PAC proxy</li>
+        </ol>
+        <div class="install-cmd">
+          <code>.\snirect-windows-amd64.exe cert install; .\snirect-windows-amd64.exe run -s</code>
+          <button class="copy" type="button" data-copy=".\snirect-windows-amd64.exe cert install; .\snirect-windows-amd64.exe run -s">Copy</button>
+        </div>
+        <p class="install-cmd-label">Background autostart service (HKCU\...\Run)</p>
+        <div class="install-cmd">
+          <code>.\snirect-windows-amd64.exe service install -s</code>
+          <button class="copy" type="button" data-copy=".\snirect-windows-amd64.exe service install -s">Copy</button>
+        </div>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases">Download Windows binary</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md">Certificate trust guide (docs/cert.md)</a>
+      </div>
+    </div>
+
+    <div id="panel-android" class="install-panel" role="tabpanel" aria-labelledby="tab-android" hidden>
+      <div class="install-term">
+        <p class="install-head">Android · android-v* Release Track</p>
+        <ol class="install-steps">
+          <li>1. Download and install <code>snirect-android-arm64-*.apk</code> (use <code>x86_64</code> for emulators)</li>
+          <li>2. Export the root CA from the app and install it as a CA certificate in system settings (see Android 7+ user CA limits below)</li>
+          <li>3. Enable the local VPN (<code>VpnService</code>); apps with certificate pinning are automatically excluded to connect directly</li>
+        </ol>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases?q=android-v">Download Android APK</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md#android-%E7%94%A8%E6%88%B7%E8%AF%81%E4%B9%A6%E9%99%90%E5%88%B6">Android CA limits (docs/cert.md)</a>
+      </div>
+    </div>
+
+    <div id="panel-ios" class="install-panel" role="tabpanel" aria-labelledby="tab-ios" hidden>
+      <div class="install-term">
+        <p class="install-head">iOS 17+ · ios-v* Release Track</p>
+        <ol class="install-steps">
+          <li>1. Download the unsigned <code>arm64</code> IPA (<code>snirect-ios-arm64-*.ipa</code>)</li>
+          <li>2. Install directly with TrollStore, or re-sign with a paid Apple Developer certificate (requires the <code>packet-tunnel-provider</code> entitlement; free accounts are not supported)</li>
+          <li>3. Export and install the <code>.mobileconfig</code> root CA from the app, then enable full trust under Settings &gt; General &gt; About &gt; Certificate Trust Settings</li>
+        </ol>
+      </div>
+      <div class="install-actions">
+        <a class="action-primary" href="https://github.com/xihale/snirect/releases?q=ios-v">Download iOS IPA</a>
+        <a class="action-secondary" href="https://github.com/xihale/snirect/blob/main/docs/cert.md#ios-%E8%AF%81%E4%B9%A6%E5%AE%89%E8%A3%85%E4%B8%8E%E5%AE%8C%E5%85%A8%E4%BF%A1%E4%BB%BB">iOS certificate trust guide (docs/cert.md)</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <nav class="foot-nav" aria-label="Footer navigation">
+    <a href="https://github.com/xihale/snirect">github.com/xihale/snirect</a>
+    <a href="https://github.com/xihale/snirect/blob/main/docs/cli.md">CLI</a>
+    <a href="https://github.com/xihale/snirect/blob/main/docs/rules.md">Rules</a>
+    <a href="https://github.com/xihale/snirect/releases">Releases</a>
+  </nav>
+  <span>© 2026 xihale · MIT License</span>
+</footer>
+</body>
+</html>

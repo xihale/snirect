@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"fmt"
 	"os/exec"
 	"slices"
 	"strings"
@@ -227,5 +228,155 @@ for (var i = 0; i < tests.length; i++) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node PAC evaluation failed: %v\noutput:\n%s", err, string(out))
+	}
+}
+
+func TestIsCoveredBySuffix(t *testing.T) {
+	suffixSet := map[string]struct{}{
+		"github.com":  {},
+		"sub.foo.org": {},
+	}
+	cases := []struct {
+		domain string
+		want   bool
+	}{
+		{"github.com", true},
+		{"api.github.com", true},
+		{"a.b.c.github.com", true},
+		{"notgithub.com", false},
+		{"github.com.evil.org", false},
+		{"foo.org", false},
+		{"sub.foo.org", true},
+		{"deep.sub.foo.org", true},
+		{".github.com", true},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsCoveredBySuffix(tc.domain, suffixSet); got != tc.want {
+			t.Errorf("IsCoveredBySuffix(%q) = %v, want %v", tc.domain, got, tc.want)
+		}
+	}
+	if IsCoveredBySuffix("github.com", nil) {
+		t.Errorf("IsCoveredBySuffix with nil map should return false")
+	}
+}
+
+func TestExportDomains_ExcludedParentAndNestedSuffixes(t *testing.T) {
+	r := NewRules()
+	r.AlterHostname = map[string]string{
+		"*.example.com":          "",
+		"*.sub.example.com":      "",
+		"*.deep.sub.example.com": "",
+		"*.blocked.org":          "",
+		"*.child.blocked.org":    "",
+		"*a.b.c.net":             "",
+		"*.b.c.net":              "",
+		"*.c.net":                "",
+	}
+	r.Hosts = map[string]string{
+		"other.example.com":   "1.2.3.4", // not covered because example.com suffix is excluded
+		"api.sub.example.com": "1.2.3.4", // covered by surviving sub.example.com
+		"x.blocked.org":       "1.2.3.4", // excluded by *.blocked.org
+		"bare.only.io":        "1.2.3.4", // uncovered exact host
+	}
+	r.Exclude = []string{
+		"example.com",   // exact exclude: drops example.com suffix, keeps sub.example.com & other.example.com
+		"*.blocked.org", // wildcard exclude: drops blocked.org, child.blocked.org, and x.blocked.org
+	}
+	r.Init()
+
+	suffixes, exacts := r.ExportDomains()
+	wantSuffixes := []string{"c.net", "sub.example.com"}
+	wantExacts := []string{"bare.only.io", "other.example.com"}
+	if !slices.Equal(suffixes, wantSuffixes) {
+		t.Errorf("ExportDomains() suffixes = %v, want %v", suffixes, wantSuffixes)
+	}
+	if !slices.Equal(exacts, wantExacts) {
+		t.Errorf("ExportDomains() exacts = %v, want %v", exacts, wantExacts)
+	}
+}
+
+func TestExportDomains_UninitializedRulesAndEdgeCases(t *testing.T) {
+	// Nil Rules returns nil, nil.
+	var nilRules *Rules
+	if s, e := nilRules.ExportDomains(); s != nil || e != nil {
+		t.Fatalf("nil Rules.ExportDomains() = (%v, %v), want (nil, nil)", s, e)
+	}
+
+	// Uninitialized Rules (Init() NOT called) must still evaluate Exclude rules
+	// and preserve exact normalization for uppercase, whitespace, trailing/leading dots.
+	r := NewRules()
+	r.AlterHostname = map[string]string{
+		"  *.GitHub.COM.":    "",
+		"*Sub.GitHub.COM":    "",
+		"*.Skip.Example.Net": "",
+		"*.Keep.Example.Net": "",
+		"*..leading.test":    "",
+	}
+	r.Hosts = map[string]string{
+		"API.GITHUB.COM.":  "1.2.3.4", // covered by github.com
+		"Skip.Example.Net": "1.2.3.4", // excluded
+		"Exact.Host.IO.":   "1.2.3.4", // uncovered exact
+		".leading.test":    "1.2.3.4", // exact with leading dot; matches suffix ".leading.test"
+	}
+	r.Exclude = []string{
+		"*.skip.example.net",
+	}
+
+	suffixes, exacts := r.ExportDomains()
+	wantSuffixes := []string{".leading.test", "github.com", "keep.example.net"}
+	wantExacts := []string{"exact.host.io"}
+	if !slices.Equal(suffixes, wantSuffixes) {
+		t.Errorf("uninitialized ExportDomains() suffixes = %v, want %v", suffixes, wantSuffixes)
+	}
+	if !slices.Equal(exacts, wantExacts) {
+		t.Errorf("uninitialized ExportDomains() exacts = %v, want %v", exacts, wantExacts)
+	}
+}
+
+func makeSyntheticExportRules(n int) *Rules {
+	r := NewRules()
+	for i := 0; i < n; i++ {
+		base := fmt.Sprintf("domain-%04d.example.net", i)
+		switch i % 4 {
+		case 0:
+			r.AlterHostname["*."+base] = ""
+		case 1:
+			r.AlterHostname["*sub."+base] = ""
+			r.Hosts["api."+base] = "1.2.3.4"
+		case 2:
+			r.CertVerify["*"+base] = false
+		default:
+			r.IgnoreExpiry["exact-"+base] = true
+		}
+	}
+	r.Exclude = []string{"*.excluded-a.example.net", "excluded-b.example.net"}
+	r.Init()
+	return r
+}
+
+func BenchmarkExportDomains(b *testing.B) {
+	builtin, err := LoadRules()
+	if err != nil {
+		b.Fatalf("LoadRules() error = %v", err)
+	}
+
+	b.Run("builtin", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = builtin.ExportDomains()
+		}
+	})
+
+	for _, count := range []int{500, 2000, 4000} {
+		r := makeSyntheticExportRules(count)
+		b.Run(fmt.Sprintf("%d_rules", count), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_, _ = r.ExportDomains()
+			}
+		})
 	}
 }
