@@ -91,13 +91,19 @@ final class VPNManagerDiagnosticsTests: XCTestCase {
     }
 
     func testCollectDiagnosticSnapshotBoundsStalledIPCAndFallsBackToFileLogs() async {
+        var stalledIPCCompleted = false
         let manager = VPNManager(
             initialCATrustStatus: .trusted,
             autoInitialize: false,
             initialVPNStatus: .connected,
             initialSettings: SnirectSettings(),
             providerMessageSender: { _ in
-                try? await Task.sleep(for: .seconds(5))
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                    stalledIPCCompleted = true
+                } catch {
+                    // Cancelled by the IPC timeout under test.
+                }
                 return nil
             },
             fallbackLogReader: { _ in
@@ -105,11 +111,11 @@ final class VPNManagerDiagnosticsTests: XCTestCase {
             }
         )
 
-        let start = Date()
         let snapshot = await manager.collectDiagnosticSnapshot(ipcTimeoutSeconds: 0.15)
-        let elapsed = Date().timeIntervalSince(start)
 
-        XCTAssertLessThan(elapsed, 2.0)
+        // The snapshot must return while the stalled IPC is still sleeping (never awaited
+        // to completion) rather than waiting out its 5 seconds.
+        XCTAssertFalse(stalledIPCCompleted)
         XCTAssertEqual(snapshot.serviceStatus, "running")
         XCTAssertEqual(snapshot.recentLogs, ["[WARN] recovered after IPC timeout"])
     }

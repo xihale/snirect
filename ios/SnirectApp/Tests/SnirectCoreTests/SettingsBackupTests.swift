@@ -184,8 +184,8 @@ final class SettingsBackupTests: XCTestCase {
         let cases: [(SettingsBackupError, String, String)] = [
             (
                 .fileTooLarge(actualBytes: 2_097_152, maxBytes: SettingsBackupLimits.maxBackupBytes),
-                "Backup file is too large (2097152 bytes), exceeding the 1 MiB limit.",
-                "备份文件过大（2097152 字节），超过 1 MiB 限制。"
+                "Backup file is too large (2,097,152 bytes), exceeding the 1 MiB limit.",
+                "备份文件过大（2,097,152 字节），超过 1 MiB 限制。"
             ),
             (
                 .emptyPayload,
@@ -365,6 +365,8 @@ final class SettingsBackupTests: XCTestCase {
             "Excluded Domains (1 item)",
             "Rule Update Sources (2 items)",
             "Proxy Port (8443)",
+            "Bypass Rules (0 rules)",
+            "LAN Bypass (On)",
             "Connect On Demand (On)",
             "Connect On Demand Network (Wi-Fi Only)",
             "Connect On Demand Wi-Fi Rule (Except Specific SSIDs)",
@@ -385,6 +387,8 @@ final class SettingsBackupTests: XCTestCase {
             "排除域名（1 项）",
             "规则更新源（2 项）",
             "代理端口（8443）",
+            "绕过规则（0 项）",
+            "绕过局域网（开启）",
             "按需连接（开启）",
             "按需连接网络（仅 Wi-Fi）",
             "按需连接 Wi-Fi 规则（排除指定 Wi-Fi）",
