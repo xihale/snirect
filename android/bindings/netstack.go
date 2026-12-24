@@ -419,6 +419,20 @@ func (b *netstackBridge) handleDNS(conn net.Conn) {
 		return
 	}
 
+	// Suppress HTTPS (Type 65) and SVCB (Type 64) queries: installForwarders
+	// rejects UDP :443 (QUIC) with ICMP Port Unreachable, so forwarding
+	// HTTPS/SVCB answers advertising HTTP/3 only triggers doomed QUIC attempts
+	// and uncached upstream lookups. Empty NOERROR tells clients no record
+	// exists so they proceed directly over TCP.
+	if len(msg.Question) > 0 &&
+		(msg.Question[0].Qtype == dns.TypeHTTPS || msg.Question[0].Qtype == dns.TypeSVCB) {
+		reply := new(dns.Msg)
+		reply.SetReply(msg)
+		reply.RecursionAvailable = true
+		writeDNS(conn, reply)
+		return
+	}
+
 	// Host override: a rules.GetHost hit short-circuits to the rule's IP.
 	if b.rules != nil && len(msg.Question) > 0 {
 		qName := strings.TrimSuffix(msg.Question[0].Name, ".")
@@ -503,8 +517,32 @@ func (b *netstackBridge) handleDNS(conn net.Conn) {
 		return
 	}
 
-	// Fall back to context-aware backend exchange for non-A/AAAA record types.
-	// stdBackend already handles staggered hedging, upstream failover, and ctx cancellation.
+	// Route single-question ClassINET non-A/AAAA queries through the shared
+	// Resolver message cache and singleflight group.
+	if len(msg.Question) == 1 && msg.Question[0].Qclass == dns.ClassINET {
+		reply, err := b.resolver.ExchangeCached(ctx, msg)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			LogWarn("netstack: dns exchange failed for %s: %v", qnameOf(msg), err)
+			servfail(msg)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if reply == nil {
+			servfail(msg)
+			return
+		}
+		writeDNS(conn, reply)
+		return
+	}
+
+	// Fall back to context-aware backend exchange for malformed, multi-question,
+	// or non-IN queries. stdBackend already handles staggered hedging, upstream
+	// failover, and ctx cancellation.
 	reply, _, err := b.resolver.ExchangeContext(ctx, msg)
 	if err != nil {
 		if ctx.Err() != nil {

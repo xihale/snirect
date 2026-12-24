@@ -32,6 +32,9 @@ class SettingsBackupCodecTest {
         runMode = ConfigRepository.MODE_PROXY,
         proxyHost = "0.0.0.0",
         proxyPort = 9090,
+        customRulesJson = """{"alter_hostname":{"*.example.com":""},"hosts":{"*.example.com":"104.18.0.1"}}""",
+        excludeDomains = listOf("bank.example.com", "*.local.test"),
+        ruleUpdateUrls = listOf("https://rules.example.com/cealing.json"),
     )
 
     @Test
@@ -65,6 +68,13 @@ class SettingsBackupCodecTest {
         assertEquals(snapshot.runMode, parsed.general.runMode)
         assertEquals(snapshot.proxyHost, parsed.general.proxyHost)
         assertEquals(snapshot.proxyPort, parsed.general.proxyPort)
+        assertEquals(snapshot.customRulesJson, parsed.general.customRulesJson)
+        assertEquals(snapshot.excludeDomains.sorted(), parsed.general.excludeDomains)
+        assertEquals(snapshot.ruleUpdateUrls, parsed.general.ruleUpdateUrls)
+
+        val preview = parsed.toPreview()
+        assertEquals(1, preview.customRuleCount)
+        assertEquals(2, preview.excludeDomainCount)
 
         assertEquals(snapshot.filterMode, parsed.appFilters.filterMode)
         assertEquals(snapshot.whitelistPackages, parsed.appFilters.whitelistPackages)
@@ -155,6 +165,10 @@ class SettingsBackupCodecTest {
             """{"schema_version": 1, "android": {"proxy_port": 0}}""" to "proxy_port below min",
             """{"schema_version": 1, "android": {"proxy_port": 70000}}""" to "proxy_port above max",
             """{"schema_version": 1, "android": {"whitelist_packages": ["com.bad,pkg"]}}""" to "comma in package name",
+            """{"schema_version": 1, "android": {"custom_rules_json": "{malformed"}}""" to "malformed custom_rules_json",
+            """{"schema_version": 1, "android": {"custom_rules_json": "{\"alter_hostname\":{\"https://bad.com\":\"sni\"}}"}}""" to "invalid pattern in custom_rules_json",
+            """{"schema_version": 1, "android": {"exclude_domains": ["a.*.bad.com"]}}""" to "mid-string wildcard in exclude_domains",
+            """{"schema_version": 1, "android": {"rule_update_urls": ["ftp://unsupported.example/rules.json"]}}""" to "invalid scheme in rule_update_urls",
         )
 
         for ((payload, label) in invalidPayloads) {

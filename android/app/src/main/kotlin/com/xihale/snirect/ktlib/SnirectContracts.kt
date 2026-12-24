@@ -44,6 +44,14 @@ data class AppUpdate(
     val notes: String,
 )
 
+/** Result of [SnirectClient.syncUpstreamRules]. */
+data class RuleSyncInfo(
+    val sourceUrl: String,
+    val hostsCount: Int,
+    val alterCount: Int,
+    val changed: Boolean,
+)
+
 data class SnirectEngineConfig(
     val nameservers: List<String> = emptyList(),
     val bootstrapDns: List<String> = emptyList(),
@@ -53,6 +61,10 @@ data class SnirectEngineConfig(
     val logLevel: String = "info",
     val proxyAddress: String = "127.0.0.1",
     val proxyPort: Int = 8080,
+    val customRulesPath: String = "",
+    val customRulesJson: String = "",
+    val excludeDomains: List<String> = emptyList(),
+    val ruleUpdateUrls: List<String> = emptyList(),
 ) {
     class Builder {
         private var nameservers: List<String> = emptyList()
@@ -63,6 +75,10 @@ data class SnirectEngineConfig(
         private var logLevel: String = "info"
         private var proxyAddress: String = "127.0.0.1"
         private var proxyPort: Int = 8080
+        private var customRulesPath: String = ""
+        private var customRulesJson: String = ""
+        private var excludeDomains: List<String> = emptyList()
+        private var ruleUpdateUrls: List<String> = emptyList()
 
         fun nameservers(value: List<String>) = apply { nameservers = value }
 
@@ -79,6 +95,13 @@ data class SnirectEngineConfig(
         fun proxyAddress(value: String) = apply { proxyAddress = value }
 
         fun proxyPort(value: Int) = apply { proxyPort = value }
+        fun customRulesPath(value: String) = apply { customRulesPath = value }
+
+        fun customRulesJson(value: String) = apply { customRulesJson = value }
+
+        fun excludeDomains(value: List<String>) = apply { excludeDomains = value }
+
+        fun ruleUpdateUrls(value: List<String>) = apply { ruleUpdateUrls = value }
 
         fun build(): SnirectEngineConfig = SnirectEngineConfig(
             nameservers = nameservers,
@@ -89,6 +112,10 @@ data class SnirectEngineConfig(
             logLevel = logLevel,
             proxyAddress = proxyAddress,
             proxyPort = proxyPort,
+            customRulesPath = customRulesPath,
+            customRulesJson = customRulesJson,
+            excludeDomains = excludeDomains,
+            ruleUpdateUrls = ruleUpdateUrls,
         )
     }
 }

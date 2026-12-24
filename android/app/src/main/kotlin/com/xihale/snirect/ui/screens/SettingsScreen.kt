@@ -12,6 +12,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.BugReport
@@ -54,6 +55,7 @@ import com.xihale.snirect.data.repository.BackupValidationException
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.data.repository.SettingsBackupCodec
 import com.xihale.snirect.ktlib.AppUpdate
+import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ui.components.AppScreenScaffold
 import com.xihale.snirect.ui.components.InlineWarningBanner
 import com.xihale.snirect.ui.components.PendingVpnRestartBanner
@@ -66,8 +68,10 @@ import com.xihale.snirect.ui.components.checkForUpdate
 import com.xihale.snirect.ui.components.openInBrowser
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.AppLogger
+import com.xihale.snirect.util.CustomRulesOverlayCodec
 import com.xihale.snirect.util.SettingsValidator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -94,6 +98,8 @@ fun SettingsScreen(
     var autoExcludedPackages by remember { mutableStateOf(setOf<String>()) }
     var bypassLan by remember { mutableStateOf(true) }
     var nameservers by remember { mutableStateOf<List<String>>(emptyList()) }
+    var customRulesJson by remember { mutableStateOf("") }
+    var excludeDomains by remember { mutableStateOf<List<String>>(emptyList()) }
     var autoUpdateCheck by remember { mutableStateOf(true) }
     var updateCheckInterval by remember { mutableIntStateOf(ConfigRepository.UPDATE_INTERVAL_DAILY) }
     var checkingUpdate by remember { mutableStateOf(false) }
@@ -114,6 +120,8 @@ fun SettingsScreen(
     LaunchedEffect(Unit) { repository.autoExcludedPackages.collect { autoExcludedPackages = it } }
     LaunchedEffect(Unit) { repository.bypassLan.collect { bypassLan = it } }
     LaunchedEffect(Unit) { repository.nameservers.collect { nameservers = it } }
+    LaunchedEffect(Unit) { repository.customRulesJson.collect { customRulesJson = it } }
+    LaunchedEffect(Unit) { repository.excludeDomains.collect { excludeDomains = it } }
     LaunchedEffect(Unit) { repository.autoUpdateCheck.collect { autoUpdateCheck = it } }
     LaunchedEffect(Unit) { repository.updateCheckInterval.collect { updateCheckInterval = it } }
 
@@ -342,6 +350,24 @@ fun SettingsScreen(
                         }
                     )
                 }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                val customRuleCount = remember(customRulesJson) {
+                    runCatching { CustomRulesOverlayCodec.parse(customRulesJson).toEntries().size }.getOrDefault(0)
+                }
+                val rulesSubtitle = if (customRuleCount == 0 && excludeDomains.isEmpty()) {
+                    stringResource(R.string.setting_rules_desc)
+                } else {
+                    stringResource(R.string.setting_rules_summary, customRuleCount, excludeDomains.size)
+                }
+                SettingsTile(
+                    icon = Icons.AutoMirrored.Outlined.Rule,
+                    title = stringResource(R.string.setting_rules),
+                    subtitle = rulesSubtitle,
+                    showChevron = true,
+                    onClick = { navController.navigate("rules") }
+                )
             }
 
             // 3. SECURITY & STARTUP GROUP
@@ -874,7 +900,19 @@ fun SettingsScreen(
                         pendingImportJson = null
                         scope.launch {
                             try {
-                                repository.importBackupJson(payload, options)
+                                val result = repository.importBackupJson(payload, options)
+                                if (result.restoredGeneralSettings) {
+                                    val restoredRulesJson = repository.customRulesJson.first()
+                                    val restoredExcludes = repository.excludeDomains.first()
+                                    runCatching {
+                                        SnirectClient.from(context).reloadRules(
+                                            customRulesJson = restoredRulesJson,
+                                            excludeDomains = restoredExcludes,
+                                        )
+                                    }.onFailure { e ->
+                                        AppLogger.w("hot-reload after backup import skipped: ${e.message}")
+                                    }
+                                }
                                 Toast.makeText(
                                     context,
                                     context.getString(R.string.backup_import_success),
@@ -943,6 +981,13 @@ fun SettingsScreen(
                         showResetDialog = false
                         scope.launch {
                             repository.resetToDefaults()
+                            runCatching {
+                                val client = SnirectClient.from(context)
+                                client.reloadRules(customRulesJson = "", excludeDomains = emptyList())
+                                client.resetUpstreamRules()
+                            }.onFailure { e ->
+                                AppLogger.w("rules reset during factory reset skipped: ${e.message}")
+                            }
                             Toast.makeText(
                                 context,
                                 context.getString(R.string.reset_defaults_success),

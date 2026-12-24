@@ -23,3 +23,21 @@ repos:
         language: system
         types: [go]
         pass_filenames: false
+
+      - id: actionlint
+        name: actionlint
+        description: Lint GitHub Actions workflows with actionlint and shellcheck
+        entry: >-
+          bash -c 'set -euo pipefail;
+          sc=$(command -v shellcheck) || { echo "ERROR: shellcheck not found in PATH (required by actionlint)" >&2; exit 1; };
+          exec actionlint -shellcheck "$sc" "$@"' --
+        language: system
+        files: ^\.github/workflows/.*\.ya?ml$
+
+      - id: shellcheck
+        name: shellcheck
+        description: Lint shell scripts with shellcheck
+        entry: shellcheck
+        language: system
+        files: ^scripts/.*\.sh$
+        types: [shell]

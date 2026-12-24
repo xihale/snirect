@@ -55,4 +55,16 @@ public final class Core {
     public static String exportDiagnostics(String configStr, boolean caInstalled, String appVersion, String recentLogs) {
         throw new UnsupportedOperationException("core.aar stub");
     }
+
+    public static void reloadRules(String configJSON) throws Exception {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
+
+    public static RuleSyncInfo syncUpstreamRules(String urlsJSON) throws Exception {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
+
+    public static void resetUpstreamRules() throws Exception {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
 }
