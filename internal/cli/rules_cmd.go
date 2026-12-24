@@ -251,7 +251,7 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to remove cached rules %s: %w", cachePath, err)
 		}
 		fmt.Fprintf(out, "Removed cached upstream rules (%s). Active rules reverted to built-in defaults.\n", cachePath)
-		notifyDaemonRulesReloaded(out)
+		notifyDaemonRulesReloaded(out, cfg)
 		return nil
 	}
 
@@ -264,6 +264,7 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 	defer cancel()
 
 	client := newRuleSyncClientFn(activeRules)
+	client.Progress = out
 	res, err := client.SyncToFile(ctx, cfg.Rules.UpstreamURLs, cachePath, rulesUpdateCheck)
 	if err != nil {
 		return fmt.Errorf("failed to update upstream rules: %w", err)
@@ -284,7 +285,7 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 	if res.Changed {
 		fmt.Fprintf(out, "Updated upstream rules from %s (%d hosts, %d SNI rules) -> %s\n",
 			res.SourceURL, res.HostsCount, res.AlterCount, res.CachePath)
-		notifyDaemonRulesReloaded(out)
+		notifyDaemonRulesReloaded(out, cfg)
 	} else {
 		fmt.Fprintf(out, "Upstream rules already up to date from %s (%d hosts, %d SNI rules) -> %s\n",
 			res.SourceURL, res.HostsCount, res.AlterCount, res.CachePath)
@@ -292,7 +293,7 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func notifyDaemonRulesReloaded(out io.Writer) {
+func notifyDaemonRulesReloaded(out io.Writer, cfg *config.Config) {
 	_, running, _ := serviceStatusFn()
 	if running {
 		if err := serviceReloadFn(); err == nil {
@@ -302,7 +303,19 @@ func notifyDaemonRulesReloaded(out io.Writer) {
 			fmt.Fprintln(out, "Running daemon watches rule files and reloads automatically.")
 			return
 		}
-		fmt.Fprintln(out, "Running daemon watches rule files and reloads automatically.")
+		fmt.Fprintln(out, "Note: Snirect service is running; restart it (`snirect service restart`) to apply the updated rules.")
+		return
+	}
+	port := 0
+	if cfg != nil {
+		port = cfg.Server.Port
+	}
+	if portFlag > 0 {
+		port = portFlag
+	}
+	probe := probeProxyPortFn(port)
+	if probe.err == "" && probe.occupied && (probe.owner == "" || looksLikeSnirect(probe.owner)) {
+		fmt.Fprintln(out, "Note: Snirect appears to be running; restart Snirect to apply the updated rules.")
 		return
 	}
 	fmt.Fprintln(out, "A running Snirect daemon watches rule files and reloads automatically.")

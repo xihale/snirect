@@ -321,7 +321,9 @@ func TestRunDoctorCmd_LoadsConfigOnceAndOverlapsProbes(t *testing.T) {
 			System:     sysproxy.StoreTrust{Name: "System", Present: true, State: sysproxy.TrustInstalled},
 		}
 	}
-	isSystemProxySetFn = func() bool { return true }
+	systemProxyStatusFn = func() sysproxy.ProxyStatus {
+		return sysproxy.ProxyStatus{Enabled: true, Mode: sysproxy.ProxyModeGlobal}
+	}
 	serviceStatusFn = func() (bool, bool, string) { return true, true, "active" }
 	probeProxyPortFn = func(port int) portProbe { return portProbe{occupied: true, owner: "snirect"} }
 
@@ -402,7 +404,9 @@ func TestRunDoctorCmd_ConfigFileOverride(t *testing.T) {
 		}, nil
 	}
 	inspectTrustFn = func(cp string) sysproxy.TrustReport { return sysproxy.TrustReport{CertPath: cp} }
-	isSystemProxySetFn = func() bool { return false }
+	systemProxyStatusFn = func() sysproxy.ProxyStatus {
+		return sysproxy.ProxyStatus{Enabled: false, Mode: sysproxy.ProxyModeNone}
+	}
 	serviceStatusFn = func() (bool, bool, string) { return false, false, "" }
 	probeProxyPortFn = func(port int) portProbe { return portProbe{} }
 	readTailLinesFn = func(string, int) []string { return nil }
@@ -452,7 +456,9 @@ func BenchmarkRunDoctorCmd(b *testing.B) {
 		time.Sleep(stageDelay)
 		return sysproxy.TrustReport{CertPath: cp, CertExists: true}
 	}
-	isSystemProxySetFn = func() bool { return true }
+	systemProxyStatusFn = func() sysproxy.ProxyStatus {
+		return sysproxy.ProxyStatus{Enabled: true, Mode: sysproxy.ProxyModeGlobal}
+	}
 	serviceStatusFn = func() (bool, bool, string) { return true, true, "active" }
 	probeProxyPortFn = func(port int) portProbe { return portProbe{occupied: true, owner: "snirect"} }
 	readTailLinesFn = func(path string, maxLines int) []string {

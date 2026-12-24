@@ -52,6 +52,9 @@ type RuleSyncClient struct {
 	HTTP     *http.Client
 	Do       func(*http.Request) (*http.Response, error)
 	MaxBytes int64
+	// Progress, when set, receives plain-text status lines for each mirror
+	// attempt and fallback error. nil keeps fetches silent.
+	Progress io.Writer
 }
 
 // NewRuleSyncClient creates a RuleSyncClient backed by r (falling back to
@@ -161,10 +164,16 @@ func (c *RuleSyncClient) Fetch(ctx context.Context, urls []string) ([]byte, *rul
 	}
 
 	var errs []string
-	for _, rawURL := range candidates {
+	for i, rawURL := range candidates {
+		if c.Progress != nil {
+			fmt.Fprintf(c.Progress, "trying %s (%d/%d)...\n", rawURL, i+1, len(candidates))
+		}
 		payload, ov, err := c.fetchOne(ctx, rawURL)
 		if err == nil {
 			return payload, ov, rawURL, nil
+		}
+		if c.Progress != nil {
+			fmt.Fprintf(c.Progress, "failed %s: %v\n", rawURL, err)
 		}
 		errs = append(errs, fmt.Sprintf("%s: %v", rawURL, err))
 		if ctx.Err() != nil {

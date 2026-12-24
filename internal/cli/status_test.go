@@ -24,7 +24,7 @@ func resetStatusSeams(t testing.TB) {
 	origFetch := fetchProxyStatsFn
 	origProbe := probeProxyPortFn
 	origTimeout := statusHTTPTimeout
-	origSysProxy := isSystemProxySetFn
+	origSysProxyStatus := systemProxyStatusFn
 	origSvcStatus := serviceStatusFn
 	origAppDir := getAppDataDirFn
 	origLoadCfg := loadConfigFn
@@ -33,7 +33,7 @@ func resetStatusSeams(t testing.TB) {
 		fetchProxyStatsFn = origFetch
 		probeProxyPortFn = origProbe
 		statusHTTPTimeout = origTimeout
-		isSystemProxySetFn = origSysProxy
+		systemProxyStatusFn = origSysProxyStatus
 		serviceStatusFn = origSvcStatus
 		getAppDataDirFn = origAppDir
 		loadConfigFn = origLoadCfg
@@ -246,9 +246,9 @@ func TestGatherStatus_RunsProbesConcurrently(t *testing.T) {
 			System:     sysproxy.StoreTrust{Name: "System", Present: true, State: sysproxy.TrustInstalled},
 		}
 	}
-	isSystemProxySetFn = func() bool {
+	systemProxyStatusFn = func() sysproxy.ProxyStatus {
 		waitBarrier("sysproxy")
-		return true
+		return sysproxy.ProxyStatus{Enabled: true, Mode: sysproxy.ProxyModeGlobal}
 	}
 	serviceStatusFn = func() (bool, bool, string) {
 		waitBarrier("service")
@@ -322,9 +322,9 @@ func BenchmarkGatherStatus(b *testing.B) {
 		time.Sleep(probeDelay)
 		return sysproxy.TrustReport{CertPath: cp, CertExists: true}
 	}
-	isSystemProxySetFn = func() bool {
+	systemProxyStatusFn = func() sysproxy.ProxyStatus {
 		time.Sleep(probeDelay)
-		return true
+		return sysproxy.ProxyStatus{Enabled: true, Mode: sysproxy.ProxyModeGlobal}
 	}
 	serviceStatusFn = func() (bool, bool, string) {
 		time.Sleep(probeDelay)

@@ -21,12 +21,11 @@ import (
 
 // Package-level seams for deterministic unit tests.
 var (
-	isSystemProxySetFn = sysproxy.IsSystemProxySet
-	serviceStatusFn    = service.Status
-	getAppDataDirFn    = config.GetAppDataDir
-	loadConfigFn       = config.LoadConfig
-	fetchProxyStatsFn  = fetchProxyStats
-	statusHTTPTimeout  = 1 * time.Second
+	serviceStatusFn   = service.Status
+	getAppDataDirFn   = config.GetAppDataDir
+	loadConfigFn      = config.LoadConfig
+	fetchProxyStatsFn = fetchProxyStats
+	statusHTTPTimeout = 1 * time.Second
 )
 
 var statusCmd = &cobra.Command{
@@ -51,21 +50,23 @@ func init() {
 // statusView is the normalized shape gatherStatus produces and
 // renderStatus consumes. There is exactly one renderer for one data source.
 type statusView struct {
-	appDir       string
-	configPath   string
-	cfg          *config.Config
-	configPort   int    // 0 = unknown
-	configErr    string // non-empty = config failed to load
-	portOccupied bool   // a process is listening on configPort
-	portOwner    string // process name owning configPort (best-effort)
-	portErr      string // non-empty when the port probe itself failed
-	stats        *proxy.Stats
-	trustReport  sysproxy.TrustReport
-	systemProxy  bool
-	svcRunning   bool
-	svcInstalled bool
-	svcDetail    string
-	logFile      string
+	appDir          string
+	configPath      string
+	cfg             *config.Config
+	configPort      int    // 0 = unknown
+	configErr       string // non-empty = config failed to load
+	portOccupied    bool   // a process is listening on configPort
+	portOwner       string // process name owning configPort (best-effort)
+	portErr         string // non-empty when the port probe itself failed
+	stats           *proxy.Stats
+	trustReport     sysproxy.TrustReport
+	systemProxy     bool
+	systemProxyMode sysproxy.ProxyMode
+	upstreamProxy   string
+	svcRunning      bool
+	svcInstalled    bool
+	svcDetail       string
+	logFile         string
 }
 
 // printStatus shows the snirect status. There is no longer a live daemon HTTP
@@ -105,17 +106,21 @@ func gatherStatusWithConfig(appDir, cfgPath string, cfg *config.Config, cfgErr e
 		v.cfg = cfg
 		v.configPort = cfg.Server.Port
 		v.logFile = cfg.Log.File
+		if cfg.Server.Upstream.Enabled() {
+			v.upstreamProxy = cfg.Server.Upstream.RedactedURL()
+		}
 	}
 
 	cp := filepath.Join(appDir, "certs", "root.crt")
 
 	var (
-		trustReport  sysproxy.TrustReport
-		systemProxy  bool
-		svcInstalled bool
-		svcRunning   bool
-		svcDetail    string
-		portRes      portProbe
+		trustReport     sysproxy.TrustReport
+		systemProxy     bool
+		systemProxyMode sysproxy.ProxyMode
+		svcInstalled    bool
+		svcRunning      bool
+		svcDetail       string
+		portRes         portProbe
 	)
 
 	var wg sync.WaitGroup
@@ -128,7 +133,9 @@ func gatherStatusWithConfig(appDir, cfgPath string, cfg *config.Config, cfgErr e
 
 	go func() {
 		defer wg.Done()
-		systemProxy = isSystemProxySetFn()
+		st := systemProxyStatusFn()
+		systemProxy = st.Enabled
+		systemProxyMode = st.Mode
 	}()
 
 	go func() {
@@ -163,6 +170,7 @@ func gatherStatusWithConfig(appDir, cfgPath string, cfg *config.Config, cfgErr e
 
 	v.trustReport = trustReport
 	v.systemProxy = systemProxy
+	v.systemProxyMode = systemProxyMode
 	v.svcInstalled = svcInstalled
 	v.svcRunning = svcRunning
 	v.svcDetail = svcDetail
@@ -302,9 +310,16 @@ func renderStatusTo(w io.Writer, v statusView) {
 
 	header("Proxy")
 	if v.systemProxy {
-		fmt.Fprintf(w, "  System:    %senabled%s\n", c(color.Green), c(color.Reset))
+		if v.systemProxyMode != "" && v.systemProxyMode != sysproxy.ProxyModeNone {
+			fmt.Fprintf(w, "  System:    %senabled%s (%s)\n", c(color.Green), c(color.Reset), v.systemProxyMode)
+		} else {
+			fmt.Fprintf(w, "  System:    %senabled%s\n", c(color.Green), c(color.Reset))
+		}
 	} else {
 		fmt.Fprintf(w, "  System:    %snot set%s  → snirect proxy on\n", c(color.Red), c(color.Reset))
+	}
+	if v.upstreamProxy != "" {
+		fmt.Fprintf(w, "  Upstream:  %s\n", v.upstreamProxy)
 	}
 
 	header("Service")
