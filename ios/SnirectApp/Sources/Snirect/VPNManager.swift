@@ -268,16 +268,8 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Derived State
 
-    var errorMessage: String? {
-        errorMessage(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     func errorMessage(locale: Locale) -> String? {
         activeError?.localizedMessage(locale: locale)
-    }
-
-    var statusLabel: String {
-        statusLabel(locale: AppLanguagePreference.resolvedLocale)
     }
 
     func statusLabel(locale: Locale) -> String {
@@ -317,10 +309,6 @@ final class VPNManager: ObservableObject {
         !isConnectedOrTransitioning && lastDisconnectError != nil
     }
 
-    var tunnelHealthIssue: TunnelHealthIssue? {
-        tunnelHealthIssue(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     func tunnelHealthIssue(locale: Locale) -> TunnelHealthIssue? {
         if isProxyDegraded {
             let detail = proxyStatus.lastError.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -356,10 +344,6 @@ final class VPNManager: ObservableObject {
             return "127.0.0.1:\(proxyStatus.port)"
         }
         return "127.0.0.1"
-    }
-
-    var uptimeText: String {
-        uptimeText(at: Date())
     }
 
     func uptimeText(at now: Date) -> String {

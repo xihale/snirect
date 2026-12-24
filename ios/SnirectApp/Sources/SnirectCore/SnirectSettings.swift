@@ -19,10 +19,6 @@ public enum CheckHostnameMode: String, CaseIterable, Codable, Identifiable, Send
         }
     }
 
-    public var subtitle: String {
-        subtitle(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     public func subtitle(locale: Locale) -> String {
         switch self {
         case .strict: return CoreL10n.string("hostnameMode.strict.subtitle", locale: locale)
@@ -156,16 +152,8 @@ public struct DNSPreset: Identifiable, Sendable {
     public let nameservers: [String]
     public let bootstrapDNS: [String]
 
-    public var name: String {
-        name(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     public func name(locale: Locale) -> String {
         CoreL10n.string(nameKey, locale: locale)
-    }
-
-    public var subtitle: String {
-        subtitle(locale: AppLanguagePreference.resolvedLocale)
     }
 
     public func subtitle(locale: Locale) -> String {
@@ -328,10 +316,6 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         set { logLevel = newValue.rawValue }
     }
 
-    public var dnsSummary: String {
-        dnsSummary(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     public func dnsSummary(locale: Locale) -> String {
         guard !nameservers.isEmpty else {
             return CoreL10n.string("dns.summary.default", locale: locale)
@@ -351,10 +335,6 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         }
         let key = nameservers.count == 1 ? "dns.summary.count.one" : "dns.summary.count.other"
         return CoreL10n.format(key, locale: locale, proto, Int64(nameservers.count))
-    }
-
-    public var bypassSummary: String {
-        bypassSummary(locale: AppLanguagePreference.resolvedLocale)
     }
 
     public func bypassSummary(locale: Locale) -> String {
@@ -540,14 +520,6 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
 
     public func exportBackupData(exportedAt: Date = Date()) throws -> Data {
         try SettingsBackupCodec.encode(self, exportedAt: exportedAt)
-    }
-
-    public func exportBackupJSON(exportedAt: Date = Date()) throws -> String {
-        let data = try exportBackupData(exportedAt: exportedAt)
-        guard let json = String(data: data, encoding: .utf8) else {
-            throw SettingsBackupError.malformedJSON("无法编码 UTF-8 字符串")
-        }
-        return json
     }
 
     public static func previewBackup(
