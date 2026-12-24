@@ -41,7 +41,7 @@ func IsLegacyDefaultPAC(data []byte) bool {
 
 // LoadConfig loads configuration from a file.
 func LoadConfig(path string) (*Config, error) {
-	cfg := PreparsedDefaultConfig
+	cfg := PreparsedDefaultConfig.Clone()
 
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
