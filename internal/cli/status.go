@@ -5,12 +5,21 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/service"
 	"github.com/xihale/snirect/internal/sysproxy"
+)
+
+// Package-level seams for deterministic unit tests.
+var (
+	isSystemProxySetFn = sysproxy.IsSystemProxySet
+	serviceStatusFn    = service.Status
+	getAppDataDirFn    = config.GetAppDataDir
+	loadConfigFn       = config.LoadConfig
 )
 
 var statusCmd = &cobra.Command{
@@ -63,33 +72,73 @@ func printStatus() {
 // gatherStatus reads config/cert/proxy/service from disk and platform tools,
 // then probes the configured proxy port to infer runtime proxy health.
 func gatherStatus() statusView {
-	appDir, err := config.GetAppDataDir()
+	appDir, err := getAppDataDirFn()
 	if err != nil {
 		appDir = "unknown"
 	}
-	cfg, cfgErr := config.LoadConfig(filepath.Join(appDir, "config.toml"))
+	cfg, cfgErr := loadConfigFn(filepath.Join(appDir, "config.toml"))
+	return gatherStatusWithConfig(appDir, cfg, cfgErr)
+}
 
+// gatherStatusWithConfig runs trust, system-proxy, service, and port probes
+// concurrently using an already-loaded config so callers such as runDoctorCmd
+// do not parse config.toml twice.
+func gatherStatusWithConfig(appDir string, cfg *config.Config, cfgErr error) statusView {
 	v := statusView{appDir: appDir}
 	if cfgErr != nil {
 		v.configErr = cfgErr.Error()
-	} else {
+	} else if cfg != nil {
 		v.configPort = cfg.Server.Port
 		v.logFile = cfg.Log.File
 	}
 
 	cp := filepath.Join(appDir, "certs", "root.crt")
-	v.trustReport = inspectTrustFn(cp)
 
-	v.systemProxy = sysproxy.IsSystemProxySet()
-	v.svcInstalled, v.svcRunning, v.svcDetail = service.Status()
+	var (
+		trustReport  sysproxy.TrustReport
+		systemProxy  bool
+		svcInstalled bool
+		svcRunning   bool
+		svcDetail    string
+		portRes      portProbe
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(4)
+
+	go func() {
+		defer wg.Done()
+		trustReport = inspectTrustFn(cp)
+	}()
+
+	go func() {
+		defer wg.Done()
+		systemProxy = isSystemProxySetFn()
+	}()
+
+	go func() {
+		defer wg.Done()
+		svcInstalled, svcRunning, svcDetail = serviceStatusFn()
+	}()
 
 	// Port probe — the replacement for the deleted daemon control API. We only
 	// have a real answer for the HTTP-proxy listener; TUN mode (no TCP port)
 	// leaves this inconclusive.
-	p := probeProxyPort(v.configPort)
-	v.portOccupied = p.occupied
-	v.portOwner = p.owner
-	v.portErr = p.err
+	go func() {
+		defer wg.Done()
+		portRes = probeProxyPortFn(v.configPort)
+	}()
+
+	wg.Wait()
+
+	v.trustReport = trustReport
+	v.systemProxy = systemProxy
+	v.svcInstalled = svcInstalled
+	v.svcRunning = svcRunning
+	v.svcDetail = svcDetail
+	v.portOccupied = portRes.occupied
+	v.portOwner = portRes.owner
+	v.portErr = portRes.err
 	return v
 }
 
