@@ -35,16 +35,8 @@ public typealias SSIDValidationResult = StringValidationResult
 public typealias RuleFieldValidationResult = StringValidationResult
 
 public enum SettingsValidator {
-    public static var dnsFormatHint: String {
-        dnsFormatHint(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     public static func dnsFormatHint(locale: Locale) -> String {
         CoreL10n.string("validator.dns.formatHint", locale: locale)
-    }
-
-    public static var bypassFormatHint: String {
-        bypassFormatHint(locale: AppLanguagePreference.resolvedLocale)
     }
 
     public static func bypassFormatHint(locale: Locale) -> String {
