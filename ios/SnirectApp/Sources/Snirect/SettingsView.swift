@@ -51,9 +51,9 @@ struct SettingsView: View {
             Section {
                 backupAndReset
             } header: {
-                SectionTitle("备份与重置")
+                SectionTitle(L10n.string("settings.section.backupAndReset", locale: locale))
             } footer: {
-                SectionTitle("导出文件仅包含网络与解析偏好设置，不包含 Root CA 私钥或日志。")
+                SectionTitle(L10n.string("settings.backup.footer", locale: locale))
             }
             Section { about } header: { SectionTitle(L10n.string("settings.section.about", locale: locale)) }
         }
@@ -89,9 +89,15 @@ struct SettingsView: View {
         ) { result in
             switch result {
             case .success:
-                presentBackupNotice(title: "导出成功", message: "设置已保存为 JSON 备份文件。")
+                presentBackupNotice(
+                    title: L10n.string("settings.backup.export.success.title", locale: locale),
+                    message: L10n.string("settings.backup.export.success.message", locale: locale)
+                )
             case let .failure(error):
-                presentBackupNotice(title: "导出失败", message: error.localizedDescription)
+                presentBackupNotice(
+                    title: L10n.string("settings.backup.export.failed.title", locale: locale),
+                    message: backupErrorMessage(error)
+                )
             }
         }
         .fileImporter(
@@ -100,36 +106,47 @@ struct SettingsView: View {
         ) { result in
             handleImportSelection(result)
         }
-        .alert("确认导入设置", isPresented: $showImportConfirm, presenting: pendingImport) { preview in
-            Button("导入") {
+        .alert(
+            L10n.string("settings.backup.import.confirm.title", locale: locale),
+            isPresented: $showImportConfirm,
+            presenting: pendingImport
+        ) { preview in
+            Button(L10n.string("settings.backup.import.confirm.action", locale: locale)) {
                 vpn.applyImportedSettings(preview.settings)
                 pendingImport = nil
                 presentBackupNotice(
-                    title: "导入成功",
-                    message: "已恢复：\(preview.restoredFields.joined(separator: "、"))。"
+                    title: L10n.string("settings.backup.import.success.title", locale: locale),
+                    message: L10n.format(
+                        "settings.backup.import.success.message",
+                        locale: locale,
+                        formatRestoredFields(preview.restoredFields)
+                    )
                 )
             }
-            Button("取消", role: .cancel) {
+            Button(L10n.string("action.cancel", locale: locale), role: .cancel) {
                 pendingImport = nil
             }
         } message: { preview in
             Text(importPreviewMessage(preview))
         }
         .confirmationDialog(
-            "恢复默认设置？",
+            L10n.string("settings.reset.confirm.title", locale: locale),
             isPresented: $showResetConfirm,
             titleVisibility: .visible
         ) {
-            Button("恢复默认", role: .destructive) {
+            Button(L10n.string("settings.reset.confirm.action", locale: locale), role: .destructive) {
                 vpn.resetSettingsToDefaults()
-                presentBackupNotice(title: "已恢复默认设置", message: "所有偏好设置已重置为出厂默认值，Root CA 证书保持不变。")
+                presentBackupNotice(
+                    title: L10n.string("settings.reset.success.title", locale: locale),
+                    message: L10n.string("settings.reset.success.message", locale: locale)
+                )
             }
-            Button("取消", role: .cancel) {}
+            Button(L10n.string("action.cancel", locale: locale), role: .cancel) {}
         } message: {
-            Text("所有自定义 DNS、端口、IPv6 与日志级别都将恢复为出厂默认值，已安装的 Root CA 证书不受影响。")
+            Text(L10n.string("settings.reset.confirm.message", locale: locale))
         }
         .alert(backupNoticeTitle, isPresented: $showBackupNotice) {
-            Button("好", role: .cancel) {}
+            Button(L10n.string("action.ok", locale: locale), role: .cancel) {}
         } message: {
             Text(backupNoticeMessage)
         }
@@ -281,22 +298,25 @@ struct SettingsView: View {
                 exportDocument = SettingsBackupDocument(data: data)
                 showExporter = true
             } catch {
-                presentBackupNotice(title: "导出失败", message: error.localizedDescription)
+                presentBackupNotice(
+                    title: L10n.string("settings.backup.export.failed.title", locale: locale),
+                    message: backupErrorMessage(error)
+                )
             }
         } label: {
-            Label("导出设置", systemImage: "square.and.arrow.up")
+            Label(L10n.string("settings.backup.export", locale: locale), systemImage: "square.and.arrow.up")
         }
 
         Button {
             showImporter = true
         } label: {
-            Label("导入设置", systemImage: "square.and.arrow.down")
+            Label(L10n.string("settings.backup.import", locale: locale), systemImage: "square.and.arrow.down")
         }
 
         Button(role: .destructive) {
             showResetConfirm = true
         } label: {
-            Label("恢复默认设置", systemImage: "arrow.counterclockwise")
+            Label(L10n.string("settings.backup.resetDefaults", locale: locale), systemImage: "arrow.counterclockwise")
         }
     }
 
@@ -320,22 +340,43 @@ struct SettingsView: View {
             }
 
             let data = try Data(contentsOf: url)
-            let preview = try vpn.previewSettingsBackup(from: data)
+            let preview = try vpn.previewSettingsBackup(from: data, locale: locale)
             pendingImport = preview
             showImportConfirm = true
         } catch {
-            presentBackupNotice(title: "导入失败", message: error.localizedDescription)
+            presentBackupNotice(
+                title: L10n.string("settings.backup.import.failed.title", locale: locale),
+                message: backupErrorMessage(error)
+            )
         }
     }
 
     private func importPreviewMessage(_ preview: SettingsBackupImportPreview) -> String {
         var lines: [String] = []
         if let platform = preview.sourcePlatform {
-            lines.append("来源平台：\(platform.uppercased())")
+            lines.append(
+                L10n.format("settings.backup.import.preview.platform", locale: locale, platform.uppercased())
+            )
         }
-        lines.append("将恢复以下设置：")
-        lines.append(preview.restoredFields.joined(separator: "、"))
+        lines.append(L10n.string("settings.backup.import.preview.fieldsHeader", locale: locale))
+        lines.append(formatRestoredFields(preview.restoredFields))
         return lines.joined(separator: "\n")
+    }
+
+    private func formatRestoredFields(_ fields: [String]) -> String {
+        let formatter = ListFormatter()
+        formatter.locale = locale
+        if let formatted = formatter.string(from: fields), !formatted.isEmpty {
+            return formatted
+        }
+        return fields.joined(separator: L10n.string("settings.backup.listSeparator", locale: locale))
+    }
+
+    private func backupErrorMessage(_ error: Error) -> String {
+        if let backupError = error as? SettingsBackupError {
+            return backupError.localizedDescription(locale: locale)
+        }
+        return error.localizedDescription
     }
 
     private func presentBackupNotice(title: String, message: String) {

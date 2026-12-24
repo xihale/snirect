@@ -16,21 +16,37 @@ public enum SettingsBackupError: LocalizedError, Equatable, Sendable {
     case noSettingsToRestore
 
     public var errorDescription: String? {
+        localizedDescription(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func localizedDescription(
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> String {
         switch self {
         case let .fileTooLarge(actual, max):
-            return "备份文件过大（\(actual) 字节），超过 \(max / 1024 / 1024) MiB 限制。"
+            return CoreL10n.format(
+                "backup.error.fileTooLarge",
+                locale: locale,
+                Int64(actual),
+                Int64(max / 1024 / 1024)
+            )
         case .emptyPayload:
-            return "备份文件内容为空。"
+            return CoreL10n.string("backup.error.emptyPayload", locale: locale)
         case let .malformedJSON(detail):
-            return "备份文件不是有效的 JSON 格式：\(detail)"
+            return CoreL10n.format("backup.error.malformedJSON", locale: locale, detail)
         case .missingSchemaVersion:
-            return "备份文件缺少必需的 schema_version 字段。"
+            return CoreL10n.string("backup.error.missingSchemaVersion", locale: locale)
         case let .unsupportedSchemaVersion(version):
-            return "不支持的备份版本 schema_version=\(version)（当前最高支持 \(SettingsBackupLimits.currentSchemaVersion)）。"
+            return CoreL10n.format(
+                "backup.error.unsupportedSchemaVersion",
+                locale: locale,
+                Int64(version),
+                Int64(SettingsBackupLimits.currentSchemaVersion)
+            )
         case let .invalidField(detail):
             return detail
         case .noSettingsToRestore:
-            return "备份文件中未包含可恢复的设置项。"
+            return CoreL10n.string("backup.error.noSettingsToRestore", locale: locale)
         }
     }
 }
@@ -180,7 +196,8 @@ public enum SettingsBackupCodec {
 
     public static func previewAndValidate(
         data: Data,
-        mergingInto base: SnirectSettings = SnirectSettings()
+        mergingInto base: SnirectSettings = SnirectSettings(),
+        locale: Locale = AppLanguagePreference.resolvedLocale
     ) throws -> SettingsBackupImportPreview {
         if data.count > SettingsBackupLimits.maxBackupBytes {
             throw SettingsBackupError.fileTooLarge(
@@ -208,27 +225,38 @@ public enum SettingsBackupCodec {
 
         var next = base
         var restoredFields: [String] = []
+        let genericFormatError = CoreL10n.string("validator.dns.genericFormatError", locale: locale)
 
         if let shared = payload.shared {
             if let nameservers = shared.nameservers {
                 var validated: [String] = []
                 var seenLower: Set<String> = []
                 for entry in nameservers {
-                    let result = SettingsValidator.validateDNSUpstream(entry)
+                    let result = SettingsValidator.validateDNSUpstream(entry, locale: locale)
                     guard result.isValid, let normalized = result.normalized else {
                         throw SettingsBackupError.invalidField(
-                            "上游 DNS「\(entry)」无效：\(result.errorMessage ?? "格式错误")"
+                            CoreL10n.format(
+                                "backup.fieldError.upstreamDNSInvalid",
+                                locale: locale,
+                                entry,
+                                result.errorMessage ?? genericFormatError
+                            )
                         )
                     }
                     let key = normalized.lowercased()
                     if seenLower.contains(key) {
-                        throw SettingsBackupError.invalidField("上游 DNS 包含重复项：\(normalized)")
+                        throw SettingsBackupError.invalidField(
+                            CoreL10n.format("backup.fieldError.upstreamDNSDuplicate", locale: locale, normalized)
+                        )
                     }
                     seenLower.insert(key)
                     validated.append(normalized)
                 }
                 next.nameservers = validated
-                restoredFields.append("上游 DNS（\(validated.count) 项）")
+                let countKey = validated.count == 1
+                    ? "backup.field.upstreamDNS.one"
+                    : "backup.field.upstreamDNS.other"
+                restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
             }
 
             if let bootstrapDNS = shared.bootstrapDNS {
@@ -236,34 +264,49 @@ public enum SettingsBackupCodec {
                 for entry in bootstrapDNS {
                     let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed.isEmpty || trimmed.contains(",") {
-                        throw SettingsBackupError.invalidField("引导 DNS「\(entry)」无效：不能为空或包含逗号")
+                        throw SettingsBackupError.invalidField(
+                            CoreL10n.format("backup.fieldError.bootstrapDNSEmptyOrComma", locale: locale, entry)
+                        )
                     }
-                    let result = SettingsValidator.validateDNSUpstream(trimmed)
+                    let result = SettingsValidator.validateDNSUpstream(trimmed, locale: locale)
                     guard result.isValid, let normalized = result.normalized else {
                         throw SettingsBackupError.invalidField(
-                            "引导 DNS「\(entry)」无效：\(result.errorMessage ?? "格式错误")"
+                            CoreL10n.format(
+                                "validator.dns.bootstrapInvalid",
+                                locale: locale,
+                                entry,
+                                result.errorMessage ?? genericFormatError
+                            )
                         )
                     }
                     validated.append(normalized)
                 }
                 next.bootstrapDNS = validated
-                restoredFields.append("引导 DNS（\(validated.count) 项）")
+                let countKey = validated.count == 1
+                    ? "backup.field.bootstrapDNS.one"
+                    : "backup.field.bootstrapDNS.other"
+                restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
             }
 
             if let rawLogLevel = shared.logLevel {
                 let normalized = rawLogLevel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard let parsed = CoreLogLevel(rawValue: normalized) else {
                     throw SettingsBackupError.invalidField(
-                        "日志级别「\(rawLogLevel)」无效，应为 debug、info、warn 或 error。"
+                        CoreL10n.format("backup.fieldError.logLevelInvalid", locale: locale, rawLogLevel)
                     )
                 }
                 next.coreLogLevel = parsed
-                restoredFields.append("日志级别（\(parsed.displayName)）")
+                restoredFields.append(
+                    CoreL10n.format("backup.field.logLevel", locale: locale, parsed.displayName)
+                )
             }
 
             if let ipv6 = shared.ipv6 {
                 next.ipv6 = ipv6
-                restoredFields.append("IPv6（\(ipv6 ? "开启" : "关闭")）")
+                let toggleLabel = CoreL10n.string(ipv6 ? "backup.value.on" : "backup.value.off", locale: locale)
+                restoredFields.append(
+                    CoreL10n.format("backup.field.ipv6", locale: locale, toggleLabel)
+                )
             }
 
             if let checkHostname = shared.checkHostname {
@@ -275,13 +318,15 @@ public enum SettingsBackupCodec {
                     let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     guard let parsed = CheckHostnameMode(rawValue: normalized) else {
                         throw SettingsBackupError.invalidField(
-                            "主机名校验模式「\(raw)」无效，应为 strict、loose 或 off。"
+                            CoreL10n.format("backup.fieldError.checkHostnameInvalid", locale: locale, raw)
                         )
                     }
                     mode = parsed
                 }
                 next.checkHostnameMode = mode
-                restoredFields.append("主机名校验（\(mode.displayName)）")
+                restoredFields.append(
+                    CoreL10n.format("backup.field.hostnameCheck", locale: locale, mode.displayName(locale: locale))
+                )
             }
 
             if let rawCustomRulesJSON = shared.customRulesJSON {
@@ -291,14 +336,16 @@ public enum SettingsBackupCodec {
                 } else {
                     let rawData = Data(trimmed.utf8)
                     do {
-                        _ = try CustomRulesCodec.parseAndValidate(data: rawData)
+                        _ = try CustomRulesCodec.parseAndValidate(data: rawData, locale: locale)
                     } catch {
+                        let detail = (error as? CustomRulesError)?.localizedDescription(locale: locale)
+                            ?? error.localizedDescription
                         throw SettingsBackupError.invalidField(
-                            "自定义规则 JSON 无效：\(error.localizedDescription)"
+                            CoreL10n.format("backup.fieldError.customRulesInvalid", locale: locale, detail)
                         )
                     }
                     next.customRulesJSON = trimmed
-                    restoredFields.append("自定义规则")
+                    restoredFields.append(CoreL10n.string("backup.field.customRules", locale: locale))
                 }
             }
 
@@ -306,10 +353,15 @@ public enum SettingsBackupCodec {
                 var validated: [String] = []
                 var seen: Set<String> = []
                 for entry in excludeDomains {
-                    let result = SettingsValidator.validateRuleHostPattern(entry)
+                    let result = SettingsValidator.validateRuleHostPattern(entry, locale: locale)
                     guard result.isValid, let normalized = result.normalized else {
                         throw SettingsBackupError.invalidField(
-                            "排除域名「\(entry)」无效：\(result.errorMessage ?? "格式错误")"
+                            CoreL10n.format(
+                                "backup.fieldError.excludeDomainInvalid",
+                                locale: locale,
+                                entry,
+                                result.errorMessage ?? genericFormatError
+                            )
                         )
                     }
                     if seen.insert(normalized).inserted {
@@ -318,7 +370,10 @@ public enum SettingsBackupCodec {
                 }
                 next.excludeDomains = validated
                 if !validated.isEmpty {
-                    restoredFields.append("排除域名（\(validated.count) 项）")
+                    let countKey = validated.count == 1
+                        ? "backup.field.excludeDomains.one"
+                        : "backup.field.excludeDomains.other"
+                    restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
                 }
             }
 
@@ -326,10 +381,15 @@ public enum SettingsBackupCodec {
                 var validated: [String] = []
                 var seen: Set<String> = []
                 for entry in ruleUpdateURLs {
-                    let result = SettingsValidator.validateRuleUpdateURL(entry)
+                    let result = SettingsValidator.validateRuleUpdateURL(entry, locale: locale)
                     guard result.isValid, let normalized = result.normalized else {
                         throw SettingsBackupError.invalidField(
-                            "规则更新源「\(entry)」无效：\(result.errorMessage ?? "格式错误")"
+                            CoreL10n.format(
+                                "backup.fieldError.ruleUpdateURLInvalid",
+                                locale: locale,
+                                entry,
+                                result.errorMessage ?? genericFormatError
+                            )
                         )
                     }
                     if seen.insert(normalized).inserted {
@@ -338,63 +398,92 @@ public enum SettingsBackupCodec {
                 }
                 next.ruleUpdateURLs = validated
                 if !validated.isEmpty {
-                    restoredFields.append("规则更新源（\(validated.count) 项）")
+                    let countKey = validated.count == 1
+                        ? "backup.field.ruleUpdateURLs.one"
+                        : "backup.field.ruleUpdateURLs.other"
+                    restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
                 }
             }
         }
 
         if let ios = payload.ios {
             if let port = ios.port {
-                let result = SettingsValidator.validatePort(String(port))
+                let result = SettingsValidator.validatePort(String(port), locale: locale)
                 guard result.isValid, let validatedPort = result.port else {
+                    let fallback = CoreL10n.string("validator.port.invalid", locale: locale)
                     throw SettingsBackupError.invalidField(
-                        "代理端口「\(port)」无效：\(result.errorMessage ?? "端口超出范围")"
+                        CoreL10n.format(
+                            "backup.fieldError.portInvalid",
+                            locale: locale,
+                            String(port),
+                            result.errorMessage ?? fallback
+                        )
                     )
                 }
                 next.port = validatedPort
-                restoredFields.append("代理端口（\(validatedPort == 0 ? "自动" : String(validatedPort))）")
+                let portLabel = validatedPort == 0
+                    ? CoreL10n.string("backup.value.auto", locale: locale)
+                    : String(validatedPort)
+                restoredFields.append(
+                    CoreL10n.format("backup.field.proxyPort", locale: locale, portLabel)
+                )
             }
 
             if let onDemandEnabled = ios.onDemandEnabled {
                 next.onDemandEnabled = onDemandEnabled
-                restoredFields.append("按需连接（\(onDemandEnabled ? "开启" : "关闭")）")
+                let toggleLabel = CoreL10n.string(onDemandEnabled ? "backup.value.on" : "backup.value.off", locale: locale)
+                restoredFields.append(
+                    CoreL10n.format("backup.field.onDemand", locale: locale, toggleLabel)
+                )
             }
 
             if let rawInterface = ios.onDemandInterface {
                 guard let parsed = OnDemandInterface(backupRawValue: rawInterface) else {
                     throw SettingsBackupError.invalidField(
-                        "按需连接网络类型「\(rawInterface)」无效，应为 any、wifiOnly 或 cellularOnly。"
+                        CoreL10n.format("backup.fieldError.onDemandInterfaceInvalid", locale: locale, rawInterface)
                     )
                 }
                 next.onDemandInterface = parsed
-                restoredFields.append("按需连接网络（\(parsed.displayName)）")
+                restoredFields.append(
+                    CoreL10n.format("backup.field.onDemandInterface", locale: locale, parsed.displayName(locale: locale))
+                )
             }
 
             if let rawSSIDMode = ios.onDemandSSIDMode {
                 guard let parsed = OnDemandSSIDMode(backupRawValue: rawSSIDMode) else {
                     throw SettingsBackupError.invalidField(
-                        "按需连接 Wi-Fi 规则「\(rawSSIDMode)」无效，应为 any、onlySpecific 或 exceptSpecific。"
+                        CoreL10n.format("backup.fieldError.onDemandSSIDModeInvalid", locale: locale, rawSSIDMode)
                     )
                 }
                 next.onDemandSSIDMode = parsed
-                restoredFields.append("按需连接 Wi-Fi 规则（\(parsed.displayName)）")
+                restoredFields.append(
+                    CoreL10n.format("backup.field.onDemandSSIDMode", locale: locale, parsed.displayName(locale: locale))
+                )
             }
 
             if let rawSSIDs = ios.onDemandSSIDs {
                 var validated: [String] = []
                 var seen: Set<String> = []
                 for entry in rawSSIDs {
-                    let result = SettingsValidator.validateSSID(entry, existingSSIDs: seen)
+                    let result = SettingsValidator.validateSSID(entry, existingSSIDs: seen, locale: locale)
                     guard result.isValid, let normalized = result.normalized else {
                         throw SettingsBackupError.invalidField(
-                            "按需连接 Wi-Fi SSID「\(entry)」无效：\(result.errorMessage ?? "格式错误")"
+                            CoreL10n.format(
+                                "backup.fieldError.onDemandSSIDInvalid",
+                                locale: locale,
+                                entry,
+                                result.errorMessage ?? genericFormatError
+                            )
                         )
                     }
                     seen.insert(normalized)
                     validated.append(normalized)
                 }
                 next.onDemandSSIDs = validated
-                restoredFields.append("按需连接 Wi-Fi SSID（\(validated.count) 项）")
+                let countKey = validated.count == 1
+                    ? "backup.field.onDemandSSIDs.one"
+                    : "backup.field.onDemandSSIDs.other"
+                restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
             }
         }
 

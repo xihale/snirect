@@ -76,7 +76,11 @@ struct DiagnosticsView: View {
                         Text("\(res.host):\(res.port)")
                             .font(.footnote.weight(.semibold).monospaced())
                         Spacer()
-                        Text(res.ok ? "PASS · \(res.totalDurationMs) ms" : "FAIL · \(res.totalDurationMs) ms")
+                        Text(L10n.format(
+                            res.ok ? "diagnostics.result.pass" : "diagnostics.result.fail",
+                            locale: locale,
+                            Int64(res.totalDurationMs)
+                        ))
                             .font(.caption.weight(.semibold).monospacedDigit())
                             .foregroundStyle(res.ok ? Theme.success : Theme.danger)
                     }
@@ -137,7 +141,10 @@ struct DiagnosticsView: View {
                 .disabled(isExporting)
 
                 if let reportText = exportedReportText {
-                    ShareLink(item: reportText, subject: Text("Snirect Diagnostic Report")) {
+                    ShareLink(
+                        item: reportText,
+                        subject: Text(L10n.string("diagnostics.export.shareSubject", locale: locale))
+                    ) {
                         Label(L10n.string("diagnostics.export.share", locale: locale), systemImage: "square.and.arrow.up")
                     }
                     Button {

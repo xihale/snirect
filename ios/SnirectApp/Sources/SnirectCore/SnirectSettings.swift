@@ -542,26 +542,33 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         try SettingsBackupCodec.encode(self, exportedAt: exportedAt)
     }
 
-    public func exportBackupJSON(exportedAt: Date = Date()) throws -> String {
+    public func exportBackupJSON(
+        exportedAt: Date = Date(),
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) throws -> String {
         let data = try exportBackupData(exportedAt: exportedAt)
         guard let json = String(data: data, encoding: .utf8) else {
-            throw SettingsBackupError.malformedJSON("无法编码 UTF-8 字符串")
+            throw SettingsBackupError.malformedJSON(
+                CoreL10n.string("backup.error.utf8EncodingFailed", locale: locale)
+            )
         }
         return json
     }
 
     public static func previewBackup(
         from data: Data,
-        mergingInto base: SnirectSettings = SnirectSettings()
+        mergingInto base: SnirectSettings = SnirectSettings(),
+        locale: Locale = AppLanguagePreference.resolvedLocale
     ) throws -> SettingsBackupImportPreview {
-        try SettingsBackupCodec.previewAndValidate(data: data, mergingInto: base)
+        try SettingsBackupCodec.previewAndValidate(data: data, mergingInto: base, locale: locale)
     }
 
     public static func importBackup(
         from data: Data,
-        mergingInto base: SnirectSettings = SnirectSettings()
+        mergingInto base: SnirectSettings = SnirectSettings(),
+        locale: Locale = AppLanguagePreference.resolvedLocale
     ) throws -> SnirectSettings {
-        try previewBackup(from: data, mergingInto: base).settings
+        try previewBackup(from: data, mergingInto: base, locale: locale).settings
     }
 
     @discardableResult

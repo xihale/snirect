@@ -176,7 +176,7 @@ struct HomeView: View {
 
     private func caStatusRowContent(showChevron: Bool) -> some View {
         HStack(spacing: 6) {
-            Text("Root CA")
+            Text(L10n.string("home.detail.rootCA", locale: locale))
                 .foregroundStyle(Color.primary)
             Spacer(minLength: 12)
             if vpn.caTrustStatus == .trusted {
