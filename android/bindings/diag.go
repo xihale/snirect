@@ -39,21 +39,21 @@ func diagDialer() *net.Dialer {
 	return bypassDialer(cb)
 }
 
-func parseMobileDiagConfig(configStr string) (*coreconfig.Config, error) {
+func parseMobileDiagConfig(configStr string) (*coreconfig.Config, *Config, error) {
 	trimmed := strings.TrimSpace(configStr)
 	if trimmed == "" || trimmed == "{}" {
 		cfgCopy := coreconfig.PreparsedDefaultConfig
-		return &cfgCopy, nil
+		return &cfgCopy, &Config{}, nil
 	}
 	var cfg Config
 	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	coreCfg := buildCoreConfig(&cfg)
 	if len(coreCfg.DNS.Nameserver) == 0 {
 		coreCfg.DNS.Nameserver = append([]string(nil), coreconfig.PreparsedDefaultConfig.DNS.Nameserver...)
 	}
-	return coreCfg, nil
+	return coreCfg, &cfg, nil
 }
 
 func marshalDiagJSON(v any) string {
@@ -69,7 +69,7 @@ func marshalDiagJSON(v any) string {
 // When the VPN engine is running, outbound probe sockets are protected via
 // VpnService.protect so they escape the TUN interface.
 func ProbeDNS(configStr string) string {
-	coreCfg, err := parseMobileDiagConfig(configStr)
+	coreCfg, _, err := parseMobileDiagConfig(configStr)
 	if err != nil {
 		return marshalDiagJSON(struct {
 			ProbeHost string                `json:"probe_host"`
@@ -96,7 +96,7 @@ func ProbeDNS(configStr string) string {
 // handshake, certificate verification) for host and returns a JSON-encoded
 // diag.HostTestResult.
 func TestHost(host string, configStr string) string {
-	coreCfg, err := parseMobileDiagConfig(configStr)
+	coreCfg, mobileCfg, err := parseMobileDiagConfig(configStr)
 	if err != nil {
 		return marshalDiagJSON(diag.HostTestResult{
 			Host: strings.TrimSpace(host),
@@ -116,7 +116,16 @@ func TestHost(host string, configStr string) string {
 		})
 	}
 
-	r, _ := ruleslib.LoadRules()
+	appState.mu.Lock()
+	r := appState.engine.rules
+	appState.mu.Unlock()
+	if r == nil {
+		var loadErr error
+		r, loadErr = loadAndroidRules(mobileCfg)
+		if loadErr != nil {
+			r, _ = ruleslib.LoadRules()
+		}
+	}
 	opts := diag.Options{
 		Dialer:      diagDialer(),
 		DNSTimeout:  mobileDiagTimeout,
@@ -130,7 +139,7 @@ func TestHost(host string, configStr string) string {
 // ExportDiagnostics generates a sanitized diagnostic report (both formatted
 // text and structured JSON) suitable for one-tap sharing on Android.
 func ExportDiagnostics(configStr string, caInstalled bool, appVersion string, recentLogs string) string {
-	coreCfg, err := parseMobileDiagConfig(configStr)
+	coreCfg, _, err := parseMobileDiagConfig(configStr)
 	cfgErr := ""
 	if err != nil {
 		cfgErr = err.Error()

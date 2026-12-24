@@ -54,6 +54,9 @@ fun DiagnosticsScreen(
     var bootstrapDns by remember { mutableStateOf<List<String>>(emptyList()) }
     var checkHostname by remember { mutableStateOf(true) }
     var ipv6Mode by remember { mutableIntStateOf(ConfigRepository.IPV6_MODE_EXCLUDE_V6) }
+    var customRulesJson by remember { mutableStateOf("") }
+    var excludeDomains by remember { mutableStateOf<List<String>>(emptyList()) }
+    var ruleUpdateUrls by remember { mutableStateOf<List<String>>(emptyList()) }
 
     var hostInput by remember { mutableStateOf("github.com") }
     var testingHost by remember { mutableStateOf(false) }
@@ -69,12 +72,18 @@ fun DiagnosticsScreen(
     LaunchedEffect(Unit) { repository.bootstrapDns.collect { bootstrapDns = it } }
     LaunchedEffect(Unit) { repository.checkHostname.collect { checkHostname = it } }
     LaunchedEffect(Unit) { repository.ipv6Mode.collect { ipv6Mode = it } }
+    LaunchedEffect(Unit) { repository.customRulesJson.collect { customRulesJson = it } }
+    LaunchedEffect(Unit) { repository.excludeDomains.collect { excludeDomains = it } }
+    LaunchedEffect(Unit) { repository.ruleUpdateUrls.collect { ruleUpdateUrls = it } }
 
     fun currentConfig(): SnirectEngineConfig = SnirectEngineConfig(
         nameservers = nameservers,
         bootstrapDns = bootstrapDns,
         checkHostname = checkHostname,
         enableIpv6 = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6,
+        customRulesJson = customRulesJson,
+        excludeDomains = excludeDomains,
+        ruleUpdateUrls = ruleUpdateUrls,
     )
 
     fun runHostTest(target: String) {

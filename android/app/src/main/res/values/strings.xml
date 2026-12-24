@@ -1,4 +1,4 @@
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">Snirect</string>
 
     <!-- VPN Status -->
@@ -149,8 +149,8 @@
     <string name="help_section_2_content">1. Tap \'Fix Now\' on the \'CA Certificate\' card on the home screen (or use Step 1 above) to export \'snirect_ca.crt\' to your Downloads folder.\n2. Go to System Settings -> Security -> Encryption &amp; credentials.\n3. Select \'Install a certificate\' -> \'CA certificate\'.\n4. Tap \'Install anyway\' on the warning.\n5. Pick the exported certificate file.</string>
     <string name="help_section_3_title">Starting the Service</string>
     <string name="help_section_3_content">Click \'Connect\' on the main screen. Grant VPN permission if prompted. Once active, your traffic will be routed through the Snirect core for SNI modification.</string>
-    <string name="help_section_4_title">DNS</string>
-    <string name="help_section_4_content">You can configure custom DNS servers (DoH) in Settings. SNI rewrite behavior is built into the app and ships with each release for consistent behavior across devices.</string>
+    <string name="help_section_4_title">DNS &amp; Rules</string>
+    <string name="help_section_4_content">You can configure custom DNS servers (DoH/DoT), sync upstream Cealing-Host rules, and manage custom SNI overrides or excluded domains in Settings -&gt; Rules without restarting the VPN.</string>
 
     <!-- Logs Screen -->
     <string name="logs_title">Technical Logs</string>
@@ -292,4 +292,48 @@
     <string name="reset_defaults_msg">All custom DNS servers, network rules, and app filter lists will be restored to factory defaults. Your installed CA certificate will remain untouched.</string>
     <string name="action_reset">Reset</string>
     <string name="reset_defaults_success">Settings restored to defaults</string>
+
+    <!-- Rules Screen -->
+    <string name="setting_rules">Rules</string>
+    <string name="setting_rules_desc">Upstream sync, custom overrides &amp; domain exclusions</string>
+    <string name="setting_rules_summary" tools:ignore="PluralsCandidate">%1$d custom rules · %2$d excluded domains</string>
+    <string name="rules_title">Rules</string>
+    <string name="rules_group_upstream">Upstream Rules</string>
+    <string name="rules_upstream_bundled_status">Using bundled rules</string>
+    <string name="rules_upstream_desc">Sync the latest Cealing-Host rules from upstream and hot-reload without restarting the VPN.</string>
+    <string name="rules_upstream_synced_counts" tools:ignore="PluralsCandidate">%1$d hosts · %2$d SNI rules</string>
+    <string name="rules_upstream_source">Source: %1$s</string>
+    <string name="rules_upstream_last_sync">Last synced: %1$s</string>
+    <string name="rules_upstream_sync_success" tools:ignore="PluralsCandidate">Synced %1$d hosts and %2$d SNI rules</string>
+    <string name="rules_upstream_reset_success">Restored bundled upstream rules</string>
+    <string name="rules_action_sync_now">Sync now</string>
+    <string name="rules_action_syncing">Syncing…</string>
+    <string name="rules_action_reset_bundled">Reset</string>
+    <string name="rules_reset_upstream_title">Reset upstream rules?</string>
+    <string name="rules_reset_upstream_msg">This removes the cached upstream snapshot and restores bundled rules. Your custom rules and excluded domains will be kept.</string>
+    <string name="rules_group_custom">Custom Rules</string>
+    <string name="rules_custom_empty_title">No custom rules</string>
+    <string name="rules_custom_empty_hint">Add a domain override to customize SNI or target host IP live</string>
+    <string name="rules_action_add_custom">Add custom rule</string>
+    <string name="rules_dialog_add_custom">Add Custom Rule</string>
+    <string name="rules_dialog_edit_custom">Edit Custom Rule</string>
+    <string name="rules_label_pattern">Domain Pattern</string>
+    <string name="rules_pattern_hint">Exact domain or leading wildcard (e.g. example.com or *.example.com)</string>
+    <string name="rules_label_override_sni">Override SNI</string>
+    <string name="rules_label_strip_sni">Strip SNI</string>
+    <string name="rules_strip_sni_hint">Send an empty TLS SNI extension</string>
+    <string name="rules_label_sni_target">SNI Target Hostname</string>
+    <string name="rules_label_host_target">Host Target (Optional)</string>
+    <string name="rules_host_target_hint">IP address or target hostname to connect to</string>
+    <string name="rules_sni_strip_badge">SNI: Strip (empty)</string>
+    <string name="rules_sni_target_summary">SNI: %1$s</string>
+    <string name="rules_host_target_summary">Host: %1$s</string>
+    <string name="rules_validation_need_action">Enable SNI override or specify a host target</string>
+    <string name="rules_group_excluded">Excluded Domains</string>
+    <string name="rules_excluded_desc">Traffic to excluded domains bypasses SNI rewriting immediately without excluding the whole app.</string>
+    <string name="rules_excluded_empty_title">No excluded domains</string>
+    <string name="rules_excluded_empty_hint">Add a domain or wildcard pattern to bypass SNI rewriting</string>
+    <string name="rules_action_add_excluded">Add excluded domain</string>
+    <string name="rules_dialog_add_excluded">Add Excluded Domain</string>
+    <string name="rules_excluded_duplicate">This domain pattern is already excluded</string>
 </resources>

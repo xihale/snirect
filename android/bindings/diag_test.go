@@ -83,3 +83,69 @@ func TestAndroidDiagBridgeContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestAndroidDiagTestHostReflectsLayeredAndReloadedRules(t *testing.T) {
+	sinkDNS := startAndroidTestDNS(t, "0.0.0.0")
+	dir := t.TempDir()
+
+	appState.mu.Lock()
+	origDir := appState.dataDir
+	origEngine := appState.engine
+	origCustomPath := appState.customRulesPath
+	origCustomJSON := appState.customRulesJSON
+	origExcludes := appState.excludeDomains
+	appState.mu.Unlock()
+	t.Cleanup(func() {
+		appState.mu.Lock()
+		appState.dataDir = origDir
+		appState.engine = origEngine
+		appState.customRulesPath = origCustomPath
+		appState.customRulesJSON = origCustomJSON
+		appState.excludeDomains = origExcludes
+		appState.mu.Unlock()
+	})
+	SetDataDir(dir)
+
+	// Disconnected mode: custom rules in config JSON are reflected in StageRules.
+	cfgJSON := `{"nameservers":["udp://` + sinkDNS + `"],"custom_rules_json":"{\"alter_hostname\":{\"custom.diag.test\":\"front.diag.test\"}}"}`
+	raw := TestHost("custom.diag.test", cfgJSON)
+	var res diag.HostTestResult
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("unmarshal TestHost: %v", err)
+	}
+	if res.SNIAction != "altered" || res.EffectiveSNI != "front.diag.test" {
+		t.Fatalf("disconnected TestHost SNI = (%q, %q), want (altered, front.diag.test)", res.SNIAction, res.EffectiveSNI)
+	}
+
+	// Connected mode: hot-reloaded active engine rules are reflected immediately.
+	activeRules, err := loadAndroidRules(&Config{})
+	if err != nil {
+		t.Fatalf("loadAndroidRules: %v", err)
+	}
+	appState.mu.Lock()
+	appState.engine.rules = activeRules
+	appState.mu.Unlock()
+
+	if err := ReloadRules(`{"custom_rules_json":"{\"alter_hostname\":{\"live.diag.test\":\"\"}}","exclude_domains":["github.com"]}`); err != nil {
+		t.Fatalf("ReloadRules: %v", err)
+	}
+
+	baseCfg := `{"nameservers":["udp://` + sinkDNS + `"]}`
+	rawLive := TestHost("live.diag.test", baseCfg)
+	var liveRes diag.HostTestResult
+	if err := json.Unmarshal([]byte(rawLive), &liveRes); err != nil {
+		t.Fatalf("unmarshal live TestHost: %v", err)
+	}
+	if liveRes.SNIAction != "stripped" || liveRes.EffectiveSNI != "" {
+		t.Fatalf("connected TestHost live strip SNI = (%q, %q), want (stripped, \"\")", liveRes.SNIAction, liveRes.EffectiveSNI)
+	}
+
+	rawExcluded := TestHost("github.com", baseCfg)
+	var excludedRes diag.HostTestResult
+	if err := json.Unmarshal([]byte(rawExcluded), &excludedRes); err != nil {
+		t.Fatalf("unmarshal excluded TestHost: %v", err)
+	}
+	if excludedRes.SNIAction != "unchanged" {
+		t.Fatalf("connected TestHost excluded domain SNIAction = %q, want unchanged", excludedRes.SNIAction)
+	}
+}

@@ -414,6 +414,9 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         val whitelistPackages = repository.whitelistPackages.first()
         val autoExcluded = repository.autoExcludedPackages.first()
         val bypassLan = repository.bypassLan.first()
+        val customRulesJson = repository.customRulesJson.first()
+        val excludeDomains = repository.excludeDomains.first()
+        val ruleUpdateUrls = repository.ruleUpdateUrls.first()
         val blockIpv6 = ipv6Mode == ConfigRepository.IPV6_MODE_ONLY_V4
         val ipv6Enabled = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6
 
@@ -449,6 +452,9 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
             .mtu(mtuValue)
             .enableIpv6(ipv6Enabled)
             .logLevel(logLvl)
+            .customRulesJson(customRulesJson)
+            .excludeDomains(excludeDomains)
+            .ruleUpdateUrls(ruleUpdateUrls)
             .build()
         AppLogger.i("VPN Setup: Starting core engine...")
 
