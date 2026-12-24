@@ -1361,6 +1361,23 @@
         }
       }
     },
+    "diagnostics.host.failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Host connectivity test failed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "域名连通性测试失败"
+          }
+        }
+      }
+    },
     "diagnostics.host.startTest": {
       "extractionState": "manual",
       "localizations": {

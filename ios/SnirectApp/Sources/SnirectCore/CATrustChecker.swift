@@ -20,6 +20,19 @@ public enum CATrustStatus: Equatable, Sendable {
         }
     }
 
+    public var canonicalValue: String {
+        switch self {
+        case .unknown:
+            return "unknown"
+        case .notGenerated:
+            return "not_found"
+        case .untrusted:
+            return "untrusted"
+        case .trusted:
+            return "trusted"
+        }
+    }
+
     public var needsSetup: Bool {
         self == .untrusted || self == .notGenerated
     }

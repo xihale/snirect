@@ -171,6 +171,23 @@
         }
       }
     },
+    "diagnostics.host.decodeFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to decode host test response"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解析域名连通性测试结果失败"
+          }
+        }
+      }
+    },
     "dns.probe.failed": {
       "extractionState": "manual",
       "localizations": {
