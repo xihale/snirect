@@ -43,6 +43,20 @@ public struct BypassDomainValidationResult: Equatable, Sendable {
     }
 }
 
+public struct SSIDValidationResult: Equatable, Sendable {
+    public let isValid: Bool
+    public let normalized: String?
+    public let errorMessage: String?
+
+    public static func valid(_ normalized: String) -> SSIDValidationResult {
+        SSIDValidationResult(isValid: true, normalized: normalized, errorMessage: nil)
+    }
+
+    public static func invalid(_ message: String) -> SSIDValidationResult {
+        SSIDValidationResult(isValid: false, normalized: nil, errorMessage: message)
+    }
+}
+
 public enum SettingsValidator {
     public static var dnsFormatHint: String {
         dnsFormatHint(locale: AppLanguagePreference.resolvedLocale)
@@ -58,6 +72,14 @@ public enum SettingsValidator {
 
     public static func bypassFormatHint(locale: Locale) -> String {
         CoreL10n.string("validator.bypass.formatHint", locale: locale)
+    }
+
+    public static var ssidFormatHint: String {
+        ssidFormatHint(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public static func ssidFormatHint(locale: Locale) -> String {
+        CoreL10n.string("validator.ssid.formatHint", locale: locale)
     }
 
     public static func validatePort(
@@ -267,6 +289,48 @@ public enum SettingsValidator {
         var seen: Set<String> = []
         for entry in entries {
             let validation = validateBypassDomain(entry)
+            if let normalized = validation.normalized, seen.insert(normalized).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
+    }
+
+    /// Maximum IEEE 802.11 Wi-Fi SSID length in UTF-8 bytes.
+    public static let maxSSIDUTF8Bytes = 32
+
+    /// Validates a Wi-Fi SSID for `NEOnDemandRule.ssidMatch`.
+    /// Trims leading/trailing whitespace, rejects empty values and control characters,
+    /// enforces the 32-byte UTF-8 limit, and rejects duplicates in `existingSSIDs`.
+    public static func validateSSID(
+        _ raw: String,
+        existingSSIDs: Set<String> = [],
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> SSIDValidationResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .invalid(CoreL10n.string("validator.ssid.empty", locale: locale))
+        }
+        if trimmed.rangeOfCharacter(from: .controlCharacters) != nil
+            || trimmed.rangeOfCharacter(from: .newlines) != nil
+        {
+            return .invalid(CoreL10n.string("validator.ssid.controlCharacters", locale: locale))
+        }
+        guard trimmed.utf8.count <= maxSSIDUTF8Bytes else {
+            return .invalid(CoreL10n.string("validator.ssid.tooLong", locale: locale))
+        }
+        if existingSSIDs.contains(trimmed) {
+            return .invalid(CoreL10n.string("validator.ssid.duplicate", locale: locale))
+        }
+        return .valid(trimmed)
+    }
+
+    /// Normalizes and deduplicates a list of Wi-Fi SSIDs, preserving order and case.
+    public static func normalizeSSIDs(_ entries: [String]) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for entry in entries {
+            let validation = validateSSID(entry, existingSSIDs: seen)
             if let normalized = validation.normalized, seen.insert(normalized).inserted {
                 result.append(normalized)
             }

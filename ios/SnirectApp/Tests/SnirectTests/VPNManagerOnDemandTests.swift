@@ -1,0 +1,304 @@
+import Foundation
+import NetworkExtension
+import SnirectCore
+import XCTest
+@testable import Snirect
+
+@MainActor
+private final class MockTunnelManagerController: TunnelManagerControlling {
+    enum Event: Equatable {
+        case save(isOnDemandEnabled: Bool, ruleCount: Int)
+        case load
+        case start
+        case stop
+    }
+
+    var isOnDemandEnabled: Bool = false
+    var onDemandRules: [NEOnDemandRule]? = nil
+    var connectionStatus: NEVPNStatus = .disconnected
+    var events: [Event] = []
+
+    func savePreferences() async throws {
+        events.append(.save(isOnDemandEnabled: isOnDemandEnabled, ruleCount: onDemandRules?.count ?? 0))
+    }
+
+    func loadPreferences() async throws {
+        events.append(.load)
+    }
+
+    func startTunnel(options: [String: NSObject]?) throws {
+        events.append(.start)
+        connectionStatus = .connected
+    }
+
+    func stopTunnel() {
+        events.append(.stop)
+        connectionStatus = .disconnected
+    }
+}
+
+@MainActor
+final class VPNManagerOnDemandTests: XCTestCase {
+    // MARK: - NEOnDemandRule Generation
+
+    func testMakeOnDemandRulesDisabledReturnsEmpty() {
+        let settings = SnirectSettings(
+            onDemandEnabled: false,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home"]
+        )
+        XCTAssertTrue(VPNManager.makeOnDemandRules(for: settings).isEmpty)
+    }
+
+    func testMakeOnDemandRulesAnyInterface() {
+        // any + any
+        let anyAny = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .any
+        ))
+        XCTAssertEqual(anyAny.count, 1)
+        XCTAssertTrue(anyAny[0] is NEOnDemandRuleConnect)
+        XCTAssertEqual(anyAny[0].interfaceTypeMatch, .any)
+        XCTAssertNil(anyAny[0].ssidMatch)
+
+        // any + onlySpecific (non-empty)
+        let anyOnly = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: ["Cafe", "Airport"]
+        ))
+        XCTAssertEqual(anyOnly.count, 3)
+        XCTAssertTrue(anyOnly[0] is NEOnDemandRuleConnect)
+        XCTAssertEqual(anyOnly[0].interfaceTypeMatch, .wiFi)
+        XCTAssertEqual(anyOnly[0].ssidMatch, ["Cafe", "Airport"])
+        XCTAssertTrue(anyOnly[1] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(anyOnly[1].interfaceTypeMatch, .wiFi)
+        XCTAssertNil(anyOnly[1].ssidMatch)
+        XCTAssertTrue(anyOnly[2] is NEOnDemandRuleConnect)
+        XCTAssertEqual(anyOnly[2].interfaceTypeMatch, .any)
+
+        // any + onlySpecific (empty)
+        let anyOnlyEmpty = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: []
+        ))
+        XCTAssertEqual(anyOnlyEmpty.count, 2)
+        XCTAssertTrue(anyOnlyEmpty[0] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(anyOnlyEmpty[0].interfaceTypeMatch, .wiFi)
+        XCTAssertTrue(anyOnlyEmpty[1] is NEOnDemandRuleConnect)
+        XCTAssertEqual(anyOnlyEmpty[1].interfaceTypeMatch, .any)
+
+        // any + exceptSpecific (non-empty)
+        let anyExcept = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home Wi-Fi"]
+        ))
+        XCTAssertEqual(anyExcept.count, 2)
+        XCTAssertTrue(anyExcept[0] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(anyExcept[0].interfaceTypeMatch, .wiFi)
+        XCTAssertEqual(anyExcept[0].ssidMatch, ["Home Wi-Fi"])
+        XCTAssertTrue(anyExcept[1] is NEOnDemandRuleConnect)
+        XCTAssertEqual(anyExcept[1].interfaceTypeMatch, .any)
+
+        // any + exceptSpecific (empty)
+        let anyExceptEmpty = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: []
+        ))
+        XCTAssertEqual(anyExceptEmpty.count, 1)
+        XCTAssertTrue(anyExceptEmpty[0] is NEOnDemandRuleConnect)
+        XCTAssertEqual(anyExceptEmpty[0].interfaceTypeMatch, .any)
+    }
+
+    func testMakeOnDemandRulesWiFiOnlyInterface() {
+        // wifiOnly + any
+        let wifiAny = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .any
+        ))
+        XCTAssertEqual(wifiAny.count, 2)
+        XCTAssertTrue(wifiAny[0] is NEOnDemandRuleConnect)
+        XCTAssertEqual(wifiAny[0].interfaceTypeMatch, .wiFi)
+        XCTAssertTrue(wifiAny[1] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiAny[1].interfaceTypeMatch, .cellular)
+
+        // wifiOnly + onlySpecific (non-empty)
+        let wifiOnly = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: ["Office"]
+        ))
+        XCTAssertEqual(wifiOnly.count, 3)
+        XCTAssertTrue(wifiOnly[0] is NEOnDemandRuleConnect)
+        XCTAssertEqual(wifiOnly[0].interfaceTypeMatch, .wiFi)
+        XCTAssertEqual(wifiOnly[0].ssidMatch, ["Office"])
+        XCTAssertTrue(wifiOnly[1] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiOnly[1].interfaceTypeMatch, .wiFi)
+        XCTAssertNil(wifiOnly[1].ssidMatch)
+        XCTAssertTrue(wifiOnly[2] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiOnly[2].interfaceTypeMatch, .cellular)
+
+        // wifiOnly + onlySpecific (empty)
+        let wifiOnlyEmpty = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: []
+        ))
+        XCTAssertEqual(wifiOnlyEmpty.count, 2)
+        XCTAssertTrue(wifiOnlyEmpty[0] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiOnlyEmpty[0].interfaceTypeMatch, .wiFi)
+        XCTAssertTrue(wifiOnlyEmpty[1] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiOnlyEmpty[1].interfaceTypeMatch, .cellular)
+
+        // wifiOnly + exceptSpecific (non-empty)
+        let wifiExcept = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home"]
+        ))
+        XCTAssertEqual(wifiExcept.count, 3)
+        XCTAssertTrue(wifiExcept[0] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiExcept[0].interfaceTypeMatch, .wiFi)
+        XCTAssertEqual(wifiExcept[0].ssidMatch, ["Home"])
+        XCTAssertTrue(wifiExcept[1] is NEOnDemandRuleConnect)
+        XCTAssertEqual(wifiExcept[1].interfaceTypeMatch, .wiFi)
+        XCTAssertTrue(wifiExcept[2] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiExcept[2].interfaceTypeMatch, .cellular)
+
+        // wifiOnly + exceptSpecific (empty)
+        let wifiExceptEmpty = VPNManager.makeOnDemandRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: []
+        ))
+        XCTAssertEqual(wifiExceptEmpty.count, 2)
+        XCTAssertTrue(wifiExceptEmpty[0] is NEOnDemandRuleConnect)
+        XCTAssertEqual(wifiExceptEmpty[0].interfaceTypeMatch, .wiFi)
+        XCTAssertTrue(wifiExceptEmpty[1] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiExceptEmpty[1].interfaceTypeMatch, .cellular)
+    }
+
+    func testMakeOnDemandRulesCellularOnlyInterface() {
+        for mode in OnDemandSSIDMode.allCases {
+            let rules = VPNManager.makeOnDemandRules(for: SnirectSettings(
+                onDemandEnabled: true,
+                onDemandInterface: .cellularOnly,
+                onDemandSSIDMode: mode,
+                onDemandSSIDs: ["Home"]
+            ))
+            XCTAssertEqual(rules.count, 2, "Unexpected rule count for cellularOnly + \(mode)")
+            XCTAssertTrue(rules[0] is NEOnDemandRuleConnect)
+            XCTAssertEqual(rules[0].interfaceTypeMatch, .cellular)
+            XCTAssertTrue(rules[1] is NEOnDemandRuleDisconnect)
+            XCTAssertEqual(rules[1].interfaceTypeMatch, .wiFi)
+        }
+    }
+
+    // MARK: - Disconnect Suspension & Connect Restoration
+
+    func testExplicitDisconnectDisablesOnDemandBeforeStoppingAndConnectRestoresIt() async {
+        let mock = MockTunnelManagerController()
+        let initialSettings = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home Wi-Fi"]
+        )
+
+        let manager = VPNManager(
+            initialCATrustStatus: .trusted,
+            caTrustEvaluator: { .trusted },
+            initialSettings: initialSettings,
+            tunnelManagerProvider: { mock },
+            existingTunnelManager: mock,
+            autoInitialize: false
+        )
+
+        // 1. User connects -> enables On Demand and saves before starting.
+        await manager.performSetVPNEnabled(true)
+        XCTAssertTrue(mock.isOnDemandEnabled)
+        XCTAssertEqual(mock.onDemandRules?.count, 2)
+        XCTAssertEqual(mock.events, [
+            .save(isOnDemandEnabled: true, ruleCount: 2),
+            .load,
+            .start,
+        ])
+
+        // 2. User explicitly disconnects -> disables On Demand and saves BEFORE stopTunnel().
+        mock.events.removeAll()
+        await manager.performSetVPNEnabled(false)
+        XCTAssertFalse(mock.isOnDemandEnabled)
+        XCTAssertEqual(mock.events, [
+            .save(isOnDemandEnabled: false, ruleCount: 2),
+            .load,
+            .stop,
+        ])
+
+        // 3. User connects again -> restores On Demand from saved settings.
+        mock.events.removeAll()
+        await manager.performSetVPNEnabled(true)
+        XCTAssertTrue(mock.isOnDemandEnabled)
+        XCTAssertEqual(mock.events, [
+            .save(isOnDemandEnabled: true, ruleCount: 2),
+            .load,
+            .start,
+        ])
+    }
+
+    func testReconnectSuspendsOnDemandBeforeStopAndRestoresBeforeStart() async {
+        let mock = MockTunnelManagerController()
+        mock.connectionStatus = .connected
+        mock.isOnDemandEnabled = true
+
+        let manager = VPNManager(
+            initialCATrustStatus: .trusted,
+            caTrustEvaluator: { .trusted },
+            initialSettings: SnirectSettings(onDemandEnabled: true, onDemandInterface: .wifiOnly),
+            tunnelManagerProvider: { mock },
+            existingTunnelManager: mock,
+            autoInitialize: false
+        )
+
+        await manager.performReconnect()
+
+        XCTAssertTrue(mock.isOnDemandEnabled)
+        XCTAssertEqual(mock.events, [
+            .save(isOnDemandEnabled: false, ruleCount: 2),
+            .load,
+            .stop,
+            .save(isOnDemandEnabled: true, ruleCount: 2),
+            .load,
+            .start,
+        ])
+    }
+
+    func testSyncOnDemandPreferencesRespectsCATrustGuard() async {
+        let mock = MockTunnelManagerController()
+        let manager = VPNManager(
+            initialCATrustStatus: .untrusted,
+            caTrustEvaluator: { .untrusted },
+            initialSettings: SnirectSettings(onDemandEnabled: true, onDemandInterface: .any),
+            existingTunnelManager: mock,
+            autoInitialize: false
+        )
+
+        await manager.syncOnDemandPreferences(enableIfPreviouslySuspended: true)
+
+        XCTAssertFalse(mock.isOnDemandEnabled)
+        XCTAssertEqual(mock.onDemandRules?.count, 1)
+    }
+}

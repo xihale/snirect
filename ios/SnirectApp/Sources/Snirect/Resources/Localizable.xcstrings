@@ -2092,6 +2092,278 @@
         }
       }
     },
+    "onDemand.action.addSSID": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Wi-Fi SSID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加 Wi-Fi 名称"
+          }
+        }
+      }
+    },
+    "onDemand.action.addSSIDTitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Wi-Fi SSID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加 Wi-Fi 名称"
+          }
+        }
+      }
+    },
+    "onDemand.action.editSSIDTitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Wi-Fi SSID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑 Wi-Fi 名称"
+          }
+        }
+      }
+    },
+    "onDemand.caRequired.action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set Up Root CA Trust First"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先完成 Root CA 证书信任"
+          }
+        }
+      }
+    },
+    "onDemand.caRequired.footer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install and enable full trust for the Snirect Root CA before enabling Connect On Demand, otherwise HTTPS connections will fail across apps."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用按需连接前必须先安装并完全信任 Snirect Root CA，否则可能导致所有应用的 HTTPS 连接失败。"
+          }
+        }
+      }
+    },
+    "onDemand.enable.footer": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically restarts Snirect after a device reboot or system memory eviction. Manually disconnecting on the Home tab pauses On Demand until you reconnect."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在设备重启或系统回收扩展内存后自动恢复连接。在首页手动断开会暂时挂起按需连接，直至下次手动连接时恢复。"
+          }
+        }
+      }
+    },
+    "onDemand.enable.toggle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Connect On Demand"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用按需连接"
+          }
+        }
+      }
+    },
+    "onDemand.interface.label": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activate On"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "生效网络"
+          }
+        }
+      }
+    },
+    "onDemand.section.general": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect On Demand"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按需连接"
+          }
+        }
+      }
+    },
+    "onDemand.section.interface": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Network Interface"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "适用网络"
+          }
+        }
+      }
+    },
+    "onDemand.section.ssid": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi SSID Rules"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi 名称规则"
+          }
+        }
+      }
+    },
+    "onDemand.ssid.manualEntryNote": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter SSID names manually; matching is case-sensitive."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需手动输入 Wi-Fi 名称，匹配区分大小写。"
+          }
+        }
+      }
+    },
+    "onDemand.ssidEditor.placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Home Wi-Fi"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "例如 Home Wi-Fi"
+          }
+        }
+      }
+    },
+    "onDemand.ssidEditor.sectionHeader": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi Name (SSID)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi 名称（SSID）"
+          }
+        }
+      }
+    },
+    "onDemand.ssidMode.label": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi Networks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi 匹配模式"
+          }
+        }
+      }
+    },
+    "onDemand.ssids.empty": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Wi-Fi SSIDs added yet."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未添加 Wi-Fi 名称。"
+          }
+        }
+      }
+    },
     "portEditor.footer": {
       "extractionState": "manual",
       "localizations": {
@@ -2360,6 +2632,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "日志级别"
+          }
+        }
+      }
+    },
+    "settings.onDemand": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect On Demand"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按需连接"
           }
         }
       }
