@@ -58,7 +58,7 @@ jobs:
               exit 1
             fi
           done
-          if find dist -maxdepth 1 -type f -name '*-unsigned.apk' | grep -q .; then
+          if [ -n "$(find dist -maxdepth 1 -type f -name '*-unsigned.apk')" ]; then
             echo "::error::Refusing to publish unsigned APK artifacts." >&2
             exit 1
           fi

@@ -187,7 +187,8 @@ done
 
 if [[ "$HOST_OS" == "Darwin" ]] && command -v otool >/dev/null 2>&1 && command -v install_name_tool >/dev/null 2>&1; then
   for ext_bin in "$TUNNEL_BIN" "$WIDGETS_BIN"; do
-    if ! otool -l "$ext_bin" | grep -Fq "@executable_path/../../Frameworks"; then
+    ext_hdr="$(otool -l "$ext_bin")"
+    if ! grep -Fq "@executable_path/../../Frameworks" <<<"$ext_hdr"; then
       echo "==> Adding LC_RPATH @executable_path/../../Frameworks to $(basename "$ext_bin")..."
       install_name_tool -add_rpath "@executable_path/../../Frameworks" "$ext_bin"
     fi
