@@ -552,16 +552,18 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
 
     public static func previewBackup(
         from data: Data,
-        mergingInto base: SnirectSettings = SnirectSettings()
+        mergingInto base: SnirectSettings = SnirectSettings(),
+        locale: Locale = AppLanguagePreference.resolvedLocale
     ) throws -> SettingsBackupImportPreview {
-        try SettingsBackupCodec.previewAndValidate(data: data, mergingInto: base)
+        try SettingsBackupCodec.previewAndValidate(data: data, mergingInto: base, locale: locale)
     }
 
     public static func importBackup(
         from data: Data,
-        mergingInto base: SnirectSettings = SnirectSettings()
+        mergingInto base: SnirectSettings = SnirectSettings(),
+        locale: Locale = AppLanguagePreference.resolvedLocale
     ) throws -> SnirectSettings {
-        try previewBackup(from: data, mergingInto: base).settings
+        try previewBackup(from: data, mergingInto: base, locale: locale).settings
     }
 
     @discardableResult
