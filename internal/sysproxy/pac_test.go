@@ -2,6 +2,8 @@ package sysproxy
 
 import (
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -181,4 +183,62 @@ func TestFindKDETools(t *testing.T) {
 			t.Fatalf("FindKReadConfig = (%q, %v), want (\"\", false)", got, ok)
 		}
 	})
+}
+
+func TestParseMacOSNetworkServices(t *testing.T) {
+	output := strings.Join([]string{
+		"An asterisk (*) denotes that a network service is disabled.",
+		"Wi-Fi",
+		"*Bluetooth PAN",
+		"  USB 10/100/1000 LAN  ",
+		"",
+		"*Thunderbolt Bridge",
+	}, "\n")
+
+	want := []string{"Wi-Fi", "USB 10/100/1000 LAN"}
+	if got := parseMacOSNetworkServices(output); !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseMacOSNetworkServices = %#v, want %#v", got, want)
+	}
+
+	if got := parseMacOSNetworkServices("An asterisk (*) denotes that a network service is disabled.\n*Wi-Fi\n"); len(got) != 0 {
+		t.Fatalf("expected empty services when all disabled, got %#v", got)
+	}
+}
+
+func TestMacOSInterfaceErrorHelpers(t *testing.T) {
+	baseErr := errors.New("exit status 1")
+
+	withOut := formatMacOSInterfaceError("Wi-Fi", baseErr, "permission denied")
+	if !errors.Is(withOut, baseErr) || withOut.Error() != "Wi-Fi: exit status 1 (permission denied)" {
+		t.Fatalf("formatMacOSInterfaceError with output = %q", withOut)
+	}
+
+	withoutOut := formatMacOSInterfaceError("Wi-Fi", baseErr, "")
+	if !errors.Is(withoutOut, baseErr) || withoutOut.Error() != "Wi-Fi: exit status 1" {
+		t.Fatalf("formatMacOSInterfaceError without output = %q", withoutOut)
+	}
+
+	if err := aggregateMacOSInterfaceErrors("failed to clear", 0, 0, []error{withOut}); err != nil {
+		t.Fatalf("expected nil when attempted == 0, got %v", err)
+	}
+	if err := aggregateMacOSInterfaceErrors("failed to clear", 2, 1, []error{withOut}); err != nil {
+		t.Fatalf("expected nil when succeeded > 0, got %v", err)
+	}
+	if err := aggregateMacOSInterfaceErrors("failed to clear", 1, 0, nil); err != nil {
+		t.Fatalf("expected nil when errs is empty, got %v", err)
+	}
+
+	err2 := formatMacOSInterfaceError("Ethernet", errors.New("exit status 2"), "not found")
+	agg := aggregateMacOSInterfaceErrors("failed to set PAC proxy on network interfaces", 2, 0, []error{withOut, err2})
+	if agg == nil {
+		t.Fatal("expected aggregated error when all attempted interfaces failed")
+	}
+	if !errors.Is(agg, baseErr) {
+		t.Fatalf("aggregated error %v should unwrap baseErr", agg)
+	}
+	if !strings.Contains(agg.Error(), "failed to set PAC proxy on network interfaces:") ||
+		!strings.Contains(agg.Error(), "Wi-Fi: exit status 1 (permission denied)") ||
+		!strings.Contains(agg.Error(), "Ethernet: exit status 2 (not found)") {
+		t.Fatalf("unexpected aggregated error string: %q", agg.Error())
+	}
 }

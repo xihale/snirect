@@ -24,10 +24,6 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
         localeOverride ?? .autoupdatingCurrent
     }
 
-    public var displayName: String {
-        displayName(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     public func displayName(locale: Locale) -> String {
         switch self {
         case .system:
@@ -97,16 +93,6 @@ public enum SnirectLocalization {
             bundle: .atURL(bundle.bundleURL)
         )
         return String(localized: resource)
-    }
-
-    public static func format(
-        _ key: String,
-        bundle: Bundle,
-        locale: Locale = AppLanguagePreference.resolvedLocale,
-        _ arguments: CVarArg...
-    ) -> String {
-        let template = string(key, bundle: bundle, locale: locale)
-        return String(format: template, locale: locale, arguments: arguments)
     }
 
     private static func preferredLocalization(in bundle: Bundle, for locale: Locale) -> String {

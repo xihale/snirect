@@ -17,6 +17,7 @@
     <string name="action_required">Action Required</string>
     <string name="action_fix_now">Fix Now</string>
     <string name="cert_installed_trusted">Installed &amp; Trusted</string>
+    <string name="cert_installed_trusted_scope">Applies to supported browsers (Android 7+ apps ignore user CAs by default)</string>
     <string name="cert_checking">Checking...</string>
     <string name="update_checking">Checking for updates…</string>
     <string name="update_available_title">Update available</string>
@@ -37,9 +38,11 @@
     <!-- Toasts -->
     <string name="toast_cert_install_required">Please install CA certificate first!</string>
     <string name="toast_saved_to_downloads">Saved to Downloads/snirect_ca.crt</string>
+    <string name="toast_saved_to_path">Saved to %1$s</string>
     <string name="toast_export_failed">Export failed: %1$s</string>
     <string name="toast_boot_auto_start_blocked">Boot auto-start blocked: Please install CA certificate</string>
     <string name="toast_vpn_permission_denied">VPN permission is required to activate</string>
+    <string name="toast_no_browser_found">No browser app found to open this link</string>
     <string name="toast_error">Error: %1$s</string>
 
     <!-- Settings -->
@@ -49,6 +52,7 @@
     <string name="group_security_startup">Security &amp; Startup</string>
     <string name="group_high_risk">High Risk</string>
     <string name="group_dns_configuration">DNS Configuration</string>
+    <string name="group_troubleshooting">Troubleshooting</string>
     <string name="setting_mtu">MTU Size</string>
     <string name="setting_check_hostname">Check Hostname</string>
     <string name="setting_check_hostname_desc">Verify SSL certificates</string>
@@ -126,8 +130,12 @@
     <string name="step_verify">Verify</string>
     <string name="setup_step_1_title">1. Export Certificate</string>
     <string name="setup_step_1_desc">To securely connect to the Snirect network, you first need to download your personalized security certificate to your device.</string>
+    <string name="setup_step_1_title_legacy">1. Install Certificate</string>
+    <string name="setup_step_1_desc_legacy">On Android 8–10, you can install the Snirect CA certificate directly through the system installer without exporting it manually.</string>
     <string name="action_export_downloads">Export to Downloads</string>
+    <string name="action_install_ca_direct">Install CA Certificate</string>
     <string name="exporting">Exporting...</string>
+    <string name="installing_cert">Opening installer…</string>
     <string name="certificate_exported">Certificate Exported</string>
     <string name="setup_step_2_title">2. Install in System Settings</string>
     <string name="setup_step_2_desc">1. Go to System Settings -> Security -> Encryption &amp; credentials.\n2. Tap \'Install a certificate\' -> \'CA certificate\'.\n3. Tap \'Install anyway\' on the warning.\n4. Select the downloaded \'snirect_ca.crt\' file.</string>
@@ -140,6 +148,7 @@
     <string name="action_connect_and_return_home">Connect &amp; Return Home</string>
     <string name="action_return_home">Return to Home</string>
     <string name="cert_verified_success">CA Certificate is verified and ready!</string>
+    <string name="cert_trust_scope_notice">Note: On Android 7+, most native apps ignore user-installed CA certificates by default. Supported browsers (such as Chrome and Edge) trust user CAs automatically; in Firefox, enable “Use third party CA certificates” in Secret Settings (see FAQ below).</string>
     <string name="cert_not_verified">Certificate not found in User credentials yet. Please complete step 2.</string>
 
     <string name="help_faq_title">Frequently Asked Questions</string>
@@ -151,6 +160,8 @@
     <string name="help_section_3_content">Click \'Connect\' on the main screen. Grant VPN permission if prompted. Once active, your traffic will be routed through the Snirect core for SNI modification.</string>
     <string name="help_section_4_title">DNS</string>
     <string name="help_section_4_content">You can configure custom DNS servers (DoH) in Settings. SNI rewrite behavior is built into the app and ships with each release for consistent behavior across devices.</string>
+    <string name="help_section_5_title">Firefox &amp; App Trust Limits (Android 7+)</string>
+    <string name="help_section_5_content">On Android 7 and newer, most native apps ignore user-installed CA certificates by default unless they explicitly opt in. Snirect works best with browsers that trust user CAs.\n\nTo enable user CA trust in Firefox for Android:\n1. Open Firefox -> Settings -> About Firefox.\n2. Tap the Firefox logo 5 times to unlock Secret Settings.\n3. Go back to Settings -> Secret Settings.\n4. Enable “Use third party CA certificates” and restart Firefox.</string>
 
     <!-- Logs Screen -->
     <string name="logs_title">Technical Logs</string>
@@ -158,6 +169,7 @@
     <string name="action_clear_logs">Clear Logs</string>
     <string name="search_logs_placeholder">Search logs...</string>
     <string name="search_apps_placeholder">Search apps...</string>
+    <string name="action_clear_search">Clear search</string>
     <string name="share_logs_chooser">Share Logs</string>
     <string name="tab_all">All</string>
     <string name="tab_info">Info</string>
@@ -263,6 +275,7 @@
     <string name="home_status_uptime">Session Uptime</string>
     <string name="home_status_filter_mode">App Filtering</string>
     <string name="home_filter_summary_whitelist">Allow (%1$d apps)</string>
+    <string name="home_filter_summary_whitelist_fallback">Allow (0 apps → Global)</string>
     <string name="home_filter_summary_blacklist">Block (%1$d apps)</string>
     <string name="home_filter_auto_excluded_suffix"> · %1$d auto-excluded</string>
 
