@@ -58,6 +58,10 @@ jobs:
         working-directory: android
         run: ./gradlew testDebugUnitTest
 
+      - name: Run Android Lint
+        working-directory: android
+        run: ./gradlew lintDebug
+
       - name: Install NDK
         run: |
           sdkmanager --install "ndk;27.2.12479018"
