@@ -186,7 +186,7 @@ struct HomeView: View {
             }
             Text(vpn.caTrustStatus.displayName(locale: locale))
                 .font(.body)
-                .foregroundStyle(caTrustColor)
+                .foregroundStyle(vpn.caTrustStatus.statusColor)
                 .lineLimit(1)
             if showChevron {
                 Image(systemName: "chevron.right")
@@ -197,14 +197,6 @@ struct HomeView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 13)
         .contentShape(Rectangle())
-    }
-
-    private var caTrustColor: Color {
-        switch vpn.caTrustStatus {
-        case .trusted: return Theme.success
-        case .untrusted, .notGenerated: return Theme.warning
-        case .unknown: return Theme.secondary
-        }
     }
 
     private func row(_ title: String, _ value: String, mono: Bool = false) -> some View {

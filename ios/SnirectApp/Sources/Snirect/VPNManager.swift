@@ -804,14 +804,9 @@ final class VPNManager: ObservableObject {
                 }
 
                 if let tunnelStartHandler {
-                    isUserInitiatedDisconnect = false
-                    isExpectingConnection = true
-                    lastDisconnectError = nil
-                    hasReceivedProxyStatus = false
-                    settings.save(to: settingsDefaults)
-                    try await tunnelStartHandler(settings, false)
-                    appliedSettings = settings
-                    hasPendingConfigChanges = false
+                    try await runTunnelStartup {
+                        try await tunnelStartHandler(settings, false)
+                    }
                     return
                 }
 
@@ -820,20 +815,7 @@ final class VPNManager: ObservableObject {
                 case .connected, .connecting, .reasserting:
                     return
                 default:
-                    if tunnelManagerProvider == nil {
-                        triggerWirelessDataPermissionAsync()
-                    }
-                    isUserInitiatedDisconnect = false
-                    isExpectingConnection = true
-                    lastDisconnectError = nil
-                    hasReceivedProxyStatus = false
-                    settings.save(to: settingsDefaults)
-                    let options: [String: NSObject] = [
-                        "configJSON": settings.toConfigJSON() as NSString,
-                    ]
-                    try controller.startTunnel(options: options)
-                    appliedSettings = settings
-                    hasPendingConfigChanges = false
+                    try await startTunnel(on: controller)
                 }
             } else {
                 if let tunnelStopHandler {
@@ -891,14 +873,9 @@ final class VPNManager: ObservableObject {
             }
 
             if let tunnelStartHandler {
-                isUserInitiatedDisconnect = false
-                isExpectingConnection = true
-                lastDisconnectError = nil
-                hasReceivedProxyStatus = false
-                settings.save(to: settingsDefaults)
-                try await tunnelStartHandler(settings, true)
-                appliedSettings = settings
-                hasPendingConfigChanges = false
+                try await runTunnelStartup {
+                    try await tunnelStartHandler(settings, true)
+                }
                 return
             }
 
@@ -921,24 +898,34 @@ final class VPNManager: ObservableObject {
             try await controller.savePreferences()
             try await controller.loadPreferences()
 
-            if tunnelManagerProvider == nil {
-                triggerWirelessDataPermissionAsync()
-            }
-            isUserInitiatedDisconnect = false
-            isExpectingConnection = true
-            lastDisconnectError = nil
-            hasReceivedProxyStatus = false
-            settings.save(to: settingsDefaults)
-            let options: [String: NSObject] = [
-                "configJSON": settings.toConfigJSON() as NSString,
-            ]
-            try controller.startTunnel(options: options)
-            appliedSettings = settings
-            hasPendingConfigChanges = false
+            try await startTunnel(on: controller)
         } catch {
             isExpectingConnection = false
             lastDisconnectError = error.localizedDescription
             activeError = .reconnectFailed(error.localizedDescription)
+        }
+    }
+
+    private func runTunnelStartup(_ start: () async throws -> Void) async throws {
+        isUserInitiatedDisconnect = false
+        isExpectingConnection = true
+        lastDisconnectError = nil
+        hasReceivedProxyStatus = false
+        settings.save(to: settingsDefaults)
+        try await start()
+        appliedSettings = settings
+        hasPendingConfigChanges = false
+    }
+
+    private func startTunnel(on controller: TunnelManagerControlling) async throws {
+        if tunnelManagerProvider == nil {
+            triggerWirelessDataPermissionAsync()
+        }
+        try await runTunnelStartup {
+            let options: [String: NSObject] = [
+                "configJSON": settings.toConfigJSON() as NSString,
+            ]
+            try controller.startTunnel(options: options)
         }
     }
 
