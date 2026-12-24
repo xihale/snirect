@@ -4,12 +4,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.system.OsConstants
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.data.model.LogLevel
@@ -42,8 +45,12 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     companion object {
         const val ACTION_START = "com.xihale.snirect.START"
         const val ACTION_STOP = "com.xihale.snirect.STOP"
+        const val ACTION_PAUSE = "com.xihale.snirect.PAUSE"
         const val ACTION_RESTART = "com.xihale.snirect.RESTART"
         private const val ACTION_DEBUG_AUTO_EXCLUDE = "com.xihale.snirect.debug.AUTO_EXCLUDE"
+
+        internal var clientProvider: (Context) -> SnirectClient = { SnirectClient.from(it) }
+        internal var setupVpnOverride: (suspend () -> Unit)? = null
 
         /** Startup watchdog: engine must be Running within this window. */
         private const val STARTUP_TIMEOUT_MS = 15_000L
@@ -102,6 +109,8 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     // tail — after every slow step — instead of stopSelf-ing.
     private val lifecycleLock = Any()
     private var deferredStart = false
+    private var showPausedNotificationAfterTeardown = false
+    @Volatile private var isForeground = false
 
     // Latest delivered startId. stopSelf(id) only stops the service when id
     // is still the most recent delivery, so a START that arrives anywhere
@@ -184,7 +193,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     override fun onCreate() {
         super.onCreate()
-        snirectClient = SnirectClient.from(this)
+        snirectClient = clientProvider(this)
         repository = ConfigRepository(this)
         VpnStatusManager.attach(snirectClient)
         AppLogger.init(this)
@@ -223,6 +232,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     override fun onDestroy() {
         isDestroyed = true
+        demoteFromForeground()
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
         defaultNetworkMonitor.unregister()
@@ -255,21 +265,37 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
-        AppLogger.i("VPN Service: onStartCommand called, action=${intent?.action}")
+        val action = intent?.action ?: ACTION_START
+        AppLogger.i("VPN Service: onStartCommand called, action=$action")
         // A START_STICKY restart after a system kill delivers a null intent —
         // recover by re-establishing the VPN instead of idling as "unknown".
-        when (intent?.action ?: ACTION_START) {
+        when (action) {
             ACTION_STOP -> {
                 AppLogger.i("VPN Service: Received STOP action")
+                ensureForegroundBeforeTeardown()
+                synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = false }
+                VpnNotificationHelper.cancelPausedNotification(this)
+                VpnStatusManager.onStopping()
+                stopVpn()
+            }
+            ACTION_PAUSE -> {
+                AppLogger.i("VPN Service: Received PAUSE action")
+                ensureForegroundBeforeTeardown()
+                synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = true }
+                VpnStatusManager.onStopping()
                 stopVpn()
             }
             ACTION_RESTART -> {
                 AppLogger.i("VPN Service: Received RESTART action")
+                synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = false }
+                promoteToForeground()
                 VpnStatusManager.clearPendingChanges()
                 restartVpn()
             }
             ACTION_START -> {
                 AppLogger.i("VPN Service: Received START action, isRunning=$isRunning")
+                synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = false }
+                promoteToForeground()
                 if (isRunning) {
                     AppLogger.w("VPN Service: Already running, ignoring START")
                     return START_STICKY
@@ -288,6 +314,35 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
             else -> AppLogger.w("VPN Service: Unknown action: ${intent?.action}")
         }
         return START_STICKY
+    }
+
+    private fun promoteToForeground() {
+        VpnNotificationHelper.cancelPausedNotification(this)
+        val notification = VpnNotificationHelper.buildActiveNotification(this)
+        val foregroundServiceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(
+            this,
+            VpnNotificationHelper.ACTIVE_NOTIFICATION_ID,
+            notification,
+            foregroundServiceType
+        )
+        isForeground = true
+    }
+
+    private fun ensureForegroundBeforeTeardown() {
+        if (!isForeground) {
+            promoteToForeground()
+        }
+    }
+
+    private fun demoteFromForeground() {
+        if (!isForeground) return
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        isForeground = false
     }
 
     /**
@@ -338,7 +393,12 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         startJob?.cancel()
         startJob = serviceScope.launch {
             try {
-                setupVpn()
+                val override = setupVpnOverride
+                if (override != null) {
+                    override()
+                } else {
+                    setupVpn()
+                }
                 // startEngine is non-blocking: wait for the actual outcome
                 // (with a startup watchdog) instead of trusting the return.
                 val outcome = snirectClient.awaitStartup(STARTUP_TIMEOUT_MS)
@@ -409,10 +469,12 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         // has a newer id, which neutralizes stopSelf(id) below — the service
         // and its scope survive, so the post-stopSelf restart is safe (no
         // JobCancellationException).
-        val (restart, stopId) = synchronized(lifecycleLock) {
+        val (restart, shouldShowPaused, stopId) = synchronized(lifecycleLock) {
             val wants = deferredStart && !isDestroyed
+            val showPaused = !wants && showPausedNotificationAfterTeardown && !isDestroyed
             deferredStart = false
-            wants to lastStartId
+            showPausedNotificationAfterTeardown = false
+            Triple(wants, showPaused, lastStartId)
         }
         if (restart) {
             AppLogger.i("VPN Service: Restarting (START arrived during teardown)")
@@ -426,6 +488,13 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         VpnStatusManager.onDisconnected()
         AppLogger.flush()
 
+        demoteFromForeground()
+        if (shouldShowPaused) {
+            VpnNotificationHelper.showPausedNotification(this)
+        } else {
+            VpnNotificationHelper.cancelPausedNotification(this)
+        }
+
         stopSelf(stopId)
 
         // If a START interleaved between the decision above and stopSelf(),
@@ -433,6 +502,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         // startVpn is safe here.
         if (synchronized(lifecycleLock) { val r = deferredStart && !isDestroyed; deferredStart = false; r }) {
             AppLogger.i("VPN Service: START raced teardown tail, restarting")
+            promoteToForeground()
             startVpn()
         }
     }
@@ -822,12 +892,16 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         VpnStatusManager.clearPendingChanges()
         certRejectStrikes.clear()
         stopVpn()
+        synchronized(lifecycleLock) { deferredStart = true }
         try {
-            startService(Intent(this, SnirectVpnService::class.java).setAction(ACTION_START))
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, SnirectVpnService::class.java).setAction(ACTION_START)
+            )
         } catch (e: Exception) {
-            // Background start restriction: fall back to the teardown's
-            // deferred-start flag, which the teardown tail honors the same way.
-            synchronized(lifecycleLock) { deferredStart = true }
+            // Background start restriction: deferredStart is already set above,
+            // so the teardown tail honors the restart the same way.
+            AppLogger.w("VPN Service: startForegroundService during restart failed: ${e.message}")
         }
     }
 }

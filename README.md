@@ -5,6 +5,8 @@
 
 **按规则改写 TLS SNI 的本地代理**
 
+**中文** | [English](README.en.md)
+
 [![CI](https://github.com/xihale/snirect/actions/workflows/ci.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/ci.yml)
 [![Release CLI](https://github.com/xihale/snirect/actions/workflows/release-cli.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/release-cli.yml)
 [![Release Android](https://github.com/xihale/snirect/actions/workflows/release-android.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/release-android.yml)

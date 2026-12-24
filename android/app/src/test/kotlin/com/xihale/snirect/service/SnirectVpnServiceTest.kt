@@ -1,19 +1,66 @@
 package com.xihale.snirect.service
 
+import android.Manifest
+import android.app.Application
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.PowerManager
+import com.xihale.snirect.MainActivity
+import com.xihale.snirect.R
+import com.xihale.snirect.ktlib.EngineState
+import com.xihale.snirect.ktlib.SnirectClient
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
-import org.mockito.Mockito.mock
+import org.junit.runner.RunWith
+import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.Mockito.`when`
+import org.mockito.Mockito.mock
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class SnirectVpnServiceTest {
+
+    private lateinit var app: Application
+    private lateinit var mockClient: SnirectClient
+
+    @Before
+    fun setUp() {
+        app = RuntimeEnvironment.getApplication()
+        mockClient = mock(SnirectClient::class.java)
+        `when`(mockClient.engineState).thenReturn(MutableStateFlow(EngineState.Idle))
+        runBlocking {
+            `when`(mockClient.awaitStartup(anyLong())).thenReturn(EngineState.Running)
+        }
+        SnirectVpnService.clientProvider = { mockClient }
+        SnirectVpnService.setupVpnOverride = {}
+        VpnStatusManager.resetForTest()
+    }
+
+    @After
+    fun tearDown() {
+        SnirectVpnService.clientProvider = { SnirectClient.from(it) }
+        SnirectVpnService.setupVpnOverride = null
+        VpnNotificationHelper.cancelPausedNotification(app)
+        VpnStatusManager.resetForTest()
+    }
 
     @Test
     fun parseHostPort_parsesIPv4() {
@@ -281,5 +328,176 @@ class SnirectVpnServiceTest {
         monitor.unregister()
         assertFalse(monitor.isRegistered)
         assertEquals(3, warnings.size)
+    }
+
+    @Test
+    fun notificationChannel_isRegisteredWithLowImportance() {
+        VpnNotificationHelper.ensureNotificationChannel(app)
+
+        val nm = app.getSystemService(NotificationManager::class.java)
+        val channel = nm.getNotificationChannel(VpnNotificationHelper.CHANNEL_ID)
+        assertNotNull(channel)
+        assertEquals(NotificationManager.IMPORTANCE_LOW, channel.importance)
+        assertEquals(app.getString(R.string.notification_channel_vpn), channel.name.toString())
+        assertFalse(channel.canShowBadge())
+    }
+
+    @Test
+    fun activeNotification_hasOngoingFlagContentIntentAndShadeActions() {
+        val notification = VpnNotificationHelper.buildActiveNotification(app)
+
+        assertEquals(R.drawable.ic_qs_snirect, notification.smallIcon.resId)
+        assertTrue((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0)
+
+        val contentIntent = Shadows.shadowOf(notification.contentIntent)
+        assertEquals(MainActivity::class.java.name, contentIntent.savedIntent.component?.className)
+        assertTrue((contentIntent.flags and PendingIntent.FLAG_IMMUTABLE) != 0)
+
+        val actions = notification.actions
+        assertNotNull(actions)
+        assertEquals(2, actions.size)
+
+        val pauseAction = actions[0]
+        assertEquals(app.getString(R.string.action_pause), pauseAction.title.toString())
+        val pausePending = Shadows.shadowOf(pauseAction.actionIntent)
+        assertEquals(SnirectVpnService.ACTION_PAUSE, pausePending.savedIntent.action)
+        assertEquals(SnirectVpnService::class.java.name, pausePending.savedIntent.component?.className)
+        assertTrue((pausePending.flags and PendingIntent.FLAG_IMMUTABLE) != 0)
+
+        val stopAction = actions[1]
+        assertEquals(app.getString(R.string.action_disconnect), stopAction.title.toString())
+        val stopPending = Shadows.shadowOf(stopAction.actionIntent)
+        assertEquals(SnirectVpnService.ACTION_STOP, stopPending.savedIntent.action)
+        assertEquals(SnirectVpnService::class.java.name, stopPending.savedIntent.component?.className)
+        assertTrue((stopPending.flags and PendingIntent.FLAG_IMMUTABLE) != 0)
+    }
+
+    @Test
+    fun pausedNotification_isDismissibleAndHasResumeAction() {
+        val notification = VpnNotificationHelper.buildPausedNotification(app)
+
+        assertEquals(R.drawable.ic_qs_snirect, notification.smallIcon.resId)
+        assertTrue((notification.flags and Notification.FLAG_ONGOING_EVENT) == 0)
+
+        val contentIntent = Shadows.shadowOf(notification.contentIntent)
+        assertEquals(MainActivity::class.java.name, contentIntent.savedIntent.component?.className)
+        assertTrue((contentIntent.flags and PendingIntent.FLAG_IMMUTABLE) != 0)
+
+        val actions = notification.actions
+        assertNotNull(actions)
+        assertEquals(1, actions.size)
+
+        val resumeAction = actions[0]
+        assertEquals(app.getString(R.string.action_resume), resumeAction.title.toString())
+        val resumePending = Shadows.shadowOf(resumeAction.actionIntent)
+        assertEquals(SnirectVpnService.ACTION_START, resumePending.savedIntent.action)
+        assertEquals(SnirectVpnService::class.java.name, resumePending.savedIntent.component?.className)
+        assertTrue(resumePending.isForegroundService)
+        assertTrue((resumePending.flags and PendingIntent.FLAG_IMMUTABLE) != 0)
+    }
+
+    @Test
+    fun onStartCommand_promotesForegroundForStartRestartAndNullIntent() {
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+
+        listOf(
+            Intent(app, SnirectVpnService::class.java).setAction(SnirectVpnService.ACTION_START),
+            Intent(app, SnirectVpnService::class.java).setAction(SnirectVpnService.ACTION_RESTART),
+            null,
+        ).forEach { startIntent ->
+            val controller = Robolectric.buildService(SnirectVpnService::class.java).create()
+            val service = controller.get()
+            service.onStartCommand(startIntent, 0, 1)
+
+            val shadowService = Shadows.shadowOf(service)
+            assertEquals(
+                VpnNotificationHelper.ACTIVE_NOTIFICATION_ID,
+                shadowService.lastForegroundNotificationId
+            )
+            assertNotNull(shadowService.lastForegroundNotification)
+            assertFalse(shadowService.isForegroundStopped)
+
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun onStartCommand_pausePostsPausedNotificationAndStopClearsIt() {
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val shadowNm = Shadows.shadowOf(app.getSystemService(NotificationManager::class.java))
+
+        val pauseController = Robolectric.buildService(SnirectVpnService::class.java).create()
+        val pauseService = pauseController.get()
+        pauseService.onStartCommand(
+            Intent(app, SnirectVpnService::class.java).setAction(SnirectVpnService.ACTION_PAUSE),
+            0,
+            1
+        )
+
+        val shadowPauseService = Shadows.shadowOf(pauseService)
+        assertTrue(waitUntil { shadowPauseService.isForegroundStopped })
+        assertTrue(waitUntil { shadowNm.getNotification(VpnNotificationHelper.PAUSED_NOTIFICATION_ID) != null })
+        val pausedNotification = shadowNm.getNotification(VpnNotificationHelper.PAUSED_NOTIFICATION_ID)
+        assertNotNull(pausedNotification)
+        assertEquals(1, pausedNotification.actions.size)
+        assertEquals(app.getString(R.string.action_resume), pausedNotification.actions[0].title.toString())
+        pauseController.destroy()
+
+        val stopController = Robolectric.buildService(SnirectVpnService::class.java).create()
+        val stopService = stopController.get()
+        stopService.onStartCommand(
+            Intent(app, SnirectVpnService::class.java).setAction(SnirectVpnService.ACTION_STOP),
+            0,
+            2
+        )
+
+        val shadowStopService = Shadows.shadowOf(stopService)
+        assertTrue(waitUntil { shadowStopService.isForegroundStopped })
+        assertTrue(waitUntil { shadowNm.getNotification(VpnNotificationHelper.PAUSED_NOTIFICATION_ID) == null })
+        stopController.destroy()
+    }
+
+    @Test
+    fun notificationPermissionDenied_promotesForegroundGracefullyAndSkipsPausedNotification() {
+        Shadows.shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val shadowNm = Shadows.shadowOf(app.getSystemService(NotificationManager::class.java))
+
+        assertFalse(VpnNotificationHelper.canPostNotifications(app))
+        assertFalse(VpnNotificationHelper.showPausedNotification(app))
+        assertNull(shadowNm.getNotification(VpnNotificationHelper.PAUSED_NOTIFICATION_ID))
+
+        val controller = Robolectric.buildService(SnirectVpnService::class.java).create()
+        val service = controller.get()
+        service.onStartCommand(
+            Intent(app, SnirectVpnService::class.java).setAction(SnirectVpnService.ACTION_START),
+            0,
+            1
+        )
+
+        val shadowService = Shadows.shadowOf(service)
+        assertEquals(
+            VpnNotificationHelper.ACTIVE_NOTIFICATION_ID,
+            shadowService.lastForegroundNotificationId
+        )
+        assertNotNull(shadowService.lastForegroundNotification)
+        assertFalse(shadowService.isForegroundStopped)
+
+        service.onStartCommand(
+            Intent(app, SnirectVpnService::class.java).setAction(SnirectVpnService.ACTION_PAUSE),
+            0,
+            2
+        )
+        assertTrue(waitUntil { shadowService.isForegroundStopped })
+        assertNull(shadowNm.getNotification(VpnNotificationHelper.PAUSED_NOTIFICATION_ID))
+        controller.destroy()
+    }
+
+    private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return true
+            Thread.sleep(20L)
+        }
+        return predicate()
     }
 }

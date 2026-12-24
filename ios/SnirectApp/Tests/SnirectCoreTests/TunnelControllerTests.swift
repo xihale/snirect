@@ -1,6 +1,6 @@
 import Foundation
 import NetworkExtension
-import SnirectCore
+@testable import SnirectCore
 import XCTest
 
 private final class MockTunnelManagerClient: TunnelManagerClient, @unchecked Sendable {
@@ -202,5 +202,425 @@ final class TunnelControllerTests: XCTestCase {
         XCTAssertTrue(TunnelConnectionState.reasserting.isActive)
         XCTAssertFalse(TunnelConnectionState.disconnecting.isActive)
         XCTAssertFalse(TunnelConnectionState.disconnected.isActive)
+    }
+
+    // MARK: - NETunnelProviderManagerClient On Demand Lifecycle
+
+    func testStopTunnelSuspendsOnDemandAndPersistsBeforeStopping() async throws {
+        let initialSettings = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home Wi-Fi"]
+        )
+        let adapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: true,
+            onDemandRules: OnDemandRules.makeRules(for: initialSettings),
+            connectionStatus: .connected
+        )
+        let client = NETunnelProviderManagerClient(managerLoader: { adapter })
+
+        let state = try await client.stopTunnel()
+
+        XCTAssertEqual(state, .disconnected)
+        XCTAssertFalse(adapter.isOnDemandEnabled)
+        XCTAssertEqual(adapter.onDemandRules?.count, 2)
+        XCTAssertEqual(adapter.events, [
+            .save(isEnabled: true, isOnDemandEnabled: false, ruleCount: 2),
+            .load,
+            .stop,
+        ])
+    }
+
+    func testStopTunnelSuspendsOnDemandEvenWhenAlreadyDisconnected() async throws {
+        let adapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: true,
+            onDemandRules: OnDemandRules.makeRules(for: SnirectSettings(onDemandEnabled: true)),
+            connectionStatus: .disconnected
+        )
+        let client = NETunnelProviderManagerClient(managerLoader: { adapter })
+
+        let state = try await client.stopTunnel()
+
+        XCTAssertEqual(state, .disconnected)
+        XCTAssertFalse(adapter.isOnDemandEnabled)
+        XCTAssertEqual(adapter.events, [
+            .save(isEnabled: true, isOnDemandEnabled: false, ruleCount: 1),
+            .load,
+        ])
+    }
+
+    func testStopTunnelSkipsPreferenceWritesWhenOnDemandAlreadyDisabled() async throws {
+        let activeAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .connected
+        )
+        let activeClient = NETunnelProviderManagerClient(managerLoader: { activeAdapter })
+
+        let activeResult = try await activeClient.stopTunnel()
+        XCTAssertEqual(activeResult, .disconnected)
+        XCTAssertEqual(activeAdapter.events, [.stop])
+
+        let disconnectedAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .disconnected
+        )
+        let disconnectedClient = NETunnelProviderManagerClient(managerLoader: { disconnectedAdapter })
+
+        let disconnectedResult = try await disconnectedClient.stopTunnel()
+        XCTAssertEqual(disconnectedResult, .disconnected)
+        XCTAssertTrue(disconnectedAdapter.events.isEmpty)
+    }
+
+    func testStartTunnelRestoresOnDemandRulesAndEnablesProfileBeforeStarting() async throws {
+        let settings = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home Wi-Fi"]
+        )
+        let adapter = MockTunnelProviderManagerAdapter(
+            isEnabled: false,
+            isOnDemandEnabled: false,
+            onDemandRules: nil,
+            connectionStatus: .disconnected
+        )
+        let client = NETunnelProviderManagerClient(managerLoader: { adapter })
+
+        let state = try await client.startTunnel(settings: settings)
+
+        XCTAssertEqual(state, .connecting)
+        XCTAssertTrue(adapter.isEnabled)
+        XCTAssertTrue(adapter.isOnDemandEnabled)
+        XCTAssertEqual(adapter.onDemandRules?.count, 3)
+        XCTAssertEqual(adapter.events, [
+            .save(isEnabled: true, isOnDemandEnabled: true, ruleCount: 3),
+            .load,
+            .start(configJSON: settings.toConfigJSON()),
+        ])
+    }
+
+    func testStartTunnelDisablesOnDemandWhenSettingIsOff() async throws {
+        let settings = SnirectSettings(onDemandEnabled: false)
+        let adapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: true,
+            onDemandRules: OnDemandRules.makeRules(for: SnirectSettings(onDemandEnabled: true)),
+            connectionStatus: .disconnected
+        )
+        let client = NETunnelProviderManagerClient(managerLoader: { adapter })
+
+        let state = try await client.startTunnel(settings: settings)
+
+        XCTAssertEqual(state, .connecting)
+        XCTAssertTrue(adapter.isEnabled)
+        XCTAssertFalse(adapter.isOnDemandEnabled)
+        XCTAssertEqual(adapter.onDemandRules?.count, 0)
+        XCTAssertEqual(adapter.events, [
+            .save(isEnabled: true, isOnDemandEnabled: false, ruleCount: 0),
+            .load,
+            .start(configJSON: settings.toConfigJSON()),
+        ])
+    }
+
+    func testStartTunnelIsNoOpWhenAlreadyActiveAndFailsWhenNotConfigured() async throws {
+        let activeAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .connected
+        )
+        let activeClient = NETunnelProviderManagerClient(managerLoader: { activeAdapter })
+        let state = try await activeClient.startTunnel(settings: SnirectSettings(onDemandEnabled: true))
+        XCTAssertEqual(state, .connected)
+        XCTAssertTrue(activeAdapter.events.isEmpty)
+
+        let unconfiguredClient = NETunnelProviderManagerClient(managerLoader: { nil })
+        do {
+            _ = try await unconfiguredClient.startTunnel(settings: SnirectSettings())
+            XCTFail("Expected vpnNotConfigured error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .vpnNotConfigured)
+        }
+    }
+
+    func testStopTunnelPropagatesSaveAndLoadErrorsWithoutStopping() async {
+        let saveErr = NSError(domain: "SnirectTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "save failed"])
+        let saveAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: true,
+            connectionStatus: .connected,
+            saveError: saveErr
+        )
+        let saveClient = NETunnelProviderManagerClient(managerLoader: { saveAdapter })
+
+        do {
+            _ = try await saveClient.stopTunnel()
+            XCTFail("Expected loadFailed error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .loadFailed("save failed"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertTrue(saveAdapter.events.isEmpty)
+
+        let loadErr = NSError(domain: "SnirectTest", code: 2, userInfo: [NSLocalizedDescriptionKey: "load failed"])
+        let loadAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: true,
+            connectionStatus: .connected,
+            loadError: loadErr
+        )
+        let loadClient = NETunnelProviderManagerClient(managerLoader: { loadAdapter })
+
+        do {
+            _ = try await loadClient.stopTunnel()
+            XCTFail("Expected loadFailed error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .loadFailed("load failed"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(loadAdapter.events, [
+            .save(isEnabled: true, isOnDemandEnabled: false, ruleCount: 0),
+        ])
+    }
+
+    func testStartTunnelPropagatesPreferenceAndStartErrors() async {
+        let saveErr = NSError(domain: "SnirectTest", code: 3, userInfo: [NSLocalizedDescriptionKey: "save failed"])
+        let saveAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .disconnected,
+            saveError: saveErr
+        )
+        let saveClient = NETunnelProviderManagerClient(managerLoader: { saveAdapter })
+
+        do {
+            _ = try await saveClient.startTunnel(settings: SnirectSettings(onDemandEnabled: true))
+            XCTFail("Expected loadFailed error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .loadFailed("save failed"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertTrue(saveAdapter.events.isEmpty)
+
+        let startErr = NSError(domain: "SnirectTest", code: 4, userInfo: [NSLocalizedDescriptionKey: "start failed"])
+        let startAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .disconnected,
+            startError: startErr
+        )
+        let startClient = NETunnelProviderManagerClient(managerLoader: { startAdapter })
+
+        do {
+            _ = try await startClient.startTunnel(settings: SnirectSettings(onDemandEnabled: true))
+            XCTFail("Expected startFailed error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .startFailed("start failed"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(startAdapter.events, [
+            .save(isEnabled: true, isOnDemandEnabled: true, ruleCount: 1),
+            .load,
+        ])
+    }
+
+    func testExternalStartDoesNotEnableOnDemandWhenCAIsUntrusted() async {
+        let adapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .disconnected
+        )
+        let client = NETunnelProviderManagerClient(managerLoader: { adapter })
+        let controller = TunnelController(
+            client: client,
+            caTrustEvaluator: { .untrusted },
+            settingsLoader: { SnirectSettings(onDemandEnabled: true) },
+            controlReloader: {}
+        )
+
+        do {
+            _ = try await controller.start()
+            XCTFail("Expected caUntrusted error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .caUntrusted)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        XCTAssertFalse(adapter.isOnDemandEnabled)
+        XCTAssertTrue(adapter.events.isEmpty)
+    }
+
+    // MARK: - OnDemandRules
+
+    func testOnDemandRulesOutput() {
+        let disabled = OnDemandRules.makeRules(for: SnirectSettings(
+            onDemandEnabled: false,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home"]
+        ))
+        XCTAssertTrue(disabled.isEmpty)
+
+        let anyDefault = OnDemandRules.makeRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .any
+        ))
+        XCTAssertEqual(anyDefault.count, 1)
+        XCTAssertTrue(anyDefault[0] is NEOnDemandRuleConnect)
+        XCTAssertEqual(anyDefault[0].interfaceTypeMatch, .any)
+        XCTAssertNil(anyDefault[0].ssidMatch)
+
+        let anyOnly = OnDemandRules.makeRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: ["  Cafe  ", "Cafe", "Airport"]
+        ))
+        XCTAssertEqual(anyOnly.count, 3)
+        XCTAssertTrue(anyOnly[0] is NEOnDemandRuleConnect)
+        XCTAssertEqual(anyOnly[0].interfaceTypeMatch, .wiFi)
+        XCTAssertEqual(anyOnly[0].ssidMatch, ["Cafe", "Airport"])
+        XCTAssertTrue(anyOnly[1] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(anyOnly[1].interfaceTypeMatch, .wiFi)
+        XCTAssertTrue(anyOnly[2] is NEOnDemandRuleConnect)
+        XCTAssertEqual(anyOnly[2].interfaceTypeMatch, .any)
+
+        let wifiExcept = OnDemandRules.makeRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home"]
+        ))
+        XCTAssertEqual(wifiExcept.count, 3)
+        XCTAssertTrue(wifiExcept[0] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiExcept[0].interfaceTypeMatch, .wiFi)
+        XCTAssertEqual(wifiExcept[0].ssidMatch, ["Home"])
+        XCTAssertTrue(wifiExcept[1] is NEOnDemandRuleConnect)
+        XCTAssertEqual(wifiExcept[1].interfaceTypeMatch, .wiFi)
+        XCTAssertTrue(wifiExcept[2] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(wifiExcept[2].interfaceTypeMatch, .cellular)
+
+        let cellularOnly = OnDemandRules.makeRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .cellularOnly,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: ["Office"]
+        ))
+        XCTAssertEqual(cellularOnly.count, 2)
+        XCTAssertTrue(cellularOnly[0] is NEOnDemandRuleConnect)
+        XCTAssertEqual(cellularOnly[0].interfaceTypeMatch, .cellular)
+        XCTAssertTrue(cellularOnly[1] is NEOnDemandRuleDisconnect)
+        XCTAssertEqual(cellularOnly[1].interfaceTypeMatch, .wiFi)
+    }
+}
+
+private final class MockTunnelProviderManagerAdapter: TunnelProviderManagerAdapting, @unchecked Sendable {
+    enum Event: Equatable {
+        case save(isEnabled: Bool, isOnDemandEnabled: Bool, ruleCount: Int)
+        case load
+        case start(configJSON: String?)
+        case stop
+    }
+
+    private let lock = NSLock()
+    private var _isEnabled: Bool
+    private var _isOnDemandEnabled: Bool
+    private var _onDemandRules: [NEOnDemandRule]?
+    private var _connectionStatus: NEVPNStatus
+    private var _events: [Event] = []
+
+    let saveError: Error?
+    let loadError: Error?
+    let startError: Error?
+
+    init(
+        isEnabled: Bool = true,
+        isOnDemandEnabled: Bool = false,
+        onDemandRules: [NEOnDemandRule]? = nil,
+        connectionStatus: NEVPNStatus = .disconnected,
+        saveError: Error? = nil,
+        loadError: Error? = nil,
+        startError: Error? = nil
+    ) {
+        self._isEnabled = isEnabled
+        self._isOnDemandEnabled = isOnDemandEnabled
+        self._onDemandRules = onDemandRules
+        self._connectionStatus = connectionStatus
+        self.saveError = saveError
+        self.loadError = loadError
+        self.startError = startError
+    }
+
+    var isEnabled: Bool {
+        get { lock.withLock { _isEnabled } }
+        set { lock.withLock { _isEnabled = newValue } }
+    }
+
+    var isOnDemandEnabled: Bool {
+        get { lock.withLock { _isOnDemandEnabled } }
+        set { lock.withLock { _isOnDemandEnabled = newValue } }
+    }
+
+    var onDemandRules: [NEOnDemandRule]? {
+        get { lock.withLock { _onDemandRules } }
+        set { lock.withLock { _onDemandRules = newValue } }
+    }
+
+    var connectionStatus: NEVPNStatus {
+        lock.withLock { _connectionStatus }
+    }
+
+    var events: [Event] {
+        lock.withLock { _events }
+    }
+
+    func saveToPreferences() async throws {
+        try lock.withLock {
+            if let saveError {
+                throw saveError
+            }
+            _events.append(.save(
+                isEnabled: _isEnabled,
+                isOnDemandEnabled: _isOnDemandEnabled,
+                ruleCount: _onDemandRules?.count ?? 0
+            ))
+        }
+    }
+
+    func loadFromPreferences() async throws {
+        try lock.withLock {
+            if let loadError {
+                throw loadError
+            }
+            _events.append(.load)
+        }
+    }
+
+    func startVPNTunnel(options: [String: NSObject]?) throws {
+        try lock.withLock {
+            if let startError {
+                throw startError
+            }
+            let configJSON = options?["configJSON"] as? String
+            _events.append(.start(configJSON: configJSON))
+            _connectionStatus = .connecting
+        }
+    }
+
+    func stopVPNTunnel() {
+        lock.withLock {
+            _events.append(.stop)
+            _connectionStatus = .disconnected
+        }
     }
 }
