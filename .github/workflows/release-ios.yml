@@ -91,6 +91,32 @@ jobs:
           name: snirect-ios-ipa
           path: dist
 
+      - name: Verify release artifacts before publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#ios-}"
+          ipa_name="snirect-ios-arm64-${version}.ipa"
+          for f in \
+            "dist/${ipa_name}" \
+            "dist/${ipa_name}.sha256" \
+            "dist/checksums.txt"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Required release artifact missing or empty: ${f}" >&2
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            sha256sum -c checksums.txt
+            mapfile -t listed < <(awk '{f=$2; sub(/^\*/, "", f); print f}' checksums.txt)
+            if [ "${#listed[@]}" -ne 1 ] || [ "${listed[0]}" != "${ipa_name}" ]; then
+              echo "::error::checksums.txt must list only ${ipa_name}" >&2
+              cat checksums.txt >&2
+              exit 1
+            fi
+          )
+
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
