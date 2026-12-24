@@ -292,6 +292,9 @@ final class VPNManagerLogFetchingTests: XCTestCase {
         // Creating the Transferable wrapper must not eagerly build the export string.
         XCTAssertEqual(exportBuildCount.withLock { $0 }, 0)
 
+        // Transferable.exported(as:) requires iOS 18.2; all assertions above run on every
+        // supported runtime, and the CI simulator (iOS 18.x) takes this full path.
+        guard #available(iOS 18.2, *) else { return }
         let exportedData = try await document.exported(as: .plainText)
         let exportedText = String(data: exportedData, encoding: .utf8)
         XCTAssertEqual(exportBuildCount.withLock { $0 }, 1)
