@@ -117,14 +117,78 @@ public protocol TunnelManagerClient: Sendable {
     func stopTunnel() async throws -> TunnelConnectionState
 }
 
+internal protocol TunnelProviderManagerAdapting: AnyObject, Sendable {
+    var isEnabled: Bool { get set }
+    var isOnDemandEnabled: Bool { get set }
+    var onDemandRules: [NEOnDemandRule]? { get set }
+    var connectionStatus: NEVPNStatus { get }
+    func saveToPreferences() async throws
+    func loadFromPreferences() async throws
+    func startVPNTunnel(options: [String: NSObject]?) throws
+    func stopVPNTunnel()
+}
+
+private final class SystemTunnelProviderManagerAdapter: TunnelProviderManagerAdapting, @unchecked Sendable {
+    private let manager: NETunnelProviderManager
+
+    init(_ manager: NETunnelProviderManager) {
+        self.manager = manager
+    }
+
+    var isEnabled: Bool {
+        get { manager.isEnabled }
+        set { manager.isEnabled = newValue }
+    }
+
+    var isOnDemandEnabled: Bool {
+        get { manager.isOnDemandEnabled }
+        set { manager.isOnDemandEnabled = newValue }
+    }
+
+    var onDemandRules: [NEOnDemandRule]? {
+        get { manager.onDemandRules }
+        set { manager.onDemandRules = newValue }
+    }
+
+    var connectionStatus: NEVPNStatus {
+        manager.connection.status
+    }
+
+    func saveToPreferences() async throws {
+        try await manager.saveToPreferences()
+    }
+
+    func loadFromPreferences() async throws {
+        try await manager.loadFromPreferences()
+    }
+
+    func startVPNTunnel(options: [String: NSObject]?) throws {
+        try manager.connection.startVPNTunnel(options: options)
+    }
+
+    func stopVPNTunnel() {
+        manager.connection.stopVPNTunnel()
+    }
+}
+
 public struct NETunnelProviderManagerClient: TunnelManagerClient {
-    public init() {}
+    internal typealias ManagerLoader = @Sendable () async throws -> TunnelProviderManagerAdapting?
+
+    private let managerLoader: ManagerLoader
+
+    public init() {
+        self.managerLoader = { try await Self.loadSystemSnirectManager() }
+    }
+
+    internal init(managerLoader: @escaping ManagerLoader) {
+        self.managerLoader = managerLoader
+    }
 
     public func currentStatus() async throws -> TunnelConnectionState? {
         guard let manager = try await loadSnirectManager() else {
             return nil
         }
-        return TunnelConnectionState(vpnStatus: manager.connection.status)
+        return TunnelConnectionState(vpnStatus: manager.connectionStatus)
     }
 
     public func startTunnel(settings: SnirectSettings) async throws -> TunnelConnectionState {
@@ -132,31 +196,34 @@ public struct NETunnelProviderManagerClient: TunnelManagerClient {
             throw TunnelControlError.vpnNotConfigured
         }
 
-        let existingState = TunnelConnectionState(vpnStatus: manager.connection.status)
+        let existingState = TunnelConnectionState(vpnStatus: manager.connectionStatus)
         if existingState.isActive {
             return existingState
         }
 
-        if !manager.isEnabled {
-            manager.isEnabled = true
-            do {
-                try await manager.saveToPreferences()
-                try await manager.loadFromPreferences()
-            } catch {
-                throw TunnelControlError.loadFailed(error.localizedDescription)
-            }
+        let onDemandRules = OnDemandRules.makeRules(for: settings)
+        let shouldEnableOnDemand = settings.onDemandEnabled && !onDemandRules.isEmpty
+
+        manager.isEnabled = true
+        manager.onDemandRules = onDemandRules
+        manager.isOnDemandEnabled = shouldEnableOnDemand
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            throw TunnelControlError.loadFailed(error.localizedDescription)
         }
 
         let options: [String: NSObject] = [
             "configJSON": settings.toConfigJSON() as NSString,
         ]
         do {
-            try manager.connection.startVPNTunnel(options: options)
+            try manager.startVPNTunnel(options: options)
         } catch {
             throw TunnelControlError.startFailed(error.localizedDescription)
         }
 
-        let updated = TunnelConnectionState(vpnStatus: manager.connection.status)
+        let updated = TunnelConnectionState(vpnStatus: manager.connectionStatus)
         return updated == .disconnected ? .connecting : updated
     }
 
@@ -165,17 +232,38 @@ public struct NETunnelProviderManagerClient: TunnelManagerClient {
             return .disconnected
         }
 
-        let existingState = TunnelConnectionState(vpnStatus: manager.connection.status)
+        if manager.isOnDemandEnabled {
+            // Suspend On Demand before stopping so iOS does not immediately restart the tunnel.
+            manager.isOnDemandEnabled = false
+            do {
+                try await manager.saveToPreferences()
+                try await manager.loadFromPreferences()
+            } catch {
+                throw TunnelControlError.loadFailed(error.localizedDescription)
+            }
+        }
+
+        let existingState = TunnelConnectionState(vpnStatus: manager.connectionStatus)
         guard existingState.isActive else {
             return existingState
         }
 
-        manager.connection.stopVPNTunnel()
-        let updated = TunnelConnectionState(vpnStatus: manager.connection.status)
+        manager.stopVPNTunnel()
+        let updated = TunnelConnectionState(vpnStatus: manager.connectionStatus)
         return updated == .connected ? .disconnecting : updated
     }
 
-    private func loadSnirectManager() async throws -> NETunnelProviderManager? {
+    private func loadSnirectManager() async throws -> TunnelProviderManagerAdapting? {
+        do {
+            return try await managerLoader()
+        } catch let error as TunnelControlError {
+            throw error
+        } catch {
+            throw TunnelControlError.loadFailed(error.localizedDescription)
+        }
+    }
+
+    private static func loadSystemSnirectManager() async throws -> TunnelProviderManagerAdapting? {
         let managers: [NETunnelProviderManager]
         do {
             managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -183,9 +271,13 @@ public struct NETunnelProviderManagerClient: TunnelManagerClient {
             throw TunnelControlError.loadFailed(error.localizedDescription)
         }
 
-        return managers.first {
+        guard let manager = managers.first(where: {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == SnirectConstants.tunnelBundleID
+        }) else {
+            return nil
         }
+
+        return SystemTunnelProviderManagerAdapter(manager)
     }
 }
 
