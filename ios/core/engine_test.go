@@ -1009,3 +1009,88 @@ func TestEngineQuiesceHooks(t *testing.T) {
 	}
 	_ = conn.Close()
 }
+
+func TestBuildMatchDomains_MultiLevelHooksAndExcludedParent(t *testing.T) {
+	r := rules.NewRules()
+	r.AlterHostname = map[string]string{
+		"*.example.com":     "",
+		"*.sub.example.com": "",
+		"*github.com":       "",
+	}
+	r.Exclude = []string{
+		"example.com", // exact exclude drops parent suffix example.com, keeping sub.example.com
+	}
+	r.Init()
+
+	got := buildMatchDomains(r, []string{
+		"deep.a.b.github.com",      // covered by github.com
+		"notgithub.com",            // NOT covered by github.com
+		"api.sub.example.com",      // covered by sub.example.com
+		"other.example.com",        // NOT covered because example.com suffix was excluded
+		"UPPER.SUB.EXAMPLE.COM.",   // covered after normalization
+		"*.HookWildcard.Test.Org.", // normalized hook domain
+	})
+
+	want := []string{
+		"github.com",
+		"hookwildcard.test.org",
+		"notgithub.com",
+		"other.example.com",
+		"sub.example.com",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("buildMatchDomains() = %v, want %v", got, want)
+	}
+}
+
+func makeSyntheticRulesForMatchBench(n int) *rules.Rules {
+	r := rules.NewRules()
+	for i := 0; i < n; i++ {
+		base := fmt.Sprintf("domain-%04d.example.net", i)
+		switch i % 4 {
+		case 0:
+			r.AlterHostname["*."+base] = ""
+		case 1:
+			r.AlterHostname["*sub."+base] = ""
+			r.Hosts["api."+base] = "1.2.3.4"
+		case 2:
+			r.CertVerify["*"+base] = false
+		default:
+			r.IgnoreExpiry["exact-"+base] = true
+		}
+	}
+	r.Init()
+	return r
+}
+
+func BenchmarkBuildMatchDomains(b *testing.B) {
+	builtin, err := rules.LoadRules()
+	if err != nil {
+		b.Fatalf("LoadRules() error = %v", err)
+	}
+	hooks := proxy.HookDomains()
+
+	b.Run("builtin", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = buildMatchDomains(builtin, hooks)
+		}
+	})
+
+	for _, count := range []int{500, 2000, 4000} {
+		r := makeSyntheticRulesForMatchBench(count)
+		synthHooks := make([]string, 0, len(hooks)+200)
+		synthHooks = append(synthHooks, hooks...)
+		for i := 0; i < 200; i++ {
+			synthHooks = append(synthHooks, fmt.Sprintf("app.domain-%04d.example.net", i))
+		}
+		b.Run(fmt.Sprintf("%d_rules", count), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_ = buildMatchDomains(r, synthHooks)
+			}
+		})
+	}
+}

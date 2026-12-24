@@ -90,31 +90,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Set up Java
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-
-      - name: Accept Android SDK licenses
-        run: |
-          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          if [ ! -d "$sdk" ]; then echo "Android SDK missing at $sdk" >&2; exit 1; fi
-          bin="$(command -v sdkmanager || true)"
-          if [ -z "$bin" ]; then
-            bin="$(ls "$sdk"/cmdline-tools/latest/bin/sdkmanager "$sdk"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1)"
-          fi
-          if [ -z "$bin" ] || [ ! -x "$bin" ]; then echo "sdkmanager not found under $sdk" >&2; exit 1; fi
-          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
-          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
-          yes | "$bin" --licenses >/dev/null
-
-      - name: Run Android Unit Tests
-        working-directory: android
-        run: ./gradlew testDebugUnitTest
+      - name: Set up Android SDK and run unit tests
+        uses: ./.github/actions/setup-android-sdk
 
       - name: Run Android Lint
         id: android-lint

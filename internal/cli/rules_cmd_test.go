@@ -2,14 +2,22 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	mdns "github.com/miekg/dns"
 	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/diag"
+	coredns "github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/update"
 )
@@ -174,4 +182,110 @@ func TestRulesExportPAC(t *testing.T) {
 			t.Fatalf("export pac custom host/port output mismatch (len %d vs %d)", buf.Len(), len(want))
 		}
 	})
+}
+
+type cliRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f cliRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func startMockCLIDNS(t *testing.T, answerIP string) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	srv := &mdns.Server{
+		PacketConn: pc,
+		Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) {
+			resp := new(mdns.Msg)
+			resp.SetReply(r)
+			for _, q := range r.Question {
+				if q.Qtype == mdns.TypeA && answerIP != "" {
+					resp.Answer = append(resp.Answer, &mdns.A{
+						Hdr: mdns.RR_Header{Name: q.Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
+						A:   net.ParseIP(answerIP).To4(),
+					})
+				}
+			}
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return pc.LocalAddr().String()
+}
+
+func TestRunRulesMatch_ProbeSingleResolverNoAutoECS(t *testing.T) {
+	var httpCount atomic.Int32
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = cliRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		httpCount.Add(1)
+		return nil, errors.New("unexpected Auto-ECS HTTP request")
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	var resolverCount atomic.Int32
+	var createdResolver *coredns.Resolver
+	origNewResolver := newRulesMatchResolverFn
+	newRulesMatchResolverFn = func(cfg *config.Config, r *rules.Rules, opts ...coredns.ResolverOption) *coredns.Resolver {
+		resolverCount.Add(1)
+		createdResolver = origNewResolver(cfg, r, opts...)
+		return createdResolver
+	}
+	t.Cleanup(func() { newRulesMatchResolverFn = origNewResolver })
+
+	var passedResolver *coredns.Resolver
+	origTestHost := testHostFn
+	testHostFn = func(ctx context.Context, rawHost string, cfg *config.Config, r *rules.Rules, opts diag.Options) diag.HostTestResult {
+		passedResolver = opts.Resolver
+		return origTestHost(ctx, rawHost, cfg, r, opts)
+	}
+	t.Cleanup(func() { testHostFn = origTestHost })
+
+	dnsAddr := startMockCLIDNS(t, "127.0.0.1")
+	cfg := &config.Config{
+		ECS: "auto",
+		DNS: config.DNSConfig{
+			Nameserver: []string{"udp://" + dnsAddr},
+		},
+	}
+
+	// 1. Hostname with --probe constructs exactly one resolver and reuses it in TestHost.
+	var buf bytes.Buffer
+	_ = runRulesMatch(context.Background(), &buf, "probe.example.test:1", cfg, rules.NewRules(), true)
+	if got := resolverCount.Load(); got != 1 {
+		t.Fatalf("expected 1 resolver constructed for hostname --probe, got %d", got)
+	}
+	if createdResolver == nil || passedResolver != createdResolver {
+		t.Fatalf("expected runRulesMatch to pass its resolver to diag.TestHost (created=%p passed=%p)", createdResolver, passedResolver)
+	}
+	if got := httpCount.Load(); got != 0 {
+		t.Fatalf("expected 0 Auto-ECS HTTP requests, got %d", got)
+	}
+
+	// 2. Literal IP and static rule IP construct 0 resolvers even with --probe.
+	resolverCount.Store(0)
+	passedResolver = nil
+	buf.Reset()
+	_ = runRulesMatch(context.Background(), &buf, "127.0.0.1:1", cfg, rules.NewRules(), true)
+	if got := resolverCount.Load(); got != 0 {
+		t.Fatalf("expected 0 resolvers constructed for literal IP --probe, got %d", got)
+	}
+	if passedResolver != nil {
+		t.Fatalf("expected nil resolver passed for literal IP, got %p", passedResolver)
+	}
+
+	staticRules := &rules.Rules{
+		Hosts: map[string]string{"static.example.test": "127.0.0.1"},
+	}
+	buf.Reset()
+	_ = runRulesMatch(context.Background(), &buf, "static.example.test:1", cfg, staticRules, true)
+	if got := resolverCount.Load(); got != 0 {
+		t.Fatalf("expected 0 resolvers constructed for static rule IP --probe, got %d", got)
+	}
+	if got := httpCount.Load(); got != 0 {
+		t.Fatalf("expected 0 Auto-ECS HTTP requests total, got %d", got)
+	}
 }

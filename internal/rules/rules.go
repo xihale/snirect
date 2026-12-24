@@ -265,15 +265,20 @@ func buildRuleIndex[V any, T any](m map[string]V, transform func(V) T) ruleIndex
 }
 
 func (idx *ruleIndex[T]) lookup(host string) (T, bool) {
+	v, _, ok := idx.lookupWithPattern(host)
+	return v, ok
+}
+
+func (idx *ruleIndex[T]) lookupWithPattern(host string) (T, string, bool) {
 	var zero T
 	if host == "" {
-		return zero, false
+		return zero, "", false
 	}
 	if v, ok := idx.exact[host]; ok {
-		return v, true
+		return v, host, true
 	}
 	if idx.root == nil {
-		return zero, false
+		return zero, "", false
 	}
 
 	node := idx.root
@@ -306,9 +311,10 @@ func (idx *ruleIndex[T]) lookup(host string) (T, bool) {
 	}
 
 	if bestRank < len(idx.items) {
-		return idx.items[bestRank].value, true
+		item := idx.items[bestRank]
+		return item.value, item.pattern, true
 	}
-	return zero, false
+	return zero, "", false
 }
 
 // NewRules creates a new empty Rules instance.
@@ -390,30 +396,45 @@ func (r *Rules) isExcludedLocked(norm string) bool {
 	return false
 }
 
-// GetAlterHostname returns the target SNI for a host, or false if no rule matches.
-func (r *Rules) GetAlterHostname(host string) (string, bool) {
-	if r == nil {
-		return "", false
-	}
+func identityValue[T any](v T) T {
+	return v
+}
+
+func parseCertPolicyValue(v interface{}) CertPolicy {
+	p, _ := ParseCertPolicy(v)
+	return p
+}
+
+func lookupRule[V, T any](r *Rules, host string, idx *ruleIndex[T], raw *map[string]V, convert func(V) T) (T, bool) {
+	var zero T
 	norm := normalizeHost(host)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	if r.isExcludedLocked(norm) {
-		return "", false
+		return zero, false
 	}
 	if r.initialized {
-		return r.alterIdx.lookup(norm)
+		return idx.lookup(norm)
 	}
+	m := *raw
 	if norm != "" {
-		if val, ok := r.AlterHostname[norm]; ok {
-			return val, true
+		if val, ok := m[norm]; ok {
+			return convert(val), true
 		}
 	}
-	if val, ok := r.AlterHostname[host]; ok {
-		return val, true
+	if val, ok := m[host]; ok {
+		return convert(val), true
 	}
-	return "", false
+	return zero, false
+}
+
+// GetAlterHostname returns the target SNI for a host, or false if no rule matches.
+func (r *Rules) GetAlterHostname(host string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	return lookupRule(r, host, &r.alterIdx, &r.AlterHostname, identityValue[string])
 }
 
 // GetHost returns the mapped IP for a host, or false if no rule matches.
@@ -421,25 +442,7 @@ func (r *Rules) GetHost(host string) (string, bool) {
 	if r == nil {
 		return "", false
 	}
-	norm := normalizeHost(host)
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if r.isExcludedLocked(norm) {
-		return "", false
-	}
-	if r.initialized {
-		return r.hostsIdx.lookup(norm)
-	}
-	if norm != "" {
-		if val, ok := r.Hosts[norm]; ok {
-			return val, true
-		}
-	}
-	if val, ok := r.Hosts[host]; ok {
-		return val, true
-	}
-	return "", false
+	return lookupRule(r, host, &r.hostsIdx, &r.Hosts, identityValue[string])
 }
 
 // GetCertVerify returns the certificate verification policy for a host, or false if no rule matches.
@@ -447,27 +450,7 @@ func (r *Rules) GetCertVerify(host string) (CertPolicy, bool) {
 	if r == nil {
 		return CertPolicy{}, false
 	}
-	norm := normalizeHost(host)
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if r.isExcludedLocked(norm) {
-		return CertPolicy{}, false
-	}
-	if r.initialized {
-		return r.certIdx.lookup(norm)
-	}
-	if norm != "" {
-		if val, ok := r.CertVerify[norm]; ok {
-			p, _ := ParseCertPolicy(val)
-			return p, true
-		}
-	}
-	if val, ok := r.CertVerify[host]; ok {
-		p, _ := ParseCertPolicy(val)
-		return p, true
-	}
-	return CertPolicy{}, false
+	return lookupRule(r, host, &r.certIdx, &r.CertVerify, parseCertPolicyValue)
 }
 
 // GetIgnoreExpiry returns whether certificate expiry should be ignored for a host.
@@ -475,24 +458,6 @@ func (r *Rules) GetIgnoreExpiry(host string) bool {
 	if r == nil {
 		return false
 	}
-	norm := normalizeHost(host)
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if r.isExcludedLocked(norm) {
-		return false
-	}
-	if r.initialized {
-		v, _ := r.ignoreIdx.lookup(norm)
-		return v
-	}
-	if norm != "" {
-		if val, ok := r.IgnoreExpiry[norm]; ok {
-			return val
-		}
-	}
-	if val, ok := r.IgnoreExpiry[host]; ok {
-		return val
-	}
-	return false
+	v, _ := lookupRule(r, host, &r.ignoreIdx, &r.IgnoreExpiry, identityValue[bool])
+	return v
 }

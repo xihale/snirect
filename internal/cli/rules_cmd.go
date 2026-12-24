@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,6 +36,10 @@ var (
 	newRuleSyncClientFn = func(r *rules.Rules) *update.RuleSyncClient {
 		return update.NewRuleSyncClient(r, nil)
 	}
+
+	// newRulesMatchResolverFn and testHostFn are overridden in unit tests to verify resolver reuse.
+	newRulesMatchResolverFn = coredns.NewResolver
+	testHostFn              = diag.TestHost
 )
 
 func resolveRulePath(appDir, configured, defaultName string) string {
@@ -142,11 +147,14 @@ func runRulesMatch(ctx context.Context, w interface{ Write([]byte) (int, error) 
 		cleanHost = host
 	}
 
+	var resolver *coredns.Resolver
 	var hostTarget string
 	if ip, ok := r.GetHost(cleanHost); ok {
 		hostTarget = ip
+	} else if ip := net.ParseIP(strings.Trim(strings.TrimSpace(cleanHost), "[]")); ip != nil {
+		hostTarget = ip.String()
 	} else {
-		resolver := coredns.NewResolver(cfg, r)
+		resolver = newRulesMatchResolverFn(cfg, r, coredns.WithDisableAutoECS())
 		defer func() { _ = resolver.Close() }()
 
 		resolveCtx, cancel := context.WithTimeout(ctx, diag.DefaultDNSTimeout)
@@ -199,7 +207,8 @@ func runRulesMatch(ctx context.Context, w interface{ Write([]byte) (int, error) 
 	fmt.Fprintf(w, "IgnoreExpiry: %v\n", ignoreExpiry)
 
 	if probe {
-		res := diag.TestHost(ctx, host, cfg, r, diag.Options{
+		res := testHostFn(ctx, host, cfg, r, diag.Options{
+			Resolver:    resolver,
 			DNSTimeout:  5 * time.Second,
 			DialTimeout: 5 * time.Second,
 			TLSTimeout:  5 * time.Second,
@@ -453,7 +462,7 @@ func init() {
 	exportClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
 	rulesClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
 	exportPACCmd.Flags().StringVar(&rulesPACHost, "host", config.PreparsedDefaultConfig.Server.PACHost, "proxy host written into the PAC script")
-	exportPACCmd.Flags().IntVar(&rulesPACPort, "port", config.PreparsedDefaultConfig.Server.Port, "proxy port written into the PAC script")
+	exportPACCmd.Flags().IntVarP(&rulesPACPort, "port", "p", config.PreparsedDefaultConfig.Server.Port, "proxy port written into the PAC script")
 
 	rulesDAECmd.Hidden = true
 	rulesClashCmd.Hidden = true
