@@ -146,7 +146,6 @@ type coreEngine struct {
 
 	certServer      *http.Server
 	certServerTimer *time.Timer
-	certServerURL   string
 
 	newUpdateClient   func() *update.Client                     // optional override for tests
 	newRuleSyncClient func(*rules.Rules) *update.RuleSyncClient // optional override for tests
@@ -706,7 +705,6 @@ func (e *coreEngine) startCertServer() string {
 	e.mu.Lock()
 	e.certServer = srv
 	e.certServerTimer = timer
-	e.certServerURL = url
 	e.mu.Unlock()
 
 	logger.System().Info("iOS cert server started", "url", url)
@@ -730,7 +728,6 @@ func (e *coreEngine) stopCertServerInternal(onlyIf *http.Server) {
 	timer := e.certServerTimer
 	e.certServer = nil
 	e.certServerTimer = nil
-	e.certServerURL = ""
 	e.mu.Unlock()
 
 	if timer != nil {

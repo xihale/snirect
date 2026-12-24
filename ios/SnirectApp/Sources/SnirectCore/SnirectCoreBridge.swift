@@ -548,11 +548,6 @@ public enum SnirectCoreBridge {
         takeCString(SnirectGetLogsSince(afterSeq, Int32(maxLines)))
     }
 
-    public static func getLogsSince(afterSeq: UInt64, maxLines: Int = 200) -> LogDelta? {
-        let raw = getLogsSinceJSON(afterSeq: afterSeq, maxLines: maxLines)
-        return decode(LogDelta.self, from: raw)
-    }
-
     public static func clearLogs() {
         SnirectClearLogs()
     }

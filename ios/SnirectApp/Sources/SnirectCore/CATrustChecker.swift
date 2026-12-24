@@ -7,10 +7,6 @@ public enum CATrustStatus: Equatable, Sendable {
     case untrusted
     case trusted
 
-    public var displayName: String {
-        displayName(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     public func displayName(locale: Locale) -> String {
         switch self {
         case .unknown:
