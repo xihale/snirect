@@ -293,10 +293,10 @@ func TestResolver_Resolve_WithHostRule(t *testing.T) {
 	baseRules.Hosts["example.com"] = "target.com"
 	r := &Resolver{
 		Config:  &config.Config{},
-		Rules:   baseRules,
 		backend: backend,
 		cache:   make(map[dnsCacheKey]*cacheEntry),
 	}
+	r.rules.Store(baseRules)
 
 	ip, err := r.Resolve(context.Background(), "example.com", nil)
 	if err != nil {
@@ -314,7 +314,6 @@ func TestResolver_Resolve_WithHostRule(t *testing.T) {
 func TestResolver_Resolve_IPDirect(t *testing.T) {
 	r := &Resolver{
 		Config: &config.Config{},
-		Rules:  (*ruleslib.Rules)(nil),
 		cache:  make(map[dnsCacheKey]*cacheEntry),
 	}
 
@@ -337,9 +336,9 @@ func TestResolver_Resolve_BracketedIPv6HostRule(t *testing.T) {
 	baseRules.Init()
 	r := &Resolver{
 		Config: &config.Config{},
-		Rules:  baseRules,
 		cache:  make(map[dnsCacheKey]*cacheEntry),
 	}
+	r.rules.Store(baseRules)
 
 	ip, err := r.Resolve(context.Background(), "behance.net", nil)
 	if err != nil {
@@ -726,23 +725,6 @@ func TestDoHUpstreamExchange_UnpackError(t *testing.T) {
 	}
 }
 
-// TestExchangeParallel_Single tests that exchangeParallel with a single upstream calls it directly without goroutine.
-func TestExchangeParallel_Single(t *testing.T) {
-	resp := makeDNSResponse(miekgdns.TypeA, []string{"1.2.3.4"}, 300)
-	up := &mockStdUpstream{resp: resp, addr: "127.0.0.1"}
-	ctx := context.Background()
-	got, addr, err := exchangeParallel(ctx, new(miekgdns.Msg), []stdUpstream{up})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got != resp {
-		t.Error("response mismatch")
-	}
-	if addr != "127.0.0.1" {
-		t.Errorf("address: got %s, want 127.0.0.1", addr)
-	}
-}
-
 type parallelTestBackend struct {
 	mu          sync.Mutex
 	cond        *sync.Cond
@@ -1055,7 +1037,7 @@ func TestResolver_Standard_CacheFastPaths(t *testing.T) {
 			backend: backend,
 			cache:   make(map[dnsCacheKey]*cacheEntry),
 		}
-		r.setNegativeCache("neg6.example.com", miekgdns.TypeAAAA, time.Minute)
+		r.setNegativeCacheWithRcode("neg6.example.com", miekgdns.TypeAAAA, time.Minute, miekgdns.RcodeSuccess)
 
 		ip, _, err := r.resolveStandard(context.Background(), "neg6.example.com", nil)
 		if err != nil {

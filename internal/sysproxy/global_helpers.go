@@ -75,27 +75,74 @@ func isLoopbackHostPort(s string) bool {
 	return IsLoopbackHost(host) && port != ""
 }
 
+// ParseGnomeProxyMode parses `gsettings get org.gnome.system.proxy mode` output
+// into a typed ProxyMode ("pac" for auto, "global" for manual, "none" otherwise).
+func ParseGnomeProxyMode(modeOutput string) ProxyMode {
+	mode := strings.TrimSpace(modeOutput)
+	mode = strings.Trim(mode, `"'`)
+	switch mode {
+	case "auto":
+		return ProxyModePAC
+	case "manual":
+		return ProxyModeGlobal
+	default:
+		return ProxyModeNone
+	}
+}
+
 // IsGnomeProxyActive reports whether `gsettings get org.gnome.system.proxy mode`
 // output indicates either PAC ("auto") or manual global ("manual") proxy mode.
 func IsGnomeProxyActive(modeOutput string) bool {
-	mode := strings.TrimSpace(modeOutput)
-	mode = strings.Trim(mode, `"'`)
-	return mode == "auto" || mode == "manual"
+	return ParseGnomeProxyMode(modeOutput) != ProxyModeNone
 }
 
 // IsGnomeManualMode reports whether `gsettings get org.gnome.system.proxy mode`
 // output indicates manual proxy mode.
 func IsGnomeManualMode(modeOutput string) bool {
-	mode := strings.TrimSpace(modeOutput)
-	mode = strings.Trim(mode, `"'`)
-	return mode == "manual"
+	return ParseGnomeProxyMode(modeOutput) == ProxyModeGlobal
+}
+
+// ParseKDEProxyMode parses KDE kioslaverc ProxyType output into a typed
+// ProxyMode ("global" for "1", "pac" for "2", "none" otherwise).
+func ParseKDEProxyMode(proxyTypeOutput string) ProxyMode {
+	switch strings.TrimSpace(proxyTypeOutput) {
+	case "2":
+		return ProxyModePAC
+	case "1":
+		return ProxyModeGlobal
+	default:
+		return ProxyModeNone
+	}
 }
 
 // IsKDEProxyActive reports whether KDE kioslaverc ProxyType output indicates
 // either manual global proxy ("1") or PAC ("2").
 func IsKDEProxyActive(proxyTypeOutput string) bool {
-	val := strings.TrimSpace(proxyTypeOutput)
-	return val == "1" || val == "2"
+	return ParseKDEProxyMode(proxyTypeOutput) != ProxyModeNone
+}
+
+// ParseMacOSProxyMode combines the outputs of `networksetup -getautoproxyurl`,
+// `-getwebproxy`, and `-getsecurewebproxy` into a typed ProxyMode.
+func ParseMacOSProxyMode(autoProxyOut, webProxyOut, secureWebProxyOut string) ProxyMode {
+	if IsMacOSAutoProxyEnabled(autoProxyOut) {
+		return ProxyModePAC
+	}
+	if IsMacOSGlobalProxyEnabled(webProxyOut) || IsMacOSGlobalProxyEnabled(secureWebProxyOut) {
+		return ProxyModeGlobal
+	}
+	return ProxyModeNone
+}
+
+// ParseWindowsProxyMode combines the outputs of `reg query` for AutoConfigURL,
+// ProxyEnable, and ProxyServer into a typed ProxyMode.
+func ParseWindowsProxyMode(autoConfigOut, enableOut, serverOut string) ProxyMode {
+	if strings.Contains(autoConfigOut, "http://") {
+		return ProxyModePAC
+	}
+	if IsWindowsGlobalProxyEnabled(enableOut, serverOut) {
+		return ProxyModeGlobal
+	}
+	return ProxyModeNone
 }
 
 // IsMacOSGlobalProxyEnabled parses the output of `networksetup -getwebproxy` or

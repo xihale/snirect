@@ -62,7 +62,7 @@ func isCertInstalled(certPath string) bool {
 	return false
 }
 
-func uninstallCertPlatform(certPath string) error {
+func uninstallCertPlatform() error {
 	logger.System().Info("trying to uninstall certificate")
 
 	keychainPath := os.ExpandEnv("$HOME/Library/Keychains/login.keychain-db")

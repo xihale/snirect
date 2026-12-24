@@ -900,8 +900,8 @@ func TestGitHubRoundTrip_AuthorizationRedirectPolicy(t *testing.T) {
 func TestServeGitHubH1_IdleClientCloses(t *testing.T) {
 	ps := &ProxyServer{
 		Config: &config.Config{},
-		Rules:  rules.NewRules(),
 	}
+	ps.SwapRules(rules.NewRules())
 	ps.SetIdleTimeout(80 * time.Millisecond)
 
 	clientPeer, client := net.Pipe()
@@ -933,8 +933,8 @@ func TestServeGitHubH1_IdleClientCloses(t *testing.T) {
 func TestServeGitHubH1_StalledUpstreamCloses(t *testing.T) {
 	ps := &ProxyServer{
 		Config: &config.Config{},
-		Rules:  rules.NewRules(),
 	}
+	ps.SwapRules(rules.NewRules())
 	ps.SetIdleTimeout(80 * time.Millisecond)
 
 	clientPeer, client := net.Pipe()
@@ -972,8 +972,8 @@ func TestServeGitHubH1_StalledUpstreamCloses(t *testing.T) {
 func TestServeGitHubH1_StreamingBodyLongerThanIdle(t *testing.T) {
 	ps := &ProxyServer{
 		Config: &config.Config{},
-		Rules:  rules.NewRules(),
 	}
+	ps.SwapRules(rules.NewRules())
 	ps.SetIdleTimeout(100 * time.Millisecond)
 
 	clientPeer, client := net.Pipe()

@@ -357,7 +357,8 @@ func ParseOverlay(data []byte, formatHint string) (*Overlay, error) {
 	}
 
 	ext := strings.ToLower(strings.TrimSpace(formatHint))
-	if ext == ".json" || ext == "json" || trimmed[0] == '{' || trimmed[0] == '[' {
+	isTOML := ext == ".toml" || ext == "toml"
+	if !isTOML && (ext == ".json" || ext == "json" || trimmed[0] == '{' || trimmed[0] == '[') {
 		if trimmed[0] == '[' {
 			return ParseCealingHostJSON(trimmed)
 		}

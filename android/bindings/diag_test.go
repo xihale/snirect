@@ -10,6 +10,7 @@ import (
 
 	mdns "github.com/miekg/dns"
 	"github.com/xihale/snirect/internal/diag"
+	"github.com/xihale/snirect/internal/mobilebridge"
 )
 
 func startAndroidTestDNS(t *testing.T, answerIP string) string {
@@ -72,7 +73,7 @@ func TestAndroidDiagBridgeContracts(t *testing.T) {
 		"1.0.0-android",
 		"[INFO] X-Snirect-Token: secret-token-999 host=private.example.com /home/alice/key",
 	)
-	var exp diagnosticExportResponse
+	var exp mobilebridge.DiagnosticExportResponse
 	if err := json.Unmarshal([]byte(rawExport), &exp); err != nil {
 		t.Fatalf("unmarshal ExportDiagnostics: %v (raw=%s)", err, rawExport)
 	}
@@ -96,7 +97,7 @@ func TestAndroidDiagTestHost_UsesLayeredRules(t *testing.T) {
 
 	// 1. Write cached upstream rules snapshot.
 	upstreamJSON := `[[["upstream-diag.test"], "front.upstream.test", ""]]`
-	if err := os.WriteFile(filepath.Join(dir, androidUpstreamCacheFile), []byte(upstreamJSON), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, mobilebridge.UpstreamCacheFilename), []byte(upstreamJSON), 0o600); err != nil {
 		t.Fatalf("write upstream cache: %v", err)
 	}
 

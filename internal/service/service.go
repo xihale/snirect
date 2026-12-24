@@ -1,9 +1,15 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"os"
 )
+
+// ErrReloadUnsupported is returned on platforms without POSIX SIGHUP service
+// reload support (e.g. Windows), where the built-in file watcher handles live
+// rule reloads automatically.
+var ErrReloadUnsupported = errors.New("service reload signal is not supported on this platform")
 
 // ServiceName is the OS-level service identifier.
 const ServiceName = "snirect"
@@ -44,6 +50,12 @@ func Stop() error {
 // Restart restarts the user background service.
 func Restart() error {
 	return restartPlatform()
+}
+
+// Reload signals the running background service to reload rules and reset DNS
+// pools in place without dropping active connections.
+func Reload() error {
+	return reloadPlatform()
 }
 
 // Status reports service installation and execution status.

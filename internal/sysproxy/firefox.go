@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/xihale/snirect/internal/logger"
 )
@@ -337,8 +338,25 @@ func countTrustedFirefoxProfiles() (trusted, total int, err error) {
 		return 0, len(profiles), err
 	}
 
-	for _, profile := range profiles {
-		if err := runCmdFn(certutilPath, "-L", "-d", "sql:"+profile, "-n", rootCACommonName); err == nil {
+	const maxFirefoxProbeConcurrency = 4
+	results := make([]bool, len(profiles))
+	sem := make(chan struct{}, maxFirefoxProbeConcurrency)
+	var wg sync.WaitGroup
+	wg.Add(len(profiles))
+	for i, profile := range profiles {
+		go func(idx int, prof string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if err := runCmdFn(certutilPath, "-L", "-d", "sql:"+prof, "-n", rootCACommonName); err == nil {
+				results[idx] = true
+			}
+		}(i, profile)
+	}
+	wg.Wait()
+
+	for _, ok := range results {
+		if ok {
 			trusted++
 		}
 	}

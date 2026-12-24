@@ -166,6 +166,10 @@ func restartPlatform() error {
 	return startPlatform()
 }
 
+func reloadPlatform() error {
+	return ErrReloadUnsupported
+}
+
 func statusPlatform() (installed, running bool, detail string) {
 	var installedState bool
 	k, err := registry.OpenKey(registry.CURRENT_USER, runKeyPath, registry.QUERY_VALUE)
