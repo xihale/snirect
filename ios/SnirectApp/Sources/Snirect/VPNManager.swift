@@ -9,6 +9,20 @@ struct TunnelHealthIssue: Equatable {
     let isDegraded: Bool
 }
 
+enum RuleOperationOutcome: Equatable {
+    case appliedLive(matchDomainsCount: Int?)
+    case savedOffline
+    case savedNeedsReconnect(String)
+    case failed(String)
+}
+
+enum RuleSyncOutcome: Equatable {
+    case syncedLive(RuleSyncMetadata, changed: Bool)
+    case syncedOffline(RuleSyncMetadata, changed: Bool)
+    case syncedNeedsReconnect(RuleSyncMetadata, detail: String)
+    case failed(String)
+}
+
 enum VPNError: Equatable {
     case startFailed(String)
     case reconnectFailed(String)
@@ -50,6 +64,10 @@ final class VPNManager: ObservableObject {
     typealias CATrustEvaluator = @Sendable () -> CATrustStatus
     typealias TunnelStartHandler = @MainActor (_ settings: SnirectSettings, _ isReconnect: Bool) async throws -> Void
     typealias TunnelStopHandler = @MainActor () async throws -> Void
+    typealias ProviderMessageSender = @MainActor (_ command: String) async -> Data?
+    typealias LocalReloadRulesHandler = @Sendable (_ configJSON: String) -> RuleReloadResult
+    typealias LocalSyncRulesHandler = @Sendable (_ urls: [String]) -> RuleSyncResult
+    typealias LocalResetUpstreamRulesHandler = @Sendable () -> RuleReloadResult
 
     @Published private(set) var caTrustStatus: CATrustStatus = .unknown
     @Published private(set) var isCheckingCATrust: Bool = false
@@ -59,10 +77,18 @@ final class VPNManager: ObservableObject {
     @Published private(set) var isRefreshing: Bool = false
     @Published private(set) var settings: SnirectSettings = SnirectSettings.load()
     @Published private(set) var hasPendingConfigChanges: Bool = false
+    @Published private(set) var ruleSyncMetadata: RuleSyncMetadata? = RuleSyncMetadata.load()
+    @Published private(set) var isRuleOperationInProgress: Bool = false
+    @Published private(set) var liveReloadNotice: String?
 
     private let caTrustEvaluator: CATrustEvaluator
     private let tunnelStartHandler: TunnelStartHandler?
     private let tunnelStopHandler: TunnelStopHandler?
+    private let providerMessageSender: ProviderMessageSender?
+    private let localReloadRulesHandler: LocalReloadRulesHandler
+    private let localSyncRulesHandler: LocalSyncRulesHandler
+    private let localResetUpstreamRulesHandler: LocalResetUpstreamRulesHandler
+    private let settingsDefaults: UserDefaults?
     private var appliedSettings: SnirectSettings?
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
@@ -105,12 +131,45 @@ final class VPNManager: ObservableObject {
         caTrustEvaluator: @escaping CATrustEvaluator = { CATrustChecker.checkCurrentRootCA() },
         tunnelStartHandler: TunnelStartHandler? = nil,
         tunnelStopHandler: TunnelStopHandler? = nil,
-        autoInitialize: Bool = true
+        autoInitialize: Bool = true,
+        initialVPNStatus: NEVPNStatus = .disconnected,
+        initialSettings: SnirectSettings? = nil,
+        settingsDefaults: UserDefaults? = nil,
+        providerMessageSender: ProviderMessageSender? = nil,
+        localReloadRulesHandler: @escaping LocalReloadRulesHandler = { configJSON in
+            SnirectCoreBridge.configureSharedDataDir()
+            return SnirectCoreBridge.reloadRules(configJSON: configJSON)
+        },
+        localSyncRulesHandler: @escaping LocalSyncRulesHandler = { urls in
+            SnirectCoreBridge.configureSharedDataDir()
+            return SnirectCoreBridge.syncRules(urls: urls)
+        },
+        localResetUpstreamRulesHandler: @escaping LocalResetUpstreamRulesHandler = {
+            SnirectCoreBridge.configureSharedDataDir()
+            return SnirectCoreBridge.resetUpstreamRules()
+        }
     ) {
         self.caTrustStatus = initialCATrustStatus
         self.caTrustEvaluator = caTrustEvaluator
         self.tunnelStartHandler = tunnelStartHandler
         self.tunnelStopHandler = tunnelStopHandler
+        self.settingsDefaults = settingsDefaults
+        self.providerMessageSender = providerMessageSender
+        self.localReloadRulesHandler = localReloadRulesHandler
+        self.localSyncRulesHandler = localSyncRulesHandler
+        self.localResetUpstreamRulesHandler = localResetUpstreamRulesHandler
+        self.vpnStatus = initialVPNStatus
+        if let initialSettings {
+            self.settings = initialSettings
+        } else if let settingsDefaults {
+            self.settings = SnirectSettings.load(from: settingsDefaults)
+        }
+        if let settingsDefaults {
+            self.ruleSyncMetadata = RuleSyncMetadata.load(from: settingsDefaults)
+        }
+        if initialVPNStatus == .connected {
+            self.appliedSettings = self.settings
+        }
 
         guard autoInitialize else { return }
 
@@ -272,12 +331,244 @@ final class VPNManager: ObservableObject {
         mutate(&next)
         guard next != settings else { return }
         settings = next
-        settings.save()
+        settings.save(to: settingsDefaults)
         if isConnected {
             hasPendingConfigChanges = (appliedSettings != nil && appliedSettings != settings)
         } else {
             hasPendingConfigChanges = false
         }
+    }
+
+    func dismissLiveReloadNotice() {
+        liveReloadNotice = nil
+    }
+
+    /// Saves rule settings to shared App Group storage and applies them live when connected
+    /// (without setting `hasPendingConfigChanges` unless live tunnel refresh fails).
+    @discardableResult
+    func saveRuleSettingsAndReload(_ mutate: (inout SnirectSettings) -> Void) async -> RuleOperationOutcome {
+        var next = settings
+        mutate(&next)
+        settings = next
+        settings.save(to: settingsDefaults)
+
+        isRuleOperationInProgress = true
+        defer { isRuleOperationInProgress = false }
+
+        let reloadPayload = settings.ruleReloadConfigJSON()
+
+        if isConnected {
+            let command = "reloadRules:\(reloadPayload)"
+            if let data = await sendTunnelCommand(command),
+               let response = try? JSONDecoder().decode(TunnelRuleIPCResponse.self, from: data)
+            {
+                if response.ok && !response.requiresReconnect {
+                    syncAppliedRuleFields()
+                    hasPendingConfigChanges = (appliedSettings != nil && appliedSettings != settings)
+                    liveReloadNotice = nil
+                    return .appliedLive(matchDomainsCount: response.matchDomainsCount)
+                }
+                let detail = response.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let message = (detail?.isEmpty == false)
+                    ? detail!
+                    : L10n.string("rules.notice.reconnectRequired")
+                hasPendingConfigChanges = true
+                liveReloadNotice = message
+                return .savedNeedsReconnect(message)
+            }
+
+            let fallbackMessage = L10n.string("rules.notice.tunnelUnavailable")
+            hasPendingConfigChanges = true
+            liveReloadNotice = fallbackMessage
+            return .savedNeedsReconnect(fallbackMessage)
+        }
+
+        let localHandler = localReloadRulesHandler
+        let localResult = await Task.detached(priority: .userInitiated) {
+            localHandler(reloadPayload)
+        }.value
+
+        hasPendingConfigChanges = false
+        liveReloadNotice = nil
+        if !localResult.ok {
+            let message = localResult.error ?? L10n.string("rules.error.reloadFailed")
+            return .failed(message)
+        }
+        return .savedOffline
+    }
+
+    /// Syncs upstream rules via the active tunnel when connected, or locally against the shared
+    /// App Group directory when disconnected.
+    @discardableResult
+    func syncUpstreamRules() async -> RuleSyncOutcome {
+        guard !isRuleOperationInProgress else {
+            return .failed(L10n.string("rules.error.busy"))
+        }
+        isRuleOperationInProgress = true
+        defer { isRuleOperationInProgress = false }
+
+        let urls = settings.ruleUpdateURLs
+        let urlsJSON: String
+        if urls.isEmpty {
+            urlsJSON = ""
+        } else if let encoded = try? JSONEncoder().encode(urls),
+                  let str = String(data: encoded, encoding: .utf8)
+        {
+            urlsJSON = str
+        } else {
+            urlsJSON = ""
+        }
+
+        if isConnected {
+            let command = urlsJSON.isEmpty ? "syncRules" : "syncRules:\(urlsJSON)"
+            if let data = await sendTunnelCommand(command),
+               let response = try? JSONDecoder().decode(TunnelRuleIPCResponse.self, from: data)
+            {
+                if response.ok || response.requiresReconnect {
+                    let metadata = RuleSyncMetadata(
+                        lastSyncedAt: Date(),
+                        sourceURL: response.sourceURL ?? "",
+                        hostsCount: response.hostsCount ?? 0,
+                        alterCount: response.alterCount ?? 0
+                    )
+                    metadata.save(to: settingsDefaults)
+                    ruleSyncMetadata = metadata
+
+                    if response.requiresReconnect {
+                        let detail = response.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let message = (detail?.isEmpty == false)
+                            ? detail!
+                            : L10n.string("rules.notice.reconnectRequired")
+                        hasPendingConfigChanges = true
+                        liveReloadNotice = message
+                        return .syncedNeedsReconnect(metadata, detail: message)
+                    }
+                    liveReloadNotice = nil
+                    return .syncedLive(metadata, changed: response.changed ?? false)
+                }
+                let message = response.error ?? L10n.string("rules.error.syncFailed")
+                return .failed(message)
+            }
+
+            // Fallback to local sync when tunnel IPC is unavailable.
+            let localHandler = localSyncRulesHandler
+            let localResult = await Task.detached(priority: .userInitiated) {
+                localHandler(urls)
+            }.value
+            guard localResult.ok else {
+                return .failed(localResult.error ?? L10n.string("rules.error.syncFailed"))
+            }
+            let metadata = RuleSyncMetadata(
+                lastSyncedAt: Date(),
+                sourceURL: localResult.sourceURL,
+                hostsCount: localResult.hostsCount,
+                alterCount: localResult.alterCount
+            )
+            metadata.save(to: settingsDefaults)
+            ruleSyncMetadata = metadata
+            let notice = L10n.string("rules.notice.tunnelUnavailable")
+            hasPendingConfigChanges = true
+            liveReloadNotice = notice
+            return .syncedNeedsReconnect(metadata, detail: notice)
+        }
+
+        let localHandler = localSyncRulesHandler
+        let localResult = await Task.detached(priority: .userInitiated) {
+            localHandler(urls)
+        }.value
+        guard localResult.ok else {
+            return .failed(localResult.error ?? L10n.string("rules.error.syncFailed"))
+        }
+        let metadata = RuleSyncMetadata(
+            lastSyncedAt: Date(),
+            sourceURL: localResult.sourceURL,
+            hostsCount: localResult.hostsCount,
+            alterCount: localResult.alterCount
+        )
+        metadata.save(to: settingsDefaults)
+        ruleSyncMetadata = metadata
+        liveReloadNotice = nil
+        return .syncedOffline(metadata, changed: localResult.changed)
+    }
+
+    /// Removes the cached upstream ruleset and reloads layered rules (live when connected,
+    /// locally when disconnected).
+    @discardableResult
+    func resetUpstreamRules() async -> RuleOperationOutcome {
+        guard !isRuleOperationInProgress else {
+            return .failed(L10n.string("rules.error.busy"))
+        }
+        isRuleOperationInProgress = true
+        defer { isRuleOperationInProgress = false }
+
+        if isConnected {
+            if let data = await sendTunnelCommand("resetUpstreamRules"),
+               let response = try? JSONDecoder().decode(TunnelRuleIPCResponse.self, from: data)
+            {
+                if response.ok && !response.requiresReconnect {
+                    RuleSyncMetadata.clear(in: settingsDefaults)
+                    ruleSyncMetadata = nil
+                    liveReloadNotice = nil
+                    return .appliedLive(matchDomainsCount: response.matchDomainsCount)
+                }
+                if response.requiresReconnect {
+                    RuleSyncMetadata.clear(in: settingsDefaults)
+                    ruleSyncMetadata = nil
+                    let detail = response.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let message = (detail?.isEmpty == false)
+                        ? detail!
+                        : L10n.string("rules.notice.reconnectRequired")
+                    hasPendingConfigChanges = true
+                    liveReloadNotice = message
+                    return .savedNeedsReconnect(message)
+                }
+                return .failed(response.error ?? L10n.string("rules.error.resetFailed"))
+            }
+
+            let localHandler = localResetUpstreamRulesHandler
+            let localResult = await Task.detached(priority: .userInitiated) {
+                localHandler()
+            }.value
+            guard localResult.ok else {
+                return .failed(localResult.error ?? L10n.string("rules.error.resetFailed"))
+            }
+            RuleSyncMetadata.clear(in: settingsDefaults)
+            ruleSyncMetadata = nil
+            let notice = L10n.string("rules.notice.tunnelUnavailable")
+            hasPendingConfigChanges = true
+            liveReloadNotice = notice
+            return .savedNeedsReconnect(notice)
+        }
+
+        let localHandler = localResetUpstreamRulesHandler
+        let localResult = await Task.detached(priority: .userInitiated) {
+            localHandler()
+        }.value
+        guard localResult.ok else {
+            return .failed(localResult.error ?? L10n.string("rules.error.resetFailed"))
+        }
+        RuleSyncMetadata.clear(in: settingsDefaults)
+        ruleSyncMetadata = nil
+        liveReloadNotice = nil
+        return .savedOffline
+    }
+
+    private func syncAppliedRuleFields() {
+        guard var applied = appliedSettings else { return }
+        applied.customRulesJSON = settings.customRulesJSON
+        applied.excludeDomains = settings.excludeDomains
+        applied.ruleUpdateURLs = settings.ruleUpdateURLs
+        appliedSettings = applied
+    }
+
+    private func sendTunnelCommand(_ command: String) async -> Data? {
+        if let providerMessageSender {
+            return await providerMessageSender(command)
+        }
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            return nil
+        }
+        return await sendProviderMessage(command, session: session)
     }
 
     func exportSettingsBackupData() throws -> Data {

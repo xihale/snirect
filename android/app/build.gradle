@@ -118,6 +118,12 @@ android {
             includeAndroidResources = true
         }
     }
+    lint {
+        abortOnError = true
+        xmlReport = true
+        htmlReport = true
+        baseline = file("lint-baseline.xml")
+    }
     packaging {
         jniLibs {
             // libgojni.so (~11MB) stored uncompressed doubles the APK; compress
