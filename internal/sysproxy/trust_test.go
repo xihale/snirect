@@ -2,10 +2,13 @@ package sysproxy
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func resetTrustSeams(t *testing.T) {
@@ -593,5 +596,151 @@ func TestLinuxNSSAndFirefoxDiscoveryAndAutoInit(t *testing.T) {
 	}
 	if !strings.Contains(report.Chrome.Detail, "1/8 stores trusted") {
 		t.Fatalf("Chrome.Detail = %q, want 1/8 stores trusted", report.Chrome.Detail)
+	}
+}
+
+func TestInspectTrust_RunsStoreChecksConcurrently(t *testing.T) {
+	resetTrustSeams(t)
+
+	home := t.TempDir()
+	certPath := filepath.Join(home, "root.crt")
+	if err := os.WriteFile(certPath, []byte("dummy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	chromeDir := filepath.Join(home, ".pki", "nssdb")
+	if err := os.MkdirAll(chromeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chromeDir, "cert9.db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ffDir := filepath.Join(home, ".mozilla", "firefox", "abc.default-release")
+	if err := os.MkdirAll(ffDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ffDir, "cert9.db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	currentGOOS = func() string { return "linux" }
+	userHomeDirFn = func() (string, error) { return home, nil }
+	lookPathFn = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+	started := make(chan string, 3)
+	release := make(chan struct{})
+	waitBarrier := func(name string) {
+		started <- name
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	checkCertStatusFn = func(string) (bool, error) {
+		waitBarrier("system")
+		return true, nil
+	}
+	runCmdFn = func(name string, args ...string) error {
+		if len(args) >= 3 {
+			switch args[2] {
+			case "sql:" + chromeDir:
+				waitBarrier("chrome")
+				return nil
+			case "sql:" + ffDir:
+				waitBarrier("firefox")
+				return nil
+			}
+		}
+		return errors.New("unexpected dir")
+	}
+
+	done := make(chan TrustReport, 1)
+	go func() {
+		done <- InspectTrust(certPath)
+	}()
+
+	seen := make(map[string]bool, 3)
+	timeout := time.After(1 * time.Second)
+	for len(seen) < 3 {
+		select {
+		case name := <-started:
+			seen[name] = true
+		case <-timeout:
+			close(release)
+			t.Fatalf("expected system, chrome, and firefox trust checks to overlap concurrently, only saw %v", seen)
+		}
+	}
+	close(release)
+
+	report := <-done
+	if !report.CertExists {
+		t.Fatal("expected CertExists=true")
+	}
+	if report.System.State != TrustInstalled {
+		t.Fatalf("System.State = %q, want installed", report.System.State)
+	}
+	if !report.Chrome.Present || report.Chrome.State != TrustInstalled {
+		t.Fatalf("Chrome = %+v, want present + installed", report.Chrome)
+	}
+	if !report.Firefox.Present || report.Firefox.State != TrustInstalled {
+		t.Fatalf("Firefox = %+v, want present + installed", report.Firefox)
+	}
+}
+
+func TestCountTrustedFirefoxProfiles_BoundedConcurrency(t *testing.T) {
+	resetTrustSeams(t)
+
+	home := t.TempDir()
+	const totalProfiles = 8
+	trustedTargets := make(map[string]bool)
+	for i := 0; i < totalProfiles; i++ {
+		dir := filepath.Join(home, ".mozilla", "firefox", fmt.Sprintf("prof-%d.default", i))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cert9.db"), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if i < 5 {
+			trustedTargets["sql:"+dir] = true
+		}
+	}
+
+	currentGOOS = func() string { return "linux" }
+	userHomeDirFn = func() (string, error) { return home, nil }
+	lookPathFn = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	runCmdFn = func(name string, args ...string) error {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+		inFlight.Add(-1)
+
+		if len(args) >= 3 && trustedTargets[args[2]] {
+			return nil
+		}
+		return errors.New("not trusted")
+	}
+
+	trusted, total, err := countTrustedFirefoxProfiles()
+	if err != nil {
+		t.Fatalf("countTrustedFirefoxProfiles error: %v", err)
+	}
+	if trusted != 5 || total != totalProfiles {
+		t.Fatalf("got (%d, %d), want (5, %d)", trusted, total, totalProfiles)
+	}
+	if peak := maxInFlight.Load(); peak < 2 {
+		t.Fatalf("max concurrent certutil calls = %d, want >= 2 (concurrent execution)", peak)
+	} else if peak > 4 {
+		t.Fatalf("max concurrent certutil calls = %d, want <= 4 (bounded concurrency)", peak)
 	}
 }

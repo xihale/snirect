@@ -790,10 +790,6 @@ func (r *Resolver) setCache(host, ip string, qType uint16, ttl uint32) {
 	r.putCacheEntry(dnsCacheKey{host: host, qType: qType}, ip, false, dns.RcodeSuccess, time.Duration(ttl)*time.Second)
 }
 
-func (r *Resolver) setNegativeCache(host string, qType uint16, ttl time.Duration) {
-	r.setNegativeCacheWithRcode(host, qType, ttl, dns.RcodeSuccess)
-}
-
 func (r *Resolver) setNegativeCacheWithRcode(host string, qType uint16, ttl time.Duration, rcode int) {
 	if ttl <= 0 {
 		ttl = r.negCacheTTL()
