@@ -1,9 +1,12 @@
 package com.xihale.snirect
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -22,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
 import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -220,6 +224,7 @@ internal class BatchedLogBuffer(
  */
 interface PermissionGateway {
     fun launchVpnConsent(intent: Intent)
+    fun launchNotificationPermission()
 }
 
 class MainViewModelFactory(
@@ -250,6 +255,8 @@ class MainViewModel(
     // a refresh so a just-installed cert is picked up.
     var isCertInstalled by mutableStateOf<Boolean?>(null)
         private set
+
+    private var notificationPermissionRequested = false
 
     init {
         // ktlib's EngineState flow (via VpnStatusManager) is the single source
@@ -363,12 +370,36 @@ class MainViewModel(
     }
 
     fun startVpn(context: Context) {
+        if (shouldRequestNotificationPermission(context)) {
+            notificationPermissionRequested = true
+            permissionGateway.launchNotificationPermission()
+            return
+        }
+        launchVpnService(context)
+    }
+
+    /** Called by MainActivity's POST_NOTIFICATIONS launcher; starts VPN even if denied. */
+    fun onNotificationPermissionResult(granted: Boolean) {
+        if (!granted) {
+            AppLogger.w("Notification permission denied by user; starting VPN anyway")
+        }
+        launchVpnService(appContext)
+    }
+
+    private fun shouldRequestNotificationPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        if (notificationPermissionRequested) return false
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) != PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun launchVpnService(context: Context) {
         val intent = Intent(context, SnirectVpnService::class.java).apply {
             action = SnirectVpnService.ACTION_START
         }
-        // Plain started service: the app is in the foreground here, and no
-        // notification/status-bar presence is wanted for the VPN session.
-        context.startService(intent)
+        ContextCompat.startForegroundService(context, intent)
         VpnStatusManager.onStarting()
     }
 
@@ -435,6 +466,11 @@ class MainActivity : AppCompatActivity() {
             viewModel.onVpnConsentResult(result.resultCode == Activity.RESULT_OK)
         }
 
+    private val notificationPermissionLauncher: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            viewModel.onNotificationPermissionResult(granted)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLogger.i("App Starting...")
@@ -446,6 +482,12 @@ class MainActivity : AppCompatActivity() {
         val gateway = object : PermissionGateway {
             override fun launchVpnConsent(intent: Intent) {
                 vpnPermissionLauncher.launch(intent)
+            }
+
+            override fun launchNotificationPermission() {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
             }
         }
         val factory = MainViewModelFactory(applicationContext, repository, gateway)
