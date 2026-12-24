@@ -245,43 +245,40 @@ func runLogsWithFilter(ctx context.Context, out, errOut io.Writer, lines int, fo
 		return fmt.Errorf("--lines must be >= 0, got %d", lines)
 	}
 
-	cfg, appDir, err := loadAppConfigFn()
-	if err != nil {
-		return err
+	prof := loadCLIRuntime(nil, runtimeLoadOptions{resolveLogs: true})
+	if prof.configErr != nil {
+		return prof.configErr
+	}
+	if prof.logSrcErr != nil {
+		return fmt.Errorf("resolving default service log path: %w", prof.logSrcErr)
 	}
 
-	if resolved := config.ResolveLogFile(cfg, appDir); resolved != "" {
-		if err := tailLogFileFiltered(ctx, resolved, lines, follow, filter, out); err != nil {
+	switch prof.logSource.kind {
+	case logSourceFile:
+		if err := tailLogFileFiltered(ctx, prof.logSource.path, lines, follow, filter, out); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("log file %s does not exist yet; start snirect (or run 'snirect service install') or update 'logfile' in config.toml", resolved)
+				return fmt.Errorf("log file %s does not exist yet; start snirect (or run 'snirect service install') or update 'logfile' in config.toml", prof.logSource.path)
 			}
 			return err
 		}
 		return nil
-	}
-
-	switch cliGOOS() {
-	case "linux":
+	case logSourceJournalctl:
 		if filter.isEmpty() {
 			return runJournalctlFn(ctx, lines, follow, out, errOut)
 		}
 		return runJournalctlFilteredFn(ctx, lines, follow, filter, out, errOut)
-	case "darwin", "windows":
-		defaultPath, err := defaultServiceLogPathFn()
-		if err != nil {
-			return fmt.Errorf("resolving default service log path: %w", err)
-		}
-		if defaultPath == "" {
-			return fmt.Errorf("no default service log path available; set 'logfile' in config.toml")
-		}
-		if err := tailLogFileFiltered(ctx, defaultPath, lines, follow, filter, out); err != nil {
+	case logSourceServiceLog:
+		if err := tailLogFileFiltered(ctx, prof.logSource.path, lines, follow, filter, out); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("service log file %s does not exist yet; run 'snirect service install' to start the background service, or set 'logfile' in config.toml", defaultPath)
+				return fmt.Errorf("service log file %s does not exist yet; run 'snirect service install' to start the background service, or set 'logfile' in config.toml", prof.logSource.path)
 			}
 			return err
 		}
 		return nil
 	default:
+		if cliGOOS() == "darwin" || cliGOOS() == "windows" {
+			return fmt.Errorf("no default service log path available; set 'logfile' in config.toml")
+		}
 		return fmt.Errorf("no default service log source on %s; set 'logfile' in config.toml", cliGOOS())
 	}
 }
