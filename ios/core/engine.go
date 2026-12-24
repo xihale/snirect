@@ -69,15 +69,23 @@ type iosRuleReloadConfig struct {
 	CustomRulesPath *string  `json:"custom_rules_path,omitempty"`
 	CustomRulesJSON *string  `json:"custom_rules_json,omitempty"`
 	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
+	RuleUpdateURLs  []string `json:"rule_update_urls,omitempty"`
+}
+
+type ruleReloadResponse struct {
+	OK           bool     `json:"ok"`
+	MatchDomains []string `json:"match_domains,omitempty"`
+	Error        string   `json:"error,omitempty"`
 }
 
 type ruleSyncResponse struct {
-	OK         bool   `json:"ok"`
-	SourceURL  string `json:"source_url,omitempty"`
-	HostsCount int    `json:"hosts_count,omitempty"`
-	AlterCount int    `json:"alter_count,omitempty"`
-	Changed    bool   `json:"changed,omitempty"`
-	Error      string `json:"error,omitempty"`
+	OK           bool     `json:"ok"`
+	SourceURL    string   `json:"source_url,omitempty"`
+	HostsCount   int      `json:"hosts_count,omitempty"`
+	AlterCount   int      `json:"alter_count,omitempty"`
+	Changed      bool     `json:"changed,omitempty"`
+	MatchDomains []string `json:"match_domains,omitempty"`
+	Error        string   `json:"error,omitempty"`
 }
 
 type startProxyResponse struct {
@@ -766,13 +774,15 @@ func (e *coreEngine) reloadRules(configJSON string) string {
 	customPath := e.customRulesPath
 	customJSON := e.customRulesJSON
 	excludes := append([]string(nil), e.excludeDomains...)
+	updateURLs := append([]string(nil), e.ruleUpdateURLs...)
 	activeRules := e.rules
+	hookDomainsFn := e.hookDomains
 	e.mu.Unlock()
 
 	if trimmed := strings.TrimSpace(configJSON); trimmed != "" {
 		var payload iosRuleReloadConfig
 		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
-			return mustMarshalJSON(simpleResponse{OK: false, Error: fmt.Sprintf("invalid reload rules JSON: %v", err)})
+			return mustMarshalJSON(ruleReloadResponse{OK: false, Error: fmt.Sprintf("invalid reload rules JSON: %v", err)})
 		}
 		if payload.CustomRulesPath != nil {
 			customPath = *payload.CustomRulesPath
@@ -783,12 +793,23 @@ func (e *coreEngine) reloadRules(configJSON string) string {
 		if payload.ExcludeDomains != nil {
 			excludes = append([]string(nil), payload.ExcludeDomains...)
 		}
+		if payload.RuleUpdateURLs != nil {
+			updateURLs = append([]string(nil), payload.RuleUpdateURLs...)
+		}
 	}
 
 	opts := e.buildRuleLoadOptions(dataDir, customPath, customJSON, excludes)
 	next, err := rules.LoadLayered(opts)
 	if err != nil {
-		return mustMarshalJSON(simpleResponse{OK: false, Error: err.Error()})
+		return mustMarshalJSON(ruleReloadResponse{OK: false, Error: err.Error()})
+	}
+
+	if hookDomainsFn == nil {
+		hookDomainsFn = proxy.HookDomains
+	}
+	matchDomains := buildMatchDomains(next, hookDomainsFn())
+	if len(matchDomains) == 0 {
+		return mustMarshalJSON(ruleReloadResponse{OK: false, Error: "exported match domain list is empty"})
 	}
 
 	if activeRules != nil {
@@ -799,13 +820,15 @@ func (e *coreEngine) reloadRules(configJSON string) string {
 	e.customRulesPath = customPath
 	e.customRulesJSON = customJSON
 	e.excludeDomains = excludes
+	e.ruleUpdateURLs = updateURLs
+	e.matchDomains = matchDomains
 	e.mu.Unlock()
 
 	// Release temporary parse buffers promptly to stay well under iOS's 24 MiB cap.
 	runtime.GC()
 
-	logger.Control().Info("iOS rules reloaded")
-	return mustMarshalJSON(simpleResponse{OK: true})
+	logger.Control().Info("iOS rules reloaded", "match_domains", len(matchDomains))
+	return mustMarshalJSON(ruleReloadResponse{OK: true, MatchDomains: matchDomains})
 }
 
 func (e *coreEngine) syncRules(urlsJSON string) string {
@@ -845,19 +868,22 @@ func (e *coreEngine) syncRules(urlsJSON string) string {
 	}
 
 	// Hot-reload active ruleset in-place if running.
-	if reloadRaw := e.reloadRules(""); strings.Contains(reloadRaw, `"ok":false`) {
-		var sr simpleResponse
-		_ = json.Unmarshal([]byte(reloadRaw), &sr)
-		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: sr.Error})
+	var rr ruleReloadResponse
+	if err := json.Unmarshal([]byte(e.reloadRules("")), &rr); err != nil {
+		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: fmt.Sprintf("parse reload response: %v", err)})
+	}
+	if !rr.OK {
+		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: rr.Error})
 	}
 
 	logger.Control().Info("iOS upstream rules synced", "source", res.SourceURL, "hosts", res.HostsCount)
 	return mustMarshalJSON(ruleSyncResponse{
-		OK:         true,
-		SourceURL:  res.SourceURL,
-		HostsCount: res.HostsCount,
-		AlterCount: res.AlterCount,
-		Changed:    res.Changed,
+		OK:           true,
+		SourceURL:    res.SourceURL,
+		HostsCount:   res.HostsCount,
+		AlterCount:   res.AlterCount,
+		Changed:      res.Changed,
+		MatchDomains: rr.MatchDomains,
 	})
 }
 

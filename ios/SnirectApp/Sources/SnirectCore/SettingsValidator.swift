@@ -43,6 +43,20 @@ public struct BypassDomainValidationResult: Equatable, Sendable {
     }
 }
 
+public struct RuleFieldValidationResult: Equatable, Sendable {
+    public let isValid: Bool
+    public let normalized: String?
+    public let errorMessage: String?
+
+    public static func valid(_ normalized: String) -> RuleFieldValidationResult {
+        RuleFieldValidationResult(isValid: true, normalized: normalized, errorMessage: nil)
+    }
+
+    public static func invalid(_ message: String) -> RuleFieldValidationResult {
+        RuleFieldValidationResult(isValid: false, normalized: nil, errorMessage: message)
+    }
+}
+
 public enum SettingsValidator {
     public static var dnsFormatHint: String {
         dnsFormatHint(locale: AppLanguagePreference.resolvedLocale)
@@ -274,6 +288,154 @@ public enum SettingsValidator {
         return result
     }
 
+    /// Validates a rule host or wildcard pattern in alignment with `rules.ValidatePattern` (`internal/rules/layers.go`).
+    public static func validateRuleHostPattern(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> RuleFieldValidationResult {
+        let normalized = normalizeRuleHost(raw)
+        guard !normalized.isEmpty else {
+            return .invalid(CoreL10n.string("validator.rule.patternEmpty", locale: locale))
+        }
+        if normalized.contains("://")
+            || normalized.rangeOfCharacter(from: CharacterSet(charactersIn: " \t\r\n/\\:?#@")) != nil
+        {
+            return .invalid(CoreL10n.string("validator.rule.patternDisallowedSyntax", locale: locale))
+        }
+        if normalized == "*" || normalized == "*." {
+            return .invalid(CoreL10n.string("validator.rule.patternWildcardNeedsSuffix", locale: locale))
+        }
+        let body: String
+        if normalized.hasPrefix("*.") {
+            body = String(normalized.dropFirst(2))
+        } else if normalized.hasPrefix("*") {
+            body = String(normalized.dropFirst(1))
+        } else {
+            body = normalized
+        }
+        if body.isEmpty || body.contains("*") {
+            return .invalid(CoreL10n.string("validator.rule.patternSingleLeadingWildcard", locale: locale))
+        }
+        for scalar in body.unicodeScalars {
+            guard isRuleHostScalar(scalar) else {
+                return .invalid(CoreL10n.format("validator.rule.patternDisallowedChar", locale: locale, String(scalar)))
+            }
+        }
+        return .valid(normalized)
+    }
+
+    /// Validates an SNI override target in alignment with `rules.ValidateSNITarget` (`internal/rules/layers.go`).
+    /// An empty string is valid and instructs the proxy to strip SNI.
+    public static func validateSNITarget(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> RuleFieldValidationResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return .valid("")
+        }
+        if trimmed.contains("://")
+            || trimmed.rangeOfCharacter(from: CharacterSet(charactersIn: " \t\r\n/\\:?#*")) != nil
+        {
+            return .invalid(CoreL10n.string("validator.rule.sniInvalid", locale: locale))
+        }
+        let normalized = normalizeRuleHost(trimmed)
+        guard !normalized.isEmpty else {
+            return .invalid(CoreL10n.string("validator.rule.sniInvalid", locale: locale))
+        }
+        for scalar in normalized.unicodeScalars {
+            guard isRuleHostScalar(scalar) else {
+                return .invalid(CoreL10n.format("validator.rule.sniDisallowedChar", locale: locale, String(scalar)))
+            }
+        }
+        return .valid(normalized)
+    }
+
+    /// Validates a host mapping target (IPv4, IPv6, or hostname) in alignment with `rules.ValidateHostTarget`.
+    public static func validateHostTarget(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> RuleFieldValidationResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .invalid(CoreL10n.string("validator.rule.hostTargetEmpty", locale: locale))
+        }
+        if trimmed.contains("://")
+            || trimmed.rangeOfCharacter(from: CharacterSet(charactersIn: " \t\r\n/\\?#")) != nil
+        {
+            return .invalid(CoreL10n.string("validator.rule.hostTargetInvalid", locale: locale))
+        }
+        if isValidIPv4(trimmed) {
+            return .valid(trimmed)
+        }
+        let unbracketed = stripIPv6Brackets(trimmed)
+        if isValidIPv6(unbracketed) {
+            return .valid(unbracketed.lowercased())
+        }
+        if trimmed.contains(":") {
+            return .invalid(CoreL10n.string("validator.rule.hostTargetInvalid", locale: locale))
+        }
+        let normalized = normalizeRuleHost(trimmed)
+        guard !normalized.isEmpty, !normalized.contains("*") else {
+            return .invalid(CoreL10n.string("validator.rule.hostTargetInvalid", locale: locale))
+        }
+        for scalar in normalized.unicodeScalars {
+            guard isRuleHostScalar(scalar) else {
+                return .invalid(CoreL10n.format("validator.rule.hostTargetDisallowedChar", locale: locale, String(scalar)))
+            }
+        }
+        return .valid(normalized)
+    }
+
+    /// Validates an upstream rule update URL (`https://` or `http://` with a valid host).
+    public static func validateRuleUpdateURL(
+        _ raw: String,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) -> RuleFieldValidationResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .invalid(CoreL10n.string("validator.rule.urlEmpty", locale: locale))
+        }
+        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+            || trimmed.rangeOfCharacter(from: .controlCharacters) != nil
+        {
+            return .invalid(CoreL10n.string("validator.rule.urlWhitespace", locale: locale))
+        }
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = components.host,
+              !host.isEmpty
+        else {
+            return .invalid(CoreL10n.string("validator.rule.urlInvalid", locale: locale))
+        }
+        if let port = components.port, !(1...65535).contains(port) {
+            return .invalid(CoreL10n.string("validator.dns.portRange", locale: locale))
+        }
+        let bareHost = stripIPv6Brackets(host)
+        guard isValidIPv4(bareHost) || isValidIPv6(bareHost) || isValidDomain(bareHost) else {
+            return .invalid(CoreL10n.string("validator.rule.urlInvalidHost", locale: locale))
+        }
+        return .valid(trimmed)
+    }
+
+    internal static func normalizeRuleHost(_ raw: String) -> String {
+        var result = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while result.hasSuffix(".") {
+            result.removeLast()
+        }
+        return result
+    }
+
+    private static func isRuleHostScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (v >= 0x61 && v <= 0x7A) // a-z
+            || (v >= 0x30 && v <= 0x39) // 0-9
+            || v == 0x2E // .
+            || v == 0x2D // -
+            || v == 0x5F // _
+    }
+
     // MARK: - Private Helpers
 
     private static func validateDoHURL(_ raw: String, locale: Locale) -> DNSValidationResult {
@@ -342,19 +504,19 @@ public enum SettingsValidator {
         return true
     }
 
-    private static func stripIPv6Brackets(_ host: String) -> String {
+    internal static func stripIPv6Brackets(_ host: String) -> String {
         if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
             return String(host.dropFirst().dropLast())
         }
         return host
     }
 
-    private static func isValidIPv4(_ host: String) -> Bool {
+    internal static func isValidIPv4(_ host: String) -> Bool {
         var addr = in_addr()
         return host.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
     }
 
-    private static func isValidIPv6(_ host: String) -> Bool {
+    internal static func isValidIPv6(_ host: String) -> Bool {
         var addr = in6_addr()
         return host.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
     }
