@@ -4257,13 +4257,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Exported files include only network and DNS preferences, never your Root CA private key or logs."
+            "value": "Exports include network, DNS, and bypass rules. Root CA keys and logs are excluded."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导出文件仅包含网络与解析偏好设置，不包含 Root CA 私钥或日志。"
+            "value": "导出文件包含网络、解析与绕过规则设置，不包含 Root CA 私钥或日志。"
           }
         }
       }

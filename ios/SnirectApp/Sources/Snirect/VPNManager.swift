@@ -150,7 +150,6 @@ final class VPNManager: ObservableObject {
     @Published private(set) var proxyStatus: ProxyStatus = ProxyStatus()
     @Published private(set) var hasReceivedProxyStatus: Bool = false
     @Published private(set) var lastDisconnectError: String?
-    @Published private(set) var logsText: String = ""
     @Published private(set) var logEntries: [LogEntry] = []
     @Published private(set) var certServerURL: String?
     typealias CATrustEvaluator = @Sendable () -> CATrustStatus
@@ -158,6 +157,7 @@ final class VPNManager: ObservableObject {
     typealias TunnelStopHandler = @MainActor () async throws -> Void
     typealias TunnelManagerProvider = @MainActor () async throws -> TunnelManagerControlling
     typealias ProviderMessageSender = @MainActor (_ command: String) async -> Data?
+    typealias LocalClearLogsHandler = @Sendable () -> Void
     typealias LocalReloadRulesHandler = @Sendable (_ configJSON: String) -> RuleReloadResult
     typealias LocalSyncRulesHandler = @Sendable (_ urls: [String]) -> RuleSyncResult
     typealias LocalResetUpstreamRulesHandler = @Sendable () -> RuleReloadResult
@@ -182,6 +182,7 @@ final class VPNManager: ObservableObject {
     private let tunnelManagerProvider: TunnelManagerProvider?
     private var injectedTunnelManager: TunnelManagerControlling?
     private let providerMessageSender: ProviderMessageSender?
+    private let localClearLogsHandler: LocalClearLogsHandler
     private let localReloadRulesHandler: LocalReloadRulesHandler
     private let localSyncRulesHandler: LocalSyncRulesHandler
     private let localResetUpstreamRulesHandler: LocalResetUpstreamRulesHandler
@@ -193,6 +194,7 @@ final class VPNManager: ObservableObject {
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var pollTask: Task<Void, Never>?
+    private var inFlightLogFetchTask: Task<Void, Never>?
     private var onDemandSyncTask: Task<Void, Never>?
     private var wirelessProbeTask: Task<Void, Never>?
     private var certServerExpiryTask: Task<Void, Never>?
@@ -201,10 +203,17 @@ final class VPNManager: ObservableObject {
     private var isLogsVisible: Bool = false
     private var isUserInitiatedDisconnect: Bool = false
     private var isExpectingConnection: Bool = false
+    private var userRefreshCount: Int = 0
     private var lastLogSeq: UInt64 = 0
     private var lastLogGeneration: UInt64 = 0
     private var hasLogCursor: Bool = false
     private var nextLogEntryID: Int = 0
+    private var logFetchEpoch: UInt64 = 0
+
+    private enum DecodedLogDeltaResult: Sendable {
+        case stale
+        case apply(delta: LogDelta, parsedEntries: [LogEntry])
+    }
 
     private static let maxCachedLogEntries = 500
     private static let logPollIntervalSeconds: Double = 5.0
@@ -240,6 +249,10 @@ final class VPNManager: ObservableObject {
         initialSettings: SnirectSettings? = nil,
         settingsDefaults: UserDefaults? = nil,
         providerMessageSender: ProviderMessageSender? = nil,
+        localClearLogsHandler: @escaping LocalClearLogsHandler = {
+            SnirectCoreBridge.configureSharedDataDir()
+            SnirectCoreBridge.clearLogs()
+        },
         localReloadRulesHandler: @escaping LocalReloadRulesHandler = { configJSON in
             SnirectCoreBridge.configureSharedDataDir()
             return SnirectCoreBridge.reloadRules(configJSON: configJSON)
@@ -270,6 +283,7 @@ final class VPNManager: ObservableObject {
         self.tunnelManagerProvider = tunnelManagerProvider
         self.injectedTunnelManager = existingTunnelManager
         self.providerMessageSender = providerMessageSender
+        self.localClearLogsHandler = localClearLogsHandler
         self.localReloadRulesHandler = localReloadRulesHandler
         self.localSyncRulesHandler = localSyncRulesHandler
         self.localResetUpstreamRulesHandler = localResetUpstreamRulesHandler
@@ -328,6 +342,7 @@ final class VPNManager: ObservableObject {
         }
         cellularDataStateProvider.onRestrictedStateDidUpdate = nil
         pollTask?.cancel()
+        inFlightLogFetchTask?.cancel()
         onDemandSyncTask?.cancel()
         wirelessProbeTask?.cancel()
         certServerExpiryTask?.cancel()
@@ -730,6 +745,9 @@ final class VPNManager: ObservableObject {
         appliedSettings = applied
     }
 
+    private var hasTunnelIPCChannel: Bool {
+        providerMessageSender != nil || (manager?.connection is NETunnelProviderSession)
+    }
     private func sendTunnelCommand(_ command: String, timeoutSeconds: TimeInterval? = nil) async -> Data? {
         if let providerMessageSender {
             guard let timeoutSeconds, timeoutSeconds > 0 else {
@@ -826,6 +844,10 @@ final class VPNManager: ObservableObject {
             return lines
         }
         return Array(lines.suffix(maxLines))
+    }
+
+    func exportLogsText() -> String {
+        logEntries.map(\.rawLine).joined(separator: "\n")
     }
 
     func exportSettingsBackupData() throws -> Data {
@@ -1041,19 +1063,20 @@ final class VPNManager: ObservableObject {
     }
 
     func clearLogs() async {
-        if let session = manager?.connection as? NETunnelProviderSession,
-           vpnStatus == .connected
-        {
-            _ = await sendProviderMessage("clearLogs", session: session)
-        }
-        await Task.detached(priority: .utility) {
-            SnirectCoreBridge.configureSharedDataDir()
-            SnirectCoreBridge.clearLogs()
-        }.value
+        invalidateInFlightLogFetch()
         resetLogCursor()
-        if !logsText.isEmpty {
-            logsText = ""
+        if !logEntries.isEmpty {
+            logEntries = []
         }
+        if vpnStatus == .connected && hasTunnelIPCChannel {
+            _ = await sendTunnelCommand("clearLogs")
+        }
+        let clearHandler = localClearLogsHandler
+        await Task.detached(priority: .utility) {
+            clearHandler()
+        }.value
+        invalidateInFlightLogFetch()
+        resetLogCursor()
         if !logEntries.isEmpty {
             logEntries = []
         }
@@ -1207,17 +1230,17 @@ final class VPNManager: ObservableObject {
 
     func refreshStatus(includeLogs: Bool, isUserInitiated: Bool = false) async {
         if isUserInitiated {
+            userRefreshCount += 1
             isRefreshing = true
         }
         defer {
             if isUserInitiated {
-                isRefreshing = false
+                userRefreshCount = max(0, userRefreshCount - 1)
+                isRefreshing = userRefreshCount > 0
             }
         }
 
-        guard let session = manager?.connection as? NETunnelProviderSession,
-              vpnStatus == .connected
-        else {
+        guard vpnStatus == .connected, hasTunnelIPCChannel else {
             if vpnStatus != .connected {
                 let emptyStatus = ProxyStatus()
                 if proxyStatus != emptyStatus {
@@ -1225,12 +1248,12 @@ final class VPNManager: ObservableObject {
                 }
             }
             if includeLogs {
-                await fetchFallbackLogs()
+                await refreshLogs()
             }
             return
         }
 
-        if let statusData = await sendProviderMessage("status", session: session),
+        if let statusData = await sendTunnelCommand("status"),
            let decoded = try? JSONDecoder().decode(ProxyStatus.self, from: statusData)
         {
             if proxyStatus != decoded {
@@ -1242,46 +1265,105 @@ final class VPNManager: ObservableObject {
         }
 
         if includeLogs {
-            await fetchLogs(session: session)
+            await refreshLogs()
         }
     }
 
     private func refreshLogs() async {
-        guard let session = manager?.connection as? NETunnelProviderSession,
-              vpnStatus == .connected
-        else {
-            await fetchFallbackLogs()
+        if let existingTask = inFlightLogFetchTask {
+            await existingTask.value
             return
         }
-        await fetchLogs(session: session)
+
+        let epoch = logFetchEpoch
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performLogFetch(epoch: epoch)
+        }
+        inFlightLogFetchTask = task
+        await task.value
+        if inFlightLogFetchTask == task {
+            inFlightLogFetchTask = nil
+        }
     }
 
-    private func fetchLogs(session: NETunnelProviderSession) async {
+    private func performLogFetch(epoch: UInt64) async {
+        guard epoch == logFetchEpoch, !Task.isCancelled else { return }
+
+        guard vpnStatus == .connected, hasTunnelIPCChannel else {
+            await fetchFallbackLogs(epoch: epoch)
+            return
+        }
+
         let afterSeq = hasLogCursor ? lastLogSeq : 0
-        if let deltaData = await sendProviderMessage("logs:\(afterSeq)", session: session),
-           let delta = try? JSONDecoder().decode(LogDelta.self, from: deltaData)
-        {
-            applyLogDelta(delta)
-            return
+        if let deltaData = await sendTunnelCommand("logs:\(afterSeq)") {
+            guard epoch == logFetchEpoch, !Task.isCancelled else { return }
+
+            let snapshotHasCursor = hasLogCursor
+            let snapshotGeneration = lastLogGeneration
+            let snapshotSeq = lastLogSeq
+            let snapshotNextID = nextLogEntryID
+
+            let decodedResult = await Task.detached(priority: .userInitiated) { () -> DecodedLogDeltaResult? in
+                guard let delta = try? JSONDecoder().decode(LogDelta.self, from: deltaData) else {
+                    return nil
+                }
+                let generationChanged = snapshotHasCursor && delta.generation != snapshotGeneration
+                let shouldReset = !snapshotHasCursor || delta.reset || generationChanged
+                if !shouldReset && delta.generation == snapshotGeneration && delta.nextSeq <= snapshotSeq {
+                    return .stale
+                }
+                let startingID = shouldReset ? 0 : snapshotNextID
+                let parsed = LogParser.parseLines(delta.lines, startingID: startingID)
+                return .apply(delta: delta, parsedEntries: parsed)
+            }.value
+
+            guard epoch == logFetchEpoch, !Task.isCancelled else { return }
+
+            if let decodedResult {
+                switch decodedResult {
+                case .stale:
+                    return
+                case let .apply(delta, parsedEntries):
+                    applyLogDelta(delta, parsedEntries: parsedEntries)
+                    return
+                }
+            }
         }
 
-        if let logsData = await sendProviderMessage("logs", session: session),
-           let text = String(data: logsData, encoding: .utf8),
-           !text.isEmpty
-        {
-            resetLogCursor()
-            updateLogs(text)
-        } else {
-            await fetchFallbackLogs()
+        guard epoch == logFetchEpoch, !Task.isCancelled else { return }
+
+        if let logsData = await sendTunnelCommand("logs") {
+            guard epoch == logFetchEpoch, !Task.isCancelled else { return }
+
+            let parsed = await Task.detached(priority: .utility) { () -> [LogEntry]? in
+                guard let text = String(data: logsData, encoding: .utf8), !text.isEmpty else {
+                    return nil
+                }
+                return LogParser.parse(text)
+            }.value
+
+            guard epoch == logFetchEpoch, !Task.isCancelled else { return }
+
+            if let parsed {
+                resetLogCursor()
+                applyParsedFallbackLogs(parsed)
+                return
+            }
         }
+
+        await fetchFallbackLogs(epoch: epoch)
     }
 
-    private func fetchFallbackLogs() async {
-        let fallback = await Task.detached(priority: .utility) {
-            SnirectCoreBridge.readFallbackTunnelLog(maxLines: 250)
+    private func fetchFallbackLogs(epoch: UInt64) async {
+        let reader = fallbackLogReader
+        let parsed = await Task.detached(priority: .utility) { () -> [LogEntry] in
+            let fallback = reader(250)
+            return LogParser.parse(fallback)
         }.value
+        guard epoch == logFetchEpoch, !Task.isCancelled else { return }
         resetLogCursor()
-        updateLogs(fallback)
+        applyParsedFallbackLogs(parsed)
     }
 
     // MARK: - Private
@@ -1358,28 +1440,42 @@ final class VPNManager: ObservableObject {
         return task
     }
 
+    private func invalidateInFlightLogFetch() {
+        logFetchEpoch &+= 1
+        inFlightLogFetchTask?.cancel()
+        inFlightLogFetchTask = nil
+    }
+
     private func resetLogCursor() {
+        logFetchEpoch &+= 1
         lastLogSeq = 0
         lastLogGeneration = 0
         hasLogCursor = false
         nextLogEntryID = 0
     }
 
-    private func applyLogDelta(_ delta: LogDelta) {
+    func applyLogDelta(_ delta: LogDelta, parsedEntries: [LogEntry]? = nil) {
         let generationChanged = hasLogCursor && delta.generation != lastLogGeneration
         let shouldReset = !hasLogCursor || delta.reset || generationChanged
+
+        if !shouldReset && delta.generation == lastLogGeneration && delta.nextSeq <= lastLogSeq {
+            return
+        }
 
         lastLogSeq = delta.nextSeq
         lastLogGeneration = delta.generation
         hasLogCursor = true
 
         if shouldReset {
-            let parsed = LogParser.parseLines(delta.lines, startingID: 0)
-            nextLogEntryID = parsed.count
-            let joined = parsed.map(\.rawLine).joined(separator: "\n")
-            if joined != logsText {
-                logsText = joined
+            let parsed: [LogEntry]
+            if let parsedEntries,
+               parsedEntries.isEmpty || parsedEntries.first?.id == 0
+            {
+                parsed = parsedEntries
+            } else {
+                parsed = LogParser.parseLines(delta.lines, startingID: 0)
             }
+            nextLogEntryID = parsed.count
             if parsed != logEntries {
                 logEntries = parsed
             }
@@ -1388,7 +1484,14 @@ final class VPNManager: ObservableObject {
 
         guard !delta.lines.isEmpty else { return }
 
-        let appended = LogParser.parseLines(delta.lines, startingID: nextLogEntryID)
+        let appended: [LogEntry]
+        if let parsedEntries,
+           parsedEntries.isEmpty || parsedEntries.first?.id == nextLogEntryID
+        {
+            appended = parsedEntries
+        } else {
+            appended = LogParser.parseLines(delta.lines, startingID: nextLogEntryID)
+        }
         guard !appended.isEmpty else { return }
         nextLogEntryID += appended.count
 
@@ -1396,25 +1499,15 @@ final class VPNManager: ObservableObject {
         combined.append(contentsOf: appended)
         if combined.count > Self.maxCachedLogEntries {
             combined.removeFirst(combined.count - Self.maxCachedLogEntries)
-            logEntries = combined
-            logsText = combined.map(\.rawLine).joined(separator: "\n")
-        } else {
-            logEntries = combined
-            let appendedText = appended.map(\.rawLine).joined(separator: "\n")
-            if logsText.isEmpty {
-                logsText = appendedText
-            } else {
-                logsText += "\n" + appendedText
-            }
         }
+        logEntries = combined
     }
 
-    private func updateLogs(_ raw: String) {
-        guard raw != logsText else { return }
-        let parsed = LogParser.parse(raw)
+    private func applyParsedFallbackLogs(_ parsed: [LogEntry]) {
         nextLogEntryID = parsed.count
-        logsText = raw
-        logEntries = parsed
+        if parsed != logEntries {
+            logEntries = parsed
+        }
     }
 
     private func syncManagerStatus() async {
@@ -1557,6 +1650,7 @@ final class VPNManager: ObservableObject {
                 if proxyStatus != emptyStatus {
                     proxyStatus = emptyStatus
                 }
+                invalidateInFlightLogFetch()
                 resetLogCursor()
 
                 let wasUserInitiated = isUserInitiatedDisconnect
