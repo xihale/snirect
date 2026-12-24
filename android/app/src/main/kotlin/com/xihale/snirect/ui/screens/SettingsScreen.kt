@@ -11,6 +11,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Bolt
@@ -373,32 +374,16 @@ fun SettingsScreen(
                     showChevron = true,
                     onClick = { navController.navigate("dns") }
                 )
+            }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
-
+            // 5. TROUBLESHOOTING GROUP
+            SettingsGroup(title = stringResource(R.string.group_troubleshooting)) {
                 SettingsTile(
                     icon = Icons.Outlined.NetworkCheck,
                     title = stringResource(R.string.diagnostics_title),
                     subtitle = stringResource(R.string.diagnostics_subtitle),
                     showChevron = true,
                     onClick = { navController.navigate("diagnostics") }
-                )
-            }
-
-            // 5. ADVANCED GROUP
-            SettingsGroup(title = stringResource(R.string.group_advanced)) {
-                SettingsTile(
-                    icon = Icons.Outlined.Compress,
-                    title = stringResource(R.string.setting_mtu),
-                    subtitle = "$mtu ${stringResource(R.string.label_bytes)}",
-                    trailing = {
-                        Icon(
-                            imageVector = Icons.Outlined.Edit,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    },
-                    onClick = { showMtuDialog = true }
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
@@ -420,7 +405,24 @@ fun SettingsScreen(
                 )
             }
 
-            // 6. BACKUP & RESET GROUP
+            // 6. ADVANCED GROUP
+            SettingsGroup(title = stringResource(R.string.group_advanced)) {
+                SettingsTile(
+                    icon = Icons.Outlined.Compress,
+                    title = stringResource(R.string.setting_mtu),
+                    subtitle = "$mtu ${stringResource(R.string.label_bytes)}",
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.Outlined.Edit,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    onClick = { showMtuDialog = true }
+                )
+            }
+
+            // 7. BACKUP & RESET GROUP
             SettingsGroup(title = stringResource(R.string.group_backup_reset)) {
                 SettingsTile(
                     icon = Icons.Outlined.UploadFile,
@@ -449,7 +451,7 @@ fun SettingsScreen(
                 )
             }
 
-            // 7. ABOUT GROUP — version, source, and update checks. The
+            // 8. ABOUT GROUP — version, source, and update checks. The
             // manual check also refreshes lastUpdateCheck, keeping the
             // next silent auto-check one full interval away.
             SettingsGroup(title = stringResource(R.string.group_about)) {
@@ -465,6 +467,14 @@ fun SettingsScreen(
                     icon = Icons.Outlined.Code,
                     title = stringResource(R.string.about_source_code),
                     subtitle = SOURCE_URL.removePrefix("https://"),
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    },
                     onClick = { openInBrowser(context, SOURCE_URL) }
                 )
 
