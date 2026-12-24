@@ -115,3 +115,17 @@ jobs:
       - name: Run Android Unit Tests
         working-directory: android
         run: ./gradlew testDebugUnitTest
+
+      - name: Run Android Lint
+        id: android-lint
+        working-directory: android
+        run: ./gradlew lintDebug
+
+      - name: Upload Android Lint reports
+        if: failure() && steps.android-lint.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-lint-reports
+          path: android/app/build/reports/lint-results-*
+          if-no-files-found: ignore
+          retention-days: 7
