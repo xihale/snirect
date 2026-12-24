@@ -138,7 +138,11 @@ func renderStatusTo(w io.Writer, v statusView) {
 			label := fmt.Sprintf("%-11s", store.Name+":")
 			switch store.State {
 			case sysproxy.TrustInstalled:
-				fmt.Fprintf(w, "  %s %sinstalled%s\n", label, c(color.Green), c(color.Reset))
+				detail := ""
+				if store.Detail != "" {
+					detail = fmt.Sprintf(" (%s)", store.Detail)
+				}
+				fmt.Fprintf(w, "  %s %sinstalled%s%s\n", label, c(color.Green), c(color.Reset), detail)
 			case sysproxy.TrustUnknown:
 				detail := ""
 				if store.Detail != "" {
@@ -159,6 +163,15 @@ func renderStatusTo(w io.Writer, v statusView) {
 					hint = fmt.Sprintf("  → %s", store.FixHint)
 				}
 				fmt.Fprintf(w, "  %s %snot installed%s%s%s\n", label, c(color.Red), c(color.Reset), detail, hint)
+			}
+			if shouldShowSubStores(store) {
+				for _, sub := range store.SubStores {
+					subDetail := ""
+					if sub.Detail != "" {
+						subDetail = fmt.Sprintf(" (%s)", sub.Detail)
+					}
+					fmt.Fprintf(w, "    - %s: %s%s\n", sub.Name, sub.State, subDetail)
+				}
 			}
 		}
 	}
