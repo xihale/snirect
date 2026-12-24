@@ -494,53 +494,291 @@
         }
       }
     },
-    "rules.summary.builtin": {
+    "onDemand.interface.any.name": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Built-in"
+            "value": "Any Network"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "内置规则"
+            "value": "任意网络"
           }
         }
       }
     },
-    "rules.summary.count.one": {
+    "onDemand.interface.any.subtitle": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld custom"
+            "value": "Keep Snirect active on both Wi-Fi and cellular networks."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld 条自定义"
+            "value": "在 Wi-Fi 和蜂窝网络下均自动保持连接。"
           }
         }
       }
     },
-    "rules.summary.count.other": {
+    "onDemand.interface.cellularOnly.name": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld custom"
+            "value": "Cellular Only"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld 条自定义"
+            "value": "仅蜂窝网络"
+          }
+        }
+      }
+    },
+    "onDemand.interface.cellularOnly.subtitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activate only on cellular and disconnect on Wi-Fi networks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在蜂窝网络下自动连接，连接 Wi-Fi 时自动断开。"
+          }
+        }
+      }
+    },
+    "onDemand.interface.wifiOnly.name": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi Only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅 Wi-Fi"
+          }
+        }
+      }
+    },
+    "onDemand.interface.wifiOnly.subtitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activate only on Wi-Fi and disconnect on cellular networks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在 Wi-Fi 下自动连接，切换至蜂窝网络时自动断开。"
+          }
+        }
+      }
+    },
+    "onDemand.ssidMode.any.name": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Any SSID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任意 Wi-Fi"
+          }
+        }
+      }
+    },
+    "onDemand.ssidMode.any.subtitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apply to all Wi-Fi networks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对所有 Wi-Fi 网络生效。"
+          }
+        }
+      }
+    },
+    "onDemand.ssidMode.exceptSpecific.name": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Except Specific SSIDs"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "排除指定 Wi-Fi"
+          }
+        }
+      }
+    },
+    "onDemand.ssidMode.exceptSpecific.subtitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect automatically on the listed Wi-Fi networks and stay connected on all other Wi-Fi networks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在列表中的 Wi-Fi 下自动断开，其他 Wi-Fi 自动保持连接。"
+          }
+        }
+      }
+    },
+    "onDemand.ssidMode.onlySpecific.name": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only Specific SSIDs"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅指定 Wi-Fi"
+          }
+        }
+      }
+    },
+    "onDemand.ssidMode.onlySpecific.subtitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect only on the listed Wi-Fi networks and disconnect on all other Wi-Fi networks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在列表中的 Wi-Fi 下自动连接，其他 Wi-Fi 自动断开。"
+          }
+        }
+      }
+    },
+    "onDemand.summary.exceptSSID.one": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · Except %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · 排除 %lld 个"
+          }
+        }
+      }
+    },
+    "onDemand.summary.exceptSSID.other": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · Except %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · 排除 %lld 个"
+          }
+        }
+      }
+    },
+    "onDemand.summary.off": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        }
+      }
+    },
+    "onDemand.summary.onlySSID.one": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · %lld SSID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · 仅 %lld 个 Wi-Fi"
+          }
+        }
+      }
+    },
+    "onDemand.summary.onlySSID.other": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · %lld SSIDs"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · 仅 %lld 个 Wi-Fi"
           }
         }
       }
@@ -1055,6 +1293,210 @@
         }
       }
     },
+    "tunnel.error.caNotGenerated": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Root CA is not generated yet. Open Snirect to install and trust the Root CA before connecting."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根证书尚未生成。请先打开 Snirect 安装并信任根证书后再连接。"
+          }
+        }
+      }
+    },
+    "tunnel.error.caUntrusted": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Root CA is not trusted yet. Open Snirect and enable full trust for the Snirect Root CA in iOS Settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根证书尚未信任。请先打开 Snirect，并在 iOS 设置中启用对 Snirect 根证书的完全信任。"
+          }
+        }
+      }
+    },
+    "tunnel.error.loadFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to load VPN configuration: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载 VPN 配置失败：%@"
+          }
+        }
+      }
+    },
+    "tunnel.error.startFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to start Snirect tunnel: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动 Snirect 隧道失败：%@"
+          }
+        }
+      }
+    },
+    "tunnel.error.vpnNotConfigured": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VPN profile is not configured yet. Open Snirect and connect once to finish setup."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未配置 VPN 描述文件。请先打开 Snirect 并连接一次以完成初始化设置。"
+          }
+        }
+      }
+    },
+    "tunnel.state.connected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已连接"
+          }
+        }
+      }
+    },
+    "tunnel.state.connecting": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecting"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在连接"
+          }
+        }
+      }
+    },
+    "tunnel.state.disconnected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未连接"
+          }
+        }
+      }
+    },
+    "tunnel.state.disconnecting": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnecting"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在断开"
+          }
+        }
+      }
+    },
+    "rules.summary.builtin": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置规则"
+          }
+        }
+      }
+    },
+    "rules.summary.count.one": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld custom"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 条自定义"
+          }
+        }
+      }
+    },
+    "rules.summary.count.other": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld custom"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 条自定义"
+          }
+        }
+      }
+    },
     "validator.rule.emptyPayload": {
       "extractionState": "manual",
       "localizations": {
@@ -1374,6 +1816,91 @@
           "stringUnit": {
             "state": "translated",
             "value": "规则更新源地址不能包含空白或控制字符。"
+          }
+        }
+      }
+    },
+    "validator.ssid.controlCharacters": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi SSID cannot contain control characters or line breaks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi 名称不能包含控制字符或换行符。"
+          }
+        }
+      }
+    },
+    "validator.ssid.duplicate": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Wi-Fi SSID is already in the list."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该 Wi-Fi 名称已存在。"
+          }
+        }
+      }
+    },
+    "validator.ssid.empty": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi SSID cannot be empty."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi 名称不能为空。"
+          }
+        }
+      }
+    },
+    "validator.ssid.formatHint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter the exact Wi-Fi network name (SSID). Matching is case-sensitive and up to 32 UTF-8 bytes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入完整的 Wi-Fi 名称（SSID），区分大小写，最长 32 字节（UTF-8）。"
+          }
+        }
+      }
+    },
+    "validator.ssid.tooLong": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi SSID cannot exceed 32 UTF-8 bytes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wi-Fi 名称长度不能超过 32 字节（UTF-8）。"
           }
         }
       }

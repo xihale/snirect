@@ -112,6 +112,18 @@ struct SharedSettingsBackup: Codable, Equatable, Sendable {
 
 struct IOSSettingsBackup: Codable, Equatable, Sendable {
     let port: Int?
+    let onDemandEnabled: Bool?
+    let onDemandInterface: String?
+    let onDemandSSIDMode: String?
+    let onDemandSSIDs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case port
+        case onDemandEnabled = "on_demand_enabled"
+        case onDemandInterface = "on_demand_interface"
+        case onDemandSSIDMode = "on_demand_ssid_mode"
+        case onDemandSSIDs = "on_demand_ssids"
+    }
 }
 
 struct SettingsBackupPayload: Codable, Equatable, Sendable {
@@ -153,7 +165,11 @@ public enum SettingsBackupCodec {
                 ruleUpdateURLs: settings.ruleUpdateURLs
             ),
             ios: IOSSettingsBackup(
-                port: settings.port
+                port: settings.port,
+                onDemandEnabled: settings.onDemandEnabled,
+                onDemandInterface: settings.onDemandInterface.rawValue,
+                onDemandSSIDMode: settings.onDemandSSIDMode.rawValue,
+                onDemandSSIDs: settings.onDemandSSIDs
             )
         )
 
@@ -337,6 +353,48 @@ public enum SettingsBackupCodec {
                 }
                 next.port = validatedPort
                 restoredFields.append("代理端口（\(validatedPort == 0 ? "自动" : String(validatedPort))）")
+            }
+
+            if let onDemandEnabled = ios.onDemandEnabled {
+                next.onDemandEnabled = onDemandEnabled
+                restoredFields.append("按需连接（\(onDemandEnabled ? "开启" : "关闭")）")
+            }
+
+            if let rawInterface = ios.onDemandInterface {
+                guard let parsed = OnDemandInterface(backupRawValue: rawInterface) else {
+                    throw SettingsBackupError.invalidField(
+                        "按需连接网络类型「\(rawInterface)」无效，应为 any、wifiOnly 或 cellularOnly。"
+                    )
+                }
+                next.onDemandInterface = parsed
+                restoredFields.append("按需连接网络（\(parsed.displayName)）")
+            }
+
+            if let rawSSIDMode = ios.onDemandSSIDMode {
+                guard let parsed = OnDemandSSIDMode(backupRawValue: rawSSIDMode) else {
+                    throw SettingsBackupError.invalidField(
+                        "按需连接 Wi-Fi 规则「\(rawSSIDMode)」无效，应为 any、onlySpecific 或 exceptSpecific。"
+                    )
+                }
+                next.onDemandSSIDMode = parsed
+                restoredFields.append("按需连接 Wi-Fi 规则（\(parsed.displayName)）")
+            }
+
+            if let rawSSIDs = ios.onDemandSSIDs {
+                var validated: [String] = []
+                var seen: Set<String> = []
+                for entry in rawSSIDs {
+                    let result = SettingsValidator.validateSSID(entry, existingSSIDs: seen)
+                    guard result.isValid, let normalized = result.normalized else {
+                        throw SettingsBackupError.invalidField(
+                            "按需连接 Wi-Fi SSID「\(entry)」无效：\(result.errorMessage ?? "格式错误")"
+                        )
+                    }
+                    seen.insert(normalized)
+                    validated.append(normalized)
+                }
+                next.onDemandSSIDs = validated
+                restoredFields.append("按需连接 Wi-Fi SSID（\(validated.count) 项）")
             }
         }
 

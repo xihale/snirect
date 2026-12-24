@@ -10,13 +10,21 @@ final class SettingsBackupTests: XCTestCase {
             checkHostname: CheckHostnameMode.strict.rawValue,
             ipv6: true,
             logLevel: CoreLogLevel.debug.rawValue,
-            port: 8443
+            port: 8443,
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home Wi-Fi", "Office-5G"]
         )
 
         let data = try original.exportBackupData(exportedAt: Date(timeIntervalSince1970: 1_766_361_600))
         let jsonString = try XCTUnwrap(String(data: data, encoding: .utf8))
 
         XCTAssertTrue(jsonString.contains("\"schema_version\" : 1") || jsonString.contains("\"schema_version\":1"))
+        XCTAssertTrue(jsonString.contains("\"on_demand_enabled\""))
+        XCTAssertTrue(jsonString.contains("\"on_demand_interface\""))
+        XCTAssertTrue(jsonString.contains("\"on_demand_ssid_mode\""))
+        XCTAssertTrue(jsonString.contains("\"on_demand_ssids\""))
         XCTAssertFalse(jsonString.contains("ca.key"))
         XCTAssertFalse(jsonString.contains("snirect.log"))
 
@@ -24,6 +32,32 @@ final class SettingsBackupTests: XCTestCase {
         XCTAssertEqual(preview.schemaVersion, 1)
         XCTAssertEqual(preview.sourcePlatform, "ios")
         XCTAssertEqual(preview.settings, original)
+    }
+
+    func testImportLegacySchemaV1WithoutOnDemandKeysPreservesBaseOnDemandSettings() throws {
+        let legacyBackup = """
+        {
+          "schema_version": 1,
+          "platform": "ios",
+          "ios": {
+            "port": 8080
+          }
+        }
+        """
+        let base = SnirectSettings(
+            port: 7890,
+            onDemandEnabled: true,
+            onDemandInterface: .cellularOnly,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: ["Office"]
+        )
+
+        let preview = try SnirectSettings.previewBackup(from: Data(legacyBackup.utf8), mergingInto: base)
+        XCTAssertEqual(preview.settings.port, 8080)
+        XCTAssertTrue(preview.settings.onDemandEnabled)
+        XCTAssertEqual(preview.settings.onDemandInterface, .cellularOnly)
+        XCTAssertEqual(preview.settings.onDemandSSIDMode, .onlySpecific)
+        XCTAssertEqual(preview.settings.onDemandSSIDs, ["Office"])
     }
 
     func testImportAndroidBackupRestoresSharedFieldsAndIgnoresAndroidBlock() throws {
@@ -88,6 +122,12 @@ final class SettingsBackupTests: XCTestCase {
             (#"{"schema_version": 1, "shared": {"check_hostname": "maybe"}}"#, "invalid check_hostname"),
             (#"{"schema_version": 1, "ios": {"port": 70000}}"#, "port out of range"),
             (#"{"schema_version": 1, "ios": {"port": -1}}"#, "negative port"),
+            (#"{"schema_version": 1, "ios": {"on_demand_interface": "ethernet"}}"#, "invalid on_demand_interface"),
+            (#"{"schema_version": 1, "ios": {"on_demand_ssid_mode": "blocklist"}}"#, "invalid on_demand_ssid_mode"),
+            (#"{"schema_version": 1, "ios": {"on_demand_ssids": ["   "]}}"#, "empty on_demand_ssids entry"),
+            (#"{"schema_version": 1, "ios": {"on_demand_ssids": ["Home", "Home"]}}"#, "duplicate on_demand_ssids"),
+            (#"{"schema_version": 1, "ios": {"on_demand_ssids": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}}"#, "oversized on_demand_ssids"),
+            (#"{"schema_version": 1, "ios": {"on_demand_ssids": ["Bad\tSSID"]}}"#, "control char in on_demand_ssids"),
         ]
 
         for (payload, label) in cases {

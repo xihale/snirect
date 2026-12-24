@@ -38,21 +38,18 @@ make install       # 安装 APK 到连接的设备
 make run           # 安装并启动
 ```
 
-Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 签名配置读取 `android/keystore.properties`（gitignored）；该文件缺失时生成未签名的 Release APK。运行 `make test-android` 或 `make lint-android` 时，若本地尚未生成 `android/app/libs/core.aar`，Gradle 会自动使用仅编译期的 `:core-stub` 模块完成编译（不会打入任何 APK）。
+Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 签名配置读取 `android/keystore.properties`（gitignored）；该文件缺失时生成未签名的 Release APK。运行 `make test-android` 或 `make lint-android` 时，若本地尚未生成 `android/app/libs/core.aar`，Gradle 会自动使用仅编译期的 `:core-stub` 模块完成编译（不会打入任何 APK）；同时 `make test-android` 所需的 Robolectric `org.robolectric:android-all-instrumented` SDK JAR 由 Gradle（`robolectricSdkCoordinates` / `syncRobolectricSdks`）解析并同步至模块构建目录，以离线模式运行并复用 `~/.gradle/caches` 缓存（新增 `@Config(sdk = [...])` API 级别测试时需在 `android/app/build.gradle` 中补充对应坐标）。
 
 ## iOS
 
-前置：Go 1.25.5+、[`xtool`](https://xtool.sh)（macOS 可通过 `brew install xtool-org/tap/xtool` 安装）、`zip`、`strip`（macOS 由 `xcrun` 提供，Linux 使用 `llvm-strip`）以及 `python3`（用于写入 `CFBundleShortVersionString` 与选择 iOS Simulator）。运行 Swift 单元测试（`make test-ios`）还需 macOS、Xcode（含 `iphonesimulator` SDK）与可用的 iOS 17+ iPhone Simulator 运行时。
+前置：Go 1.25.5+、[`xtool`](https://xtool.sh)（macOS 可通过 `brew install xtool-org/tap/xtool` 安装）、`zip`、`strip`（macOS 由 `xcrun` 提供，Linux 使用 `llvm-strip`）以及 `python3`（用于写入 `CFBundleShortVersionString`）。
 
 本地测试与 zero-gVisor 依赖检查（确保 `ios/core` 不引入 gVisor）：
 
 ```bash
 go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
 make check-ios-deps
-make test-ios  # 仅 macOS/Xcode：构建 ios-arm64-simulator XCFramework 并运行 SnirectCoreTests 与 SnirectTests
 ```
-
-`make test-ios` 会自动选择可用的 iOS 17+ iPhone Simulator（也可通过 `IOS_SIMULATOR_DESTINATION='platform=iOS Simulator,name=...'` 覆盖）；底层调用 `./scripts/build_ios_core.sh --simulator`（另支持 `--with-simulator` 同时产出真机与模拟器双 slice，默认无参数仍仅构建 `ios-arm64` 真机 slice）。
 
 本地构建并打包未签名 `arm64` IPA（自动先执行 `scripts/build_ios_core.sh` 编译 `SnirectCoreGo.xcframework`，再用 `xtool dev build -c release` 构建 `Snirect.app`、剥离符号、校验 `@rpath` 并产出 `dist/snirect-ios-arm64-*.ipa` 与 `.sha256`）：
 
@@ -60,16 +57,18 @@ make test-ios  # 仅 macOS/Xcode：构建 ios-arm64-simulator XCFramework 并运
 ./scripts/package_ios_ipa.sh ios-v0.1.0-beta.1
 ```
 
-产出的 IPA 为未签名包（仅 `arm64`，iOS 17+）：可通过 **TrollStore** 直接安装，或使用**付费 Apple Developer 证书**重签主程序与 `PlugIns/SnirectTunnel.appex`（需 `packet-tunnel-provider` 权限与共享 App Group，免费 Apple ID 不支持）。
+产出的 IPA 为未签名包（仅 `arm64`，iOS 17+；控制中心开关需 iOS 18+）：可通过 **TrollStore** 直接安装，或使用**付费 Apple Developer 证书**重签主程序（`com.xihale.snirect`）、`PlugIns/SnirectTunnel.appex`（`com.xihale.snirect.tunnel`）与 `PlugIns/SnirectWidgets.appex`（`com.xihale.snirect.widgets`），均需 `packet-tunnel-provider` 权限与共享 App Group（`group.com.xihale.snirect`）。
+
+> **免费 Apple ID / AltStore / SideStore 侧载说明**：新增控制中心小组件扩展（`com.xihale.snirect.widgets`）后，完整 IPA 共占用 **3 个 App ID**（`com.xihale.snirect`、`com.xihale.snirect.tunnel`、`com.xihale.snirect.widgets`）。免费 Apple ID 不仅不支持 `packet-tunnel-provider` Network Extension 权限，还会受到 AltStore / SideStore 的 3 个活跃 App ID 配额限制；若通过免费账号侧载测试或保留扩展，需注意该 3-App-ID 配额占用（如不需要控制中心组件，重签工具可选择移除 `PlugIns/SnirectWidgets.appex`）。
 
 ## CI 与发版流程
 
 发版只走 **git tag + GitHub Actions**，桌面端 CLI、Android 与 iOS 各自独立：
 
 - **CLI**：推送 `v*`（如 `v0.5.0`）→ [release-cli.yml](../.github/workflows/release-cli.yml)：运行测试、交叉编译 6 平台二进制、生成 `checksums.txt`、签发 GitHub Artifact Attestations 构建溯源证明并发布到 GitHub Releases，随后同步更新 AUR（`snirect` / `snirect-bin`）。默认关闭 UPX，手动触发 workflow 时可勾选启用。
-- **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：先运行 Go 单元测试（`make test`）、Android 单元测试（`./gradlew testDebugUnitTest`）与 Android Lint（`./gradlew lintDebug`，启用 Gradle 缓存），通过后再安装 NDK 并分别构建 `arm64` 与 `x86_64` Release APK（配置了仓库签名 Secrets 时自动签名）、生成校验和与 GitHub Artifact Attestations 后挂到 Releases。
+- **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：先在构建最开始校验签名 Secrets——`android-v*` tag 发布强制要求完整配置全部 4 个 Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`）且 `ANDROID_KEYSTORE_BASE64` 为有效 Base64，任意缺失、畸形或仅部分配置都会在安装 NDK 与 Gradle 构建前立即失败；手动 `workflow_dispatch` 触发且 4 个 Secrets 全部留空时允许执行未签名 dry-run（产物保留 `-unsigned.apk` 后缀，跳过 `apksigner verify` 与 `publish`）。随后运行 Go 单元测试（`make test`）、Android 单元测试（`./gradlew testDebugUnitTest`）与 Android Lint（`./gradlew lintDebug`，启用 Gradle 缓存），通过后再安装 NDK 并分别构建 `arm64` 与 `x86_64` Release APK（严格校验每个 ABI 仅产出 1 个 APK；签名构建时拒绝 `*-unsigned.apk`），在启用签名时调用 Android SDK build-tools 中的 `apksigner verify` 逐一验签并确认双 ABI 产物齐全后，再生成校验和、签发 GitHub Artifact Attestations 并发布到 Releases。
 - **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上依次运行 Go 核心测试、zero-gVisor 检查与 Swift 单元测试（`make test-ios`），全部通过后再安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 重新构建仅含 `ios-arm64` 真机 slice 的未签名 IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256`，签发 GitHub Artifact Attestations 后发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
-- **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`）、`test`（Go 单元测试）、`build`（`make check-ios-deps`、6 平台交叉编译及 `android/bindings` 编译检查）、`android-unit-tests`（`./gradlew testDebugUnitTest` 与 `./gradlew lintDebug`，启用 Gradle 缓存并在 Lint 失败时上传报告）与 `ios-unit-tests`（`macos-15`，`make test-ios` 运行 `SnirectCoreTests` 与 `SnirectTests`）五个 job。
+- **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`）、`test`（Go 单元测试）、`build`（`make check-ios-deps`（iOS zero-gVisor 依赖检查）、6 平台交叉编译及 `android/bindings` 编译检查）、`android-unit-tests`（`./gradlew testDebugUnitTest` 与 `./gradlew lintDebug`，启用 Gradle 缓存并在 Lint 失败时上传报告）与 `ios-unit-tests`（`macos-15`，`make test-ios` 运行 `SnirectCoreTests` 与 `SnirectTests`）五个 job。
 
 三端分别通过 `scripts/git_version.sh 'v*'`、`scripts/git_version.sh 'android-v*'` 与 `ios-v*` tag（由 `scripts/package_ios_ipa.sh` 解析）推导版本号，互不干扰。
 

@@ -8,3 +8,6 @@ extensions:
   - product: SnirectTunnel
     infoPath: Config/Tunnel-Info.plist
     entitlementsPath: Config/Tunnel.entitlements
+  - product: SnirectWidgets
+    infoPath: Config/Widgets-Info.plist
+    entitlementsPath: Config/Widgets.entitlements
