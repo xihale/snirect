@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/xihale/snirect/internal/rules"
@@ -233,6 +234,17 @@ type RulesConfig struct {
 	// AutoUpdate enables an opt-in upstream rule sync check during proxy startup.
 	// Defaults to false so background/unsolicited network fetches never happen without consent.
 	AutoUpdate bool `toml:"auto_update"`
+}
+
+// Clone returns a deep copy of c with all slice fields cloned so mutations
+// (including TOML unmarshaling into a copy) never alias the source slices.
+func (c Config) Clone() Config {
+	c.CheckHostnameAllow = slices.Clone(c.CheckHostnameAllow)
+	c.DNS.Nameserver = slices.Clone(c.DNS.Nameserver)
+	c.DNS.BootstrapDNS = slices.Clone(c.DNS.BootstrapDNS)
+	c.Rules.UpstreamURLs = slices.Clone(c.Rules.UpstreamURLs)
+	c.Rules.Exclude = slices.Clone(c.Rules.Exclude)
+	return c
 }
 
 // CheckHostnamePolicy returns the certificate verification policy derived

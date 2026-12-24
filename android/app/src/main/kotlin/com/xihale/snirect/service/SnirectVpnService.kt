@@ -380,25 +380,31 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     }
 
     /** User- or system-initiated stop; the heavy parts run on serviceScope (IO). */
-    private fun stopVpn() {
+    private fun stopVpn(deferStart: Boolean = false) {
         AppLogger.i("Stopping VPN Service...")
         VpnStatusManager.clearPendingChanges()
-        beginTeardown(callStopEngine = true)
+        beginTeardown(callStopEngine = true, deferStart = deferStart)
     }
 
     /**
      * Idempotent teardown: only one teardown job runs at a time. Never call
      * stopEngine for an engine that already died (the observeEngineState
      * collector passes [callStopEngine] = false for that case). Any new
-     * teardown clears a deferred START, so the last intent always wins; a
-     * deferred START that survives is honored at the tail of this coroutine.
+     * teardown clears a deferred START unless [deferStart] is true, so the
+     * last intent always wins; a deferred START that survives is honored at
+     * the tail of this coroutine.
      */
-    private fun beginTeardown(callStopEngine: Boolean) {
+    private fun beginTeardown(callStopEngine: Boolean, deferStart: Boolean = false) {
         synchronized(lifecycleLock) {
             // A Stopped/Failed event arriving while a teardown is already
             // running must NOT wipe a START the user issued in the meantime.
-            if (teardownJob?.isActive == true) return
-            deferredStart = false
+            if (teardownJob?.isActive == true) {
+                if (deferStart) {
+                    deferredStart = true
+                }
+                return
+            }
+            deferredStart = deferStart
             teardownJob = serviceScope.launch { runTeardown(callStopEngine) }
         }
     }
@@ -849,8 +855,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         AppLogger.i("VPN Service: restarting to apply updated configuration")
         VpnStatusManager.clearPendingChanges()
         certRejectStrikes.clear()
-        stopVpn()
-        synchronized(lifecycleLock) { deferredStart = true }
+        stopVpn(deferStart = true)
         try {
             ContextCompat.startForegroundService(
                 this,

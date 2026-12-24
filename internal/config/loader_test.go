@@ -303,6 +303,40 @@ func TestLoadConfig_RejectsNonHTTPSUpstreamURLs(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_DoesNotMutatePreparsedDefaultConfig(t *testing.T) {
+	origUpstream := append([]string(nil), PreparsedDefaultConfig.Rules.UpstreamURLs...)
+	origNameserver := append([]string(nil), PreparsedDefaultConfig.DNS.Nameserver...)
+	origBootstrap := append([]string(nil), PreparsedDefaultConfig.DNS.BootstrapDNS...)
+
+	custom := `
+[DNS]
+nameserver = ["https://custom.example/dns-query"]
+bootstrap_dns = ["tls://1.1.1.1"]
+
+[rules]
+upstream_urls = ["https://:443/rules.json"]
+`
+	if _, err := LoadConfig(writeTempConfig(t, custom)); err == nil {
+		t.Fatalf("expected invalid upstream_urls to fail")
+	}
+
+	if len(PreparsedDefaultConfig.Rules.UpstreamURLs) != len(origUpstream) ||
+		PreparsedDefaultConfig.Rules.UpstreamURLs[0] != origUpstream[0] {
+		t.Fatalf("PreparsedDefaultConfig.Rules.UpstreamURLs mutated: got %v, want %v",
+			PreparsedDefaultConfig.Rules.UpstreamURLs, origUpstream)
+	}
+	if len(PreparsedDefaultConfig.DNS.Nameserver) != len(origNameserver) ||
+		PreparsedDefaultConfig.DNS.Nameserver[0] != origNameserver[0] {
+		t.Fatalf("PreparsedDefaultConfig.DNS.Nameserver mutated: got %v, want %v",
+			PreparsedDefaultConfig.DNS.Nameserver, origNameserver)
+	}
+	if len(PreparsedDefaultConfig.DNS.BootstrapDNS) != len(origBootstrap) ||
+		PreparsedDefaultConfig.DNS.BootstrapDNS[0] != origBootstrap[0] {
+		t.Fatalf("PreparsedDefaultConfig.DNS.BootstrapDNS mutated: got %v, want %v",
+			PreparsedDefaultConfig.DNS.BootstrapDNS, origBootstrap)
+	}
+}
+
 func TestDefaultServiceLogPathFor(t *testing.T) {
 	homeFn := func() (string, error) { return "/Users/tester", nil }
 
