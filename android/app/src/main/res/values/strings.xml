@@ -40,6 +40,7 @@
     <string name="toast_export_failed">Export failed: %1$s</string>
     <string name="toast_boot_auto_start_blocked">Boot auto-start blocked: Please install CA certificate</string>
     <string name="toast_vpn_permission_denied">VPN permission is required to activate</string>
+    <string name="toast_no_browser_found">No browser app found to open this link</string>
     <string name="toast_error">Error: %1$s</string>
 
     <!-- Settings -->
@@ -49,6 +50,7 @@
     <string name="group_security_startup">Security &amp; Startup</string>
     <string name="group_high_risk">High Risk</string>
     <string name="group_dns_configuration">DNS Configuration</string>
+    <string name="group_troubleshooting">Troubleshooting</string>
     <string name="setting_mtu">MTU Size</string>
     <string name="setting_check_hostname">Check Hostname</string>
     <string name="setting_check_hostname_desc">Verify SSL certificates</string>
@@ -158,6 +160,7 @@
     <string name="action_clear_logs">Clear Logs</string>
     <string name="search_logs_placeholder">Search logs...</string>
     <string name="search_apps_placeholder">Search apps...</string>
+    <string name="action_clear_search">Clear search</string>
     <string name="share_logs_chooser">Share Logs</string>
     <string name="tab_all">All</string>
     <string name="tab_info">Info</string>
@@ -263,6 +266,7 @@
     <string name="home_status_uptime">Session Uptime</string>
     <string name="home_status_filter_mode">App Filtering</string>
     <string name="home_filter_summary_whitelist">Allow (%1$d apps)</string>
+    <string name="home_filter_summary_whitelist_fallback">Allow (0 apps → Global)</string>
     <string name="home_filter_summary_blacklist">Block (%1$d apps)</string>
     <string name="home_filter_auto_excluded_suffix"> · %1$d auto-excluded</string>
 
