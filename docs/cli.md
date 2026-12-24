@@ -28,11 +28,11 @@ snirect update --check      # 检查新版本
 | :--- | :--- |
 | `snirect [run] [-s] [-p PORT] [-c FILE] [-l LEVEL] [-v]` | 前台运行代理（别名 `serve`；不带子命令直接运行 `snirect` 等价）。支持上述全部全局选项（`--set-proxy`、`--port`、`--config`、`--log-level`、`--verbose`） |
 | `snirect status` | 查看配置、端口占用、CA 信任、系统代理与后台服务状态 |
-| `snirect logs [-f\|--follow] [-n\|--lines N]` | 查看或实时跟踪服务日志（默认展示末尾 `100` 行；若配置了 `log.logfile` 则读该文件，否则 Linux 读 `journalctl --user -u snirect`，macOS/Windows 读默认服务日志文件） |
+| `snirect logs [-f\|--follow] [-n\|--lines N] [--level LEVEL] [--grep TEXT] [--since TIME]` | 查看或实时跟踪服务日志（默认展示末尾 `100` 行，支持 `--level` 最低级别过滤、`--grep` 关键字过滤与 `--since` 时间范围过滤；若配置了 `log.logfile` 则读该文件，否则 Linux 读 `journalctl --user -u snirect`，macOS/Windows 读默认服务日志文件） |
 | `snirect service install [-s\|--set-proxy] [--skip-cert-check]` | 注册并启动当前用户的后台自启服务（Linux `systemd --user` / macOS `LaunchAgent` / Windows `HKCU\...\Run`）。带 `-s` 时默认先校验系统根 CA 信任，传 `--skip-cert-check` 可跳过该检查 |
 | `snirect service uninstall` | 停止并移除后台服务（保留二进制与配置文件） |
 | `snirect service start \| stop \| restart \| status` | 启停、重启后台服务或查看服务状态 |
-| `snirect service logs [-f\|--follow] [-n\|--lines N]` | 等价于 `snirect logs`，查看或跟踪后台服务日志 |
+| `snirect service logs [-f\|--follow] [-n\|--lines N] [--level LEVEL] [--grep TEXT] [--since TIME]` | 等价于 `snirect logs`，查看、过滤或跟踪后台服务日志 |
 | `snirect cert install [--firefox]` | 生成并安装根 CA 到系统信任库（系统有 `certutil` 时顺带写入 Chrome/Firefox NSS，传 `--firefox` 强制校验 Firefox 导入结果） |
 | `snirect cert uninstall [--firefox]` | 从系统信任库（及 Chrome/Firefox NSS）移除根 CA |
 | `snirect cert status` | 查看系统、Chrome NSS 与 Firefox 证书信任状态 |
