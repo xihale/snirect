@@ -18,7 +18,7 @@ Usage: $(basename "$0") [--skip-core] [tag]
 Builds SnirectCoreGo.xcframework, compiles Snirect.app in release configuration
 with xtool, stamps CFBundleShortVersionString from tag, strips Mach-O binaries,
 verifies single embedded SnirectCoreGo.framework + @rpath load commands, and
-creates a zip-9 .ipa + .sha256 in dist/.
+creates a zip-9 .ipa, .sha256, and checksums.txt in dist/.
 
 Defaults:
   tag: ios-v0.1.0-beta.1 (env: TAG or GITHUB_REF_NAME; leading 'ios-' is stripped for the asset filename)
@@ -252,13 +252,14 @@ fi
 IPA_NAME="snirect-ios-arm64-${VERSION_TAG}.ipa"
 IPA_PATH="$DIST_DIR/$IPA_NAME"
 SHA_PATH="${IPA_PATH}.sha256"
+CHECKSUMS_PATH="$DIST_DIR/checksums.txt"
 
 mkdir -p "$DIST_DIR"
-rm -f "$IPA_PATH" "$SHA_PATH"
+rm -f "$IPA_PATH" "$SHA_PATH" "$CHECKSUMS_PATH"
 
 echo "==> Packaging zip-9 IPA: $IPA_PATH"
 (cd "$STAGE_DIR" && zip -9qr "$IPA_PATH" Payload)
-(cd "$DIST_DIR" && sha256_file "$IPA_NAME" > "${IPA_NAME}.sha256")
+(cd "$DIST_DIR" && sha256_file "$IPA_NAME" | tee "${IPA_NAME}.sha256" > checksums.txt)
 
 APP_BYTES="$(file_size "$APP_BIN")"
 TUNNEL_BYTES="$(file_size "$TUNNEL_BIN")"
@@ -275,4 +276,5 @@ echo "  SnirectCoreGo:  ${FW_BYTES} bytes"
 echo "  Snirect.app:    ${BUNDLE_BYTES} bytes"
 echo "  IPA (zip -9):   ${IPA_BYTES} bytes"
 echo "  Output:         $IPA_PATH"
+echo "  Checksums:      $CHECKSUMS_PATH"
 echo "  SHA256:         $(cat "$SHA_PATH")"

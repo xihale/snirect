@@ -44,13 +44,15 @@ Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 
 
 ## iOS
 
-前置：Go 1.25.5+、[`xtool`](https://xtool.sh)（macOS 可通过 `brew install xtool-org/tap/xtool` 安装）、`zip`、`strip`（macOS 由 `xcrun` 提供，Linux 使用 `llvm-strip`）以及 `python3`（用于写入 `CFBundleShortVersionString`）。
+前置：Go 1.25.5+、[`xtool`](https://xtool.sh)（macOS 可通过 `brew install xtool-org/tap/xtool` 安装）、`zip`、`strip`（macOS 由 `xcrun` 提供，Linux 使用 `llvm-strip`）以及 `python3`（用于写入 `CFBundleShortVersionString`）；运行本地 Swift 静态检查需在 macOS 上安装 `swiftlint`（`brew install swiftlint`，CI 固定使用 `0.65.1`），运行 Swift 单元测试还需 macOS + Xcode。
 
-本地测试与 zero-gVisor 依赖检查（确保 `ios/core` 不引入 gVisor）：
+本地测试、Swift 静态检查与 zero-gVisor 依赖检查（动态运行 `./ios/core` 依赖的全部仓库 Go 包单元测试，并确保 `ios/core` 不引入 gVisor）：
 
 ```bash
-go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
+make test-ios-go
 make check-ios-deps
+make lint-ios      # SwiftLint 严格模式检查（swiftlint lint --strict --config .swiftlint.yml，需 macOS + swiftlint）
+make test-ios      # iOS Swift 单元测试（仅 macOS + Xcode）
 ```
 
 本地构建并打包未签名 `arm64` IPA（自动先执行 `scripts/build_ios_core.sh` 编译 `SnirectCoreGo.xcframework`，再用 `xtool dev build -c release` 构建 `Snirect.app`、剥离符号、校验 `@rpath` 并产出 `dist/snirect-ios-arm64-*.ipa` 与 `.sha256`）：
@@ -69,8 +71,8 @@ make check-ios-deps
 
 - **CLI**：推送 `v*`（如 `v0.5.0`）→ [release-cli.yml](../.github/workflows/release-cli.yml)：运行测试、交叉编译 6 平台二进制、生成 `checksums.txt`、签发 GitHub Artifact Attestations 构建溯源证明并发布到 GitHub Releases，随后同步更新 AUR（`snirect` / `snirect-bin`）。默认关闭 UPX，手动触发 workflow 时可勾选启用。
 - **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：先在构建最开始校验签名 Secrets——`android-v*` tag 发布强制要求完整配置全部 4 个 Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`）且 `ANDROID_KEYSTORE_BASE64` 为有效 Base64，任意缺失、畸形或仅部分配置都会在安装 NDK 与 Gradle 构建前立即失败；手动 `workflow_dispatch` 触发且 4 个 Secrets 全部留空时允许执行未签名 dry-run（产物保留 `-unsigned.apk` 后缀，跳过 `apksigner verify` 与 `publish`）。随后运行 Go 单元测试（`make test`）、Android 单元测试（`./gradlew testDebugUnitTest`）与 Android Lint（`./gradlew lintDebug`，启用 Gradle 缓存），通过后再安装 NDK 并分别构建 `arm64` 与 `x86_64` Release APK（严格校验每个 ABI 仅产出 1 个 APK；签名构建时拒绝 `*-unsigned.apk`），在启用签名时调用 Android SDK build-tools 中的 `apksigner verify` 逐一验签并确认双 ABI 产物齐全后，再生成校验和、签发 GitHub Artifact Attestations 并发布到 Releases。
-- **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上依次运行 Go 核心测试、zero-gVisor 检查与 Swift 单元测试（`make test-ios`），全部通过后再安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 重新构建仅含 `ios-arm64` 真机 slice 的未签名 IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256`，签发 GitHub Artifact Attestations 后发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
-- **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`、`actionlint` + `shellcheck` 检查 workflow，以及 `shellcheck` 检查 `scripts/*.sh`）、`test`（Go 单元测试）、`build`（`make check-ios-deps`（iOS zero-gVisor 依赖检查）、6 平台交叉编译及 `android/bindings` 编译检查）、`android-unit-tests`（通过 [setup-android-sdk](../.github/actions/setup-android-sdk/action.yml) 配置 JDK 17/Gradle/Android SDK 并运行 `./gradlew testDebugUnitTest`，随后运行 `./gradlew lintDebug` 并在 Lint 失败时上传报告）与 `ios-unit-tests`（`macos-15`，`make test-ios` 运行 `SnirectCoreTests` 与 `SnirectTests`）五个 job。
+- **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上依次运行 Go 核心测试（`make test-ios-go`）、zero-gVisor 检查（`make check-ios-deps`）、SHA-256 校验的固定版本 SwiftLint 严格检查（`make lint-ios`）与 Swift 单元测试（`make test-ios`），全部通过后再安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 重新构建仅含 `ios-arm64` 真机 slice 的未签名 IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256`，签发 GitHub Artifact Attestations 后发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
+- **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`、`actionlint` + `shellcheck` 检查 workflow，以及 `shellcheck` 检查 `scripts/*.sh`）、`test`（Go 单元测试）、`build`（`make check-ios-deps`（iOS zero-gVisor 依赖检查）、6 平台交叉编译及 `android/bindings` 编译检查）、`android-unit-tests`（通过 [setup-android-sdk](../.github/actions/setup-android-sdk/action.yml) 配置 JDK 17/Gradle/Android SDK 并运行 `./gradlew testDebugUnitTest`，随后运行 `./gradlew lintDebug` 并在 Lint 失败时上传报告）与 `ios-unit-tests`（`macos-15`，安装固定版本 SwiftLint 并运行 `make lint-ios` 严格检查，随后运行 `make test-ios` 执行 `SnirectCoreTests` 与 `SnirectTests`）五个 job；并发策略按 `github.ref` 对 PR 运行分组并取消被新提交取代的运行，而 `main` 推送与手动 `workflow_dispatch` 运行各自使用按 `github.run_id` 隔离的独立并发组且不启用取消，互不抢占。
 - **共享发布流程**：CLI、Android 与 iOS 的 `publish` job 统一复用 [reusable-publish-release.yml](../.github/workflows/reusable-publish-release.yml)，负责下载构建产物、签发 GitHub Artifact Attestations 并发布到 GitHub Releases（三端统一在 tag 包含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
 
 三端分别通过 `scripts/git_version.sh 'v*'`、`scripts/git_version.sh 'android-v*'` 与 `ios-v*` tag（由 `scripts/package_ios_ipa.sh` 解析）推导版本号，互不干扰。
