@@ -568,6 +568,13 @@ private fun CaCertificateCard(
                         style = MaterialTheme.typography.bodyMedium,
                         color = statusColor
                     )
+                    if (isInstalled == true) {
+                        Text(
+                            text = stringResource(R.string.cert_installed_trusted_scope),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
