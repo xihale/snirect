@@ -44,6 +44,14 @@ data class AppUpdate(
     val notes: String,
 )
 
+/** Result of [SnirectClient.syncUpstreamRules]. */
+data class RuleSyncInfo(
+    val sourceUrl: String,
+    val hostsCount: Int,
+    val alterCount: Int,
+    val changed: Boolean,
+)
+
 data class SnirectEngineConfig(
     val nameservers: List<String> = emptyList(),
     val bootstrapDns: List<String> = emptyList(),
@@ -51,6 +59,10 @@ data class SnirectEngineConfig(
     val mtu: Int = 1500,
     val enableIpv6: Boolean = false,
     val logLevel: String = "info",
+    val customRulesPath: String = "",
+    val customRulesJson: String = "",
+    val excludeDomains: List<String> = emptyList(),
+    val ruleUpdateUrls: List<String> = emptyList(),
 ) {
     class Builder {
         private var nameservers: List<String> = emptyList()
@@ -59,6 +71,10 @@ data class SnirectEngineConfig(
         private var mtu: Int = 1500
         private var enableIpv6: Boolean = false
         private var logLevel: String = "info"
+        private var customRulesPath: String = ""
+        private var customRulesJson: String = ""
+        private var excludeDomains: List<String> = emptyList()
+        private var ruleUpdateUrls: List<String> = emptyList()
 
         fun nameservers(value: List<String>) = apply { nameservers = value }
 
@@ -72,6 +88,14 @@ data class SnirectEngineConfig(
 
         fun logLevel(value: String) = apply { logLevel = value }
 
+        fun customRulesPath(value: String) = apply { customRulesPath = value }
+
+        fun customRulesJson(value: String) = apply { customRulesJson = value }
+
+        fun excludeDomains(value: List<String>) = apply { excludeDomains = value }
+
+        fun ruleUpdateUrls(value: List<String>) = apply { ruleUpdateUrls = value }
+
         fun build(): SnirectEngineConfig = SnirectEngineConfig(
             nameservers = nameservers,
             bootstrapDns = bootstrapDns,
@@ -79,6 +103,10 @@ data class SnirectEngineConfig(
             mtu = mtu,
             enableIpv6 = enableIpv6,
             logLevel = logLevel,
+            customRulesPath = customRulesPath,
+            customRulesJson = customRulesJson,
+            excludeDomains = excludeDomains,
+            ruleUpdateUrls = ruleUpdateUrls,
         )
     }
 }

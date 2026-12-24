@@ -8,3 +8,36 @@ updates:
       github-actions:
         patterns:
           - "*"
+
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      go-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "gradle"
+    directory: "/android"
+    schedule:
+      interval: "weekly"
+    groups:
+      gradle-minor-and-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "com.android.*"
+          - "org.jetbrains.kotlin.*"
+        update-types:
+          - "minor"
+          - "patch"
+    # Keep Robolectric and its pre-instrumented -i7 SDK jars coupled;
+    # upgrade them together via robolectricSdkCoordinates in
+    # android/app/build.gradle (L141-L162).
+    ignore:
+      - dependency-name: "org.robolectric:robolectric"
+      - dependency-name: "org.robolectric:android-all-instrumented"
