@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -154,6 +155,23 @@ func validate(cfg *Config) error {
 		}
 	}
 
+	for i, raw := range cfg.Rules.UpstreamURLs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return fmt.Errorf("rules.upstream_urls[%d]: invalid URL %q: %w", i, trimmed, err)
+		}
+		if !strings.EqualFold(u.Scheme, "https") {
+			return fmt.Errorf("rules.upstream_urls[%d]: %q must use https scheme", i, trimmed)
+		}
+		if u.Hostname() == "" {
+			return fmt.Errorf("rules.upstream_urls[%d]: %q must include a host", i, trimmed)
+		}
+	}
+
 	return nil
 }
 
@@ -178,6 +196,27 @@ func EnsureConfig(force bool) (string, error) {
 	}
 
 	return appDir, nil
+}
+
+// ResetConfig writes the default sample configuration to targetPath, creating
+// parent directories if needed. When targetPath is empty, it resets the default
+// config.toml in the application data directory. Custom PAC overrides,
+// certificates, and rule files are preserved.
+func ResetConfig(targetPath string) (string, error) {
+	if targetPath == "" {
+		appDir, err := GetAppDataDir()
+		if err != nil {
+			return "", err
+		}
+		targetPath = filepath.Join(appDir, "config.toml")
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
+		return "", err
+	}
+	if err := ensureFile(targetPath, SampleConfigTOML, true); err != nil {
+		return "", err
+	}
+	return targetPath, nil
 }
 
 func handleLegacyPAC(appDir string) {

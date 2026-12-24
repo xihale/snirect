@@ -221,28 +221,51 @@ func loadLinuxSystemRoots() *x509.CertPool {
 		"/etc/ssl/certs",     // SLES10/SLES11
 		"/etc/pki/tls/certs", // Fedora/RHEL
 	}
+	explicitDir := false
 	if d := os.Getenv("SSL_CERT_DIR"); d != "" {
-		dirs = strings.Split(d, ":")
+		explicitDir = true
+		rawDirs := strings.Split(d, ":")
+		dirs = make([]string, 0, len(rawDirs))
+		for _, dir := range rawDirs {
+			if dir != "" {
+				dirs = append(dirs, dir)
+			}
+		}
 	}
 
+	return loadLinuxSystemRootsFrom(files, dirs, explicitDir)
+}
+
+func loadLinuxSystemRootsFrom(files, dirs []string, explicitDir bool) *x509.CertPool {
 	pool := x509.NewCertPool()
+	loadedFromFile := false
 	for _, file := range files {
-		if data, err := os.ReadFile(file); err == nil {
-			pool.AppendCertsFromPEM(data)
-			break // first existing bundle wins, matching the stdlib
-		}
-	}
-	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
+		if file == "" {
 			continue
 		}
-		for _, e := range entries {
-			if e.IsDir() {
+		if data, err := os.ReadFile(file); err == nil {
+			if pool.AppendCertsFromPEM(data) {
+				loadedFromFile = true
+				break // first bundle with valid certs wins
+			}
+		}
+	}
+	if !loadedFromFile || explicitDir {
+		for _, dir := range dirs {
+			if dir == "" {
 				continue
 			}
-			if data, err := os.ReadFile(dir + "/" + e.Name()); err == nil {
-				pool.AppendCertsFromPEM(data)
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				if data, err := os.ReadFile(filepath.Join(dir, e.Name())); err == nil {
+					pool.AppendCertsFromPEM(data)
+				}
 			}
 		}
 	}
