@@ -285,13 +285,14 @@ func (s *ProxyServer) withDialEpoch(ctx context.Context) (context.Context, conte
 	}
 }
 
-// OnSleep quiesces idle DNS pools and cancels in-flight outbound dials without
-// closing the local proxy listener.
+// OnSleep cancels in-flight outbound dials, closes active hijacked connections,
+// and quiesces idle DNS pools without closing the local proxy listener.
 func (s *ProxyServer) OnSleep() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.closeHijackedConns()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -299,13 +300,15 @@ func (s *ProxyServer) OnSleep() {
 	}
 }
 
-// OnWake resets in-flight outbound dials, drains idle DNS pools, and flushes
-// stale DNS cache entries without closing the local proxy listener.
+// OnWake resets in-flight outbound dials, closes active hijacked connections,
+// drains idle DNS pools, and flushes stale DNS cache entries without closing
+// the local proxy listener.
 func (s *ProxyServer) OnWake() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.closeHijackedConns()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -316,13 +319,15 @@ func (s *ProxyServer) OnWake() {
 	}
 }
 
-// OnNetworkChange resets in-flight outbound dials, drains idle DNS pools, and
-// flushes stale DNS cache entries without closing the local proxy listener.
+// OnNetworkChange resets in-flight outbound dials, closes active hijacked
+// connections, drains idle DNS pools, and flushes stale DNS cache entries
+// without closing the local proxy listener.
 func (s *ProxyServer) OnNetworkChange() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.closeHijackedConns()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -363,6 +368,19 @@ func (s *ProxyServer) untrackHijackedConn(c net.Conn) {
 	s.mu.Unlock()
 }
 
+func (s *ProxyServer) closeHijackedConns() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.hijackedConns))
+	for c := range s.hijackedConns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
 // NewProxyServer creates a new ProxyServer instance.
 func NewProxyServer(cfg *config.Config, rules *rules.Rules, ca CertificateManager, resolver Resolver) *ProxyServer {
 	var sem chan struct{}
@@ -387,6 +405,10 @@ func NewProxyServer(cfg *config.Config, rules *rules.Rules, ca CertificateManage
 // callers pass a protect()-wrapped dialer so upstreams bypass the VPN TUN.
 // Must be called before Listen/Serve.
 func (s *ProxyServer) SetOutboundDialer(d *net.Dialer) { s.outboundDialer = d }
+
+// OutboundDialer returns the injected outbound dialer, or nil when the default
+// desktop dialer profile is used.
+func (s *ProxyServer) OutboundDialer() *net.Dialer { return s.outboundDialer }
 
 // SetInternalAuthToken configures a per-session secret required on the
 // X-Snirect-Token header of incoming CONNECT requests. When non-empty,

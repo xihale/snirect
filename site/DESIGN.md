@@ -40,7 +40,7 @@ Spacing on a 4px grid. Radius: 0. No gradients, no blurred shadows, no rounded p
    against 新 SNI (命中 `*wikipedia.org` → `<stripped>` → 直连目标 IP `185.15.59.224` `Wikimedia 直连 · 无中转` → 放行).
    Footline explains direct TLS connection to destination IP `185.15.59.224` with SNI stripped and no third-party proxy server.
 5. **隐私边界** — 命中规则 → 本机根 CA 解密，内容本机可见；未命中 → 远端原始证书，端到端 TLS 不解密。
-   Footline: 根 CA 只在本机 · 规则编译进二进制 · 运行时不联网拉取。
+   Footline: 根 CA 只装在本机 · 内置规则默认离线运行 · 仅手动执行 `snirect rules update` 或显式开启 `rules.auto_update = true` 时联网更新。
 6. **Install (`#install`)** — 五平台交互标签模块（`Linux`、`macOS`、`Windows`、`Android`、`iOS (Beta)`），按访问者系统自动预选并回退至 `Linux`，支持方向键切换；左侧黑底终端区展示对应发版轨道、获取步骤、桌面端可直接执行的命令（Linux/macOS 含 `chmod +x` 与 `./snirect-<os>-<arch>` 显式路径，Windows 使用 PowerShell 5.1 安全的 `.\snirect-windows-amd64.exe` 分号串联语法，并附 `service install -s` 后台自启命令；复制确认按页面语言显示 `已复制` / `Copied`）或移动端签名/证书前提，右侧白底动作区提供下载入口与对应 `docs/cert.md` 证书指南链接。
 7. **Footer** — 仓库地址、无 JS 兜底导航链接（`CLI`、`规则`/`Rules`、`Releases`）与 MIT License。
 

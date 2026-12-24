@@ -1,12 +1,13 @@
 # 内置规则与分流导出
 
-Snirect 的改写规则在编译期静态编入二进制，运行时不联网拉取。**只有命中规则或内置站点钩子（如 GitHub 下载跳转处理）的 443 端口连接才会做 TLS MITM 中转**；其余连接直接做 TCP 透传，客户端看到的仍是远端原始证书。
+Snirect 默认使用编译期静态编入的内置规则离线运行；仅在手动执行 `snirect rules update` 或显式配置 `rules.auto_update = true` 时才联网同步上游规则。**只有命中规则或内置站点钩子（如 GitHub 下载跳转处理）的 443 端口连接才会做 TLS MITM 中转**；其余连接直接做 TCP 透传，客户端看到的仍是远端原始证书。
 
-## 查询与测试
+## 查询、测试与同步
 
 ```bash
-snirect rules list               # 查看全部内置规则
-snirect rules match github.com   # 检查单域名命中的 IP、SNI 策略与证书策略
+snirect rules list               # 查看全部生效规则（含所属层级）
+snirect rules match github.com   # 检查单域名命中的 IP、SNI 策略与证书策略（加 --probe 可做实时连通探测）
+snirect rules update             # 手动拉取并校验上游 Cealing-Host 规则（--check 仅检查，--reset 恢复内置默认）
 ```
 
 ## 上游分流与 PAC 导出（dae / clash / pac）

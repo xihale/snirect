@@ -45,7 +45,10 @@ struct ContentView: View {
     }
 
     private func openLogs() {
-        tab = .logs
-        Task { await vpn.refreshStatusAndLogs() }
+        if tab == .logs {
+            Task { await vpn.refreshStatusAndLogs() }
+        } else {
+            tab = .logs
+        }
     }
 }
