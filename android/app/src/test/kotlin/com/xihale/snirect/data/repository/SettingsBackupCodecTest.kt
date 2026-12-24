@@ -29,6 +29,9 @@ class SettingsBackupCodecTest {
         ipv6Mode = ConfigRepository.IPV6_MODE_FULL_V6,
         autoUpdateCheck = false,
         updateCheckInterval = ConfigRepository.UPDATE_INTERVAL_WEEKLY,
+        runMode = ConfigRepository.MODE_PROXY,
+        proxyHost = "0.0.0.0",
+        proxyPort = 9090,
         customRulesJson = """{"alter_hostname":{"*.example.com":""},"hosts":{"*.example.com":"104.18.0.1"}}""",
         excludeDomains = listOf("bank.example.com", "*.local.test"),
         ruleUpdateUrls = listOf("https://rules.example.com/cealing.json"),
@@ -62,6 +65,9 @@ class SettingsBackupCodecTest {
         assertEquals(snapshot.ipv6Mode, parsed.general.ipv6Mode)
         assertEquals(snapshot.autoUpdateCheck, parsed.general.autoUpdateCheck)
         assertEquals(snapshot.updateCheckInterval, parsed.general.updateCheckInterval)
+        assertEquals(snapshot.runMode, parsed.general.runMode)
+        assertEquals(snapshot.proxyHost, parsed.general.proxyHost)
+        assertEquals(snapshot.proxyPort, parsed.general.proxyPort)
         assertEquals(snapshot.customRulesJson, parsed.general.customRulesJson)
         assertEquals(snapshot.excludeDomains.sorted(), parsed.general.excludeDomains)
         assertEquals(snapshot.ruleUpdateUrls, parsed.general.ruleUpdateUrls)
@@ -154,6 +160,10 @@ class SettingsBackupCodecTest {
             """{"schema_version": 1, "android": {"filter_mode": 9}}""" to "invalid filter_mode",
             """{"schema_version": 1, "android": {"language": "fr"}}""" to "invalid language",
             """{"schema_version": 1, "android": {"update_check_interval": 4}}""" to "invalid update interval",
+            """{"schema_version": 1, "android": {"run_mode": "socks5"}}""" to "invalid run_mode",
+            """{"schema_version": 1, "android": {"proxy_host": "example.com"}}""" to "invalid proxy_host",
+            """{"schema_version": 1, "android": {"proxy_port": 0}}""" to "proxy_port below min",
+            """{"schema_version": 1, "android": {"proxy_port": 70000}}""" to "proxy_port above max",
             """{"schema_version": 1, "android": {"whitelist_packages": ["com.bad,pkg"]}}""" to "comma in package name",
             """{"schema_version": 1, "android": {"custom_rules_json": "{malformed"}}""" to "malformed custom_rules_json",
             """{"schema_version": 1, "android": {"custom_rules_json": "{\"alter_hostname\":{\"https://bad.com\":\"sni\"}}"}}""" to "invalid pattern in custom_rules_json",

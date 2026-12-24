@@ -839,5 +839,6 @@ func TestLoadConfig_DoesNotMutateDefaultConfig(t *testing.T) {
 	}
 	if strings.Join(cfg.Rules.UpstreamURLs, ",") != strings.Join(origUpstreamURLs, ",") {
 		t.Fatalf("subsequent cfg.Rules.UpstreamURLs = %v, want %v", cfg.Rules.UpstreamURLs, origUpstreamURLs)
+
 	}
 }

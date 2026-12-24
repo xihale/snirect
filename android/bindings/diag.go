@@ -16,8 +16,9 @@ import (
 func diagDialer() *net.Dialer {
 	appState.mu.Lock()
 	active := appState.hasEngine
+	proxyOnly := appState.proxyOnly
 	appState.mu.Unlock()
-	if !active {
+	if !active || proxyOnly {
 		return nil
 	}
 	cbMutex.RLock()

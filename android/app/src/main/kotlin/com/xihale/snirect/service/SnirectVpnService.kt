@@ -389,6 +389,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     private fun startVpn() {
         AppLogger.i("Starting VPN Service...")
+        VpnStatusManager.setActiveMode(ConfigRepository.MODE_VPN)
 
         startJob?.cancel()
         startJob = serviceScope.launch {

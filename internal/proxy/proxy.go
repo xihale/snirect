@@ -525,7 +525,7 @@ func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout tim
 // prepares the http.Server. It returns once the listener is ready, so callers
 // know the real port before serving begins. It does not block.
 func (s *ProxyServer) Listen() error {
-	addr := fmt.Sprintf("%s:%d", s.Config.Server.Address, s.Config.Server.Port)
+	addr := net.JoinHostPort(s.Config.Server.Address, strconv.Itoa(s.Config.Server.Port))
 	lc := keepalive.NewNoKeepAliveListenConfig()
 	ln, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {

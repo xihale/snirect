@@ -50,6 +50,7 @@ func cloneDefaultConfig() Config {
 	cfg.Rules.UpstreamURLs = append([]string(nil), cfg.Rules.UpstreamURLs...)
 
 	return cfg
+
 }
 
 // LoadConfig loads configuration from a file.

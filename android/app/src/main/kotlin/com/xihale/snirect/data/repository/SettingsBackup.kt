@@ -86,6 +86,9 @@ internal data class AndroidSettingsBackup(
     @SerialName("whitelist_packages") val whitelistPackages: List<String>? = null,
     @SerialName("auto_blacklist_enabled") val autoBlacklistEnabled: Boolean? = null,
     @SerialName("auto_excluded_packages") val autoExcludedPackages: List<String>? = null,
+    @SerialName("run_mode") val runMode: String? = null,
+    @SerialName("proxy_host") val proxyHost: String? = null,
+    @SerialName("proxy_port") val proxyPort: Int? = null,
     @SerialName("custom_rules_json") val customRulesJson: String? = null,
     @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
     @SerialName("rule_update_urls") val ruleUpdateUrls: List<String>? = null,
@@ -105,6 +108,9 @@ internal data class ValidatedGeneralSettings(
     val language: String? = null,
     val autoUpdateCheck: Boolean? = null,
     val updateCheckInterval: Int? = null,
+    val runMode: String? = null,
+    val proxyHost: String? = null,
+    val proxyPort: Int? = null,
     val customRulesJson: String? = null,
     val excludeDomains: List<String>? = null,
     val ruleUpdateUrls: List<String>? = null,
@@ -123,6 +129,9 @@ internal data class ValidatedGeneralSettings(
             language == null &&
             autoUpdateCheck == null &&
             updateCheckInterval == null &&
+            runMode == null &&
+            proxyHost == null &&
+            proxyPort == null &&
             customRulesJson == null &&
             excludeDomains == null &&
             ruleUpdateUrls == null
@@ -185,6 +194,9 @@ internal data class AndroidSettingsSnapshot(
     val ipv6Mode: Int,
     val autoUpdateCheck: Boolean,
     val updateCheckInterval: Int,
+    val runMode: String = ConfigRepository.MODE_VPN,
+    val proxyHost: String = ConfigRepository.DEFAULT_PROXY_HOST,
+    val proxyPort: Int = ConfigRepository.DEFAULT_PROXY_PORT,
     val customRulesJson: String = "",
     val excludeDomains: List<String> = emptyList(),
     val ruleUpdateUrls: List<String> = emptyList(),
@@ -214,6 +226,10 @@ object SettingsBackupCodec {
         ConfigRepository.UPDATE_INTERVAL_EVERY_LAUNCH,
         ConfigRepository.UPDATE_INTERVAL_DAILY,
         ConfigRepository.UPDATE_INTERVAL_WEEKLY,
+    )
+    private val VALID_RUN_MODES = setOf(
+        ConfigRepository.MODE_VPN,
+        ConfigRepository.MODE_PROXY,
     )
 
     private val json = Json {
@@ -252,6 +268,9 @@ object SettingsBackupCodec {
                 whitelistPackages = snapshot.whitelistPackages.sorted(),
                 autoBlacklistEnabled = snapshot.autoBlacklistEnabled,
                 autoExcludedPackages = snapshot.autoExcludedPackages.sorted(),
+                runMode = snapshot.runMode,
+                proxyHost = snapshot.proxyHost,
+                proxyPort = snapshot.proxyPort,
                 customRulesJson = snapshot.customRulesJson.takeIf { it.isNotBlank() },
                 excludeDomains = snapshot.excludeDomains.takeIf { it.isNotEmpty() }?.sorted(),
                 ruleUpdateUrls = snapshot.ruleUpdateUrls.takeIf { it.isNotEmpty() },
@@ -358,6 +377,32 @@ object SettingsBackupCodec {
             validateRuleUpdateUrls(it)
         }
 
+        val validatedRunMode = android?.runMode?.let { mode ->
+            val normalized = mode.trim().lowercase()
+            if (normalized !in VALID_RUN_MODES) {
+                throw BackupValidationException("Invalid run_mode '$mode': expected vpn or proxy.")
+            }
+            normalized
+        }
+
+        val validatedProxyHost = android?.proxyHost?.let { host ->
+            when (val result = SettingsValidator.validateProxyHost(host)) {
+                is SettingsValidator.ProxyHostValidationResult.Valid -> result.normalized
+                SettingsValidator.ProxyHostValidationResult.Invalid ->
+                    throw BackupValidationException("Invalid proxy_host '$host'.")
+            }
+        }
+
+        val validatedProxyPort = android?.proxyPort?.let { port ->
+            when (val result = SettingsValidator.validateProxyPort(port.toString())) {
+                is SettingsValidator.ProxyPortValidationResult.Valid -> result.value
+                SettingsValidator.ProxyPortValidationResult.OutOfRange ->
+                    throw BackupValidationException(
+                        "Invalid proxy_port '$port': must be between ${SettingsValidator.MIN_PROXY_PORT} and ${SettingsValidator.MAX_PROXY_PORT}."
+                    )
+            }
+        }
+
         val general = ValidatedGeneralSettings(
             nameservers = validatedNameservers,
             bootstrapDns = validatedBootstrapDns,
@@ -372,6 +417,9 @@ object SettingsBackupCodec {
             language = validatedLanguage,
             autoUpdateCheck = android?.autoUpdateCheck,
             updateCheckInterval = validatedUpdateInterval,
+            runMode = validatedRunMode,
+            proxyHost = validatedProxyHost,
+            proxyPort = validatedProxyPort,
             customRulesJson = validatedCustomRulesJson,
             excludeDomains = validatedExcludeDomains,
             ruleUpdateUrls = validatedRuleUpdateUrls,

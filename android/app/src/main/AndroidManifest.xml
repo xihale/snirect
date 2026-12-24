@@ -62,6 +62,15 @@
                 android:value="Local VPN service for SNI routing and HTTPS traffic processing" />
         </service>
 
+        <service
+            android:name=".service.SnirectProxyService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local HTTP/HTTPS proxy server for SNI bypass" />
+        </service>
+
         <receiver
             android:name=".service.BootReceiver"
             android:enabled="true"

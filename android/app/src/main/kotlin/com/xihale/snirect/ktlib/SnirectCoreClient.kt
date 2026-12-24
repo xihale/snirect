@@ -96,6 +96,31 @@ class SnirectClient private constructor(
     }
 
     /**
+     * Starts the engine in standalone local HTTP/HTTPS proxy mode without a
+     * TUN file descriptor. Non-blocking; await the outcome with [awaitStartup].
+     */
+    suspend fun startProxyEngine(
+        config: SnirectEngineConfig,
+        callbacks: SnirectEngineCallbacks,
+    ) {
+        engineMutex.withLock {
+            synchronized(stateLock) {
+                _engineState.value = EngineState.Starting
+            }
+            withContext(Dispatchers.IO) {
+                try {
+                    SnirectCoreBridge.startProxyEngine(config, callbacks, ::handleEngineEvent)
+                } catch (t: Throwable) {
+                    synchronized(stateLock) {
+                        _engineState.value = EngineState.Failed(t.message ?: "startProxyEngine failed")
+                    }
+                    throw t
+                }
+            }
+        }
+    }
+
+    /**
      * Stops the engine. Idempotent: stopping when no engine is running is a
      * no-op. Runs on Dispatchers.IO — proxy shutdown waits at most 1s.
      * The resulting [EngineState.Stopped] arrives via [engineState].
@@ -292,6 +317,8 @@ internal data class CoreConfig(
     @SerialName("mtu") val mtu: Int = 1500,
     @SerialName("enable_ipv6") val enableIpv6: Boolean = false,
     @SerialName("log_level") val logLevel: String = "info",
+    @SerialName("proxy_address") val proxyAddress: String = "127.0.0.1",
+    @SerialName("proxy_port") val proxyPort: Int = 8080,
     @SerialName("custom_rules_path") val customRulesPath: String? = null,
     @SerialName("custom_rules_json") val customRulesJson: String? = null,
     @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
@@ -358,6 +385,18 @@ internal object SnirectCoreBridge {
         requireInitialized()
         Core.startEngine(
             tunFd,
+            json.encodeToString(config.toCoreConfig()),
+            EngineCallbacksAdapter(callbacks, onEngineEvent)
+        )
+    }
+
+    fun startProxyEngine(
+        config: SnirectEngineConfig,
+        callbacks: SnirectEngineCallbacks,
+        onEngineEvent: (EngineEvent) -> Unit,
+    ) {
+        requireInitialized()
+        Core.startProxyEngine(
             json.encodeToString(config.toCoreConfig()),
             EngineCallbacksAdapter(callbacks, onEngineEvent)
         )
@@ -517,6 +556,8 @@ internal object SnirectCoreBridge {
         mtu = mtu,
         enableIpv6 = enableIpv6,
         logLevel = logLevel,
+        proxyAddress = proxyAddress,
+        proxyPort = proxyPort,
         customRulesPath = customRulesPath.takeIf { it.isNotBlank() },
         customRulesJson = customRulesJson.takeIf { it.isNotBlank() },
         excludeDomains = excludeDomains.takeIf { it.isNotEmpty() },

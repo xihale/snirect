@@ -107,4 +107,68 @@ class SettingsValidatorTest {
         assertTrue(mixedResult is SettingsValidator.BootstrapDnsValidationResult.Invalid)
         assertEquals("https://dns.google/dns-query", (mixedResult as SettingsValidator.BootstrapDnsValidationResult.Invalid).invalidEntry)
     }
+
+    @Test
+    fun validateProxyHost_acceptsValidIPv4AndIPv6Literals() {
+        assertEquals(
+            SettingsValidator.ProxyHostValidationResult.Valid("127.0.0.1"),
+            SettingsValidator.validateProxyHost(" 127.0.0.1 ")
+        )
+        assertEquals(
+            SettingsValidator.ProxyHostValidationResult.Valid("0.0.0.0"),
+            SettingsValidator.validateProxyHost("0.0.0.0")
+        )
+        assertEquals(
+            SettingsValidator.ProxyHostValidationResult.Valid("::1"),
+            SettingsValidator.validateProxyHost("::1")
+        )
+        assertEquals(
+            SettingsValidator.ProxyHostValidationResult.Valid("::1"),
+            SettingsValidator.validateProxyHost("[::1]")
+        )
+        assertEquals(
+            SettingsValidator.ProxyHostValidationResult.Valid("::"),
+            SettingsValidator.validateProxyHost("::")
+        )
+        assertEquals(
+            SettingsValidator.ProxyHostValidationResult.Valid("localhost"),
+            SettingsValidator.validateProxyHost("LOCALHOST")
+        )
+    }
+
+    @Test
+    fun validateProxyHost_rejectsBlankHostnamesAndMalformedLiterals() {
+        val invalid = listOf("", "   ", "example.com", "999.0.0.1", "127.0.0.1:8080", "[::1]:8080")
+        for (input in invalid) {
+            assertEquals(
+                "Expected Invalid for '$input'",
+                SettingsValidator.ProxyHostValidationResult.Invalid,
+                SettingsValidator.validateProxyHost(input)
+            )
+        }
+    }
+
+    @Test
+    fun validateProxyPort_acceptsBoundariesAndRejectsOutOfRange() {
+        assertEquals(SettingsValidator.ProxyPortValidationResult.Valid(1), SettingsValidator.validateProxyPort("1"))
+        assertEquals(SettingsValidator.ProxyPortValidationResult.Valid(8080), SettingsValidator.validateProxyPort(" 8080 "))
+        assertEquals(SettingsValidator.ProxyPortValidationResult.Valid(65535), SettingsValidator.validateProxyPort("65535"))
+
+        val invalid = listOf("", "0", "-1", "65536", "abc")
+        for (input in invalid) {
+            assertEquals(
+                "Expected OutOfRange for '$input'",
+                SettingsValidator.ProxyPortValidationResult.OutOfRange,
+                SettingsValidator.validateProxyPort(input)
+            )
+        }
+    }
+
+    @Test
+    fun formatProxyEndpoint_bracketsIPv6AndLeavesIPv4Unbracketed() {
+        assertEquals("127.0.0.1:8080", SettingsValidator.formatProxyEndpoint("127.0.0.1", 8080))
+        assertEquals("[::1]:8080", SettingsValidator.formatProxyEndpoint("::1", 8080))
+        assertEquals("[::1]:8080", SettingsValidator.formatProxyEndpoint("[::1]", 8080))
+        assertEquals("[::]:9090", SettingsValidator.formatProxyEndpoint("::", 9090))
+    }
 }

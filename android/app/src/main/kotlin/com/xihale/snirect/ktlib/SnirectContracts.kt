@@ -59,6 +59,8 @@ data class SnirectEngineConfig(
     val mtu: Int = 1500,
     val enableIpv6: Boolean = false,
     val logLevel: String = "info",
+    val proxyAddress: String = "127.0.0.1",
+    val proxyPort: Int = 8080,
     val customRulesPath: String = "",
     val customRulesJson: String = "",
     val excludeDomains: List<String> = emptyList(),
@@ -71,6 +73,8 @@ data class SnirectEngineConfig(
         private var mtu: Int = 1500
         private var enableIpv6: Boolean = false
         private var logLevel: String = "info"
+        private var proxyAddress: String = "127.0.0.1"
+        private var proxyPort: Int = 8080
         private var customRulesPath: String = ""
         private var customRulesJson: String = ""
         private var excludeDomains: List<String> = emptyList()
@@ -88,6 +92,9 @@ data class SnirectEngineConfig(
 
         fun logLevel(value: String) = apply { logLevel = value }
 
+        fun proxyAddress(value: String) = apply { proxyAddress = value }
+
+        fun proxyPort(value: Int) = apply { proxyPort = value }
         fun customRulesPath(value: String) = apply { customRulesPath = value }
 
         fun customRulesJson(value: String) = apply { customRulesJson = value }
@@ -103,6 +110,8 @@ data class SnirectEngineConfig(
             mtu = mtu,
             enableIpv6 = enableIpv6,
             logLevel = logLevel,
+            proxyAddress = proxyAddress,
+            proxyPort = proxyPort,
             customRulesPath = customRulesPath,
             customRulesJson = customRulesJson,
             excludeDomains = excludeDomains,
