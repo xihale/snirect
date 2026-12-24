@@ -47,6 +47,9 @@ object VpnStatusManager {
     private val _sessionStartElapsedMs = MutableStateFlow<Long?>(null)
     val sessionStartElapsedMs: StateFlow<Long?> = _sessionStartElapsedMs.asStateFlow()
 
+    private val _activeMode = MutableStateFlow<String?>(null)
+    val activeMode: StateFlow<String?> = _activeMode.asStateFlow()
+
     internal var elapsedRealtimeProvider: () -> Long = ::defaultElapsedRealtime
 
     private val scope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
@@ -96,6 +99,7 @@ object VpnStatusManager {
                 if (_uiState.value == VpnUiState.Disconnected) {
                     clearPendingChanges()
                     _sessionStartElapsedMs.value = null
+                    _activeMode.value = null
                 }
             }
         }
@@ -111,9 +115,16 @@ object VpnStatusManager {
         _hasPendingChanges.value = false
     }
 
-    fun onStarting() {
+    fun setActiveMode(mode: String?) {
+        _activeMode.value = mode
+    }
+
+    fun onStarting(mode: String? = null) {
         clearPendingChanges()
         _sessionStartElapsedMs.value = null
+        if (mode != null) {
+            _activeMode.value = mode
+        }
         _uiState.value = VpnUiState.Starting
     }
 
@@ -135,6 +146,7 @@ object VpnStatusManager {
     fun onDisconnected() {
         clearPendingChanges()
         _sessionStartElapsedMs.value = null
+        _activeMode.value = null
         _uiState.update { current ->
             if (current is VpnUiState.Failed) current else VpnUiState.Disconnected
         }
@@ -143,6 +155,7 @@ object VpnStatusManager {
     fun onFailed(reason: String) {
         clearPendingChanges()
         _sessionStartElapsedMs.value = null
+        _activeMode.value = null
         _uiState.value = VpnUiState.Failed(reason)
     }
 
@@ -160,6 +173,7 @@ object VpnStatusManager {
         _uiState.value = VpnUiState.Disconnected
         _hasPendingChanges.value = false
         _sessionStartElapsedMs.value = null
+        _activeMode.value = null
         elapsedRealtimeProvider = ::defaultElapsedRealtime
     }
 }

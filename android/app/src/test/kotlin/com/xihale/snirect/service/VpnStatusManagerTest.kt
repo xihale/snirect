@@ -249,4 +249,31 @@ class VpnStatusManagerTest {
         VpnStatusManager.resetForTest()
         assertNull(VpnStatusManager.sessionStartElapsedMs.value)
     }
+
+    @Test
+    fun activeMode_tracksRunningServiceModeAndClearsOnDisconnectFailureAndReset() {
+        assertNull(VpnStatusManager.activeMode.value)
+
+        VpnStatusManager.onStarting(mode = "proxy")
+        assertEquals("proxy", VpnStatusManager.activeMode.value)
+
+        VpnStatusManager.onEngineState(EngineState.Running)
+        assertEquals("proxy", VpnStatusManager.activeMode.value)
+
+        VpnStatusManager.onStopping()
+        assertEquals("proxy", VpnStatusManager.activeMode.value)
+
+        VpnStatusManager.onDisconnected()
+        assertNull(VpnStatusManager.activeMode.value)
+
+        VpnStatusManager.onStarting(mode = "vpn")
+        assertEquals("vpn", VpnStatusManager.activeMode.value)
+        VpnStatusManager.onFailed("start failed")
+        assertNull(VpnStatusManager.activeMode.value)
+
+        VpnStatusManager.setActiveMode("proxy")
+        assertEquals("proxy", VpnStatusManager.activeMode.value)
+        VpnStatusManager.resetForTest()
+        assertNull(VpnStatusManager.activeMode.value)
+    }
 }

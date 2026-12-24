@@ -94,6 +94,7 @@ type proxyServer interface {
 	Listen() error
 	Serve() error
 	Shutdown(ctx context.Context) error
+	OnSleep()
 	OnWake()
 	OnNetworkChange()
 	OnReload()
@@ -147,21 +148,6 @@ func (env *ProxyEnv) ReloadRules() ([]string, error) {
 		"exclude", len(snap.Exclude),
 	)
 	return env.watchedRulePaths(cfg), nil
-}
-
-const (
-	wakeCheckInterval = 5 * time.Second
-	wakeJumpThreshold = 15 * time.Second
-)
-
-// detectWakeJump reports whether the elapsed wall-clock or monotonic time
-// between consecutive periodic ticks exceeds expectedInterval + threshold,
-// indicating the host resumed from sleep/suspend.
-func detectWakeJump(prev, curr time.Time, expectedInterval, threshold time.Duration) bool {
-	wallDelta := curr.Round(0).Sub(prev.Round(0))
-	monoDelta := curr.Sub(prev)
-	limit := expectedInterval + threshold
-	return wallDelta >= limit || monoDelta >= limit
 }
 
 // RunOptions configures RunProxy. Today the only option is OnReady; the type
@@ -256,7 +242,8 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 	go func() { proxyErr <- env.Server.Serve() }()
 
 	// Block until a termination signal or proxy failure, while handling
-	// SIGHUP reloads and wake clock jumps without restarting the listener.
+	// SIGHUP reloads and OS sleep/wake/network notifications without restarting
+	// the listener or polling on a periodic timer.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sig)
@@ -265,8 +252,8 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 	signal.Notify(reloadSig, syscall.SIGHUP)
 	defer signal.Stop(reloadSig)
 
-	wakeTicker := time.NewTicker(wakeCheckInterval)
-	defer wakeTicker.Stop()
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	events, closeWatcher := startLifecycleWatcherSafe(watchCtx)
 
 	watcher, watchErr := newRuleFileWatcher(env.watchedRulePaths(env.Cfg), defaultRuleWatchDebounce)
 	if watchErr != nil {
@@ -281,7 +268,10 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 		}
 	}
 
-	runErr := runProxyLoop(env.Server, proxyErr, sig, reloadSig, watcher.Events(), onReload, wakeTicker.C, wakeCheckInterval, wakeJumpThreshold, time.Now)
+	runErr := runProxyLoop(env.Server, proxyErr, sig, reloadSig, watcher.Events(), onReload, events, defaultNetworkDebounce)
+
+	watchCancel()
+	closeWatcher()
 
 	// Centralized teardown. Shutdown is a safe no-op on an already-stopped server.
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -297,12 +287,20 @@ func runProxyLoop(
 	reloadSig <-chan os.Signal,
 	fileReload <-chan struct{},
 	onReload func(),
-	wakeTick <-chan time.Time,
-	expectedInterval time.Duration,
-	jumpThreshold time.Duration,
-	nowFn func() time.Time,
+	events <-chan LifecycleEvent,
+	networkDebounce time.Duration,
 ) error {
-	lastTick := nowFn()
+	var netDebounceTimer *time.Timer
+	var netDebounceC <-chan time.Time
+	stopNetDebounce := func() {
+		if netDebounceTimer != nil {
+			netDebounceTimer.Stop()
+			netDebounceTimer = nil
+			netDebounceC = nil
+		}
+	}
+	defer stopNetDebounce()
+
 	for {
 		select {
 		case err := <-proxyErr:
@@ -316,18 +314,45 @@ func runProxyLoop(
 				onReload()
 			}
 			srv.OnReload()
-			lastTick = nowFn()
-		case <-fileReload:
+		case _, ok := <-fileReload:
+			if !ok {
+				fileReload = nil
+				continue
+			}
 			logger.Control().Info("detected rule or config file change, reloading rules")
 			if onReload != nil {
 				onReload()
 			}
-		case now := <-wakeTick:
-			if detectWakeJump(lastTick, now, expectedInterval, jumpThreshold) {
-				logger.Control().Info("detected system wake clock jump, resetting DNS pools and in-flight dials")
-				srv.OnWake()
+		case ev, ok := <-events:
+			if !ok {
+				events = nil
+				continue
 			}
-			lastTick = now
+			switch ev {
+			case EventSleep:
+				logger.Control().Info("system preparing for sleep, quiescing DNS pools and in-flight dials")
+				srv.OnSleep()
+			case EventWake:
+				logger.Control().Info("system resumed from sleep, resetting DNS pools and in-flight dials")
+				srv.OnWake()
+			case EventNetworkChange:
+				if networkDebounce <= 0 {
+					logger.Control().Info("detected OS network change, resetting DNS pools and in-flight dials")
+					srv.OnNetworkChange()
+					continue
+				}
+				if netDebounceTimer == nil {
+					netDebounceTimer = time.NewTimer(networkDebounce)
+					netDebounceC = netDebounceTimer.C
+				} else {
+					netDebounceTimer.Reset(networkDebounce)
+				}
+			}
+		case <-netDebounceC:
+			netDebounceTimer = nil
+			netDebounceC = nil
+			logger.Control().Info("detected OS network change, resetting DNS pools and in-flight dials")
+			srv.OnNetworkChange()
 		}
 	}
 }

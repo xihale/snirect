@@ -119,6 +119,7 @@ type app struct {
 	// stop of an already-dead engine is a silent no-op and a startup failure
 	// (which fired OnEngineError) is never followed by OnEngineStopped.
 	hasEngine bool
+	proxyOnly bool
 
 	// engine holds the published parts of the current epoch's engine. Parts
 	// under construction are NOT here yet — the starter goroutine keeps them
@@ -221,6 +222,18 @@ func getCAPaths() (string, string) {
 // tears that engine down completely inside the new goroutine — no leaked
 // listener, bridge, or resolver goroutines (audit L2).
 func StartEngine(fd int, configStr string, cb EngineCallbacks) {
+	startEngineInternal(fd, fd < 0, configStr, cb)
+}
+
+// StartProxyEngine starts Snirect in local HTTP/HTTPS proxy-only mode without a
+// TUN file descriptor or VpnService. Outbound sockets are not wrapped with
+// VpnService.protect so traffic flows through the active network or any active
+// third-party VPN, and ProxyServer listens on config.ProxyAddress:config.ProxyPort.
+func StartProxyEngine(configStr string, cb EngineCallbacks) {
+	startEngineInternal(-1, true, configStr, cb)
+}
+
+func startEngineInternal(fd int, proxyOnly bool, configStr string, cb EngineCallbacks) {
 	cbMutex.Lock()
 	lastCb = cb
 	cbMutex.Unlock()
@@ -241,7 +254,11 @@ func StartEngine(fd int, configStr string, cb EngineCallbacks) {
 	// proxy / TUN failures are surfaced (not lost to stdout).
 	installMobileSink()
 
-	LogInfo("CORE: Starting... FD=%d", fd)
+	if proxyOnly {
+		LogInfo("CORE: Starting proxy engine... addr=%s port=%d", config.ProxyAddress, config.ProxyPort)
+	} else {
+		LogInfo("CORE: Starting... FD=%d", fd)
+	}
 
 	appState.mu.Lock()
 	// A new generation invalidates whatever came before it: bump the epoch
@@ -252,20 +269,21 @@ func StartEngine(fd int, configStr string, cb EngineCallbacks) {
 	superseded := appState.engine
 	appState.engine = engineParts{}
 	appState.hasEngine = true
+	appState.proxyOnly = proxyOnly
 	appState.customRulesPath = config.CustomRulesPath
 	appState.customRulesJSON = config.CustomRulesJSON
 	appState.excludeDomains = append([]string(nil), config.ExcludeDomains...)
 	appState.ruleUpdateURLs = append([]string(nil), config.RuleUpdateURLs...)
 	appState.mu.Unlock()
 
-	go runEngine(gen, fd, config, cb, superseded)
+	go runEngine(gen, fd, proxyOnly, config, cb, superseded)
 }
 
 // runEngine is the engine goroutine: builds every component, publishes it at
 // the point of no return, fires OnEngineStarted, then blocks until the engine
 // dies (fatal error → OnEngineError + teardown) or is stopped externally
 // (StopEngine owns teardown and fires OnEngineStopped in that case).
-func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded engineParts) {
+func runEngine(gen uint64, fd int, proxyOnly bool, config Config, cb EngineCallbacks, superseded engineParts) {
 	// Double-start teardown: fully stop the previous engine before building
 	// the new one. No callbacks fire for the superseded engine — only an
 	// explicit StopEngine fires OnEngineStopped. Shutdown's 1s worst case
@@ -312,11 +330,10 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	parts.certManager = cm
 	LogInfo("CORE: CA ready")
 
-	// 2. Resolver + rules + config, plus the protect() bypass dialer shared by
-	//    the resolver (DNS upstreams) and the proxy (upstream TCP dials).
-	//    initEngine also validates the DNS setup (Android bootstrapping
-	//    constraints — see engine.go).
-	coreCfg, resolver, ruleSet, bypassDialer, err := initEngine(&config, cb)
+	// 2. Resolver + rules + config, plus the outbound dialer (protected in VPN
+	//    mode so sockets escape the TUN; unprotected in proxy-only mode so
+	//    traffic flows normally through the active network or another VPN).
+	coreCfg, resolver, ruleSet, bypassDialer, err := initEngineWithMode(&config, cb, proxyOnly)
 	if err != nil {
 		LogError("CORE: Engine Init Error: %v", err)
 		fail(err.Error())
@@ -326,28 +343,39 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	parts.rules = ruleSet
 	parts.bypassDialer = bypassDialer
 
-	// 3. In-process proxy server. Outbound dials use the protect() bypass
-	//    dialer so the proxy's upstream traffic escapes the TUN. Android has
-	//    no local HTTP proxy consumers, so we skip Listen/Serve and hand TUN
-	//    TCP flows directly to ProxyServer.HandleTransparentConn in process.
+	// 3. Proxy server. In VPN mode, TUN TCP flows are handed directly to
+	//    ProxyServer.HandleTransparentConn in process; in proxy-only mode,
+	//    ProxyServer binds and serves local HTTP/HTTPS CONNECT traffic.
 	srv := newAndroidProxyServer(coreCfg, ruleSet, cm, resolver, bypassDialer, cb)
+	if proxyOnly {
+		srv.OnClientCertReject = nil
+	}
 	parts.proxyServer = srv
 
-	// 4. netstack bridge over the VpnService FD, handing TCP flows directly to
-	//    srv in process and answering DNS / fast-rejecting QUIC UDP :443.
-	tun, err := newTunFile(fd)
-	if err != nil {
-		LogError("CORE: TUN fd wrap failed: %v", err)
-		fail(fmt.Sprintf("tun fd: %v", err))
-		return
+	var bridge *netstackBridge
+	if proxyOnly {
+		if err := srv.Listen(); err != nil {
+			LogError("CORE: Proxy Listen Failed: %v", err)
+			fail(fmt.Sprintf("proxy listen failed: %v", err))
+			return
+		}
+	} else {
+		// 4. netstack bridge over the VpnService FD, handing TCP flows directly to
+		//    srv in process and answering DNS / fast-rejecting QUIC UDP :443.
+		tun, err := newTunFile(fd)
+		if err != nil {
+			LogError("CORE: TUN fd wrap failed: %v", err)
+			fail(fmt.Sprintf("tun fd: %v", err))
+			return
+		}
+		bridge, err = newNetstackBridge(tun, srv, config.MTU, coreCfg, resolver, ruleSet)
+		if err != nil {
+			LogError("CORE: Netstack Init Failed: %v", err)
+			fail(fmt.Sprintf("netstack init failed: %v", err))
+			return
+		}
+		parts.bridge = bridge
 	}
-	bridge, err := newNetstackBridge(tun, srv, config.MTU, coreCfg, resolver, ruleSet)
-	if err != nil {
-		LogError("CORE: Netstack Init Failed: %v", err)
-		fail(fmt.Sprintf("netstack init failed: %v", err))
-		return
-	}
-	parts.bridge = bridge
 
 	// 5. Point of no return: publish the parts into appState. From here on
 	//    only the epoch-current taker (StopEngine, or fireEngineError below)
@@ -369,10 +397,15 @@ func runEngine(gen uint64, fd int, config Config, cb EngineCallbacks, superseded
 	// from double-closing them (Resolver.Close panics on a second close).
 	parts = engineParts{}
 
-	// 6. Run loops. The bridge's TUN pumps start immediately; a fatal TUN error
-	//    surfaces as OnEngineError.
+	// 6. Run loops. In proxy-only mode, serve HTTP/HTTPS proxy connections; in
+	//    VPN mode, start the netstack TUN pumps. A fatal error surfaces as
+	//    OnEngineError.
 	runErrCh := make(chan error, 1)
-	go func() { runErrCh <- bridge.Run() }()
+	if proxyOnly {
+		go func() { runErrCh <- srv.Serve() }()
+	} else {
+		go func() { runErrCh <- bridge.Run() }()
+	}
 
 	// 7. All components ready (in-process proxy ready, resolver up, netstack
 	//    pumps running): announce. The epoch check keeps a stop that raced us
@@ -442,6 +475,7 @@ func fireEngineError(gen uint64, cb EngineCallbacks, reason string) {
 	parts := appState.engine
 	appState.engine = engineParts{}
 	appState.hasEngine = false
+	appState.proxyOnly = false
 	appState.mu.Unlock()
 
 	parts.teardown()
@@ -466,6 +500,7 @@ func StopEngine() {
 	appState.engine = engineParts{}
 	had := appState.hasEngine
 	appState.hasEngine = false
+	appState.proxyOnly = false
 	appState.mu.Unlock()
 
 	if !had {

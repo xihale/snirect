@@ -513,14 +513,11 @@ func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout tim
 	}
 
 	baseDialer := s.directDialer(timeout)
-	if s.Config != nil && s.Config.Server.Upstream.Enabled() {
-		scheme, proxyAddr, username, password, err := s.Config.Server.Upstream.Parsed()
-		if err != nil {
-			return nil, fmt.Errorf("invalid upstream proxy config: %w", err)
-		}
-		return dialUpstream(dialCtx, baseDialer, scheme, proxyAddr, addr, username, password, timeout)
+	var upstream config.UpstreamConfig
+	if s.Config != nil {
+		upstream = s.Config.Server.Upstream
 	}
-	return baseDialer.DialContext(dialCtx, "tcp", addr)
+	return DialOutbound(dialCtx, baseDialer, upstream, addr, timeout)
 }
 
 // Listen binds the configured address/port, records the actual port (which
@@ -528,7 +525,7 @@ func (s *ProxyServer) dialOutbound(ctx context.Context, addr string, timeout tim
 // prepares the http.Server. It returns once the listener is ready, so callers
 // know the real port before serving begins. It does not block.
 func (s *ProxyServer) Listen() error {
-	addr := fmt.Sprintf("%s:%d", s.Config.Server.Address, s.Config.Server.Port)
+	addr := net.JoinHostPort(s.Config.Server.Address, strconv.Itoa(s.Config.Server.Port))
 	lc := keepalive.NewNoKeepAliveListenConfig()
 	ln, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {

@@ -10,6 +10,7 @@ import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.system.OsConstants
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -148,6 +149,48 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         )
     }
 
+    private val deviceIdleMonitor by lazy {
+        DeviceIdleMonitor(
+            registerReceiver = { receiver ->
+                ContextCompat.registerReceiver(
+                    this,
+                    receiver,
+                    IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+            },
+            unregisterReceiver = { receiver ->
+                unregisterReceiver(receiver)
+            },
+            isDeviceIdleMode = {
+                powerManager?.isDeviceIdleMode == true
+            },
+            onSleep = {
+                if (!isDestroyed && isRunning) {
+                    serviceScope.launch {
+                        runCatching {
+                            snirectClient.onSleep()
+                        }.onFailure { e ->
+                            AppLogger.w("VPN: onSleep failed: ${e.message}")
+                        }
+                    }
+                }
+            },
+            onWake = {
+                if (!isDestroyed && isRunning) {
+                    serviceScope.launch {
+                        runCatching {
+                            snirectClient.onWake()
+                        }.onFailure { e ->
+                            AppLogger.w("VPN: onWake failed: ${e.message}")
+                        }
+                    }
+                }
+            },
+            logWarning = { msg -> AppLogger.w(msg) },
+        )
+    }
+
     override fun onCreate() {
         super.onCreate()
         snirectClient = clientProvider(this)
@@ -193,6 +236,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         debugReceiver?.let { runCatching { unregisterReceiver(it) } }
         debugReceiver = null
         defaultNetworkMonitor.unregister()
+        deviceIdleMonitor.unregister()
         // Close the TUN promptly. The engine stop is best-effort off the main
         // thread: NonCancellable keeps the blocking call running to completion
         // on its IO thread even after serviceScope is cancelled below.
@@ -345,6 +389,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
 
     private fun startVpn() {
         AppLogger.i("Starting VPN Service...")
+        VpnStatusManager.setActiveMode(ConfigRepository.MODE_VPN)
 
         startJob?.cancel()
         startJob = serviceScope.launch {
@@ -362,6 +407,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                     AppLogger.i("VPN Setup Complete: engine running")
                     isRunning = true
                     defaultNetworkMonitor.register()
+                    deviceIdleMonitor.register()
                 } else {
                     throw IllegalStateException("engine startup did not complete: $outcome")
                 }
@@ -380,31 +426,25 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     }
 
     /** User- or system-initiated stop; the heavy parts run on serviceScope (IO). */
-    private fun stopVpn(deferStart: Boolean = false) {
+    private fun stopVpn() {
         AppLogger.i("Stopping VPN Service...")
         VpnStatusManager.clearPendingChanges()
-        beginTeardown(callStopEngine = true, deferStart = deferStart)
+        beginTeardown(callStopEngine = true)
     }
 
     /**
      * Idempotent teardown: only one teardown job runs at a time. Never call
      * stopEngine for an engine that already died (the observeEngineState
      * collector passes [callStopEngine] = false for that case). Any new
-     * teardown clears a deferred START unless [deferStart] is true, so the
-     * last intent always wins; a deferred START that survives is honored at
-     * the tail of this coroutine.
+     * teardown clears a deferred START, so the last intent always wins; a
+     * deferred START that survives is honored at the tail of this coroutine.
      */
-    private fun beginTeardown(callStopEngine: Boolean, deferStart: Boolean = false) {
+    private fun beginTeardown(callStopEngine: Boolean) {
         synchronized(lifecycleLock) {
             // A Stopped/Failed event arriving while a teardown is already
             // running must NOT wipe a START the user issued in the meantime.
-            if (teardownJob?.isActive == true) {
-                if (deferStart) {
-                    deferredStart = true
-                }
-                return
-            }
-            deferredStart = deferStart
+            if (teardownJob?.isActive == true) return
+            deferredStart = false
             teardownJob = serviceScope.launch { runTeardown(callStopEngine) }
         }
     }
@@ -412,6 +452,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     private suspend fun runTeardown(callStopEngine: Boolean) {
         isRunning = false
         defaultNetworkMonitor.unregister()
+        deviceIdleMonitor.unregister()
         startJob?.cancel()
         startJob = null
         if (callStopEngine) {
@@ -491,7 +532,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         val whitelistPackages = repository.whitelistPackages.first()
         val autoExcluded = repository.autoExcludedPackages.first()
         val bypassLan = repository.bypassLan.first()
-        val customRulesPath = repository.customRulesPath.first()
         val customRulesJson = repository.customRulesJson.first()
         val excludeDomains = repository.excludeDomains.first()
         val ruleUpdateUrls = repository.ruleUpdateUrls.first()
@@ -530,7 +570,6 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
             .mtu(mtuValue)
             .enableIpv6(ipv6Enabled)
             .logLevel(logLvl)
-            .customRulesPath(customRulesPath)
             .customRulesJson(customRulesJson)
             .excludeDomains(excludeDomains)
             .ruleUpdateUrls(ruleUpdateUrls)
@@ -730,6 +769,10 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     }
 
+    private val powerManager: PowerManager? by lazy {
+        applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    }
+
     private val connOwnerUidMethod: Method? by lazy {
         runCatching {
             val cm = connectivityManager ?: return@runCatching null
@@ -855,7 +898,8 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         AppLogger.i("VPN Service: restarting to apply updated configuration")
         VpnStatusManager.clearPendingChanges()
         certRejectStrikes.clear()
-        stopVpn(deferStart = true)
+        stopVpn()
+        synchronized(lifecycleLock) { deferredStart = true }
         try {
             ContextCompat.startForegroundService(
                 this,
@@ -956,6 +1000,85 @@ internal class DefaultNetworkMonitor(
             updateUnderlyingNetworks(networks)
         } catch (t: Throwable) {
             logWarning("VPN: setUnderlyingNetworks failed: ${t.message}")
+        }
+    }
+}
+
+/**
+ * Manages the dynamic [PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED]
+ * [BroadcastReceiver] lifecycle for [SnirectVpnService], deduplicating
+ * deep Doze transitions and guarding registration/unregistration against
+ * OEM/framework exceptions.
+ */
+internal class DeviceIdleMonitor(
+    private val registerReceiver: (BroadcastReceiver) -> Unit,
+    private val unregisterReceiver: (BroadcastReceiver) -> Unit,
+    private val isDeviceIdleMode: () -> Boolean,
+    private val onSleep: () -> Unit,
+    private val onWake: () -> Unit,
+    private val logWarning: (String) -> Unit = {},
+) {
+    private val lock = Any()
+    private var receiver: BroadcastReceiver? = null
+    private var lastIdle: Boolean = false
+
+    val isRegistered: Boolean
+        get() = synchronized(lock) { receiver != null }
+
+    fun register(): Boolean {
+        synchronized(lock) {
+            if (receiver != null) return true
+            val r = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    val action = intent?.action
+                    if (action != null && action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) {
+                        return
+                    }
+                    handleIdleModeChanged(this)
+                }
+            }
+            return try {
+                registerReceiver(r)
+                receiver = r
+                true
+            } catch (t: Throwable) {
+                logWarning("VPN: Failed to register device idle receiver: ${t.message}")
+                false
+            }
+        }
+    }
+
+    fun unregister() {
+        val r = synchronized(lock) {
+            val current = receiver ?: return
+            receiver = null
+            lastIdle = false
+            current
+        }
+        try {
+            unregisterReceiver(r)
+        } catch (t: Throwable) {
+            logWarning("VPN: Failed to unregister device idle receiver: ${t.message}")
+        }
+    }
+
+    private fun handleIdleModeChanged(source: BroadcastReceiver) {
+        val idle = try {
+            isDeviceIdleMode()
+        } catch (t: Throwable) {
+            logWarning("VPN: Failed to read device idle mode: ${t.message}")
+            return
+        }
+        val enteredIdle = synchronized(lock) {
+            if (receiver !== source) return
+            if (idle == lastIdle) return
+            lastIdle = idle
+            idle
+        }
+        if (enteredIdle) {
+            onSleep()
+        } else {
+            onWake()
         }
     }
 }

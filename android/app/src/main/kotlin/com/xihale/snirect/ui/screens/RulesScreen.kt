@@ -1,33 +1,25 @@
 package com.xihale.snirect.ui.screens
 
-import android.content.Context
-import android.content.res.Resources
-import android.net.Uri
-import android.provider.OpenableColumns
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -35,24 +27,21 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
-import com.xihale.snirect.data.repository.RulesSyncMetadata
-import com.xihale.snirect.data.repository.SettingsBackupCodec
+import com.xihale.snirect.data.repository.RuleSyncMetadata
 import com.xihale.snirect.ktlib.SnirectClient
+import com.xihale.snirect.ui.components.AppEmptyState
 import com.xihale.snirect.ui.components.AppScreenScaffold
 import com.xihale.snirect.ui.components.SettingsGroup
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.AppLogger
-import com.xihale.snirect.util.SettingsValidator
-import kotlinx.coroutines.Dispatchers
+import com.xihale.snirect.util.CustomRuleEntry
+import com.xihale.snirect.util.CustomRulesOverlay
+import com.xihale.snirect.util.CustomRulesOverlayCodec
+import com.xihale.snirect.util.RuleValidator
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.text.NumberFormat
-import java.util.Locale
-
-private const val CUSTOM_RULES_JSON_FILE = "custom_rules.json"
-private const val CUSTOM_RULES_TOML_FILE = "custom_rules.toml"
+import java.net.URI
+import java.text.DateFormat
+import java.util.Date
 
 @Composable
 fun RulesScreen(
@@ -63,218 +52,35 @@ fun RulesScreen(
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
 
-    var customRulesPath by remember { mutableStateOf("") }
     var customRulesJson by remember { mutableStateOf("") }
     var excludeDomains by remember { mutableStateOf<List<String>>(emptyList()) }
     var ruleUpdateUrls by remember { mutableStateOf<List<String>>(emptyList()) }
-    var syncMetadata by remember { mutableStateOf(RulesSyncMetadata()) }
+    var syncMetadata by remember { mutableStateOf(RuleSyncMetadata()) }
 
-    LaunchedEffect(Unit) { repository.customRulesPath.collect { customRulesPath = it } }
+    var syncingUpstream by remember { mutableStateOf(false) }
+    var resettingUpstream by remember { mutableStateOf(false) }
+    var upstreamError by remember { mutableStateOf<String?>(null) }
+    var showResetUpstreamDialog by remember { mutableStateOf(false) }
+
+    var ruleActionError by remember { mutableStateOf<String?>(null) }
+    var showRuleDialog by remember { mutableStateOf(false) }
+    var editingRule by remember { mutableStateOf<CustomRuleEntry?>(null) }
+
+    var showExcludeDialog by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) { repository.customRulesJson.collect { customRulesJson = it } }
     LaunchedEffect(Unit) { repository.excludeDomains.collect { excludeDomains = it } }
     LaunchedEffect(Unit) { repository.ruleUpdateUrls.collect { ruleUpdateUrls = it } }
-    LaunchedEffect(Unit) { repository.rulesSyncMetadata.collect { syncMetadata = it } }
+    LaunchedEffect(Unit) { repository.lastRuleSyncMetadata.collect { syncMetadata = it } }
 
-    var syncing by remember { mutableStateOf(false) }
-    var resetting by remember { mutableStateOf(false) }
-    var applyingRules by remember { mutableStateOf(false) }
-
-    var upstreamError by remember { mutableStateOf<String?>(null) }
-    var excludeError by remember { mutableStateOf<String?>(null) }
-    var overlayError by remember { mutableStateOf<String?>(null) }
-
-    var showResetConfirmDialog by remember { mutableStateOf(false) }
-    var showMirrorUrlsDialog by remember { mutableStateOf(false) }
-    var mirrorUrlsDraft by remember { mutableStateOf("") }
-    var mirrorUrlsError by remember { mutableStateOf<String?>(null) }
-
-    var showAddDomainDialog by remember { mutableStateOf(false) }
-    var domainDraft by remember { mutableStateOf("") }
-    var domainDialogError by remember { mutableStateOf<String?>(null) }
-
-    var showInlineJsonDialog by remember { mutableStateOf(false) }
-    var inlineJsonDraft by remember { mutableStateOf("") }
-    var inlineJsonError by remember { mutableStateOf<String?>(null) }
-
-    val numberFormat = remember { NumberFormat.getIntegerInstance(Locale.getDefault()) }
-
-    val importOverlayLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        overlayError = null
-        applyingRules = true
-        scope.launch {
-            var stagingFile: File? = null
-            try {
-                val (bytes, displayName) = withContext(Dispatchers.IO) {
-                    readBoundedOverlayBytes(context, uri, SettingsBackupCodec.MAX_BACKUP_BYTES)
-                }
-                val isToml = displayName.lowercase(Locale.ROOT).endsWith(".toml")
-                val targetName = if (isToml) CUSTOM_RULES_TOML_FILE else CUSTOM_RULES_JSON_FILE
-                val stagingName = if (isToml) "custom_rules_staging.toml" else "custom_rules_staging.json"
-                val staged = File(context.filesDir, stagingName)
-                stagingFile = staged
-
-                withContext(Dispatchers.IO) {
-                    staged.writeBytes(bytes)
-                }
-
-                val client = SnirectClient.from(context)
-                // Validate and hot-reload against the staged file first so a broken
-                // overlay leaves the previously active file and ruleset intact.
-                client.reloadRules(
-                    customRulesPath = staged.name,
-                    customRulesJson = customRulesJson,
-                    excludeDomains = excludeDomains,
-                )
-
-                val targetFile = File(context.filesDir, targetName)
-                withContext(Dispatchers.IO) {
-                    if (targetFile.exists()) targetFile.delete()
-                    if (!staged.renameTo(targetFile)) {
-                        targetFile.writeBytes(bytes)
-                        staged.delete()
-                    }
-                    // Clean up the alternate extension file if user switched JSON <-> TOML.
-                    val alternateName = if (isToml) CUSTOM_RULES_JSON_FILE else CUSTOM_RULES_TOML_FILE
-                    val alternateFile = File(context.filesDir, alternateName)
-                    if (alternateFile.exists()) alternateFile.delete()
-                }
-                stagingFile = null
-
-                client.reloadRules(
-                    customRulesPath = targetName,
-                    customRulesJson = customRulesJson,
-                    excludeDomains = excludeDomains,
-                )
-                repository.setCustomRulesPath(targetName)
-                Toast.makeText(
-                    context,
-                    resources.getString(R.string.rules_reloaded_toast),
-                    Toast.LENGTH_SHORT
-                ).show()
-            } catch (e: Exception) {
-                AppLogger.e("custom rule overlay import failed", e)
-                withContext(Dispatchers.IO) {
-                    stagingFile?.delete()
-                }
-                overlayError = e.message ?: resources.getString(R.string.rules_overlay_read_failed)
-            } finally {
-                applyingRules = false
-            }
-        }
+    val parsedOverlayResult = remember(customRulesJson) {
+        runCatching { CustomRulesOverlayCodec.parse(customRulesJson) }
     }
+    val overlay = parsedOverlayResult.getOrElse { CustomRulesOverlay() }
+    val customEntries = remember(overlay) { overlay.toEntries() }
+    val overlayParseError = parsedOverlayResult.exceptionOrNull()?.message
 
-    fun syncUpstream() {
-        if (syncing || resetting) return
-        upstreamError = null
-        syncing = true
-        scope.launch {
-            try {
-                val client = SnirectClient.from(context)
-                val result = client.syncUpstreamRules(ruleUpdateUrls)
-                repository.setRulesSyncMetadata(
-                    syncedAtMs = System.currentTimeMillis(),
-                    sourceUrl = result.sourceUrl,
-                    hostsCount = result.hostsCount,
-                    alterCount = result.alterCount,
-                )
-                Toast.makeText(
-                    context,
-                    resources.getString(
-                        R.string.rules_sync_success,
-                        numberFormat.format(result.hostsCount),
-                        numberFormat.format(result.alterCount),
-                    ),
-                    Toast.LENGTH_SHORT
-                ).show()
-            } catch (e: Exception) {
-                AppLogger.e("upstream rule sync failed", e)
-                upstreamError = e.message ?: e.toString()
-            } finally {
-                syncing = false
-            }
-        }
-    }
-
-    fun resetUpstream() {
-        if (syncing || resetting) return
-        upstreamError = null
-        resetting = true
-        scope.launch {
-            try {
-                SnirectClient.from(context).resetUpstreamRules()
-                repository.clearRulesSyncMetadata()
-                Toast.makeText(
-                    context,
-                    resources.getString(R.string.rules_reset_success),
-                    Toast.LENGTH_SHORT
-                ).show()
-            } catch (e: Exception) {
-                AppLogger.e("upstream rule reset failed", e)
-                upstreamError = e.message ?: e.toString()
-            } finally {
-                resetting = false
-            }
-        }
-    }
-
-    fun removeExcludedDomain(domain: String) {
-        if (applyingRules) return
-        excludeError = null
-        applyingRules = true
-        val updated = excludeDomains.filterNot { it == domain }
-        scope.launch {
-            try {
-                SnirectClient.from(context).reloadRules(
-                    customRulesPath = customRulesPath,
-                    customRulesJson = customRulesJson,
-                    excludeDomains = updated,
-                )
-                repository.setExcludeDomains(updated)
-            } catch (e: Exception) {
-                AppLogger.e("failed to remove excluded domain", e)
-                excludeError = e.message ?: e.toString()
-            } finally {
-                applyingRules = false
-            }
-        }
-    }
-
-    fun clearCustomOverlay() {
-        if (applyingRules) return
-        overlayError = null
-        applyingRules = true
-        val previousPath = customRulesPath
-        scope.launch {
-            try {
-                SnirectClient.from(context).reloadRules(
-                    customRulesPath = "",
-                    customRulesJson = "",
-                    excludeDomains = excludeDomains,
-                )
-                repository.setCustomRulesPath("")
-                repository.setCustomRulesJson("")
-                if (previousPath.isNotBlank()) {
-                    withContext(Dispatchers.IO) {
-                        val file = File(context.filesDir, previousPath)
-                        if (file.exists()) file.delete()
-                    }
-                }
-                Toast.makeText(
-                    context,
-                    resources.getString(R.string.rules_reloaded_toast),
-                    Toast.LENGTH_SHORT
-                ).show()
-            } catch (e: Exception) {
-                AppLogger.e("failed to clear custom overlay", e)
-                overlayError = e.message ?: e.toString()
-            } finally {
-                applyingRules = false
-            }
-        }
-    }
+    val isUpstreamBusy = syncingUpstream || resettingUpstream
 
     AppScreenScaffold(
         title = stringResource(R.string.rules_title),
@@ -289,7 +95,7 @@ fun RulesScreen(
                 .padding(horizontal = SnirectSpacing.marginMobile, vertical = SnirectSpacing.medium),
             verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large),
         ) {
-            // 1. UPSTREAM RULES CARD
+            // 1. UPSTREAM RULES GROUP
             SettingsGroup(title = stringResource(R.string.rules_group_upstream)) {
                 Column(
                     modifier = Modifier
@@ -297,657 +103,775 @@ fun RulesScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.CloudSync,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .padding(top = 2.dp)
-                                .size(24.dp),
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.rules_upstream_title),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            val statusText = if (syncMetadata.hasSynced) {
-                                stringResource(
-                                    R.string.rules_upstream_synced_summary,
-                                    formatRelativeSyncTime(resources, syncMetadata.syncedAtMs),
-                                    numberFormat.format(syncMetadata.hostsCount),
-                                    numberFormat.format(syncMetadata.alterCount),
-                                )
-                            } else {
-                                stringResource(R.string.rules_upstream_builtin_only)
-                            }
-                            Text(
-                                text = statusText,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            if (syncMetadata.hasSynced && syncMetadata.sourceUrl.isNotBlank()) {
-                                Text(
-                                    text = syncMetadata.sourceUrl,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                    if (syncMetadata.hasSynced) {
+                        val formattedTime = remember(syncMetadata.syncedAtMs) {
+                            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                                .format(Date(syncMetadata.syncedAtMs))
                         }
+                        val sourceLabel = remember(syncMetadata.sourceUrl) {
+                            formatSyncSource(syncMetadata.sourceUrl)
+                        }
+                        Text(
+                            text = stringResource(
+                                R.string.rules_upstream_synced_counts,
+                                syncMetadata.hostsCount,
+                                syncMetadata.alterCount,
+                            ),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (sourceLabel.isNotBlank()) {
+                            Text(
+                                text = stringResource(R.string.rules_upstream_source, sourceLabel),
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.rules_upstream_last_sync, formattedTime),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.rules_upstream_bundled_status),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = stringResource(R.string.rules_upstream_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
 
-                    if (upstreamError != null) {
+                    upstreamError?.let { err ->
                         Text(
-                            text = upstreamError!!,
+                            text = err,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
 
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Button(
-                            onClick = { syncUpstream() },
-                            enabled = !syncing && !resetting,
-                            shape = CircleShape,
-                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                if (isUpstreamBusy) return@Button
+                                syncingUpstream = true
+                                upstreamError = null
+                                scope.launch {
+                                    try {
+                                        val info = SnirectClient.from(context).syncUpstreamRules(ruleUpdateUrls)
+                                        val meta = RuleSyncMetadata(
+                                            syncedAtMs = System.currentTimeMillis(),
+                                            sourceUrl = info.sourceUrl,
+                                            hostsCount = info.hostsCount,
+                                            alterCount = info.alterCount,
+                                        )
+                                        repository.setLastRuleSyncMetadata(meta)
+                                        Toast.makeText(
+                                            context,
+                                            resources.getString(
+                                                R.string.rules_upstream_sync_success,
+                                                info.hostsCount,
+                                                info.alterCount,
+                                            ),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    } catch (e: Exception) {
+                                        AppLogger.e("upstream rules sync failed", e)
+                                        upstreamError = e.message ?: e.toString()
+                                    } finally {
+                                        syncingUpstream = false
+                                    }
+                                }
+                            },
+                            enabled = !isUpstreamBusy,
+                            modifier = Modifier.weight(1f),
                         ) {
-                            if (syncing) {
+                            if (syncingUpstream) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
                                     color = MaterialTheme.colorScheme.onPrimary,
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(stringResource(R.string.rules_syncing))
+                                Text(stringResource(R.string.rules_action_syncing))
                             } else {
-                                Icon(
-                                    imageVector = Icons.Outlined.Refresh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp),
-                                )
+                                Icon(Icons.Outlined.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(stringResource(R.string.rules_sync_now))
+                                Text(stringResource(R.string.rules_action_sync_now))
                             }
                         }
 
                         OutlinedButton(
-                            onClick = { showResetConfirmDialog = true },
-                            enabled = !syncing && !resetting,
-                            shape = CircleShape,
-                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { showResetUpstreamDialog = true },
+                            enabled = !isUpstreamBusy,
                         ) {
-                            Text(
-                                text = if (resetting) {
-                                    stringResource(R.string.rules_resetting)
-                                } else {
-                                    stringResource(R.string.rules_reset_builtin)
-                                }
-                            )
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            mirrorUrlsDraft = ruleUpdateUrls.joinToString("\n")
-                            mirrorUrlsError = null
-                            showMirrorUrlsDialog = true
-                        }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.rules_mirror_urls_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            text = if (ruleUpdateUrls.isEmpty()) {
-                                stringResource(R.string.rules_mirror_urls_default)
-                            } else {
-                                pluralStringResource(
-                                    R.plurals.rules_mirror_urls_custom,
-                                    ruleUpdateUrls.size,
-                                    ruleUpdateUrls.size,
+                            if (resettingUpstream) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
                                 )
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                            } else {
+                                Icon(Icons.Outlined.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.rules_action_reset_bundled))
+                        }
                     }
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
 
-            // 2. EXCLUDED DOMAINS CARD
-            SettingsGroup(title = stringResource(R.string.rules_group_excluded)) {
-                excludeDomains.forEachIndexed { index, domain ->
-                    if (index > 0) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = domain,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(
-                            enabled = !applyingRules,
-                            onClick = { removeExcludedDomain(domain) },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = stringResource(R.string.rules_remove_domain_cd, domain),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-                }
-
-                if (excludeDomains.isNotEmpty()) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
-                }
-
-                if (excludeError != null) {
+            // 2. CUSTOM RULES GROUP
+            SettingsGroup(title = stringResource(R.string.rules_group_custom)) {
+                if (overlayParseError != null) {
                     Text(
-                        text = excludeError!!,
+                        text = overlayParseError,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
 
-                Row(
+                ruleActionError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+
+                if (customEntries.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = SnirectSpacing.large),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AppEmptyState(
+                            icon = Icons.AutoMirrored.Outlined.Rule,
+                            title = stringResource(R.string.rules_custom_empty_title),
+                            supportingText = stringResource(R.string.rules_custom_empty_hint),
+                        )
+                    }
+                } else {
+                    customEntries.forEachIndexed { index, entry ->
+                        if (index > 0) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+                        }
+                        CustomRuleRow(
+                            entry = entry,
+                            onEdit = {
+                                ruleActionError = null
+                                editingRule = entry
+                                showRuleDialog = true
+                            },
+                            onDelete = {
+                                ruleActionError = null
+                                scope.launch {
+                                    val nextOverlay = overlay.deleteRule(entry.pattern)
+                                    val nextJson = CustomRulesOverlayCodec.encode(nextOverlay)
+                                    try {
+                                        SnirectClient.from(context).reloadRules(
+                                            customRulesJson = nextJson,
+                                            excludeDomains = excludeDomains,
+                                        )
+                                        repository.setCustomRulesJson(nextJson)
+                                    } catch (e: Exception) {
+                                        AppLogger.e("delete custom rule failed", e)
+                                        ruleActionError = e.message ?: e.toString()
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = !applyingRules) {
-                            domainDraft = ""
-                            domainDialogError = null
-                            showAddDomainDialog = true
-                        }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Add,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Text(
-                        text = stringResource(R.string.rules_add_excluded_domain),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    OutlinedButton(
+                        onClick = {
+                            ruleActionError = null
+                            editingRule = null
+                            showRuleDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.rules_action_add_custom))
+                    }
                 }
             }
 
-            // 3. CUSTOM RULE OVERLAY CARD
-            SettingsGroup(title = stringResource(R.string.rules_group_custom_overlay)) {
-                val hasFile = customRulesPath.isNotBlank()
-                val hasInline = customRulesJson.isNotBlank()
-                val hasOverlay = hasFile || hasInline
+            // 3. EXCLUDED DOMAINS GROUP
+            SettingsGroup(title = stringResource(R.string.rules_group_excluded)) {
+                Text(
+                    text = stringResource(R.string.rules_excluded_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                if (excludeDomains.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = SnirectSpacing.large),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Description,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .padding(top = 2.dp)
-                                .size(24.dp),
+                        AppEmptyState(
+                            icon = Icons.Outlined.Block,
+                            title = stringResource(R.string.rules_excluded_empty_title),
+                            supportingText = stringResource(R.string.rules_excluded_empty_hint),
                         )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            val overlayTitle = when {
-                                hasFile && hasInline -> stringResource(R.string.rules_file_and_inline_title, customRulesPath)
-                                hasFile -> customRulesPath
-                                hasInline -> stringResource(R.string.rules_inline_json_active_title)
-                                else -> stringResource(R.string.rules_no_custom_overlay)
-                            }
-                            Text(
-                                text = overlayTitle,
-                                style = if (hasFile) {
-                                    MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
-                                } else {
-                                    MaterialTheme.typography.titleMedium
-                                },
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = if (hasOverlay) {
-                                    stringResource(R.string.rules_overlay_active_status)
-                                } else {
-                                    stringResource(R.string.rules_overlay_empty_desc)
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (hasOverlay) {
-                                    MaterialTheme.colorScheme.secondary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                            )
+                    }
+                } else {
+                    excludeDomains.forEachIndexed { index, domain ->
+                        if (index > 0) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
                         }
-                        if (hasOverlay) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Block,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = domain,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
                             IconButton(
-                                enabled = !applyingRules,
-                                onClick = { clearCustomOverlay() },
+                                onClick = {
+                                    ruleActionError = null
+                                    val nextExcludes = excludeDomains.filterNot { it == domain }
+                                    scope.launch {
+                                        try {
+                                            SnirectClient.from(context).reloadRules(
+                                                customRulesJson = customRulesJson,
+                                                excludeDomains = nextExcludes,
+                                            )
+                                            repository.setExcludeDomains(nextExcludes)
+                                        } catch (e: Exception) {
+                                            AppLogger.e("remove excluded domain failed", e)
+                                            ruleActionError = e.message ?: e.toString()
+                                        }
+                                    }
+                                },
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Delete,
-                                    contentDescription = stringResource(R.string.rules_clear_overlay_cd),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp),
+                                    contentDescription = stringResource(R.string.action_remove),
+                                    tint = MaterialTheme.colorScheme.error,
                                 )
                             }
                         }
                     }
+                }
 
-                    if (overlayError != null) {
-                        Text(
-                            text = overlayError!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
-                    Row(
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { showExcludeDialog = true },
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                importOverlayLauncher.launch(
-                                    arrayOf("application/json", "text/plain", "application/toml", "*/*")
-                                )
-                            },
-                            enabled = !applyingRules,
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.rules_import_file),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                inlineJsonDraft = customRulesJson
-                                inlineJsonError = null
-                                showInlineJsonDialog = true
-                            },
-                            enabled = !applyingRules,
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.rules_edit_inline_json),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.rules_action_add_excluded))
                     }
                 }
             }
         }
     }
 
-    // Confirm Reset to Built-in Dialog
-    if (showResetConfirmDialog) {
+    // Reset Upstream Confirmation Dialog
+    if (showResetUpstreamDialog) {
         AlertDialog(
-            onDismissRequest = { showResetConfirmDialog = false },
-            title = { Text(stringResource(R.string.rules_reset_confirm_title)) },
-            text = { Text(stringResource(R.string.rules_reset_confirm_msg)) },
+            onDismissRequest = { showResetUpstreamDialog = false },
+            icon = {
+                Icon(
+                    Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text(stringResource(R.string.rules_reset_upstream_title)) },
+            text = { Text(stringResource(R.string.rules_reset_upstream_msg)) },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showResetConfirmDialog = false
-                        resetUpstream()
-                    }
+                        showResetUpstreamDialog = false
+                        resettingUpstream = true
+                        upstreamError = null
+                        scope.launch {
+                            try {
+                                SnirectClient.from(context).resetUpstreamRules()
+                                repository.clearLastRuleSyncMetadata()
+                                Toast.makeText(
+                                    context,
+                                    resources.getString(R.string.rules_upstream_reset_success),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } catch (e: Exception) {
+                                AppLogger.e("reset upstream rules failed", e)
+                                upstreamError = e.message ?: e.toString()
+                            } finally {
+                                resettingUpstream = false
+                            }
+                        }
+                    },
                 ) {
-                    Text(stringResource(R.string.action_reset))
+                    Text(
+                        text = stringResource(R.string.action_reset),
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showResetConfirmDialog = false }) {
+                TextButton(onClick = { showResetUpstreamDialog = false }) {
                     Text(stringResource(R.string.action_cancel))
                 }
             },
         )
     }
 
-    // Mirror URLs Dialog
-    if (showMirrorUrlsDialog) {
-        AlertDialog(
-            onDismissRequest = { showMirrorUrlsDialog = false },
-            title = { Text(stringResource(R.string.rules_mirror_urls_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = stringResource(R.string.rules_mirror_urls_dialog_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = mirrorUrlsDraft,
-                        onValueChange = {
-                            mirrorUrlsDraft = it
-                            mirrorUrlsError = null
-                        },
-                        isError = mirrorUrlsError != null,
-                        supportingText = mirrorUrlsError?.let { err -> { Text(err) } },
-                        minLines = 3,
-                        maxLines = 6,
-                        shape = RoundedCornerShape(12.dp),
-                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val lines = mirrorUrlsDraft.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                        val validated = mutableListOf<String>()
-                        var err: String? = null
-                        for (line in lines) {
-                            when (val res = SettingsValidator.validateRuleUpdateUrl(line, validated)) {
-                                is SettingsValidator.RuleUpdateUrlValidationResult.Valid -> validated.add(res.normalized)
-                                SettingsValidator.RuleUpdateUrlValidationResult.Duplicate -> {
-                                    err = resources.getString(R.string.rules_mirror_urls_duplicate, line)
-                                    break
-                                }
-                                SettingsValidator.RuleUpdateUrlValidationResult.Blank,
-                                SettingsValidator.RuleUpdateUrlValidationResult.InvalidFormat -> {
-                                    err = resources.getString(R.string.rules_mirror_urls_invalid, line)
-                                    break
-                                }
-                            }
-                        }
-                        if (err != null) {
-                            mirrorUrlsError = err
-                            return@TextButton
-                        }
-                        showMirrorUrlsDialog = false
-                        scope.launch { repository.setRuleUpdateUrls(validated) }
-                    }
-                ) {
-                    Text(stringResource(R.string.action_save))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showMirrorUrlsDialog = false }) {
-                    Text(stringResource(R.string.action_cancel))
-                }
+    // Add / Edit Custom Rule Dialog
+    if (showRuleDialog) {
+        CustomRuleEditorDialog(
+            initial = editingRule,
+            onDismiss = { showRuleDialog = false },
+            onSave = { entry ->
+                val nextOverlay = overlay.upsertRule(editingRule?.pattern, entry)
+                val nextJson = CustomRulesOverlayCodec.encode(nextOverlay)
+                SnirectClient.from(context).reloadRules(
+                    customRulesJson = nextJson,
+                    excludeDomains = excludeDomains,
+                )
+                repository.setCustomRulesJson(nextJson)
+                showRuleDialog = false
             },
         )
     }
 
     // Add Excluded Domain Dialog
-    if (showAddDomainDialog) {
-        val validation = SettingsValidator.validateExcludeDomainPattern(domainDraft, excludeDomains)
-        AlertDialog(
-            onDismissRequest = { if (!applyingRules) showAddDomainDialog = false },
-            title = { Text(stringResource(R.string.rules_add_excluded_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = domainDraft,
-                        onValueChange = {
-                            domainDraft = it
-                            domainDialogError = null
-                        },
-                        label = { Text(stringResource(R.string.rules_add_excluded_label)) },
-                        placeholder = { Text(stringResource(R.string.rules_add_excluded_placeholder)) },
-                        singleLine = true,
-                        isError = domainDialogError != null ||
-                            (domainDraft.isNotBlank() && validation !is SettingsValidator.ExcludeDomainValidationResult.Valid),
-                        supportingText = {
-                            val msg = domainDialogError ?: when {
-                                domainDraft.isBlank() -> stringResource(R.string.rules_add_excluded_hint)
-                                validation is SettingsValidator.ExcludeDomainValidationResult.Duplicate ->
-                                    stringResource(R.string.rules_excluded_duplicate)
-                                validation is SettingsValidator.ExcludeDomainValidationResult.InvalidFormat ->
-                                    stringResource(R.string.rules_excluded_invalid)
-                                else -> stringResource(R.string.rules_add_excluded_hint)
-                            }
-                            Text(msg)
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !applyingRules && validation is SettingsValidator.ExcludeDomainValidationResult.Valid,
-                    onClick = {
-                        val pattern = (validation as? SettingsValidator.ExcludeDomainValidationResult.Valid)?.normalized
-                            ?: return@TextButton
-                        val updated = excludeDomains + pattern
-                        applyingRules = true
-                        domainDialogError = null
-                        scope.launch {
-                            try {
-                                SnirectClient.from(context).reloadRules(
-                                    customRulesPath = customRulesPath,
-                                    customRulesJson = customRulesJson,
-                                    excludeDomains = updated,
-                                )
-                                repository.setExcludeDomains(updated)
-                                showAddDomainDialog = false
-                                Toast.makeText(
-                                    context,
-                                    resources.getString(R.string.rules_reloaded_toast),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            } catch (e: Exception) {
-                                AppLogger.e("failed to add excluded domain", e)
-                                domainDialogError = e.message ?: e.toString()
-                            } finally {
-                                applyingRules = false
-                            }
-                        }
-                    }
-                ) {
-                    Text(stringResource(R.string.action_save))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    enabled = !applyingRules,
-                    onClick = { showAddDomainDialog = false }
-                ) {
-                    Text(stringResource(R.string.action_cancel))
-                }
+    if (showExcludeDialog) {
+        AddExcludedDomainDialog(
+            existingDomains = excludeDomains,
+            onDismiss = { showExcludeDialog = false },
+            onSave = { normalizedPattern ->
+                val nextExcludes = (excludeDomains + normalizedPattern).distinct().sorted()
+                SnirectClient.from(context).reloadRules(
+                    customRulesJson = customRulesJson,
+                    excludeDomains = nextExcludes,
+                )
+                repository.setExcludeDomains(nextExcludes)
+                showExcludeDialog = false
             },
         )
     }
+}
 
-    // Edit Inline JSON Dialog
-    if (showInlineJsonDialog) {
-        AlertDialog(
-            onDismissRequest = { if (!applyingRules) showInlineJsonDialog = false },
-            title = { Text(stringResource(R.string.rules_inline_json_dialog_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+@Composable
+private fun CustomRuleRow(
+    entry: CustomRuleEntry,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onEdit)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.Rule,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier.size(22.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = entry.pattern,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (entry.hasSniOverride) {
+                val sniLabel = if (entry.isStripSni) {
+                    stringResource(R.string.rules_sni_strip_badge)
+                } else {
+                    stringResource(R.string.rules_sni_target_summary, entry.sniTarget)
+                }
+                Text(
+                    text = sniLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            entry.hostTarget?.takeIf { it.isNotBlank() }?.let { host ->
+                Text(
+                    text = stringResource(R.string.rules_host_target_summary, host),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        IconButton(onClick = onDelete) {
+            Icon(
+                imageVector = Icons.Outlined.Delete,
+                contentDescription = stringResource(R.string.action_remove),
+                tint = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CustomRuleEditorDialog(
+    initial: CustomRuleEntry?,
+    onDismiss: () -> Unit,
+    onSave: suspend (CustomRuleEntry) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var pattern by remember { mutableStateOf(initial?.pattern.orEmpty()) }
+    var overrideSni by remember { mutableStateOf(initial?.hasSniOverride ?: true) }
+    var stripSni by remember { mutableStateOf(initial?.isStripSni ?: false) }
+    var sniTarget by remember { mutableStateOf(initial?.sniTarget.orEmpty()) }
+    var hostTarget by remember { mutableStateOf(initial?.hostTarget.orEmpty()) }
+    var saving by remember { mutableStateOf(false) }
+    var submitError by remember { mutableStateOf<String?>(null) }
+
+    val patternError = remember(pattern) {
+        if (pattern.isEmpty()) null else RuleValidator.validatePattern(pattern)
+    }
+    val sniError = remember(overrideSni, stripSni, sniTarget) {
+        if (!overrideSni || stripSni || sniTarget.isEmpty()) null else RuleValidator.validateSniTarget(sniTarget)
+    }
+    val hostError = remember(hostTarget) {
+        if (hostTarget.isBlank()) null else RuleValidator.validateHostTarget(hostTarget)
+    }
+
+    val effectiveSniValid = !overrideSni || stripSni || (sniTarget.trim().isNotEmpty() && sniError == null)
+    val hasAnyAction = overrideSni || hostTarget.isNotBlank()
+    val canSave = !saving &&
+        pattern.trim().isNotEmpty() &&
+        RuleValidator.validatePattern(pattern) == null &&
+        effectiveSniValid &&
+        hostError == null &&
+        hasAnyAction
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = {
+            Text(
+                stringResource(
+                    if (initial == null) R.string.rules_dialog_add_custom else R.string.rules_dialog_edit_custom
+                )
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedTextField(
+                    value = pattern,
+                    onValueChange = {
+                        pattern = it
+                        submitError = null
+                    },
+                    label = { Text(stringResource(R.string.rules_label_pattern)) },
+                    placeholder = { Text("*.example.com") },
+                    isError = patternError != null,
+                    supportingText = {
+                        Text(patternError ?: stringResource(R.string.rules_pattern_hint))
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
                     Text(
-                        text = stringResource(R.string.rules_inline_json_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = stringResource(R.string.rules_label_override_sni),
+                        style = MaterialTheme.typography.bodyMedium,
                     )
-                    OutlinedTextField(
-                        value = inlineJsonDraft,
-                        onValueChange = {
-                            inlineJsonDraft = it
-                            inlineJsonError = null
+                    Switch(
+                        checked = overrideSni,
+                        onCheckedChange = {
+                            overrideSni = it
+                            submitError = null
                         },
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.rules_inline_json_placeholder),
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            )
-                        },
-                        isError = inlineJsonError != null,
-                        supportingText = inlineJsonError?.let { err -> { Text(err) } },
-                        minLines = 5,
-                        maxLines = 10,
-                        shape = RoundedCornerShape(12.dp),
-                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !applyingRules,
-                    onClick = {
-                        val trimmed = inlineJsonDraft.trim()
-                        if (trimmed.toByteArray(Charsets.UTF_8).size > SettingsBackupCodec.MAX_BACKUP_BYTES) {
-                            inlineJsonError = resources.getString(R.string.rules_overlay_file_too_large)
-                            return@TextButton
+
+                if (overrideSni) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.rules_label_strip_sni),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                text = stringResource(R.string.rules_strip_sni_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
-                        applyingRules = true
-                        inlineJsonError = null
-                        scope.launch {
-                            try {
-                                SnirectClient.from(context).reloadRules(
-                                    customRulesPath = customRulesPath,
-                                    customRulesJson = trimmed,
-                                    excludeDomains = excludeDomains,
-                                )
-                                repository.setCustomRulesJson(trimmed)
-                                showInlineJsonDialog = false
-                                Toast.makeText(
-                                    context,
-                                    resources.getString(R.string.rules_reloaded_toast),
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            } catch (e: Exception) {
-                                AppLogger.e("inline custom rules JSON validation failed", e)
-                                inlineJsonError = e.message ?: e.toString()
-                            } finally {
-                                applyingRules = false
-                            }
+                        Switch(
+                            checked = stripSni,
+                            onCheckedChange = {
+                                stripSni = it
+                                submitError = null
+                            },
+                        )
+                    }
+
+                    if (!stripSni) {
+                        OutlinedTextField(
+                            value = sniTarget,
+                            onValueChange = {
+                                sniTarget = it
+                                submitError = null
+                            },
+                            label = { Text(stringResource(R.string.rules_label_sni_target)) },
+                            placeholder = { Text("cdn.example.com") },
+                            isError = sniError != null,
+                            supportingText = sniError?.let { err -> { Text(err) } },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = hostTarget,
+                    onValueChange = {
+                        hostTarget = it
+                        submitError = null
+                    },
+                    label = { Text(stringResource(R.string.rules_label_host_target)) },
+                    placeholder = { Text("104.18.0.1") },
+                    isError = hostError != null,
+                    supportingText = {
+                        Text(hostError ?: stringResource(R.string.rules_host_target_hint))
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (!hasAnyAction) {
+                    Text(
+                        text = stringResource(R.string.rules_validation_need_action),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+
+                submitError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = canSave,
+                onClick = {
+                    val entry = CustomRuleEntry(
+                        pattern = RuleValidator.normalizeHost(pattern),
+                        hasSniOverride = overrideSni,
+                        sniTarget = if (overrideSni && !stripSni) sniTarget.trim() else "",
+                        hostTarget = hostTarget.trim().takeIf { it.isNotEmpty() },
+                    )
+                    saving = true
+                    submitError = null
+                    scope.launch {
+                        try {
+                            onSave(entry)
+                        } catch (e: Exception) {
+                            AppLogger.e("save custom rule failed", e)
+                            submitError = e.message ?: e.toString()
+                        } finally {
+                            saving = false
                         }
                     }
-                ) {
-                    Text(stringResource(R.string.action_save))
+                },
+            ) {
+                if (saving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                 }
-            },
-            dismissButton = {
-                TextButton(
-                    enabled = !applyingRules,
-                    onClick = { showInlineJsonDialog = false }
-                ) {
-                    Text(stringResource(R.string.action_cancel))
+                Text(stringResource(R.string.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !saving,
+                onClick = onDismiss,
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun AddExcludedDomainDialog(
+    existingDomains: List<String>,
+    onDismiss: () -> Unit,
+    onSave: suspend (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var pattern by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    var submitError by remember { mutableStateOf<String?>(null) }
+
+    val normalized = remember(pattern) { RuleValidator.normalizeHost(pattern) }
+    val patternError = remember(pattern) {
+        if (pattern.isEmpty()) null else RuleValidator.validatePattern(pattern)
+    }
+    val isDuplicate = remember(normalized, existingDomains) {
+        normalized.isNotEmpty() && existingDomains.any { RuleValidator.normalizeHost(it) == normalized }
+    }
+    val canSave = !saving &&
+        normalized.isNotEmpty() &&
+        RuleValidator.validatePattern(pattern) == null &&
+        !isDuplicate
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text(stringResource(R.string.rules_dialog_add_excluded)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = pattern,
+                    onValueChange = {
+                        pattern = it
+                        submitError = null
+                    },
+                    label = { Text(stringResource(R.string.rules_label_pattern)) },
+                    placeholder = { Text("*.bank.example.com") },
+                    isError = patternError != null || isDuplicate,
+                    supportingText = {
+                        Text(
+                            when {
+                                patternError != null -> patternError
+                                isDuplicate -> stringResource(R.string.rules_excluded_duplicate)
+                                else -> stringResource(R.string.rules_pattern_hint)
+                            }
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                submitError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
-            },
-        )
-    }
-}
-
-private fun formatRelativeSyncTime(resources: Resources, syncedAtMs: Long): String {
-    val elapsedMs = (System.currentTimeMillis() - syncedAtMs).coerceAtLeast(0L)
-    val minutes = elapsedMs / 60_000L
-    val hours = minutes / 60L
-    val days = hours / 24L
-    return when {
-        minutes < 1L -> resources.getString(R.string.rules_time_just_now)
-        hours < 1L -> resources.getString(R.string.rules_time_minutes_ago, minutes.toInt())
-        days < 1L -> resources.getString(R.string.rules_time_hours_ago, hours.toInt())
-        else -> resources.getString(R.string.rules_time_days_ago, days.toInt())
-    }
-}
-
-private fun readBoundedOverlayBytes(
-    context: Context,
-    uri: Uri,
-    maxBytes: Int,
-): Pair<ByteArray, String> {
-    val displayName = resolveDocumentDisplayName(context, uri)
-    val input = context.contentResolver.openInputStream(uri)
-        ?: throw IllegalStateException(context.getString(R.string.rules_overlay_read_failed))
-    val bytes = input.use { stream ->
-        val out = ByteArrayOutputStream()
-        val buffer = ByteArray(8192)
-        var total = 0
-        while (true) {
-            val read = stream.read(buffer)
-            if (read <= 0) break
-            total += read
-            if (total > maxBytes) {
-                throw IllegalArgumentException(context.getString(R.string.rules_overlay_file_too_large))
             }
-            out.write(buffer, 0, read)
-        }
-        out.toByteArray()
-    }
-    return bytes to displayName
+        },
+        confirmButton = {
+            Button(
+                enabled = canSave,
+                onClick = {
+                    saving = true
+                    submitError = null
+                    scope.launch {
+                        try {
+                            onSave(normalized)
+                        } catch (e: Exception) {
+                            AppLogger.e("add excluded domain failed", e)
+                            submitError = e.message ?: e.toString()
+                        } finally {
+                            saving = false
+                        }
+                    }
+                },
+            ) {
+                if (saving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
+                Text(stringResource(R.string.action_add))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !saving,
+                onClick = onDismiss,
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
 }
 
-private fun resolveDocumentDisplayName(context: Context, uri: Uri): String {
-    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-        if (cursor.moveToFirst()) {
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0) {
-                val name = cursor.getString(idx)
-                if (!name.isNullOrBlank()) return name
-            }
-        }
-    }
-    return uri.lastPathSegment ?: CUSTOM_RULES_JSON_FILE
+private fun formatSyncSource(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return ""
+    return runCatching {
+        val uri = URI(trimmed)
+        uri.host?.takeIf { it.isNotBlank() } ?: trimmed
+    }.getOrDefault(trimmed)
 }

@@ -129,95 +129,117 @@ var rulesMatchCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		host := args[0]
-		r, err := loadActiveRulesForCLI(cmd)
-		if err != nil {
-			return err
-		}
-		cfg, _, cfgErr := loadAppConfig()
-		if cfgErr != nil || cfg == nil {
-			cfgCopy := config.PreparsedDefaultConfig
-			cfg = &cfgCopy
-		}
-
-		return runRulesMatch(cmd.Context(), cmd.OutOrStdout(), host, cfg, r, rulesMatchProbe)
+		prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{loadRules: true})
+		return runRulesMatch(cmd.Context(), cmd.OutOrStdout(), host, prof.cfg, prof.rules, rulesMatchProbe)
 	},
 }
 
-func runRulesMatch(ctx context.Context, w interface{ Write([]byte) (int, error) }, host string, cfg *config.Config, r *rules.Rules, probe bool) error {
+func runRulesMatch(ctx context.Context, w io.Writer, host string, cfg *config.Config, r *rules.Rules, probe bool) error {
 	cleanHost, _, parseErr := diag.ParseHostTarget(host, "443")
 	if parseErr != nil {
 		cleanHost = host
 	}
 
 	var resolver *coredns.Resolver
-	var hostTarget string
-	if ip, ok := r.GetHost(cleanHost); ok {
-		hostTarget = ip
-	} else if ip := net.ParseIP(strings.Trim(strings.TrimSpace(cleanHost), "[]")); ip != nil {
-		hostTarget = ip.String()
+	res := r.Inspect(cleanHost)
+	if res.Excluded {
+		fmt.Fprintf(w, "Host:         <excluded>\n")
+		fmt.Fprintf(w, "SNI:          <unchanged>\n")
+		fmt.Fprintf(w, "CertVerify:   default (true)\n")
+		fmt.Fprintf(w, "IgnoreExpiry: false\n")
+		fmt.Fprintf(w, "Layer:        %s (pattern: %s)\n", rules.LayerExcluded, res.ExcludePattern)
 	} else {
-		resolver = newRulesMatchResolverFn(cfg, r, coredns.WithDisableAutoECS())
-		defer func() { _ = resolver.Close() }()
+		var hostTarget string
+		if res.IP.Matched {
+			hostTarget = fmt.Sprintf("%s [%s]", res.IP.Value, res.IP.Layer)
+		} else if ip := net.ParseIP(strings.Trim(strings.TrimSpace(cleanHost), "[]")); ip != nil {
+			hostTarget = ip.String()
+		} else {
+			if cfg == nil {
+				cfgCopy := config.PreparsedDefaultConfig
+				cfg = &cfgCopy
+			}
+			resolver = newRulesMatchResolverFn(cfg, r, coredns.WithDisableAutoECS())
+			defer func() { _ = resolver.Close() }()
 
-		resolveCtx, cancel := context.WithTimeout(ctx, diag.DefaultDNSTimeout)
-		if resolver.Backend() != nil {
-			if ips, upstream, err := resolver.ResolveUpstreamOnly(resolveCtx, cleanHost); err == nil && len(ips) > 0 {
-				hostTarget = fmt.Sprintf("%s (dns: %s)", ips[0], upstream)
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			resolveCtx, cancel := context.WithTimeout(ctx, diag.DefaultDNSTimeout)
+			if resolver.Backend() != nil {
+				if ips, upstream, err := resolver.ResolveUpstreamOnly(resolveCtx, cleanHost); err == nil && len(ips) > 0 {
+					hostTarget = fmt.Sprintf("%s (dns: %s)", ips[0], upstream)
+				} else {
+					hostTarget = "<unresolved>"
+				}
+			} else if ip, err := resolver.Resolve(resolveCtx, cleanHost, nil); err == nil && ip != "" {
+				hostTarget = fmt.Sprintf("%s (system dns)", ip)
 			} else {
 				hostTarget = "<unresolved>"
 			}
-		} else if ip, err := resolver.Resolve(resolveCtx, cleanHost, nil); err == nil && ip != "" {
-			hostTarget = fmt.Sprintf("%s (system dns)", ip)
+			cancel()
+		}
+
+		var sniTarget string
+		if res.SNI.Matched {
+			val := res.SNI.Value
+			if val == "" {
+				val = "<stripped>"
+			}
+			sniTarget = fmt.Sprintf("%s [%s]", val, res.SNI.Layer)
 		} else {
-			hostTarget = "<unresolved>"
+			sniTarget = "<unchanged>"
 		}
-		cancel()
-	}
 
-	var sniTarget string
-	if alt, ok := r.GetAlterHostname(cleanHost); ok {
-		if alt == "" {
-			sniTarget = "<stripped>"
+		var certVerifyTarget string
+		if res.CertVerify.Matched {
+			pol := res.CertVerify.Value
+			var val string
+			switch {
+			case pol.Strict:
+				val = "strict"
+			case len(pol.Allowed) > 0:
+				val = strings.Join(pol.Allowed, ", ")
+			case pol.Enabled:
+				val = "true"
+			default:
+				val = "false"
+			}
+			certVerifyTarget = fmt.Sprintf("%s [%s]", val, res.CertVerify.Layer)
 		} else {
-			sniTarget = alt
+			certVerifyTarget = "default (true)"
 		}
-	} else {
-		sniTarget = "<unchanged>"
-	}
 
-	var certVerifyTarget string
-	if pol, ok := r.GetCertVerify(cleanHost); ok {
-		switch {
-		case pol.Strict:
-			certVerifyTarget = "strict"
-		case len(pol.Allowed) > 0:
-			certVerifyTarget = strings.Join(pol.Allowed, ", ")
-		case pol.Enabled:
-			certVerifyTarget = "true"
-		default:
-			certVerifyTarget = "false"
+		ignoreStr := fmt.Sprintf("%v", res.IgnoreExpiry.Value)
+		if res.IgnoreExpiry.Matched {
+			ignoreStr = fmt.Sprintf("%v [%s]", res.IgnoreExpiry.Value, res.IgnoreExpiry.Layer)
 		}
-	} else {
-		certVerifyTarget = "default (true)"
+
+		winningLayer := string(res.WinningLayer)
+		if winningLayer == "" {
+			winningLayer = "none"
+		}
+
+		fmt.Fprintf(w, "Host:         %s\n", hostTarget)
+		fmt.Fprintf(w, "SNI:          %s\n", sniTarget)
+		fmt.Fprintf(w, "CertVerify:   %s\n", certVerifyTarget)
+		fmt.Fprintf(w, "IgnoreExpiry: %s\n", ignoreStr)
+		fmt.Fprintf(w, "Layer:        %s\n", winningLayer)
 	}
-
-	ignoreExpiry := r.GetIgnoreExpiry(cleanHost)
-
-	fmt.Fprintf(w, "Host:         %s\n", hostTarget)
-	fmt.Fprintf(w, "SNI:          %s\n", sniTarget)
-	fmt.Fprintf(w, "CertVerify:   %s\n", certVerifyTarget)
-	fmt.Fprintf(w, "IgnoreExpiry: %v\n", ignoreExpiry)
 
 	if probe {
-		res := testHostFn(ctx, host, cfg, r, diag.Options{
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		probeRes := testHostFn(ctx, host, cfg, r, diag.Options{
 			Resolver:    resolver,
 			DNSTimeout:  5 * time.Second,
 			DialTimeout: 5 * time.Second,
 			TLSTimeout:  5 * time.Second,
 		})
-		renderHostTestResult(w, res)
-		if !res.OK {
-			return failedStageError(res)
+		renderHostTestResult(w, probeRes)
+		if !probeRes.OK {
+			return failedStageError(probeRes)
 		}
 	}
 	return nil

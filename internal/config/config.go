@@ -236,8 +236,8 @@ type RulesConfig struct {
 	AutoUpdate bool `toml:"auto_update"`
 }
 
-// Clone returns a deep copy of c with all slice fields cloned so mutations
-// (including TOML unmarshaling into a copy) never alias the source slices.
+// Clone returns a copy of Config with all slice fields cloned so mutations
+// (including TOML unmarshaling) cannot alias or overwrite shared defaults.
 func (c Config) Clone() Config {
 	c.CheckHostnameAllow = slices.Clone(c.CheckHostnameAllow)
 	c.DNS.Nameserver = slices.Clone(c.DNS.Nameserver)

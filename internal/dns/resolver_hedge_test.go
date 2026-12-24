@@ -418,3 +418,282 @@ func TestResolver_LookupRecord_CacheRemainingTTLAndRcodes(t *testing.T) {
 		t.Fatalf("expected 1 coalesced singleflight backend call, got %d", got)
 	}
 }
+
+type funcMockBackend struct {
+	calls atomic.Int32
+	fn    func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, string, error)
+}
+
+func (b *funcMockBackend) Exchange(m *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+	return b.ExchangeContext(context.Background(), m)
+}
+
+func (b *funcMockBackend) ExchangeContext(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+	b.calls.Add(1)
+	return b.fn(ctx, m)
+}
+
+func TestResolver_ExchangeCached_TXT_TTLDecayOPTAndFlush(t *testing.T) {
+	const optFlags uint32 = 0x00008000 // DO bit set in OPT pseudo-record TTL field
+	backend := &funcMockBackend{
+		fn: func(ctx context.Context, req *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+			resp := new(miekgdns.Msg)
+			resp.SetReply(req)
+			resp.RecursionAvailable = true
+			q := req.Question[0]
+			resp.Answer = []miekgdns.RR{
+				&miekgdns.TXT{
+					Hdr: miekgdns.RR_Header{Name: q.Name, Rrtype: miekgdns.TypeTXT, Class: miekgdns.ClassINET, Ttl: 120},
+					Txt: []string{"v=spf1 ~all"},
+				},
+			}
+			resp.Extra = []miekgdns.RR{
+				&miekgdns.OPT{
+					Hdr: miekgdns.RR_Header{Name: ".", Rrtype: miekgdns.TypeOPT, Class: 1232, Ttl: optFlags},
+				},
+			}
+			return resp, "mock-upstream", nil
+		},
+	}
+
+	r := NewResolver(&config.Config{
+		Timeout: config.TimeoutConfig{DNS: 5},
+	}, nil)
+	defer r.Close()
+	r.backend = backend
+
+	req1 := new(miekgdns.Msg)
+	req1.SetQuestion("txt.example.com.", miekgdns.TypeTXT)
+	req1.Id = 0x1111
+
+	resp1, err := r.ExchangeCached(context.Background(), req1)
+	if err != nil {
+		t.Fatalf("first ExchangeCached failed: %v", err)
+	}
+	if resp1.Id != req1.Id || len(resp1.Answer) != 1 {
+		t.Fatalf("unexpected first reply: id=%d answers=%d", resp1.Id, len(resp1.Answer))
+	}
+	if backend.calls.Load() != 1 {
+		t.Fatalf("expected 1 backend call, got %d", backend.calls.Load())
+	}
+
+	// Mutate caller's returned copy to verify cached entry isolation.
+	resp1.Answer[0].(*miekgdns.TXT).Txt[0] = "mutated"
+
+	// Backdate cachedAt by 10 seconds to test TTL decay without sleeping.
+	key := dnsCacheKey{host: "txt.example.com", qType: miekgdns.TypeTXT}
+	r.cacheMu.Lock()
+	entry := r.msgCache[key]
+	if entry == nil {
+		r.cacheMu.Unlock()
+		t.Fatalf("expected msgCache entry for %+v", key)
+	}
+	entry.cachedAt = entry.cachedAt.Add(-10 * time.Second)
+	r.cacheMu.Unlock()
+
+	req2 := new(miekgdns.Msg)
+	req2.SetQuestion("TXT.Example.COM.", miekgdns.TypeTXT)
+	req2.Id = 0x2222
+
+	resp2, err := r.ExchangeCached(context.Background(), req2)
+	if err != nil {
+		t.Fatalf("cached ExchangeCached failed: %v", err)
+	}
+	if backend.calls.Load() != 1 {
+		t.Fatalf("expected 0 additional backend calls on cache hit, got %d", backend.calls.Load())
+	}
+	if resp2.Id != req2.Id {
+		t.Fatalf("cached reply Id = %#x, want %#x", resp2.Id, req2.Id)
+	}
+	if len(resp2.Question) != 1 || resp2.Question[0].Name != "TXT.Example.COM." {
+		t.Fatalf("cached reply Question = %+v, want restored original casing", resp2.Question)
+	}
+	txt2 := resp2.Answer[0].(*miekgdns.TXT)
+	if txt2.Txt[0] != "v=spf1 ~all" {
+		t.Fatalf("cached TXT record was mutated: got %q", txt2.Txt[0])
+	}
+	if txt2.Hdr.Ttl > 110 || txt2.Hdr.Ttl < 105 {
+		t.Fatalf("expected decayed TXT TTL ~110s after 10s elapsed, got %d", txt2.Hdr.Ttl)
+	}
+	if len(resp2.Extra) != 1 {
+		t.Fatalf("expected 1 OPT record in Extra, got %d", len(resp2.Extra))
+	}
+	if gotOPT := resp2.Extra[0].Header().Ttl; gotOPT != optFlags {
+		t.Fatalf("OPT pseudo-record TTL mutated: got %#x, want %#x", gotOPT, optFlags)
+	}
+
+	// FlushCache clears msgCache.
+	r.FlushCache()
+	req3 := new(miekgdns.Msg)
+	req3.SetQuestion("txt.example.com.", miekgdns.TypeTXT)
+	req3.Id = 0x3333
+	if _, err := r.ExchangeCached(context.Background(), req3); err != nil {
+		t.Fatalf("post-flush ExchangeCached failed: %v", err)
+	}
+	if backend.calls.Load() != 2 {
+		t.Fatalf("expected 2 backend calls after FlushCache, got %d", backend.calls.Load())
+	}
+}
+
+func TestResolver_ExchangeCached_SingleflightAndEdgeCases(t *testing.T) {
+	// 1. Singleflight coalescing for concurrent TXT misses, preserving per-caller IDs.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	sfBackend := &funcMockBackend{
+		fn: func(ctx context.Context, req *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+			startedOnce.Do(func() { close(started) })
+			<-release
+			resp := new(miekgdns.Msg)
+			resp.SetReply(req)
+			resp.Answer = []miekgdns.RR{
+				&miekgdns.TXT{
+					Hdr: miekgdns.RR_Header{Name: req.Question[0].Name, Rrtype: miekgdns.TypeTXT, Class: miekgdns.ClassINET, Ttl: 90},
+					Txt: []string{"coalesced"},
+				},
+			}
+			return resp, "sf-upstream", nil
+		},
+	}
+
+	rSF := NewResolver(&config.Config{Timeout: config.TimeoutConfig{DNS: 5}}, nil)
+	defer rSF.Close()
+	rSF.backend = sfBackend
+
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id uint16) {
+			defer wg.Done()
+			req := new(miekgdns.Msg)
+			req.SetQuestion("sf-txt.example.com.", miekgdns.TypeTXT)
+			req.Id = 1000 + id
+			resp, err := rSF.ExchangeCached(context.Background(), req)
+			if err != nil {
+				errs <- fmt.Errorf("worker %d: err=%v", id, err)
+				return
+			}
+			if resp.Id != req.Id || len(resp.Answer) != 1 {
+				errs <- fmt.Errorf("worker %d: got id=%d want %d answers=%d", id, resp.Id, req.Id, len(resp.Answer))
+			}
+		}(uint16(i))
+	}
+	<-started
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := sfBackend.calls.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced ExchangeCached call, got %d", got)
+	}
+
+	// 2. Non-cacheable replies (TC=1, SERVFAIL, REFUSED, FORMERR, transport error) must not be cached.
+	cases := []struct {
+		name  string
+		reply func(req *miekgdns.Msg) (*miekgdns.Msg, error)
+	}{
+		{
+			name: "truncated",
+			reply: func(req *miekgdns.Msg) (*miekgdns.Msg, error) {
+				resp := new(miekgdns.Msg)
+				resp.SetReply(req)
+				resp.Truncated = true
+				return resp, nil
+			},
+		},
+		{
+			name: "servfail",
+			reply: func(req *miekgdns.Msg) (*miekgdns.Msg, error) {
+				resp := new(miekgdns.Msg)
+				resp.SetRcode(req, miekgdns.RcodeServerFailure)
+				return resp, nil
+			},
+		},
+		{
+			name: "refused",
+			reply: func(req *miekgdns.Msg) (*miekgdns.Msg, error) {
+				resp := new(miekgdns.Msg)
+				resp.SetRcode(req, miekgdns.RcodeRefused)
+				return resp, nil
+			},
+		},
+		{
+			name: "formerr",
+			reply: func(req *miekgdns.Msg) (*miekgdns.Msg, error) {
+				resp := new(miekgdns.Msg)
+				resp.SetRcode(req, miekgdns.RcodeFormatError)
+				return resp, nil
+			},
+		},
+		{
+			name: "transport_error",
+			reply: func(req *miekgdns.Msg) (*miekgdns.Msg, error) {
+				return nil, errors.New("udp timeout")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &funcMockBackend{
+				fn: func(ctx context.Context, req *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+					resp, err := tc.reply(req)
+					return resp, "mock", err
+				},
+			}
+			r := NewResolver(&config.Config{Timeout: config.TimeoutConfig{DNS: 5}}, nil)
+			defer r.Close()
+			r.backend = b
+
+			req := new(miekgdns.Msg)
+			req.SetQuestion(tc.name+".example.com.", miekgdns.TypeTXT)
+			_, _ = r.ExchangeCached(context.Background(), req)
+			_, _ = r.ExchangeCached(context.Background(), req)
+
+			if got := b.calls.Load(); got != 2 {
+				t.Fatalf("%s: expected 2 backend calls (uncached), got %d", tc.name, got)
+			}
+		})
+	}
+
+	// 3. Bounded cache size respects Config.Limit.DNSCacheSize.
+	const cacheLimit = 4
+	boundedBackend := &funcMockBackend{
+		fn: func(ctx context.Context, req *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+			resp := new(miekgdns.Msg)
+			resp.SetReply(req)
+			resp.Answer = []miekgdns.RR{
+				&miekgdns.TXT{
+					Hdr: miekgdns.RR_Header{Name: req.Question[0].Name, Rrtype: miekgdns.TypeTXT, Class: miekgdns.ClassINET, Ttl: 120},
+					Txt: []string{"bounded"},
+				},
+			}
+			return resp, "bounded", nil
+		},
+	}
+	rBounded := NewResolver(&config.Config{
+		Timeout: config.TimeoutConfig{DNS: 5},
+		Limit:   config.LimitConfig{DNSCacheSize: cacheLimit},
+	}, nil)
+	defer rBounded.Close()
+	rBounded.backend = boundedBackend
+
+	for i := 0; i < 12; i++ {
+		req := new(miekgdns.Msg)
+		req.SetQuestion(fmt.Sprintf("item-%d.example.com.", i), miekgdns.TypeTXT)
+		if _, err := rBounded.ExchangeCached(context.Background(), req); err != nil {
+			t.Fatalf("bounded ExchangeCached %d failed: %v", i, err)
+		}
+	}
+	rBounded.cacheMu.RLock()
+	size := len(rBounded.msgCache)
+	rBounded.cacheMu.RUnlock()
+	if size > cacheLimit {
+		t.Fatalf("msgCache size = %d, want <= %d", size, cacheLimit)
+	}
+}

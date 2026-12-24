@@ -1,6 +1,293 @@
 package core
 
-import "testing"
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type testEngineCallbacks struct {
+	startedCh    chan struct{}
+	errorCh      chan string
+	stoppedCh    chan string
+	protectCalls atomic.Int32
+	mu           sync.Mutex
+	logs         []string
+}
+
+func newTestEngineCallbacks() *testEngineCallbacks {
+	return &testEngineCallbacks{
+		startedCh: make(chan struct{}, 1),
+		errorCh:   make(chan string, 1),
+		stoppedCh: make(chan string, 1),
+	}
+}
+
+func (c *testEngineCallbacks) OnStatusChanged(status string) {
+	c.mu.Lock()
+	c.logs = append(c.logs, status)
+	c.mu.Unlock()
+}
+
+func (c *testEngineCallbacks) Protect(fd int) bool {
+	c.protectCalls.Add(1)
+	return true
+}
+
+func (c *testEngineCallbacks) OnEngineStarted() {
+	select {
+	case c.startedCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *testEngineCallbacks) OnEngineError(reason string) {
+	select {
+	case c.errorCh <- reason:
+	default:
+	}
+}
+
+func (c *testEngineCallbacks) OnEngineStopped(reason string) {
+	select {
+	case c.stoppedCh <- reason:
+	default:
+	}
+}
+
+func (c *testEngineCallbacks) OnCertRejected(payload string) {}
+
+func pickFreePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ephemeral port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestBuildCoreConfigForMode(t *testing.T) {
+	cfg := &Config{
+		NameServers:  []string{"1.1.1.1"},
+		ProxyAddress: "127.0.0.1",
+		ProxyPort:    8080,
+		EnableIPv6:   true,
+		CheckHN:      true,
+	}
+
+	vpnCfg := buildCoreConfigForMode(cfg, false)
+	if vpnCfg.Server.Address != "127.0.0.1" || vpnCfg.Server.Port != 0 {
+		t.Fatalf("VPN mode server = %s:%d, want 127.0.0.1:0", vpnCfg.Server.Address, vpnCfg.Server.Port)
+	}
+
+	proxyCfg := buildCoreConfigForMode(cfg, true)
+	if proxyCfg.Server.Address != "127.0.0.1" || proxyCfg.Server.Port != 8080 {
+		t.Fatalf("Proxy mode server = %s:%d, want 127.0.0.1:8080", proxyCfg.Server.Address, proxyCfg.Server.Port)
+	}
+
+	emptyAddr := &Config{NameServers: []string{"1.1.1.1"}, ProxyPort: 9090}
+	proxyDefault := buildCoreConfigForMode(emptyAddr, true)
+	if proxyDefault.Server.Address != "127.0.0.1" || proxyDefault.Server.Port != 9090 {
+		t.Fatalf("Proxy mode default address = %s:%d, want 127.0.0.1:9090", proxyDefault.Server.Address, proxyDefault.Server.Port)
+	}
+
+	ipv6Addr := &Config{NameServers: []string{"1.1.1.1"}, ProxyAddress: "[::1]", ProxyPort: 9091}
+	proxyV6 := buildCoreConfigForMode(ipv6Addr, true)
+	if proxyV6.Server.Address != "::1" || proxyV6.Server.Port != 9091 {
+		t.Fatalf("Proxy mode IPv6 = %s:%d, want ::1:9091", proxyV6.Server.Address, proxyV6.Server.Port)
+	}
+}
+
+func TestInitEngineWithMode_ProxyOnlyUsesUnprotectedDialersAndValidatesPort(t *testing.T) {
+	cb := newTestEngineCallbacks()
+
+	_, _, _, _, err := initEngineWithMode(&Config{
+		NameServers: []string{"1.1.1.1"},
+		ProxyPort:   0,
+	}, cb, true)
+	if err == nil || !strings.Contains(err.Error(), "invalid proxy port") {
+		t.Fatalf("expected invalid proxy port error for port 0, got %v", err)
+	}
+
+	_, _, _, _, err = initEngineWithMode(&Config{
+		NameServers: []string{"1.1.1.1"},
+		ProxyPort:   70000,
+	}, cb, true)
+	if err == nil || !strings.Contains(err.Error(), "invalid proxy port") {
+		t.Fatalf("expected invalid proxy port error for port 70000, got %v", err)
+	}
+
+	coreCfg, resolver, _, dialer, err := initEngineWithMode(&Config{
+		NameServers:  []string{"1.1.1.1"},
+		ProxyAddress: "127.0.0.1",
+		ProxyPort:    8080,
+	}, cb, true)
+	if err != nil {
+		t.Fatalf("initEngineWithMode proxyOnly failed: %v", err)
+	}
+	defer func() { _ = resolver.Close() }()
+
+	if coreCfg.Server.Address != "127.0.0.1" || coreCfg.Server.Port != 8080 {
+		t.Fatalf("unexpected coreCfg server: %s:%d", coreCfg.Server.Address, coreCfg.Server.Port)
+	}
+	if dialer.Control != nil {
+		t.Fatalf("proxy-only outbound dialer must not attach VpnService.protect Control hook")
+	}
+	if cb.protectCalls.Load() != 0 {
+		t.Fatalf("expected 0 Protect calls in proxy-only mode, got %d", cb.protectCalls.Load())
+	}
+}
+
+func TestStartProxyEngine_LifecycleAndHTTPConnect(t *testing.T) {
+	SetDataDir(t.TempDir())
+	t.Cleanup(func() { StopEngine() })
+
+	// Local echo target for HTTP CONNECT tunnel test (plain non-443 TCP).
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo target: %v", err)
+	}
+	defer func() { _ = echoLn.Close() }()
+	go func() {
+		for {
+			c, acceptErr := echoLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				buf := make([]byte, 64)
+				n, readErr := conn.Read(buf)
+				if readErr == nil && n > 0 {
+					_, _ = conn.Write(buf[:n])
+				}
+			}(c)
+		}
+	}()
+
+	port := pickFreePort(t)
+	cfgBytes, err := json.Marshal(Config{
+		NameServers:  []string{"1.1.1.1"},
+		ProxyAddress: "127.0.0.1",
+		ProxyPort:    port,
+		LogLevel:     "error",
+	})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	cb := newTestEngineCallbacks()
+	StartProxyEngine(string(cfgBytes), cb)
+
+	select {
+	case <-cb.startedCh:
+	case reason := <-cb.errorCh:
+		t.Fatalf("StartProxyEngine failed unexpectedly: %s", reason)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for StartProxyEngine")
+	}
+
+	// Send an HTTP CONNECT request through ProxyServer.Serve.
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy %s: %v", proxyAddr, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	targetAddr := echoLn.Addr().String()
+	_, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr)
+	if err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatalf("write through tunnel: %v", err)
+	}
+	reply := make([]byte, 4)
+	if _, err := br.Read(reply); err != nil {
+		t.Fatalf("read from tunnel: %v", err)
+	}
+	if string(reply) != "ping" {
+		t.Fatalf("tunnel echo = %q, want %q", string(reply), "ping")
+	}
+	_ = conn.Close()
+
+	if cb.protectCalls.Load() != 0 {
+		t.Fatalf("expected 0 VpnService.protect calls in proxy-only mode, got %d", cb.protectCalls.Load())
+	}
+
+	// StopEngine should close the TCP listener and fire OnEngineStopped.
+	StopEngine()
+	select {
+	case reason := <-cb.stoppedCh:
+		if reason != "stopped" {
+			t.Fatalf("stopped reason = %q, want stopped", reason)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for OnEngineStopped")
+	}
+
+	// Listener must be closed after StopEngine.
+	if c, dialErr := net.DialTimeout("tcp", proxyAddr, 200*time.Millisecond); dialErr == nil {
+		_ = c.Close()
+		t.Fatalf("proxy listener %s still accepting connections after StopEngine", proxyAddr)
+	}
+}
+
+func TestStartProxyEngine_OccupiedPortReportsError(t *testing.T) {
+	SetDataDir(t.TempDir())
+	t.Cleanup(func() { StopEngine() })
+
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen blocker: %v", err)
+	}
+	defer func() { _ = blocker.Close() }()
+	occupiedPort := blocker.Addr().(*net.TCPAddr).Port
+
+	cfgBytes, err := json.Marshal(Config{
+		NameServers:  []string{"1.1.1.1"},
+		ProxyAddress: "127.0.0.1",
+		ProxyPort:    occupiedPort,
+		LogLevel:     "error",
+	})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	cb := newTestEngineCallbacks()
+	StartProxyEngine(string(cfgBytes), cb)
+
+	select {
+	case reason := <-cb.errorCh:
+		if !strings.Contains(reason, "proxy listen failed") {
+			t.Fatalf("unexpected error reason: %q", reason)
+		}
+	case <-cb.startedCh:
+		t.Fatalf("StartProxyEngine should not succeed on occupied port %d", occupiedPort)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for OnEngineError on occupied port")
+	}
+}
 
 func TestHasIPLiteralBootstrap(t *testing.T) {
 	cases := []struct {

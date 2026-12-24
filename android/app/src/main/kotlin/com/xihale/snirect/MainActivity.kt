@@ -38,7 +38,7 @@ import com.xihale.snirect.R
 import com.xihale.snirect.data.model.LogEntry
 import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
-import com.xihale.snirect.service.SnirectVpnService
+import com.xihale.snirect.service.SnirectServiceController
 import com.xihale.snirect.service.VpnStatusManager
 import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ktlib.SnirectClient
@@ -258,6 +258,7 @@ class MainViewModel(
         private set
 
     private var notificationPermissionRequested = false
+    private var pendingStartMode: String = ConfigRepository.MODE_VPN
 
     init {
         // ktlib's EngineState flow (via VpnStatusManager) is the single source
@@ -332,7 +333,12 @@ class MainViewModel(
                             return@launch
                         }
                     }
-                    prepareVpn(context)
+                    val runMode = repository.runMode.first()
+                    if (SnirectServiceController.isProxyMode(runMode)) {
+                        startProxy(context)
+                    } else {
+                        prepareVpn(context)
+                    }
                 }
             }
         }
@@ -371,20 +377,29 @@ class MainViewModel(
     }
 
     fun startVpn(context: Context) {
+        startServiceWithNotificationPermission(context, ConfigRepository.MODE_VPN)
+    }
+
+    fun startProxy(context: Context) {
+        startServiceWithNotificationPermission(context, ConfigRepository.MODE_PROXY)
+    }
+
+    private fun startServiceWithNotificationPermission(context: Context, mode: String) {
         if (shouldRequestNotificationPermission(context)) {
             notificationPermissionRequested = true
+            pendingStartMode = mode
             permissionGateway.launchNotificationPermission()
             return
         }
-        launchVpnService(context)
+        launchService(context, mode)
     }
 
-    /** Called by MainActivity's POST_NOTIFICATIONS launcher; starts VPN even if denied. */
+    /** Called by MainActivity's POST_NOTIFICATIONS launcher; starts service even if denied. */
     fun onNotificationPermissionResult(granted: Boolean) {
         if (!granted) {
-            AppLogger.w("Notification permission denied by user; starting VPN anyway")
+            AppLogger.w("Notification permission denied by user; starting service anyway")
         }
-        launchVpnService(appContext)
+        launchService(appContext, pendingStartMode)
     }
 
     private fun shouldRequestNotificationPermission(context: Context): Boolean {
@@ -396,20 +411,23 @@ class MainViewModel(
         ) != PackageManager.PERMISSION_GRANTED
     }
 
-    private fun launchVpnService(context: Context) {
-        val intent = Intent(context, SnirectVpnService::class.java).apply {
-            action = SnirectVpnService.ACTION_START
-        }
-        ContextCompat.startForegroundService(context, intent)
-        VpnStatusManager.onStarting()
+    private fun launchService(context: Context, mode: String) {
+        SnirectServiceController.startServiceForMode(context, mode)
+        VpnStatusManager.onStarting(mode)
     }
 
     private fun stopVpn(context: Context) {
-        val intent = Intent(context, SnirectVpnService::class.java).apply {
-            action = SnirectVpnService.ACTION_STOP
+        val activeMode = VpnStatusManager.activeMode.value
+        if (activeMode != null) {
+            SnirectServiceController.stopServiceForMode(context, activeMode)
+            VpnStatusManager.onStopping()
+        } else {
+            VpnStatusManager.onStopping()
+            viewModelScope.launch {
+                val savedMode = repository.runMode.first()
+                SnirectServiceController.stopServiceForMode(context, savedMode)
+            }
         }
-        context.startService(intent)
-        VpnStatusManager.onStopping()
     }
 }
 

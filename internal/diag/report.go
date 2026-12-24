@@ -26,6 +26,7 @@ type ReportInput struct {
 	PortOwner      string
 	SystemProxySet *bool
 	ServiceStatus  string
+	RuleLayers     *RuleLayerSummary // Optional sanitized active rule layer metadata.
 	RecentLogs     []string
 	DNSProbes      *DNSProbeSummary // Optional pre-computed DNS probes; if nil, ProbeDNS runs.
 }
@@ -33,21 +34,23 @@ type ReportInput struct {
 var (
 	rePEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	reSnirectToken  = regexp.MustCompile(`(?i)(x-snirect-token\s*[:=]\s*["']?)([^\s"',;}\]]+)(["']?)`)
+	reURLCreds      = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)([^/\s"'<>@]+)@`)
 	reUnixHomePath  = regexp.MustCompile(`(/(?:home|Users)/)([^/\s"'\\:;,]+)`)
 	reWinHomePath   = regexp.MustCompile(`(?i)([A-Z]:\\Users\\)([^\\\s"':;,]+)`)
-	reLogURL        = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	reLogURL        = regexp.MustCompile(`(?i)(?:https?|socks5h?)://[^\s"'<>]+`)
 	reLogHostKV     = regexp.MustCompile(`(?i)\b(host|target|sni|original_sni|target_sni|domain)=([^\s"',;]+)`)
 	reConnectHost   = regexp.MustCompile(`(?i)\b(CONNECT\s+)([^\s:]+:\d+)`)
 )
 
-// SanitizeText strips private keys, X-Snirect-Token secrets, local home directory
-// paths, and OS usernames from text.
+// SanitizeText strips private keys, X-Snirect-Token secrets, embedded URL
+// credentials, local home directory paths, and OS usernames from text.
 func SanitizeText(s string) string {
 	if s == "" {
 		return ""
 	}
 	out := rePEMPrivateKey.ReplaceAllString(s, "[REDACTED PRIVATE KEY]")
 	out = reSnirectToken.ReplaceAllString(out, "${1}[REDACTED]${3}")
+	out = reURLCreds.ReplaceAllString(out, "${1}***@")
 
 	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
 		out = strings.ReplaceAll(out, home, "<HOME>")
@@ -177,6 +180,38 @@ func buildConfigSummary(input ReportInput) ConfigSummary {
 	summary.BootstrapDNS = append([]string(nil), cfg.DNS.BootstrapDNS...)
 	summary.ServerAddress = cfg.Server.Address
 	summary.ServerPort = cfg.Server.Port
+	summary.ProxyMode = string(cfg.Server.EffectiveProxyMode())
+	if cfg.Server.Upstream.Enabled() {
+		if redacted := cfg.Server.Upstream.RedactedURL(); redacted != "" {
+			summary.Upstream = redacted
+		} else {
+			summary.Upstream = "[INVALID_UPSTREAM]"
+		}
+	}
+	if input.RuleLayers != nil {
+		rl := &RuleLayerSummary{
+			CustomFileConfigured: input.RuleLayers.CustomFileConfigured,
+			CacheFileStatus:      SanitizeText(input.RuleLayers.CacheFileStatus),
+			ExcludeCount:         input.RuleLayers.ExcludeCount,
+		}
+		if len(input.RuleLayers.ActiveLayers) > 0 {
+			rl.ActiveLayers = make([]string, 0, len(input.RuleLayers.ActiveLayers))
+			for _, l := range input.RuleLayers.ActiveLayers {
+				rl.ActiveLayers = append(rl.ActiveLayers, SanitizeText(l))
+			}
+		}
+		summary.RuleLayers = rl
+	} else {
+		layers := []string{"built-in"}
+		if len(cfg.Rules.Exclude) > 0 {
+			layers = append(layers, "excluded")
+		}
+		summary.RuleLayers = &RuleLayerSummary{
+			ActiveLayers:         layers,
+			CustomFileConfigured: strings.TrimSpace(cfg.Rules.CustomFile) != "",
+			ExcludeCount:         len(cfg.Rules.Exclude),
+		}
+	}
 	summary.LogLevel = cfg.Log.Level
 	summary.TimeoutDialSec = cfg.Timeout.Dial
 	summary.TimeoutDNSSec = cfg.Timeout.DNS
@@ -211,6 +246,24 @@ func FormatReportText(report DiagnosticReport) string {
 	}
 	if report.Config.ServerPort > 0 || report.Config.ServerAddress != "" {
 		fmt.Fprintf(&b, "Proxy Listen:   %s:%d\n", report.Config.ServerAddress, report.Config.ServerPort)
+	}
+	if report.Config.ProxyMode != "" {
+		fmt.Fprintf(&b, "Proxy Mode:     %s\n", report.Config.ProxyMode)
+	}
+	if report.Config.Upstream != "" {
+		fmt.Fprintf(&b, "Upstream Proxy: %s\n", report.Config.Upstream)
+	}
+	if report.Config.RuleLayers != nil {
+		layers := strings.Join(report.Config.RuleLayers.ActiveLayers, ", ")
+		if layers == "" {
+			layers = "built-in"
+		}
+		fmt.Fprintf(&b, "Rule Layers:    %s\n", layers)
+		fmt.Fprintf(&b, "Custom Rules:   %v\n", report.Config.RuleLayers.CustomFileConfigured)
+		if report.Config.RuleLayers.CacheFileStatus != "" {
+			fmt.Fprintf(&b, "Rules Cache:    %s\n", report.Config.RuleLayers.CacheFileStatus)
+		}
+		fmt.Fprintf(&b, "Rule Excludes:  %d\n", report.Config.RuleLayers.ExcludeCount)
 	}
 	if report.Config.PortOccupied != nil {
 		if *report.Config.PortOccupied {

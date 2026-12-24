@@ -20,6 +20,10 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import java.io.ByteArrayInputStream
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
@@ -84,6 +88,31 @@ class SnirectClient private constructor(
                 } catch (t: Throwable) {
                     synchronized(stateLock) {
                         _engineState.value = EngineState.Failed(t.message ?: "startEngine failed")
+                    }
+                    throw t
+                }
+            }
+        }
+    }
+
+    /**
+     * Starts the engine in standalone local HTTP/HTTPS proxy mode without a
+     * TUN file descriptor. Non-blocking; await the outcome with [awaitStartup].
+     */
+    suspend fun startProxyEngine(
+        config: SnirectEngineConfig,
+        callbacks: SnirectEngineCallbacks,
+    ) {
+        engineMutex.withLock {
+            synchronized(stateLock) {
+                _engineState.value = EngineState.Starting
+            }
+            withContext(Dispatchers.IO) {
+                try {
+                    SnirectCoreBridge.startProxyEngine(config, callbacks, ::handleEngineEvent)
+                } catch (t: Throwable) {
+                    synchronized(stateLock) {
+                        _engineState.value = EngineState.Failed(t.message ?: "startProxyEngine failed")
                     }
                     throw t
                 }
@@ -188,29 +217,32 @@ class SnirectClient private constructor(
     }
 
     /**
-     * Validates and atomically hot-reloads the active engine's layered ruleset
-     * without restarting the VPN. Throws on invalid overlay JSON or patterns,
-     * leaving any running engine ruleset untouched.
+     * Validates and atomically hot-reloads the layered ruleset without
+     * restarting the VPN. Runs on Dispatchers.IO.
      */
     suspend fun reloadRules(
-        customRulesPath: String? = null,
         customRulesJson: String? = null,
         excludeDomains: List<String>? = null,
+        customRulesPath: String? = null,
     ) = withContext(Dispatchers.IO) {
-        SnirectCoreBridge.reloadRules(customRulesPath, customRulesJson, excludeDomains)
+        SnirectCoreBridge.reloadRules(
+            customRulesJson = customRulesJson,
+            excludeDomains = excludeDomains,
+            customRulesPath = customRulesPath,
+        )
     }
 
     /**
-     * Fetches the latest Cealing-Host upstream rules, caches them atomically,
-     * and hot-reloads the active engine ruleset in place.
+     * Fetches the latest upstream Cealing-Host rules, writes the local cache
+     * atomically, and hot-reloads the running engine in-place. Runs on Dispatchers.IO.
      */
-    suspend fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncResult = withContext(Dispatchers.IO) {
+    suspend fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncInfo = withContext(Dispatchers.IO) {
         SnirectCoreBridge.syncUpstreamRules(urls)
     }
 
     /**
-     * Deletes the cached upstream rules snapshot and reloads back to built-in
-     * rules plus any configured local custom overlays.
+     * Deletes the cached upstream rules snapshot and reloads back to bundled
+     * defaults plus any local custom overlay. Runs on Dispatchers.IO.
      */
     suspend fun resetUpstreamRules() = withContext(Dispatchers.IO) {
         SnirectCoreBridge.resetUpstreamRules()
@@ -285,17 +317,12 @@ internal data class CoreConfig(
     @SerialName("mtu") val mtu: Int = 1500,
     @SerialName("enable_ipv6") val enableIpv6: Boolean = false,
     @SerialName("log_level") val logLevel: String = "info",
+    @SerialName("proxy_address") val proxyAddress: String = "127.0.0.1",
+    @SerialName("proxy_port") val proxyPort: Int = 8080,
     @SerialName("custom_rules_path") val customRulesPath: String? = null,
     @SerialName("custom_rules_json") val customRulesJson: String? = null,
     @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
     @SerialName("rule_update_urls") val ruleUpdateUrls: List<String>? = null,
-)
-
-@Serializable
-internal data class RuleReloadPayload(
-    @SerialName("custom_rules_path") val customRulesPath: String? = null,
-    @SerialName("custom_rules_json") val customRulesJson: String? = null,
-    @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
 )
 
 internal object SnirectCoreBridge {
@@ -358,6 +385,18 @@ internal object SnirectCoreBridge {
         requireInitialized()
         Core.startEngine(
             tunFd,
+            json.encodeToString(config.toCoreConfig()),
+            EngineCallbacksAdapter(callbacks, onEngineEvent)
+        )
+    }
+
+    fun startProxyEngine(
+        config: SnirectEngineConfig,
+        callbacks: SnirectEngineCallbacks,
+        onEngineEvent: (EngineEvent) -> Unit,
+    ) {
+        requireInitialized()
+        Core.startProxyEngine(
             json.encodeToString(config.toCoreConfig()),
             EngineCallbacksAdapter(callbacks, onEngineEvent)
         )
@@ -433,31 +472,29 @@ internal object SnirectCoreBridge {
     }
 
     fun reloadRules(
-        customRulesPath: String? = null,
         customRulesJson: String? = null,
         excludeDomains: List<String>? = null,
+        customRulesPath: String? = null,
     ) {
         requireInitialized()
-        val payload = if (customRulesPath == null && customRulesJson == null && excludeDomains == null) {
-            ""
-        } else {
-            json.encodeToString(
-                RuleReloadPayload(
-                    customRulesPath = customRulesPath,
-                    customRulesJson = customRulesJson,
-                    excludeDomains = excludeDomains,
-                )
-            )
-        }
+        val payload = buildJsonObject {
+            if (customRulesPath != null) put("custom_rules_path", customRulesPath)
+            if (customRulesJson != null) put("custom_rules_json", customRulesJson)
+            if (excludeDomains != null) {
+                putJsonArray("exclude_domains") {
+                    excludeDomains.forEach { add(JsonPrimitive(it)) }
+                }
+            }
+        }.toString()
         Core.reloadRules(payload)
     }
 
-    fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncResult {
+    fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncInfo {
         requireInitialized()
         val urlsJson = if (urls.isEmpty()) "" else json.encodeToString(urls)
         val info = Core.syncUpstreamRules(urlsJson)
             ?: throw IllegalStateException("core returned null rule sync info")
-        return RuleSyncResult(
+        return RuleSyncInfo(
             sourceUrl = info.sourceURL.orEmpty(),
             hostsCount = info.hostsCount.toInt(),
             alterCount = info.alterCount.toInt(),
@@ -519,8 +556,10 @@ internal object SnirectCoreBridge {
         mtu = mtu,
         enableIpv6 = enableIpv6,
         logLevel = logLevel,
-        customRulesPath = customRulesPath.ifBlank { null },
-        customRulesJson = customRulesJson.ifBlank { null },
+        proxyAddress = proxyAddress,
+        proxyPort = proxyPort,
+        customRulesPath = customRulesPath.takeIf { it.isNotBlank() },
+        customRulesJson = customRulesJson.takeIf { it.isNotBlank() },
         excludeDomains = excludeDomains.takeIf { it.isNotEmpty() },
         ruleUpdateUrls = ruleUpdateUrls.takeIf { it.isNotEmpty() },
     )

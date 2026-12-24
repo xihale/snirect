@@ -15,8 +15,9 @@ import (
 func diagDialer() *net.Dialer {
 	appState.mu.Lock()
 	active := appState.hasEngine
+	proxyOnly := appState.proxyOnly
 	appState.mu.Unlock()
-	if !active {
+	if !active || proxyOnly {
 		return nil
 	}
 	cbMutex.RLock()
@@ -28,11 +29,11 @@ func diagDialer() *net.Dialer {
 	return bypassDialer(cb)
 }
 
-func parseMobileDiagConfigs(configStr string) (*Config, *coreconfig.Config, error) {
+func parseMobileDiagConfig(configStr string) (*coreconfig.Config, *Config, error) {
 	trimmed := strings.TrimSpace(configStr)
 	if trimmed == "" || trimmed == "{}" {
 		cfgCopy := coreconfig.PreparsedDefaultConfig
-		return nil, &cfgCopy, nil
+		return &cfgCopy, &Config{}, nil
 	}
 	var cfg Config
 	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
@@ -42,12 +43,7 @@ func parseMobileDiagConfigs(configStr string) (*Config, *coreconfig.Config, erro
 	if len(coreCfg.DNS.Nameserver) == 0 {
 		coreCfg.DNS.Nameserver = append([]string(nil), coreconfig.PreparsedDefaultConfig.DNS.Nameserver...)
 	}
-	return &cfg, coreCfg, nil
-}
-
-func parseMobileDiagConfig(configStr string) (*coreconfig.Config, error) {
-	_, coreCfg, err := parseMobileDiagConfigs(configStr)
-	return coreCfg, err
+	return coreCfg, &cfg, nil
 }
 
 // ProbeDNS probes every DNS upstream in configStr (JSON Config) using the
@@ -55,7 +51,7 @@ func parseMobileDiagConfig(configStr string) (*coreconfig.Config, error) {
 // When the VPN engine is running, outbound probe sockets are protected via
 // VpnService.protect so they escape the TUN interface.
 func ProbeDNS(configStr string) string {
-	coreCfg, err := parseMobileDiagConfig(configStr)
+	coreCfg, _, err := parseMobileDiagConfig(configStr)
 	return mobilebridge.ProbeDNSJSON(context.Background(), coreCfg, err, "invalid config JSON: ", diagDialer())
 }
 
@@ -63,14 +59,20 @@ func ProbeDNS(configStr string) string {
 // handshake, certificate verification) for host and returns a JSON-encoded
 // diag.HostTestResult.
 func TestHost(host string, configStr string) string {
-	mobileCfg, coreCfg, err := parseMobileDiagConfigs(configStr)
+	coreCfg, mobileCfg, err := parseMobileDiagConfig(configStr)
 	if err != nil {
 		return mobilebridge.InvalidTestHostResponse(host, err, "invalid config JSON: ")
 	}
 
-	r, err := loadAndroidRules(mobileCfg)
-	if err != nil {
-		return mobilebridge.InvalidTestHostResponse(host, err, "failed to load rules: ")
+	appState.mu.Lock()
+	r := appState.engine.rules
+	appState.mu.Unlock()
+	if r == nil {
+		var loadErr error
+		r, loadErr = loadAndroidRules(mobileCfg)
+		if loadErr != nil {
+			return mobilebridge.InvalidTestHostResponse(host, loadErr, "failed to load rules: ")
+		}
 	}
 	opts := diag.Options{
 		Dialer:      diagDialer(),
@@ -85,7 +87,7 @@ func TestHost(host string, configStr string) string {
 // ExportDiagnostics generates a sanitized diagnostic report (both formatted
 // text and structured JSON) suitable for one-tap sharing on Android.
 func ExportDiagnostics(configStr string, caInstalled bool, appVersion string, recentLogs string) string {
-	coreCfg, err := parseMobileDiagConfig(configStr)
+	coreCfg, _, err := parseMobileDiagConfig(configStr)
 
 	caPath, _ := getCAPaths()
 	_, statErr := os.Stat(caPath)

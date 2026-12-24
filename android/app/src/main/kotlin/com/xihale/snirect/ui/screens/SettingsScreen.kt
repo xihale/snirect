@@ -22,7 +22,9 @@ import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FilterAlt
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.outlined.PowerSettingsNew
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.SettingsEthernet
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.UploadFile
@@ -52,6 +55,7 @@ import com.xihale.snirect.data.repository.BackupValidationException
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.data.repository.SettingsBackupCodec
 import com.xihale.snirect.ktlib.AppUpdate
+import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ui.components.AppScreenScaffold
 import com.xihale.snirect.ui.components.InlineWarningBanner
 import com.xihale.snirect.ui.components.PendingVpnRestartBanner
@@ -64,8 +68,10 @@ import com.xihale.snirect.ui.components.checkForUpdate
 import com.xihale.snirect.ui.components.openInBrowser
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.AppLogger
+import com.xihale.snirect.util.CustomRulesOverlayCodec
 import com.xihale.snirect.util.SettingsValidator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -79,6 +85,9 @@ fun SettingsScreen(
     val context = LocalContext.current
 
     var mtu by remember { mutableStateOf("1500") }
+    var runMode by remember { mutableStateOf(ConfigRepository.MODE_VPN) }
+    var proxyHost by remember { mutableStateOf(ConfigRepository.DEFAULT_PROXY_HOST) }
+    var proxyPort by remember { mutableStateOf(ConfigRepository.DEFAULT_PROXY_PORT.toString()) }
     var ipv6Mode by remember { mutableIntStateOf(ConfigRepository.IPV6_MODE_EXCLUDE_V6) }
     var logLevel by remember { mutableStateOf("info") }
     var activateOnStartup by remember { mutableStateOf(true) }
@@ -89,6 +98,8 @@ fun SettingsScreen(
     var autoExcludedPackages by remember { mutableStateOf(setOf<String>()) }
     var bypassLan by remember { mutableStateOf(true) }
     var nameservers by remember { mutableStateOf<List<String>>(emptyList()) }
+    var customRulesJson by remember { mutableStateOf("") }
+    var excludeDomains by remember { mutableStateOf<List<String>>(emptyList()) }
     var autoUpdateCheck by remember { mutableStateOf(true) }
     var updateCheckInterval by remember { mutableIntStateOf(ConfigRepository.UPDATE_INTERVAL_DAILY) }
     var checkingUpdate by remember { mutableStateOf(false) }
@@ -96,6 +107,9 @@ fun SettingsScreen(
     var updateError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) { repository.mtu.collect { mtu = it.toString() } }
+    LaunchedEffect(Unit) { repository.runMode.collect { runMode = it } }
+    LaunchedEffect(Unit) { repository.proxyHost.collect { proxyHost = it } }
+    LaunchedEffect(Unit) { repository.proxyPort.collect { proxyPort = it.toString() } }
     LaunchedEffect(Unit) { repository.ipv6Mode.collect { ipv6Mode = it } }
     LaunchedEffect(Unit) { repository.logLevel.collect { logLevel = it } }
     LaunchedEffect(Unit) { repository.activateOnStartup.collect { activateOnStartup = it } }
@@ -106,10 +120,14 @@ fun SettingsScreen(
     LaunchedEffect(Unit) { repository.autoExcludedPackages.collect { autoExcludedPackages = it } }
     LaunchedEffect(Unit) { repository.bypassLan.collect { bypassLan = it } }
     LaunchedEffect(Unit) { repository.nameservers.collect { nameservers = it } }
+    LaunchedEffect(Unit) { repository.customRulesJson.collect { customRulesJson = it } }
+    LaunchedEffect(Unit) { repository.excludeDomains.collect { excludeDomains = it } }
     LaunchedEffect(Unit) { repository.autoUpdateCheck.collect { autoUpdateCheck = it } }
     LaunchedEffect(Unit) { repository.updateCheckInterval.collect { updateCheckInterval = it } }
 
     var showMtuDialog by remember { mutableStateOf(false) }
+    var showProxyHostDialog by remember { mutableStateOf(false) }
+    var showProxyPortDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
     var pendingImportJson by remember { mutableStateOf<String?>(null) }
     var pendingImportPreview by remember { mutableStateOf<BackupPreview?>(null) }
@@ -202,50 +220,100 @@ fun SettingsScreen(
                 )
             }
 
+            val isProxyMode = runMode == ConfigRepository.MODE_PROXY
+
             // 2. NETWORK GROUP
             SettingsGroup(title = stringResource(R.string.group_network)) {
                 SettingsOptionRow(
-                    icon = Icons.Outlined.FilterAlt,
-                    title = stringResource(R.string.setting_filter_mode),
+                    icon = Icons.Outlined.Hub,
+                    title = stringResource(R.string.setting_run_mode),
                     options = listOf(
-                        ConfigRepository.FILTER_MODE_NONE to stringResource(R.string.option_filter_none),
-                        ConfigRepository.FILTER_MODE_WHITELIST to stringResource(R.string.option_filter_whitelist),
-                        ConfigRepository.FILTER_MODE_BLACKLIST to stringResource(R.string.option_filter_blacklist)
+                        ConfigRepository.MODE_VPN to stringResource(R.string.option_mode_vpn),
+                        ConfigRepository.MODE_PROXY to stringResource(R.string.option_mode_proxy)
                     ),
-                    selectedKey = filterMode,
+                    selectedKey = runMode,
                     onSelect = { selected ->
-                        filterMode = selected
-                        scope.launch { repository.setFilterMode(selected) }
+                        runMode = selected
+                        scope.launch { repository.setRunMode(selected) }
                     }
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
-                val isGlobalMode = filterMode == ConfigRepository.FILTER_MODE_NONE
-                val effectiveAllowEmpty = filterMode == ConfigRepository.FILTER_MODE_WHITELIST &&
-                    (whitelistPackages - autoExcludedPackages).isEmpty()
-
-                SettingsTile(
-                    icon = Icons.Outlined.Apps,
-                    title = stringResource(R.string.setting_whitelist_apps),
-                    subtitle = if (isGlobalMode) {
-                        stringResource(R.string.setting_whitelist_apps_global, whitelistPackages.size)
-                    } else {
-                        stringResource(R.string.setting_whitelist_apps_count, whitelistPackages.size)
-                    },
-                    modifier = Modifier.alpha(if (isGlobalMode) 0.6f else 1f),
-                    showChevron = true,
-                    onClick = { navController.navigate("app_whitelist") }
-                )
-
-                if (effectiveAllowEmpty) {
-                    InlineWarningBanner(
-                        message = stringResource(R.string.filter_allow_empty_warning),
-                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                if (isProxyMode) {
+                    SettingsTile(
+                        icon = Icons.Outlined.Lan,
+                        title = stringResource(R.string.setting_proxy_host),
+                        subtitle = proxyHost,
+                        trailing = {
+                            Icon(
+                                imageVector = Icons.Outlined.Edit,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        onClick = { showProxyHostDialog = true }
                     )
-                }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                    SettingsTile(
+                        icon = Icons.Outlined.SettingsEthernet,
+                        title = stringResource(R.string.setting_proxy_port),
+                        subtitle = proxyPort,
+                        trailing = {
+                            Icon(
+                                imageVector = Icons.Outlined.Edit,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        onClick = { showProxyPortDialog = true }
+                    )
+                } else {
+                    SettingsOptionRow(
+                        icon = Icons.Outlined.FilterAlt,
+                        title = stringResource(R.string.setting_filter_mode),
+                        options = listOf(
+                            ConfigRepository.FILTER_MODE_NONE to stringResource(R.string.option_filter_none),
+                            ConfigRepository.FILTER_MODE_WHITELIST to stringResource(R.string.option_filter_whitelist),
+                            ConfigRepository.FILTER_MODE_BLACKLIST to stringResource(R.string.option_filter_blacklist)
+                        ),
+                        selectedKey = filterMode,
+                        onSelect = { selected ->
+                            filterMode = selected
+                            scope.launch { repository.setFilterMode(selected) }
+                        }
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                    val isGlobalMode = filterMode == ConfigRepository.FILTER_MODE_NONE
+                    val effectiveAllowEmpty = filterMode == ConfigRepository.FILTER_MODE_WHITELIST &&
+                        (whitelistPackages - autoExcludedPackages).isEmpty()
+
+                    SettingsTile(
+                        icon = Icons.Outlined.Apps,
+                        title = stringResource(R.string.setting_whitelist_apps),
+                        subtitle = if (isGlobalMode) {
+                            stringResource(R.string.setting_whitelist_apps_global, whitelistPackages.size)
+                        } else {
+                            stringResource(R.string.setting_whitelist_apps_count, whitelistPackages.size)
+                        },
+                        modifier = Modifier.alpha(if (isGlobalMode) 0.6f else 1f),
+                        showChevron = true,
+                        onClick = { navController.navigate("app_whitelist") }
+                    )
+
+                    if (effectiveAllowEmpty) {
+                        InlineWarningBanner(
+                            message = stringResource(R.string.filter_allow_empty_warning),
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+                }
 
                 SettingsOptionRow(
                     icon = Icons.Outlined.Route,
@@ -262,23 +330,43 @@ fun SettingsScreen(
                     }
                 )
 
+                if (!isProxyMode) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                    val toggleBypassLan: (Boolean) -> Unit = { enabled ->
+                        bypassLan = enabled
+                        scope.launch { repository.setBypassLan(enabled) }
+                    }
+                    SettingsTile(
+                        icon = Icons.Outlined.Router,
+                        title = stringResource(R.string.setting_bypass_lan),
+                        subtitle = stringResource(R.string.setting_bypass_lan_desc),
+                        onClick = { toggleBypassLan(!bypassLan) },
+                        trailing = {
+                            Switch(
+                                checked = bypassLan,
+                                onCheckedChange = toggleBypassLan
+                            )
+                        }
+                    )
+                }
+
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
-                val toggleBypassLan: (Boolean) -> Unit = { enabled ->
-                    bypassLan = enabled
-                    scope.launch { repository.setBypassLan(enabled) }
+                val customRuleCount = remember(customRulesJson) {
+                    runCatching { CustomRulesOverlayCodec.parse(customRulesJson).toEntries().size }.getOrDefault(0)
+                }
+                val rulesSubtitle = if (customRuleCount == 0 && excludeDomains.isEmpty()) {
+                    stringResource(R.string.setting_rules_desc)
+                } else {
+                    stringResource(R.string.setting_rules_summary, customRuleCount, excludeDomains.size)
                 }
                 SettingsTile(
-                    icon = Icons.Outlined.Router,
-                    title = stringResource(R.string.setting_bypass_lan),
-                    subtitle = stringResource(R.string.setting_bypass_lan_desc),
-                    onClick = { toggleBypassLan(!bypassLan) },
-                    trailing = {
-                        Switch(
-                            checked = bypassLan,
-                            onCheckedChange = toggleBypassLan
-                        )
-                    }
+                    icon = Icons.AutoMirrored.Outlined.Rule,
+                    title = stringResource(R.string.setting_rules),
+                    subtitle = rulesSubtitle,
+                    showChevron = true,
+                    onClick = { navController.navigate("rules") }
                 )
             }
 
@@ -395,7 +483,12 @@ fun SettingsScreen(
                 SettingsTile(
                     icon = Icons.Outlined.Compress,
                     title = stringResource(R.string.setting_mtu),
-                    subtitle = "$mtu ${stringResource(R.string.label_bytes)}",
+                    subtitle = if (isProxyMode) {
+                        stringResource(R.string.setting_mtu_vpn_only, mtu)
+                    } else {
+                        "$mtu ${stringResource(R.string.label_bytes)}"
+                    },
+                    modifier = Modifier.alpha(if (isProxyMode) 0.5f else 1f),
                     trailing = {
                         Icon(
                             imageVector = Icons.Outlined.Edit,
@@ -403,7 +496,7 @@ fun SettingsScreen(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     },
-                    onClick = { showMtuDialog = true }
+                    onClick = if (isProxyMode) null else ({ showMtuDialog = true })
                 )
             }
 
@@ -595,6 +688,113 @@ fun SettingsScreen(
         )
     }
 
+    // Proxy Address Edit Dialog
+    if (showProxyHostDialog) {
+        var tempHost by remember { mutableStateOf(proxyHost) }
+        val hostValidation = SettingsValidator.validateProxyHost(tempHost)
+        val isHostValid = hostValidation is SettingsValidator.ProxyHostValidationResult.Valid
+
+        AlertDialog(
+            onDismissRequest = { showProxyHostDialog = false },
+            title = { Text(stringResource(R.string.setting_proxy_host)) },
+            text = {
+                OutlinedTextField(
+                    value = tempHost,
+                    onValueChange = { tempHost = it },
+                    label = { Text(stringResource(R.string.setting_proxy_host)) },
+                    placeholder = { Text(ConfigRepository.DEFAULT_PROXY_HOST) },
+                    isError = !isHostValid,
+                    supportingText = {
+                        Text(
+                            text = if (isHostValid) {
+                                stringResource(R.string.proxy_host_helper_text)
+                            } else {
+                                stringResource(R.string.proxy_host_validation_error)
+                            }
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = isHostValid,
+                    onClick = {
+                        if (hostValidation is SettingsValidator.ProxyHostValidationResult.Valid) {
+                            proxyHost = hostValidation.normalized
+                            scope.launch { repository.setProxyHost(hostValidation.normalized) }
+                            showProxyHostDialog = false
+                        }
+                    }
+                ) {
+                    Text(stringResource(R.string.action_save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showProxyHostDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+
+    // Proxy Port Edit Dialog
+    if (showProxyPortDialog) {
+        var tempPort by remember { mutableStateOf(proxyPort) }
+        val portValidation = SettingsValidator.validateProxyPort(tempPort)
+        val isPortValid = portValidation is SettingsValidator.ProxyPortValidationResult.Valid
+
+        AlertDialog(
+            onDismissRequest = { showProxyPortDialog = false },
+            title = { Text(stringResource(R.string.setting_proxy_port)) },
+            text = {
+                OutlinedTextField(
+                    value = tempPort,
+                    onValueChange = { value ->
+                        if (value.all { it.isDigit() }) {
+                            tempPort = value
+                        }
+                    },
+                    label = { Text(stringResource(R.string.setting_proxy_port)) },
+                    placeholder = { Text(ConfigRepository.DEFAULT_PROXY_PORT.toString()) },
+                    isError = !isPortValid,
+                    supportingText = {
+                        Text(
+                            text = if (isPortValid) {
+                                stringResource(R.string.proxy_port_helper_text)
+                            } else {
+                                stringResource(R.string.proxy_port_validation_error)
+                            }
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = isPortValid,
+                    onClick = {
+                        if (portValidation is SettingsValidator.ProxyPortValidationResult.Valid) {
+                            proxyPort = portValidation.value.toString()
+                            scope.launch { repository.setProxyPort(portValidation.value) }
+                            showProxyPortDialog = false
+                        }
+                    }
+                ) {
+                    Text(stringResource(R.string.action_save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showProxyPortDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+
     // Selective Import Preview Dialog
     val preview = pendingImportPreview
     val importPayload = pendingImportJson
@@ -710,7 +910,19 @@ fun SettingsScreen(
                         pendingImportJson = null
                         scope.launch {
                             try {
-                                repository.importBackupJson(payload, options)
+                                val result = repository.importBackupJson(payload, options)
+                                if (result.restoredGeneralSettings) {
+                                    val restoredRulesJson = repository.customRulesJson.first()
+                                    val restoredExcludes = repository.excludeDomains.first()
+                                    runCatching {
+                                        SnirectClient.from(context).reloadRules(
+                                            customRulesJson = restoredRulesJson,
+                                            excludeDomains = restoredExcludes,
+                                        )
+                                    }.onFailure { e ->
+                                        AppLogger.w("hot-reload after backup import skipped: ${e.message}")
+                                    }
+                                }
                                 Toast.makeText(
                                     context,
                                     context.getString(R.string.backup_import_success),
@@ -779,6 +991,13 @@ fun SettingsScreen(
                         showResetDialog = false
                         scope.launch {
                             repository.resetToDefaults()
+                            runCatching {
+                                val client = SnirectClient.from(context)
+                                client.reloadRules(customRulesJson = "", excludeDomains = emptyList())
+                                client.resetUpstreamRules()
+                            }.onFailure { e ->
+                                AppLogger.w("rules reset during factory reset skipped: ${e.message}")
+                            }
                             Toast.makeText(
                                 context,
                                 context.getString(R.string.reset_defaults_success),

@@ -1,14 +1,15 @@
 package com.xihale.snirect.data.repository
 
+import com.xihale.snirect.util.CustomRulesOverlayCodec
+import com.xihale.snirect.util.OverlayParseException
+import com.xihale.snirect.util.RuleValidator
 import com.xihale.snirect.util.SettingsValidator
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import java.time.Instant
@@ -33,6 +34,8 @@ data class BackupPreview(
     val bootstrapDnsCount: Int,
     val whitelistPackageCount: Int,
     val autoExcludedPackageCount: Int,
+    val customRuleCount: Int = 0,
+    val excludeDomainCount: Int = 0,
 )
 
 /**
@@ -66,9 +69,6 @@ internal data class SharedSettingsBackup(
     @SerialName("log_level") val logLevel: String? = null,
     @SerialName("ipv6") val ipv6: Boolean? = null,
     @SerialName("check_hostname") val checkHostname: JsonElement? = null,
-    @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
-    @SerialName("custom_rules_json") val customRulesJson: String? = null,
-    @SerialName("rule_update_urls") val ruleUpdateUrls: List<String>? = null,
 )
 
 @Serializable
@@ -86,6 +86,12 @@ internal data class AndroidSettingsBackup(
     @SerialName("whitelist_packages") val whitelistPackages: List<String>? = null,
     @SerialName("auto_blacklist_enabled") val autoBlacklistEnabled: Boolean? = null,
     @SerialName("auto_excluded_packages") val autoExcludedPackages: List<String>? = null,
+    @SerialName("run_mode") val runMode: String? = null,
+    @SerialName("proxy_host") val proxyHost: String? = null,
+    @SerialName("proxy_port") val proxyPort: Int? = null,
+    @SerialName("custom_rules_json") val customRulesJson: String? = null,
+    @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
+    @SerialName("rule_update_urls") val ruleUpdateUrls: List<String>? = null,
 )
 
 internal data class ValidatedGeneralSettings(
@@ -93,9 +99,6 @@ internal data class ValidatedGeneralSettings(
     val bootstrapDns: List<String>? = null,
     val logLevel: String? = null,
     val checkHostname: Boolean? = null,
-    val excludeDomains: List<String>? = null,
-    val customRulesJson: String? = null,
-    val ruleUpdateUrls: List<String>? = null,
     val mtu: Int? = null,
     val ipv6Mode: Int? = null,
     val bypassLan: Boolean? = null,
@@ -105,15 +108,18 @@ internal data class ValidatedGeneralSettings(
     val language: String? = null,
     val autoUpdateCheck: Boolean? = null,
     val updateCheckInterval: Int? = null,
+    val runMode: String? = null,
+    val proxyHost: String? = null,
+    val proxyPort: Int? = null,
+    val customRulesJson: String? = null,
+    val excludeDomains: List<String>? = null,
+    val ruleUpdateUrls: List<String>? = null,
 ) {
     val isEmpty: Boolean
         get() = nameservers == null &&
             bootstrapDns == null &&
             logLevel == null &&
             checkHostname == null &&
-            excludeDomains == null &&
-            customRulesJson == null &&
-            ruleUpdateUrls == null &&
             mtu == null &&
             ipv6Mode == null &&
             bypassLan == null &&
@@ -122,7 +128,13 @@ internal data class ValidatedGeneralSettings(
             skipCertCheck == null &&
             language == null &&
             autoUpdateCheck == null &&
-            updateCheckInterval == null
+            updateCheckInterval == null &&
+            runMode == null &&
+            proxyHost == null &&
+            proxyPort == null &&
+            customRulesJson == null &&
+            excludeDomains == null &&
+            ruleUpdateUrls == null
 }
 
 internal data class ValidatedAppFilterLists(
@@ -144,16 +156,24 @@ internal data class ValidatedAndroidBackup(
     val general: ValidatedGeneralSettings,
     val appFilters: ValidatedAppFilterLists,
 ) {
-    fun toPreview(): BackupPreview = BackupPreview(
-        schemaVersion = schemaVersion,
-        sourcePlatform = sourcePlatform,
-        hasGeneralSettings = !general.isEmpty,
-        hasAppFilterLists = !appFilters.isEmpty,
-        nameserverCount = general.nameservers?.size ?: 0,
-        bootstrapDnsCount = general.bootstrapDns?.size ?: 0,
-        whitelistPackageCount = appFilters.whitelistPackages?.size ?: 0,
-        autoExcludedPackageCount = appFilters.autoExcludedPackages?.size ?: 0,
-    )
+    fun toPreview(): BackupPreview {
+        val customRuleCount = general.customRulesJson
+            ?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { CustomRulesOverlayCodec.parse(it).toEntries().size }.getOrDefault(0) }
+            ?: 0
+        return BackupPreview(
+            schemaVersion = schemaVersion,
+            sourcePlatform = sourcePlatform,
+            hasGeneralSettings = !general.isEmpty,
+            hasAppFilterLists = !appFilters.isEmpty,
+            nameserverCount = general.nameservers?.size ?: 0,
+            bootstrapDnsCount = general.bootstrapDns?.size ?: 0,
+            whitelistPackageCount = appFilters.whitelistPackages?.size ?: 0,
+            autoExcludedPackageCount = appFilters.autoExcludedPackages?.size ?: 0,
+            customRuleCount = customRuleCount,
+            excludeDomainCount = general.excludeDomains?.size ?: 0,
+        )
+    }
 }
 
 internal data class AndroidSettingsSnapshot(
@@ -174,8 +194,11 @@ internal data class AndroidSettingsSnapshot(
     val ipv6Mode: Int,
     val autoUpdateCheck: Boolean,
     val updateCheckInterval: Int,
-    val excludeDomains: List<String> = emptyList(),
+    val runMode: String = ConfigRepository.MODE_VPN,
+    val proxyHost: String = ConfigRepository.DEFAULT_PROXY_HOST,
+    val proxyPort: Int = ConfigRepository.DEFAULT_PROXY_PORT,
     val customRulesJson: String = "",
+    val excludeDomains: List<String> = emptyList(),
     val ruleUpdateUrls: List<String> = emptyList(),
 )
 
@@ -204,6 +227,10 @@ object SettingsBackupCodec {
         ConfigRepository.UPDATE_INTERVAL_DAILY,
         ConfigRepository.UPDATE_INTERVAL_WEEKLY,
     )
+    private val VALID_RUN_MODES = setOf(
+        ConfigRepository.MODE_VPN,
+        ConfigRepository.MODE_PROXY,
+    )
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -226,9 +253,6 @@ object SettingsBackupCodec {
                 logLevel = snapshot.logLevel.lowercase(),
                 ipv6 = snapshot.ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6,
                 checkHostname = JsonPrimitive(if (snapshot.checkHostname) "loose" else "off"),
-                excludeDomains = snapshot.excludeDomains,
-                customRulesJson = snapshot.customRulesJson,
-                ruleUpdateUrls = snapshot.ruleUpdateUrls,
             ),
             android = AndroidSettingsBackup(
                 mtu = snapshot.mtu,
@@ -244,6 +268,12 @@ object SettingsBackupCodec {
                 whitelistPackages = snapshot.whitelistPackages.sorted(),
                 autoBlacklistEnabled = snapshot.autoBlacklistEnabled,
                 autoExcludedPackages = snapshot.autoExcludedPackages.sorted(),
+                runMode = snapshot.runMode,
+                proxyHost = snapshot.proxyHost,
+                proxyPort = snapshot.proxyPort,
+                customRulesJson = snapshot.customRulesJson.takeIf { it.isNotBlank() },
+                excludeDomains = snapshot.excludeDomains.takeIf { it.isNotEmpty() }?.sorted(),
+                ruleUpdateUrls = snapshot.ruleUpdateUrls.takeIf { it.isNotEmpty() },
             ),
         )
         return json.encodeToString(doc)
@@ -286,9 +316,6 @@ object SettingsBackupCodec {
         val validatedBootstrapDns = shared?.bootstrapDns?.let { validateBootstrapDns(it) }
         val validatedLogLevel = shared?.logLevel?.let { validateLogLevel(it) }
         val validatedCheckHostname = shared?.checkHostname?.let { parseCheckHostname(it) }
-        val validatedExcludeDomains = shared?.excludeDomains?.let { validateExcludeDomains(it) }
-        val validatedCustomRulesJson = shared?.customRulesJson?.let { validateCustomRulesJson(it) }
-        val validatedRuleUpdateUrls = shared?.ruleUpdateUrls?.let { validateRuleUpdateUrls(it) }
 
         val validatedMtu = android?.mtu?.let { mtu ->
             when (val result = SettingsValidator.validateMtu(mtu.toString())) {
@@ -340,15 +367,47 @@ object SettingsBackupCodec {
         val validatedAutoExcluded = android?.autoExcludedPackages?.let {
             validatePackageList(it, "auto_excluded_packages")
         }
+        val validatedCustomRulesJson = android?.customRulesJson?.let {
+            validateCustomRulesJson(it)
+        }
+        val validatedExcludeDomains = android?.excludeDomains?.let {
+            validateExcludeDomains(it)
+        }
+        val validatedRuleUpdateUrls = android?.ruleUpdateUrls?.let {
+            validateRuleUpdateUrls(it)
+        }
+
+        val validatedRunMode = android?.runMode?.let { mode ->
+            val normalized = mode.trim().lowercase()
+            if (normalized !in VALID_RUN_MODES) {
+                throw BackupValidationException("Invalid run_mode '$mode': expected vpn or proxy.")
+            }
+            normalized
+        }
+
+        val validatedProxyHost = android?.proxyHost?.let { host ->
+            when (val result = SettingsValidator.validateProxyHost(host)) {
+                is SettingsValidator.ProxyHostValidationResult.Valid -> result.normalized
+                SettingsValidator.ProxyHostValidationResult.Invalid ->
+                    throw BackupValidationException("Invalid proxy_host '$host'.")
+            }
+        }
+
+        val validatedProxyPort = android?.proxyPort?.let { port ->
+            when (val result = SettingsValidator.validateProxyPort(port.toString())) {
+                is SettingsValidator.ProxyPortValidationResult.Valid -> result.value
+                SettingsValidator.ProxyPortValidationResult.OutOfRange ->
+                    throw BackupValidationException(
+                        "Invalid proxy_port '$port': must be between ${SettingsValidator.MIN_PROXY_PORT} and ${SettingsValidator.MAX_PROXY_PORT}."
+                    )
+            }
+        }
 
         val general = ValidatedGeneralSettings(
             nameservers = validatedNameservers,
             bootstrapDns = validatedBootstrapDns,
             logLevel = validatedLogLevel,
             checkHostname = validatedCheckHostname,
-            excludeDomains = validatedExcludeDomains,
-            customRulesJson = validatedCustomRulesJson,
-            ruleUpdateUrls = validatedRuleUpdateUrls,
             mtu = validatedMtu,
             ipv6Mode = validatedIpv6Mode,
             bypassLan = android?.bypassLan,
@@ -358,6 +417,12 @@ object SettingsBackupCodec {
             language = validatedLanguage,
             autoUpdateCheck = android?.autoUpdateCheck,
             updateCheckInterval = validatedUpdateInterval,
+            runMode = validatedRunMode,
+            proxyHost = validatedProxyHost,
+            proxyPort = validatedProxyPort,
+            customRulesJson = validatedCustomRulesJson,
+            excludeDomains = validatedExcludeDomains,
+            ruleUpdateUrls = validatedRuleUpdateUrls,
         )
 
         val appFilters = ValidatedAppFilterLists(
@@ -452,51 +517,41 @@ object SettingsBackupCodec {
         return result
     }
 
-    private fun validateExcludeDomains(entries: List<String>): List<String> {
-        val validated = mutableListOf<String>()
-        for (raw in entries) {
-            when (val result = SettingsValidator.validateExcludeDomainPattern(raw, validated)) {
-                is SettingsValidator.ExcludeDomainValidationResult.Valid -> validated.add(result.normalized)
-                SettingsValidator.ExcludeDomainValidationResult.Blank ->
-                    throw BackupValidationException("Excluded domain list contains an empty entry.")
-                SettingsValidator.ExcludeDomainValidationResult.InvalidFormat ->
-                    throw BackupValidationException("Invalid excluded domain pattern: '$raw'.")
-                SettingsValidator.ExcludeDomainValidationResult.Duplicate ->
-                    throw BackupValidationException("Duplicate excluded domain pattern: '$raw'.")
-            }
-        }
-        return validated
-    }
-
     private fun validateCustomRulesJson(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
-        val element = try {
-            json.parseToJsonElement(trimmed)
-        } catch (e: SerializationException) {
-            throw BackupValidationException("Invalid custom_rules_json: ${e.message ?: "malformed JSON"}", e)
-        } catch (e: IllegalArgumentException) {
-            throw BackupValidationException("Invalid custom_rules_json: ${e.message ?: "malformed JSON"}", e)
+        val parsed = try {
+            CustomRulesOverlayCodec.parse(trimmed)
+        } catch (e: OverlayParseException) {
+            throw BackupValidationException(e.message ?: "Invalid custom_rules_json.", e)
         }
-        if (element !is JsonObject && element !is JsonArray) {
-            throw BackupValidationException("Invalid custom_rules_json: expected a JSON object or array.")
+        return CustomRulesOverlayCodec.encode(parsed)
+    }
+
+    private fun validateExcludeDomains(entries: List<String>): List<String> {
+        val result = linkedSetOf<String>()
+        for (raw in entries) {
+            val err = RuleValidator.validatePattern(raw)
+            if (err != null) {
+                throw BackupValidationException("Invalid exclude_domains entry '$raw': $err")
+            }
+            result.add(RuleValidator.normalizeHost(raw))
         }
-        return trimmed
+        return result.toList()
     }
 
     private fun validateRuleUpdateUrls(entries: List<String>): List<String> {
-        val validated = mutableListOf<String>()
+        val result = linkedSetOf<String>()
         for (raw in entries) {
-            when (val result = SettingsValidator.validateRuleUpdateUrl(raw, validated)) {
-                is SettingsValidator.RuleUpdateUrlValidationResult.Valid -> validated.add(result.normalized)
-                SettingsValidator.RuleUpdateUrlValidationResult.Blank ->
-                    throw BackupValidationException("Rule update URL list contains an empty entry.")
-                SettingsValidator.RuleUpdateUrlValidationResult.InvalidFormat ->
-                    throw BackupValidationException("Invalid rule update URL: '$raw'.")
-                SettingsValidator.RuleUpdateUrlValidationResult.Duplicate ->
-                    throw BackupValidationException("Duplicate rule update URL: '$raw'.")
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() ||
+                (!trimmed.startsWith("https://", ignoreCase = true) && !trimmed.startsWith("http://", ignoreCase = true)) ||
+                trimmed.any { it.isWhitespace() }
+            ) {
+                throw BackupValidationException("Invalid rule_update_urls entry '$raw'.")
             }
+            result.add(trimmed)
         }
-        return validated
+        return result.toList()
     }
 }
