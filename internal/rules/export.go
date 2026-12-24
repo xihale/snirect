@@ -7,6 +7,32 @@ import (
 	"strings"
 )
 
+// hasParentSuffix reports whether domain has a strict parent suffix present in
+// suffixSet (i.e. some w in suffixSet satisfies strings.HasSuffix(domain, "."+w)).
+// It walks dot boundaries in O(labels) time without heap allocations.
+func hasParentSuffix(domain string, suffixSet map[string]struct{}) bool {
+	for rest := domain; ; {
+		dot := strings.IndexByte(rest, '.')
+		if dot < 0 {
+			return false
+		}
+		rest = rest[dot+1:]
+		if _, ok := suffixSet[rest]; ok {
+			return true
+		}
+	}
+}
+
+// IsCoveredBySuffix reports whether domain equals any entry in suffixSet or is
+// a subdomain of one (i.e. domain == s || strings.HasSuffix(domain, "."+s)).
+// It walks dot boundaries in O(labels) time without heap allocations.
+func IsCoveredBySuffix(domain string, suffixSet map[string]struct{}) bool {
+	if _, ok := suffixSet[domain]; ok {
+		return true
+	}
+	return hasParentSuffix(domain, suffixSet)
+}
+
 // ExportDomains returns the normalized, minimized set of host patterns that
 // snirect knows how to handle — the union of all keys across the four rule
 // maps (AlterHostname, CertVerify, Hosts, IgnoreExpiry). This is exactly the
@@ -34,9 +60,8 @@ func (r *Rules) ExportDomains() (suffixes, exacts []string) {
 	if r == nil {
 		return nil, nil
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
 
+	r.mu.RLock()
 	suffixSet := make(map[string]struct{})
 	exactSet := make(map[string]struct{})
 	normalize := func(pattern string) {
@@ -63,38 +88,37 @@ func (r *Rules) ExportDomains() (suffixes, exacts []string) {
 		normalize(k)
 	}
 
-	suffixes = make([]string, 0, len(suffixSet))
-	for s := range suffixSet {
-		if r.isExcludedLocked(s) {
-			continue
-		}
-		// Nested under a different, wider suffix? Drop it — matching the
-		// wider one already routes every host this one would.
-		wider := false
-		for w := range suffixSet {
-			if w != s && !r.isExcludedLocked(w) && strings.HasSuffix(s, "."+w) {
-				wider = true
-				break
+	hasExcludes := (r.initialized && r.hasExcludes) || (!r.initialized && len(r.Exclude) > 0)
+	if hasExcludes {
+		for s := range suffixSet {
+			if r.isExcludedLocked(s) {
+				delete(suffixSet, s)
 			}
 		}
-		if !wider {
+		for e := range exactSet {
+			if _, ok := suffixSet[e]; ok {
+				delete(exactSet, e)
+				continue
+			}
+			if r.isExcludedLocked(e) {
+				delete(exactSet, e)
+			}
+		}
+	}
+	r.mu.RUnlock()
+
+	suffixes = make([]string, 0, len(suffixSet))
+	for s := range suffixSet {
+		// Nested under a different, wider suffix? Drop it — matching the
+		// wider one already routes every host this one would.
+		if !hasParentSuffix(s, suffixSet) {
 			suffixes = append(suffixes, s)
 		}
 	}
 
 	exacts = make([]string, 0, len(exactSet))
 	for e := range exactSet {
-		if r.isExcludedLocked(e) {
-			continue
-		}
-		covered := false
-		for s := range suffixSet {
-			if !r.isExcludedLocked(s) && (e == s || strings.HasSuffix(e, "."+s)) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
+		if !IsCoveredBySuffix(e, suffixSet) {
 			exacts = append(exacts, e)
 		}
 	}
