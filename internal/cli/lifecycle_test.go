@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/rules"
 )
 
 func TestSkipPrivilegedCAInstall(t *testing.T) {
@@ -56,6 +57,8 @@ type fakeLifecycleProxy struct {
 	wakeCalls    atomic.Int32
 	networkCalls atomic.Int32
 	shutdowns    atomic.Int32
+	swapCalls    atomic.Int32
+	lastRules    atomic.Pointer[rules.Rules]
 }
 
 func (f *fakeLifecycleProxy) Listen() error                  { return nil }
@@ -63,6 +66,7 @@ func (f *fakeLifecycleProxy) Serve() error                   { return nil }
 func (f *fakeLifecycleProxy) Shutdown(context.Context) error { f.shutdowns.Add(1); return nil }
 func (f *fakeLifecycleProxy) OnWake()                        { f.wakeCalls.Add(1) }
 func (f *fakeLifecycleProxy) OnNetworkChange()               { f.networkCalls.Add(1) }
+func (f *fakeLifecycleProxy) SwapRules(r *rules.Rules)       { f.lastRules.Store(r); f.swapCalls.Add(1) }
 
 func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
 	srv := &fakeLifecycleProxy{}
@@ -76,7 +80,7 @@ func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, wakeTick, 5*time.Second, 15*time.Second, func() time.Time {
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, wakeTick, 5*time.Second, 15*time.Second, func() time.Time {
 			return now
 		})
 	}()
@@ -123,7 +127,7 @@ func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
 
 	// Verify proxyErr propagation.
 	proxyErr <- errors.New("listener closed")
-	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, wakeTick, 5*time.Second, 15*time.Second, time.Now)
+	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, wakeTick, 5*time.Second, 15*time.Second, time.Now)
 	if err == nil {
 		t.Fatal("expected error when proxyErr fires")
 	}

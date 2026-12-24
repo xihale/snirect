@@ -45,7 +45,7 @@ type Resolver interface {
 // ProxyServer handles HTTP and HTTPS proxying.
 type ProxyServer struct {
 	Config    *config.Config
-	Rules     *rules.Rules
+	rules     atomic.Pointer[rules.Rules]
 	CA        CertificateManager
 	Resolver  Resolver
 	semaphore chan struct{} //Limits concurrent connections
@@ -111,14 +111,17 @@ type ProxyServer struct {
 	hijackedConns map[net.Conn]struct{}
 	hijackedWG    sync.WaitGroup
 
-	pacDomainsOnce sync.Once
-	pacSuffixes    []string
-	pacExacts      []string
-	pacMu          sync.Mutex
-	pacCached      bool
-	pacCachedHost  string
-	pacCachedPort  int
-	pacCachedBody  string
+	pacMu            sync.Mutex
+	pacVersion       uint64
+	pacDomainsLoaded bool
+	pacDomainsVer    uint64
+	pacSuffixes      []string
+	pacExacts        []string
+	pacCached        bool
+	pacCachedVer     uint64
+	pacCachedHost    string
+	pacCachedPort    int
+	pacCachedBody    string
 }
 
 const defaultSessionCacheSize = 1024
@@ -327,21 +330,58 @@ func (s *ProxyServer) untrackHijackedConn(c net.Conn) {
 }
 
 // NewProxyServer creates a new ProxyServer instance.
-func NewProxyServer(cfg *config.Config, rules *rules.Rules, ca CertificateManager, resolver Resolver) *ProxyServer {
+func NewProxyServer(cfg *config.Config, r *rules.Rules, ca CertificateManager, resolver Resolver) *ProxyServer {
 	var sem chan struct{}
 	if cfg.Limit.MaxConns > 0 {
 		sem = make(chan struct{}, cfg.Limit.MaxConns)
 	}
 	ps := &ProxyServer{
 		Config:    cfg,
-		Rules:     rules,
 		CA:        ca,
 		Resolver:  resolver,
 		semaphore: sem,
 	}
+	if r != nil {
+		ps.rules.Store(r)
+	}
 	ps.sessionTicketKeys()
 	ps.serverContext()
 	return ps
+}
+
+// Rules returns the currently active ruleset.
+func (s *ProxyServer) Rules() *rules.Rules {
+	if s == nil {
+		return nil
+	}
+	return s.rules.Load()
+}
+
+// SwapRules atomically replaces the active ruleset, invalidates the dynamic PAC
+// cache, and updates the resolver's rules and DNS cache without closing active
+// connections.
+func (s *ProxyServer) SwapRules(newRules *rules.Rules) {
+	if s == nil || newRules == nil {
+		return
+	}
+	s.rules.Store(newRules)
+
+	s.pacMu.Lock()
+	s.pacVersion++
+	s.pacDomainsLoaded = false
+	s.pacSuffixes = nil
+	s.pacExacts = nil
+	s.pacCached = false
+	s.pacCachedBody = ""
+	s.pacMu.Unlock()
+
+	if s.Resolver != nil {
+		if sr, ok := s.Resolver.(interface{ SwapRules(*rules.Rules) }); ok {
+			sr.SwapRules(newRules)
+		} else if f, ok := s.Resolver.(interface{ FlushCache() }); ok {
+			f.FlushCache()
+		}
+	}
 }
 
 // SetOutboundDialer injects the dialer used for upstream TCP connections. It is
@@ -554,23 +594,38 @@ func readCustomPACOverride() ([]byte, bool) {
 
 func (s *ProxyServer) dynamicPAC(host string, port int) string {
 	s.pacMu.Lock()
-	if s.pacCached && s.pacCachedHost == host && s.pacCachedPort == port {
+	ver := s.pacVersion
+	if s.pacCached && s.pacCachedVer == ver && s.pacCachedHost == host && s.pacCachedPort == port {
 		out := s.pacCachedBody
 		s.pacMu.Unlock()
 		return out
 	}
+	haveDomains := s.pacDomainsLoaded && s.pacDomainsVer == ver
+	var suffixes, exacts []string
+	if haveDomains {
+		suffixes, exacts = s.pacSuffixes, s.pacExacts
+	}
 	s.pacMu.Unlock()
 
-	s.pacDomainsOnce.Do(func() {
-		s.pacSuffixes, s.pacExacts = s.Rules.ExportDomains()
-	})
-	body := rules.FormatPAC(s.pacSuffixes, s.pacExacts, host, port)
+	if !haveDomains {
+		if r := s.Rules(); r != nil {
+			suffixes, exacts = r.ExportDomains()
+		}
+	}
+	body := rules.FormatPAC(suffixes, exacts, host, port)
 
 	s.pacMu.Lock()
-	s.pacCached = true
-	s.pacCachedHost = host
-	s.pacCachedPort = port
-	s.pacCachedBody = body
+	if s.pacVersion == ver {
+		s.pacDomainsLoaded = true
+		s.pacDomainsVer = ver
+		s.pacSuffixes = suffixes
+		s.pacExacts = exacts
+		s.pacCached = true
+		s.pacCachedVer = ver
+		s.pacCachedHost = host
+		s.pacCachedPort = port
+		s.pacCachedBody = body
+	}
 	s.pacMu.Unlock()
 	return body
 }
@@ -888,11 +943,13 @@ func (s *ProxyServer) shouldIntercept(host, port string) bool {
 		return false
 	}
 
-	if _, hasAlter := s.Rules.GetAlterHostname(host); hasAlter {
-		return true
-	}
-	if policy, hasCert := s.Rules.GetCertVerify(host); hasCert && !policy.Enabled {
-		return true
+	if r := s.Rules(); r != nil {
+		if _, hasAlter := r.GetAlterHostname(host); hasAlter {
+			return true
+		}
+		if policy, hasCert := r.GetCertVerify(host); hasCert && !policy.Enabled {
+			return true
+		}
 	}
 	// Transparent flows pass the ClientHello SNI as host, so the hook's
 	// host-or-SNI match collapses to this single check.
@@ -922,7 +979,11 @@ func pickALPN(negotiated string) string {
 }
 
 func (s *ProxyServer) determineSNI(host, clientHelloHost string) string {
-	targetSNI, ok := s.Rules.GetAlterHostname(clientHelloHost)
+	r := s.Rules()
+	if r == nil {
+		return clientHelloHost
+	}
+	targetSNI, ok := r.GetAlterHostname(clientHelloHost)
 	if !ok {
 		return clientHelloHost
 	}
@@ -1025,11 +1086,18 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 // the CONNECT host for browser traffic), never the bare address of a
 // transparent flow, which would miss every hostname rule.
 func (s *ProxyServer) verifyServerCert(conn TLSConnection, hostname, targetSNI string) bool {
-	policy, ok := s.Rules.GetCertVerify(hostname)
+	var (
+		policy       rules.CertPolicy
+		ok           bool
+		ignoreExpiry bool
+	)
+	if r := s.Rules(); r != nil {
+		policy, ok = r.GetCertVerify(hostname)
+		ignoreExpiry = r.GetIgnoreExpiry(hostname)
+	}
 	if !ok {
 		policy = s.Config.CheckHostnamePolicy()
 	}
-	ignoreExpiry := s.Rules.GetIgnoreExpiry(hostname)
 	return verifyConnCertWithCache(conn, hostname, targetSNI, policy, ignoreExpiry, nil, s.certVerifyCache())
 }
 

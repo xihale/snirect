@@ -65,7 +65,7 @@ func (e *negativeDNSError) Unwrap() error { return e.err }
 
 type Resolver struct {
 	Config  *config.Config
-	Rules   *rules.Rules
+	rules   atomic.Pointer[rules.Rules]
 	backend dnsBackend
 
 	cache      map[dnsCacheKey]*cacheEntry
@@ -103,25 +103,43 @@ func WithDialer(d *net.Dialer) ResolverOption {
 }
 
 // NewResolver creates a new Resolver instance based on the provided configuration.
-func NewResolver(cfg *config.Config, rules *rules.Rules, opts ...ResolverOption) *Resolver {
+func NewResolver(cfg *config.Config, ruleSet *rules.Rules, opts ...ResolverOption) *Resolver {
 	r := &Resolver{
 		Config: cfg,
-		Rules:  rules,
 		cache:  make(map[dnsCacheKey]*cacheEntry),
 	}
+	r.rules.Store(ruleSet)
 
 	for _, opt := range opts {
 		opt(r)
 	}
 
 	r.initStaticECS()
-	r.backend = newBackend(cfg, rules, r.dialer)
+	r.backend = newBackend(cfg, ruleSet, r.dialer)
 
 	if cfg.ECS == "auto" {
 		go r.initAutoECS()
 	}
 
 	return r
+}
+
+// Rules returns the currently active ruleset used for host IP overrides.
+func (r *Resolver) Rules() *rules.Rules {
+	if r == nil {
+		return nil
+	}
+	return r.rules.Load()
+}
+
+// SwapRules atomically replaces the active ruleset and flushes all cached DNS
+// entries so updated host overrides take effect immediately.
+func (r *Resolver) SwapRules(newRules *rules.Rules) {
+	if r == nil {
+		return
+	}
+	r.rules.Store(newRules)
+	r.FlushCache()
 }
 
 func (r *Resolver) initAutoECS() {
@@ -189,8 +207,8 @@ func (r *Resolver) detectPublicIP(family int, services []string, wg *sync.WaitGr
 // Resolve resolves a hostname to an IP address, utilizing rules, cache, and upstreams.
 func (r *Resolver) Resolve(ctx context.Context, host string, clientIP net.IP) (string, error) {
 	target := host
-	if r.Rules != nil {
-		if v, ok := r.Rules.GetHost(host); ok && v != "" {
+	if activeRules := r.Rules(); activeRules != nil {
+		if v, ok := activeRules.GetHost(host); ok && v != "" {
 			target = v
 		}
 	}

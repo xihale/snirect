@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	coredns "github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/rules"
+	"github.com/xihale/snirect/internal/service"
 	"github.com/xihale/snirect/internal/update"
 )
 
@@ -241,6 +243,7 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to remove cached rules %s: %w", cachePath, err)
 		}
 		fmt.Fprintf(out, "Removed cached upstream rules (%s). Active rules reverted to built-in defaults.\n", cachePath)
+		notifyDaemonRulesReloaded(out)
 		return nil
 	}
 
@@ -273,11 +276,28 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 	if res.Changed {
 		fmt.Fprintf(out, "Updated upstream rules from %s (%d hosts, %d SNI rules) -> %s\n",
 			res.SourceURL, res.HostsCount, res.AlterCount, res.CachePath)
+		notifyDaemonRulesReloaded(out)
 	} else {
 		fmt.Fprintf(out, "Upstream rules already up to date from %s (%d hosts, %d SNI rules) -> %s\n",
 			res.SourceURL, res.HostsCount, res.AlterCount, res.CachePath)
 	}
 	return nil
+}
+
+func notifyDaemonRulesReloaded(out io.Writer) {
+	_, running, _ := serviceStatusFn()
+	if running {
+		if err := serviceReloadFn(); err == nil {
+			fmt.Fprintln(out, "Signaled running service to reload active rules.")
+			return
+		} else if errors.Is(err, service.ErrReloadUnsupported) {
+			fmt.Fprintln(out, "Running daemon watches rule files and reloads automatically.")
+			return
+		}
+		fmt.Fprintln(out, "Running daemon watches rule files and reloads automatically.")
+		return
+	}
+	fmt.Fprintln(out, "A running Snirect daemon watches rule files and reloads automatically.")
 }
 
 func shortHash(h string) string {

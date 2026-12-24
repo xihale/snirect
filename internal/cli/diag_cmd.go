@@ -16,7 +16,6 @@ import (
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
-	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/sysproxy"
 )
 
@@ -34,7 +33,7 @@ var testCmd = &cobra.Command{
 	Use:   "test <host>",
 	Short: "Run staged connectivity test (rules, DNS, SNI/TLS, cert)",
 	Long: `Run a 4-stage connectivity diagnostic for a target domain:
-  1. Built-in routing & SNI rule evaluation
+  1. Active layered routing & SNI rule evaluation
   2. Configured DNS upstream resolution
   3. TCP dial & TLS handshake with effective SNI
   4. Upstream certificate verification`,
@@ -72,14 +71,14 @@ func runTestCmd(cmd *cobra.Command, args []string) error {
 		target = fmt.Sprintf("%s:%d", target, testPortFlag)
 	}
 
-	cfg, _, err := loadAppConfig()
+	cfg, appDir, err := loadAppConfigFn()
 	if err != nil {
 		cfgCopy := config.PreparsedDefaultConfig
 		cfg = &cfgCopy
 	}
-	r, err := rules.LoadRules()
+	r, err := loadActiveRules(cfg, appDir)
 	if err != nil {
-		return fmt.Errorf("failed to load built-in rules: %w", err)
+		fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to load layered rules, falling back to built-in rules: %v\n", err)
 	}
 
 	timeout := time.Duration(testTimeoutSec) * time.Second

@@ -305,10 +305,11 @@ func TestShouldIntercept(t *testing.T) {
 		if hasVerifyOff {
 			rls.CertVerify["example.com"] = false
 		}
-		return &ProxyServer{
+		ps := &ProxyServer{
 			Config: &config.Config{CheckHostname: checkHostname},
-			Rules:  rls,
 		}
+		ps.SwapRules(rls)
+		return ps
 	}
 
 	tests := []struct {
@@ -351,8 +352,8 @@ func TestDetermineSNI(t *testing.T) {
 	baseRules := rules.NewRules()
 	ps := &ProxyServer{
 		Config: &config.Config{},
-		Rules:  baseRules,
 	}
+	ps.SwapRules(baseRules)
 
 	// No rule -> returns original host
 	if sn := ps.determineSNI("example.com", "example.com"); sn != "example.com" {
@@ -1674,9 +1675,9 @@ func TestHandleHTTP_PAC_DynamicFromRules(t *testing.T) {
 				Port:    7654,
 			},
 		},
-		Rules: r,
-		CA:    &mockCertificateManager{},
+		CA: &mockCertificateManager{},
 	}
+	ps.SwapRules(r)
 
 	req := httptest.NewRequest("GET", "/pac/?t=1", nil)
 	rr := httptest.NewRecorder()
@@ -1914,9 +1915,9 @@ function FindProxyForURL(url, host) {
 		Config: &config.Config{
 			Server: config.ServerConfig{PACHost: "127.0.0.1", Port: 7654},
 		},
-		Rules: r,
-		CA:    &mockCertificateManager{},
+		CA: &mockCertificateManager{},
 	}
+	ps.SwapRules(r)
 
 	rr := httptest.NewRecorder()
 	ps.ServeHTTP(rr, httptest.NewRequest("GET", "/pac/", nil))
@@ -1955,9 +1956,9 @@ func TestHandleHTTP_PAC_CustomOverridePrecedenceAndPlaceholders(t *testing.T) {
 		Config: &config.Config{
 			Server: config.ServerConfig{PACHost: "192.168.1.50", Port: 8888},
 		},
-		Rules: r,
-		CA:    &mockCertificateManager{},
+		CA: &mockCertificateManager{},
 	}
+	ps.SwapRules(r)
 
 	rr := httptest.NewRecorder()
 	ps.ServeHTTP(rr, httptest.NewRequest("GET", "/pac/", nil))
@@ -1983,7 +1984,6 @@ func TestDialUpstream_RejectsSinkholeIP(t *testing.T) {
 			}
 			ps := &ProxyServer{
 				Config:   &config.Config{},
-				Rules:    rules.NewRules(),
 				Resolver: mock,
 				outboundDialer: &net.Dialer{
 					Timeout: 2 * time.Second,
@@ -1993,6 +1993,7 @@ func TestDialUpstream_RejectsSinkholeIP(t *testing.T) {
 					},
 				},
 			}
+			ps.SwapRules(rules.NewRules())
 
 			conn, remoteAddr, timeout, err := ps.dialUpstream(context.Background(), "ads.example.com", "443", "127.0.0.1:54321")
 			if conn != nil {
