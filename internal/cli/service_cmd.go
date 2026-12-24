@@ -14,7 +14,6 @@ var (
 	svcSkipCertCheck bool
 
 	serviceReloadFn = service.Reload
-	serviceStatusFn = service.Status
 )
 
 var serviceCmd = &cobra.Command{

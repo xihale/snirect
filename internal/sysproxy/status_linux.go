@@ -3,9 +3,7 @@
 package sysproxy
 
 import (
-	"os"
 	"os/exec"
-	"path/filepath"
 )
 
 // isSystemProxySet reports whether a PAC/system proxy is currently active. It
@@ -54,18 +52,4 @@ func kdeProxyActive() bool {
 		return false
 	}
 	return IsKDEProxyActive(string(out))
-}
-
-// kdeProxyConfigPath returns the path to the KDE kioslaverc file. Exported via a
-// helper so tests can point KDE_HOME at a temp dir without depending on a real
-// KDE install.
-func kdeProxyConfigPath() string {
-	if p := os.Getenv("XDG_CONFIG_HOME"); p != "" {
-		return filepath.Join(p, "kioslaverc")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".config", "kioslaverc")
 }

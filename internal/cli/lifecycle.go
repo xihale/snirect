@@ -59,6 +59,7 @@ func (env *ProxyEnv) Cleanup() {
 	if env.certMgr != nil {
 		env.certMgr.Close()
 	}
+	_ = logger.Flush()
 }
 
 func (env *ProxyEnv) enableSystemProxy(cmd *cobra.Command, port int) {
@@ -95,6 +96,7 @@ type proxyServer interface {
 	Shutdown(ctx context.Context) error
 	OnWake()
 	OnNetworkChange()
+	OnReload()
 	SwapRules(*rules.Rules)
 }
 
@@ -313,7 +315,7 @@ func runProxyLoop(
 			if onReload != nil {
 				onReload()
 			}
-			srv.OnNetworkChange()
+			srv.OnReload()
 			lastTick = nowFn()
 		case <-fileReload:
 			logger.Control().Info("detected rule or config file change, reloading rules")

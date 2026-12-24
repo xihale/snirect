@@ -357,34 +357,3 @@ func (cm *CertificateManager) deleteCert(host string) {
 	}
 	cm.cacheMu.Unlock()
 }
-
-func (cm *CertificateManager) pruneExpired(now time.Time) {
-	var expired []interface{}
-	cm.certCache.Range(func(key, value interface{}) bool {
-		entry := value.(*cachedCert)
-		cert := entry.cert
-		if cert == nil {
-			expired = append(expired, key)
-			return true
-		}
-		if cert.Leaf != nil {
-			if now.After(cert.Leaf.NotAfter) {
-				expired = append(expired, key)
-			}
-			return true
-		}
-		if len(cert.Certificate) > 0 {
-			if x509Cert, err := x509.ParseCertificate(cert.Certificate[0]); err == nil && now.After(x509Cert.NotAfter) {
-				expired = append(expired, key)
-			}
-		}
-		return true
-	})
-	for _, key := range expired {
-		if host, ok := key.(string); ok {
-			cm.deleteCert(host)
-		} else {
-			cm.certCache.Delete(key)
-		}
-	}
-}
