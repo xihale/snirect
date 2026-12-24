@@ -38,7 +38,7 @@ make install       # 安装 APK 到连接的设备
 make run           # 安装并启动
 ```
 
-Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 签名配置读取 `android/keystore.properties`（gitignored）；该文件缺失时生成未签名的 Release APK。运行 `make test-android` 或 `make lint-android` 时，若本地尚未生成 `android/app/libs/core.aar`，Gradle 会自动使用仅编译期的 `:core-stub` 模块完成编译（不会打入任何 APK）。
+Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 签名配置读取 `android/keystore.properties`（gitignored）；该文件缺失时生成未签名的 Release APK。运行 `make test-android` 或 `make lint-android` 时，若本地尚未生成 `android/app/libs/core.aar`，Gradle 会自动使用仅编译期的 `:core-stub` 模块完成编译（不会打入任何 APK）；同时 `make test-android` 所需的 Robolectric `org.robolectric:android-all-instrumented` SDK JAR 由 Gradle（`robolectricSdkCoordinates` / `syncRobolectricSdks`）解析并同步至模块构建目录，以离线模式运行并复用 `~/.gradle/caches` 缓存（新增 `@Config(sdk = [...])` API 级别测试时需在 `android/app/build.gradle` 中补充对应坐标）。
 
 ## iOS
 
