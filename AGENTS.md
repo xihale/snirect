@@ -101,7 +101,7 @@ pre-commit run --all-files
 
 ## CI Workflows
 
-- **`.github/workflows/ci.yml`** runs five parallel jobs — four on `ubuntu-latest` and one on `macos-15` — triggered on pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags), pull requests targeting `main`, and `workflow_dispatch` (concurrency cancels in-progress runs on non-`main` refs):
+- **`.github/workflows/ci.yml`** runs five parallel jobs — four on `ubuntu-latest` and one on `macos-15` — triggered on pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags), pull requests targeting `main`, and `workflow_dispatch` (concurrency groups pull request runs by `github.ref` with `cancel-in-progress: true`, while `main` pushes and manual `workflow_dispatch` runs each use a per-run `github.run_id` group with `cancel-in-progress: false` so they execute independently without cancelling each other):
   - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`).
   - `test` (`ubuntu-latest`): `make test`.
   - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
