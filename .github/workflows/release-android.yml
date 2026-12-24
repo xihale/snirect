@@ -108,39 +108,8 @@ jobs:
       - name: Test
         run: make test
 
-      - name: Set up Java
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-
-      - name: Accept Android SDK licenses
-        # setup-android@v3 已不可用（其内部跑已移除的 `sdkmanager tools`），改为手动
-        # 定位镜像预装的 SDK：导出 ANDROID_HOME 与 sdkmanager 进 PATH（后续 NDK
-        # 安装、gradle、gomobile 都依赖），再接受全部 license。
-        run: |
-          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          if [ ! -d "$sdk" ]; then echo "Android SDK missing at $sdk" >&2; exit 1; fi
-          bin="$(command -v sdkmanager || true)"
-          if [ -z "$bin" ]; then
-            for candidate in "$sdk"/cmdline-tools/latest/bin/sdkmanager "$sdk"/cmdline-tools/*/bin/sdkmanager; do
-              if [ -x "$candidate" ]; then
-                bin="$candidate"
-                break
-              fi
-            done
-          fi
-          if [ -z "$bin" ] || [ ! -x "$bin" ]; then echo "sdkmanager not found under $sdk" >&2; exit 1; fi
-          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
-          dirname "$bin" >> "$GITHUB_PATH"
-          yes | "$bin" --licenses >/dev/null
-
-      - name: Run Android Unit Tests
-        working-directory: android
-        run: ./gradlew testDebugUnitTest
+      - name: Set up Android SDK and run unit tests
+        uses: ./.github/actions/setup-android-sdk
 
       - name: Run Android Lint
         working-directory: android
@@ -308,48 +277,11 @@ jobs:
     name: Publish Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
       attestations: write
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: snirect-android-dist
-          path: dist
-
-      - name: Verify release artifacts before publish
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#android-}"
-          for f in \
-            "dist/snirect-android-arm64-${version}.apk" \
-            "dist/snirect-android-x86_64-${version}.apk" \
-            "dist/checksums.txt"; do
-            if [ ! -s "$f" ]; then
-              echo "::error::Required release artifact missing or empty: ${f}" >&2
-              exit 1
-            fi
-          done
-          if [ -n "$(find dist -maxdepth 1 -type f -name '*-unsigned.apk')" ]; then
-            echo "::error::Refusing to publish unsigned APK artifacts." >&2
-            exit 1
-          fi
-
-      - name: Attest Build Provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-        with:
-          subject-path: dist/*
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          files: dist/*
-          generate_release_notes: true
-          draft: false
-          prerelease: ${{ contains(github.ref, 'beta') || contains(github.ref, 'alpha') || contains(github.ref, 'rc') }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    uses: ./.github/workflows/reusable-publish-release.yml
+    with:
+      artifact-name: snirect-android-dist
+      verify-android-artifacts: true

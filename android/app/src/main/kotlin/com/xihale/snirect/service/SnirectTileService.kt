@@ -8,6 +8,7 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
@@ -132,7 +133,11 @@ class SnirectTileService : TileService() {
             this.action = action
         }
         return try {
-            startService(intent)
+            if (action == SnirectVpnService.ACTION_START) {
+                ContextCompat.startForegroundService(this, intent)
+            } else {
+                startService(intent)
+            }
             true
         } catch (e: Exception) {
             AppLogger.e("Tile: startService($action) failed", e)

@@ -114,11 +114,12 @@ func SnirectTestHost(host *C.char, configJSON *C.char) *C.char {
 }
 
 //export SnirectExportDiagnostics
-func SnirectExportDiagnostics(configJSON *C.char, caTrustStatus *C.char, appVersion *C.char) *C.char {
+func SnirectExportDiagnostics(configJSON *C.char, caTrustStatus *C.char, appVersion *C.char, optionsJSON *C.char) *C.char {
 	return C.CString(defaultEngine.exportDiagnostics(
 		cToGoString(configJSON),
 		cToGoString(caTrustStatus),
 		cToGoString(appVersion),
+		cToGoString(optionsJSON),
 	))
 }
 

@@ -19,13 +19,48 @@
     <span class="brand-mark" aria-hidden="true"></span>
     <span class="brand-name">SNIRECT</span>
   </a>
-  <nav class="top-nav">
-    <a href="https://github.com/xihale/snirect/blob/main/docs/cli.md">CLI</a>
-    <a href="https://github.com/xihale/snirect/blob/main/docs/rules.md">规则</a>
-    <a href="https://github.com/xihale/snirect/releases">Releases</a>
+  <nav class="top-nav" aria-label="主导航">
+    <div class="nav-links">
+      <a href="https://github.com/xihale/snirect/blob/main/docs/cli.md">CLI</a>
+      <a href="https://github.com/xihale/snirect/blob/main/docs/rules.md">规则</a>
+      <a href="https://github.com/xihale/snirect/releases">Releases</a>
+    </div>
+    <a class="lang-switch" href="en/index.html" lang="en" hreflang="en" aria-label="Switch to English">EN</a>
+    <button class="menu-toggle" type="button" aria-expanded="false" aria-controls="mobile-nav-drawer" aria-label="切换导航菜单">
+      <svg class="menu-icon-open" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.5">
+        <path d="M2 4h12M2 8h12M2 12h12" stroke-linecap="square"/>
+      </svg>
+      <svg class="menu-icon-close" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.5">
+        <path d="M3 3l10 10M13 3L3 13" stroke-linecap="square"/>
+      </svg>
+      <span>MENU</span>
+    </button>
     <a class="btn" href="#install">下载</a>
   </nav>
 </header>
+
+<nav id="mobile-nav-drawer" class="mobile-drawer" aria-label="移动端导航" hidden>
+  <ul class="mobile-drawer-list">
+    <li>
+      <a href="https://github.com/xihale/snirect/blob/main/docs/cli.md">
+        <span>CLI</span>
+        <span class="drawer-arrow" aria-hidden="true">→</span>
+      </a>
+    </li>
+    <li>
+      <a href="https://github.com/xihale/snirect/blob/main/docs/rules.md">
+        <span>规则</span>
+        <span class="drawer-arrow" aria-hidden="true">→</span>
+      </a>
+    </li>
+    <li>
+      <a href="https://github.com/xihale/snirect/releases">
+        <span>Releases</span>
+        <span class="drawer-arrow" aria-hidden="true">→</span>
+      </a>
+    </li>
+  </ul>
+</nav>
 
 <main id="main">
   <section class="hero">
@@ -59,15 +94,15 @@
 <span class="c-dim">CertVerify:   </span>default (true)
 <span class="c-dim">IgnoreExpiry: </span>false</pre>
       <p class="term-bar">snirect rules list</p>
-      <pre><span class="c-dim">=== Built-in Rules ===</span>
+      <pre><span class="c-dim">=== Active Rules (layers: built-in) ===</span>
 <span class="c-hi">[alter_hostname]</span>
   <span class="c-dim">...</span>
-  *wikipedia.org <span class="c-dim">-&gt;</span> None
+  *wikipedia.org <span class="c-dim">-&gt;</span> None <span class="c-dim">[built-in]</span>
   <span class="c-dim">...</span>
 
 <span class="c-hi">[hosts]</span>
   <span class="c-dim">...</span>
-  *wikipedia.org <span class="c-dim">-&gt;</span> 185.15.59.224
+  *wikipedia.org <span class="c-dim">-&gt;</span> 185.15.59.224 <span class="c-dim">[built-in]</span>
   <span class="c-dim">...</span>
 
 <span class="c-hi">[cert_verify]</span>
@@ -85,8 +120,10 @@
   <span class="c-dim">Port:      </span><span class="c-ok">7654 in use by snirect</span>  (proxy running)
 
 <span class="c-dim">Certificate</span>
-  <span class="c-dim">File:      </span><span class="c-ok">exists</span>
-  <span class="c-dim">Trust:     </span><span class="c-ok">installed</span>
+  <span class="c-dim">File:       </span><span class="c-ok">exists</span>
+  <span class="c-dim">System:     </span><span class="c-ok">installed</span>
+  <span class="c-dim">Chrome NSS: </span><span class="c-ok">installed</span>
+  <span class="c-dim">Firefox:    </span><span class="c-ok">installed</span>
 
 <span class="c-dim">Proxy</span>
   <span class="c-dim">System:    </span><span class="c-ok">enabled</span>
@@ -154,7 +191,7 @@
         <p class="path-note">TCP 直通，握手不落盘、不解密。</p>
       </article>
     </div>
-    <p class="block-foot">根 CA 只装在本机 · 规则编译进二进制 · 运行时不联网拉取</p>
+    <p class="block-foot">根 CA 只装在本机 · 内置规则默认离线运行 · 仅手动执行 <code>snirect rules update</code> 或显式开启 <code>rules.auto_update = true</code> 时联网更新</p>
   </section>
 
   <section id="install" class="install-section" aria-label="安装与下载">
@@ -170,12 +207,17 @@
       <div class="install-term">
         <p class="install-head">Linux · v* 二进制 / AUR</p>
         <ol class="install-steps">
-          <li>1. 下载 <code>snirect-linux-amd64</code> / <code>snirect-linux-arm64</code>，或 Arch Linux 通过 AUR 安装 <code>snirect</code> / <code>snirect-bin</code></li>
-          <li>2. 安装本机根 CA（含 certutil 时自动写入 NSS 信任库）并启动系统 PAC 代理</li>
+          <li>1. 下载 <code>snirect-linux-amd64</code>（ARM64 请替换为 <code>snirect-linux-arm64</code>），或 Arch Linux 通过 AUR 安装 <code>snirect</code> / <code>snirect-bin</code></li>
+          <li>2. 授予执行权限、安装本机根 CA（含 certutil 时自动写入 NSS 信任库）并启动系统 PAC 代理</li>
         </ol>
         <div class="install-cmd">
-          <code>snirect cert install &amp;&amp; snirect run -s</code>
-          <button class="copy" type="button" data-copy="snirect cert install &amp;&amp; snirect run -s">复制</button>
+          <code>chmod +x ./snirect-linux-amd64 &amp;&amp; ./snirect-linux-amd64 cert install &amp;&amp; ./snirect-linux-amd64 run -s</code>
+          <button class="copy" type="button" data-copy="chmod +x ./snirect-linux-amd64 &amp;&amp; ./snirect-linux-amd64 cert install &amp;&amp; ./snirect-linux-amd64 run -s">复制</button>
+        </div>
+        <p class="install-cmd-label">后台自启服务（systemd --user）</p>
+        <div class="install-cmd">
+          <code>./snirect-linux-amd64 service install -s</code>
+          <button class="copy" type="button" data-copy="./snirect-linux-amd64 service install -s">复制</button>
         </div>
       </div>
       <div class="install-actions">
@@ -188,12 +230,17 @@
       <div class="install-term">
         <p class="install-head">macOS · v* 二进制 (arm64 / amd64)</p>
         <ol class="install-steps">
-          <li>1. 从 Releases 下载 <code>snirect-darwin-arm64</code>（Apple Silicon）或 <code>snirect-darwin-amd64</code>（Intel）</li>
+          <li>1. 从 Releases 下载 <code>snirect-darwin-arm64</code>（Apple Silicon；Intel 请替换为 <code>snirect-darwin-amd64</code>）</li>
           <li>2. 授予执行权限后安装根 CA 至系统钥匙串并启动本地代理</li>
         </ol>
         <div class="install-cmd">
-          <code>snirect cert install &amp;&amp; snirect run -s</code>
-          <button class="copy" type="button" data-copy="snirect cert install &amp;&amp; snirect run -s">复制</button>
+          <code>chmod +x ./snirect-darwin-arm64 &amp;&amp; ./snirect-darwin-arm64 cert install &amp;&amp; ./snirect-darwin-arm64 run -s</code>
+          <button class="copy" type="button" data-copy="chmod +x ./snirect-darwin-arm64 &amp;&amp; ./snirect-darwin-arm64 cert install &amp;&amp; ./snirect-darwin-arm64 run -s">复制</button>
+        </div>
+        <p class="install-cmd-label">后台自启服务（LaunchAgent）</p>
+        <div class="install-cmd">
+          <code>./snirect-darwin-arm64 service install -s</code>
+          <button class="copy" type="button" data-copy="./snirect-darwin-arm64 service install -s">复制</button>
         </div>
       </div>
       <div class="install-actions">
@@ -206,12 +253,17 @@
       <div class="install-term">
         <p class="install-head">Windows · v* 二进制 (amd64 / arm64)</p>
         <ol class="install-steps">
-          <li>1. 从 Releases 下载 <code>snirect-windows-amd64.exe</code> 或 <code>snirect-windows-arm64.exe</code></li>
-          <li>2. 安装根 CA 至当前用户受信任根证书颁发机构并启动系统 PAC 代理</li>
+          <li>1. 从 Releases 下载 <code>snirect-windows-amd64.exe</code>（ARM64 请替换为 <code>snirect-windows-arm64.exe</code>）</li>
+          <li>2. 在 PowerShell 中安装根 CA 至当前用户受信任根证书颁发机构并启动系统 PAC 代理</li>
         </ol>
         <div class="install-cmd">
-          <code>snirect cert install &amp;&amp; snirect run -s</code>
-          <button class="copy" type="button" data-copy="snirect cert install &amp;&amp; snirect run -s">复制</button>
+          <code>.\snirect-windows-amd64.exe cert install; .\snirect-windows-amd64.exe run -s</code>
+          <button class="copy" type="button" data-copy=".\snirect-windows-amd64.exe cert install; .\snirect-windows-amd64.exe run -s">复制</button>
+        </div>
+        <p class="install-cmd-label">后台自启服务（HKCU\...\Run）</p>
+        <div class="install-cmd">
+          <code>.\snirect-windows-amd64.exe service install -s</code>
+          <button class="copy" type="button" data-copy=".\snirect-windows-amd64.exe service install -s">复制</button>
         </div>
       </div>
       <div class="install-actions">
@@ -253,7 +305,12 @@
 </main>
 
 <footer class="foot">
-  <a href="https://github.com/xihale/snirect">github.com/xihale/snirect</a>
+  <nav class="foot-nav" aria-label="页脚导航">
+    <a href="https://github.com/xihale/snirect">github.com/xihale/snirect</a>
+    <a href="https://github.com/xihale/snirect/blob/main/docs/cli.md">CLI</a>
+    <a href="https://github.com/xihale/snirect/blob/main/docs/rules.md">规则</a>
+    <a href="https://github.com/xihale/snirect/releases">Releases</a>
+  </nav>
   <span>© 2026 xihale · MIT License</span>
 </footer>
 </body>

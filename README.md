@@ -5,6 +5,8 @@
 
 **按规则改写 TLS SNI 的本地代理**
 
+**中文** | [English](README.en.md)
+
 [![CI](https://github.com/xihale/snirect/actions/workflows/ci.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/ci.yml)
 [![Release CLI](https://github.com/xihale/snirect/actions/workflows/release-cli.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/release-cli.yml)
 [![Release Android](https://github.com/xihale/snirect/actions/workflows/release-android.yml/badge.svg)](https://github.com/xihale/snirect/actions/workflows/release-android.yml)
@@ -15,7 +17,7 @@
 
 ---
 
-Snirect 是一个本地 HTTP/HTTPS 代理，在 TLS 握手阶段按内置规则改写或剥离 ClientHello 中的 SNI，并对命中规则的站点使用本机根 CA 做 MITM 中转；未命中规则的站点保持 TLS 原样透传。内置规则同步自 [Cealing-Host](https://github.com/SpaceTimee/Cealing-Host) 并做了适配，编译期静态写入，运行时不联网拉取。
+Snirect 是一个本地 HTTP/HTTPS 代理，在 TLS 握手阶段按内置规则改写或剥离 ClientHello 中的 SNI，并对命中规则的站点使用本机根 CA 做 MITM 中转；未命中规则的站点保持 TLS 原样透传。内置规则同步自 [Cealing-Host](https://github.com/SpaceTimee/Cealing-Host) 并做了适配，默认离线使用内置规则，仅在手动执行 `snirect rules update` 或显式开启 `rules.auto_update = true` 时才联网更新。
 
 支持 Linux、macOS、Windows 桌面端 CLI、Android 客户端（基于 `VpnService` + gVisor netstack）与 iOS 客户端（Beta，iOS 17+，基于 `NEPacketTunnelProvider` + Go 核心）。
 
@@ -46,6 +48,7 @@ snirect status
 - [配置文件与 PAC](docs/config.md)
 - [证书信任（Steam / Firefox / 开发工具 / Android / iOS）](docs/cert.md)
 - [内置规则与分流导出（dae / clash）](docs/rules.md)
+- [移动端使用指南（Android 应用排除 / Android & iOS 设置备份）](docs/mobile.md)
 
 ### 开发文档
 

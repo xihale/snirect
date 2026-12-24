@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/config"
 )
 
@@ -37,12 +38,16 @@ func resetLogSeams(t *testing.T) {
 	resetCLISeams(t)
 	origDefaultPath := defaultServiceLogPathFn
 	origJournalctl := runJournalctlFn
+	origJournalctlFiltered := runJournalctlFilteredFn
 	origPoll := followPollInterval
+	origNow := logNowFn
 
 	t.Cleanup(func() {
 		defaultServiceLogPathFn = origDefaultPath
 		runJournalctlFn = origJournalctl
+		runJournalctlFilteredFn = origJournalctlFiltered
 		followPollInterval = origPoll
+		logNowFn = origNow
 	})
 }
 
@@ -373,6 +378,231 @@ func TestLogHintAndStatusQuickCommands(t *testing.T) {
 		want := fmt.Sprintf("Logs:            snirect logs -f  (%s)", filepath.Join(appDir, "snirect.log"))
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("status output missing %q:\n%s", want, rendered)
+		}
+	})
+}
+
+func TestLogsCommandFilterFlagsRegistered(t *testing.T) {
+	checkFlags := func(name string, cmds []*cobra.Command) {
+		t.Helper()
+		for _, c := range cmds {
+			if c.Name() != "logs" {
+				continue
+			}
+			for _, flag := range []string{"level", "grep", "since"} {
+				if c.Flags().Lookup(flag) == nil {
+					t.Fatalf("%s logs command missing --%s flag", name, flag)
+				}
+			}
+			return
+		}
+		t.Fatalf("%s missing logs command", name)
+	}
+	checkFlags("root", rootCmd.Commands())
+	checkFlags("service", serviceCmd.Commands())
+}
+
+func TestParseLogFilterAndMatching(t *testing.T) {
+	now := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+
+	t.Run("rejects invalid flags", func(t *testing.T) {
+		if _, err := parseLogFilter("verbose", "", "", now); err == nil {
+			t.Fatal("expected error for invalid --level")
+		}
+		if _, err := parseLogFilter("", "", "not-a-time", now); err == nil {
+			t.Fatal("expected error for invalid --since")
+		}
+		if _, err := parseLogFilter("", "", "-5m", now); err == nil {
+			t.Fatal("expected error for negative --since duration")
+		}
+	})
+
+	t.Run("parses slog text and ANSI console formats", func(t *testing.T) {
+		f, err := parseLogFilter("warn", "github.com", "15m", now)
+		if err != nil {
+			t.Fatalf("parseLogFilter: %v", err)
+		}
+
+		slogMatch := `time="2026/12/23 19:50:00" level=WARN side=upstream host=github.com msg="cert rejected"`
+		slogOld := `time="2026/12/23 19:30:00" level=ERROR side=upstream host=github.com msg="too old"`
+		slogLowLvl := `time="2026/12/23 19:55:00" level=INFO side=upstream host=github.com msg="too low"`
+		consoleANSI := "\x1b[90m[19:52:00]\x1b[0m [\x1b[31mERROR\x1b[0m] [\x1b[36mupstream\x1b[0m] \x1b[34mgithub.com\x1b[0m dial failed"
+		noTimestamp := "[WARN] github.com unparseable timestamp"
+
+		if !f.match(slogMatch) {
+			t.Fatalf("expected slogMatch to match")
+		}
+		if f.match(slogOld) {
+			t.Fatalf("expected slogOld to be filtered out by --since")
+		}
+		if f.match(slogLowLvl) {
+			t.Fatalf("expected slogLowLvl to be filtered out by --level")
+		}
+		if !f.match(consoleANSI) {
+			t.Fatalf("expected ANSI console line to match")
+		}
+		if f.match(noTimestamp) {
+			t.Fatalf("expected line without timestamp to be filtered out when --since is set")
+		}
+	})
+
+	t.Run("keeps lines without parseable timestamps when --since is omitted", func(t *testing.T) {
+		f, err := parseLogFilter("", "panic", "", now)
+		if err != nil {
+			t.Fatalf("parseLogFilter: %v", err)
+		}
+		if !f.match("runtime error: panic without timestamp") {
+			t.Fatal("expected unparseable timestamp line to be kept when --since is omitted")
+		}
+	})
+
+	t.Run("accepts RFC3339 --since timestamp", func(t *testing.T) {
+		f, err := parseLogFilter("", "", "2026-12-23T19:45:00Z", now)
+		if err != nil {
+			t.Fatalf("parseLogFilter RFC3339: %v", err)
+		}
+		if !f.match(`time="2026/12/23 19:45:00" level=INFO msg="exact boundary"`) {
+			t.Fatal("expected exact boundary timestamp to match")
+		}
+		if f.match(`time="2026/12/23 19:44:59" level=INFO msg="before boundary"`) {
+			t.Fatal("expected line before RFC3339 boundary to be excluded")
+		}
+	})
+}
+
+func TestTailLogFileFiltered_TailAndFollow(t *testing.T) {
+	resetLogSeams(t)
+	followPollInterval = 10 * time.Millisecond
+	now := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+
+	filter, err := parseLogFilter("warn", "github.com", "15m", now)
+	if err != nil {
+		t.Fatalf("parseLogFilter: %v", err)
+	}
+
+	p := filepath.Join(t.TempDir(), "filtered.log")
+	initial := strings.Join([]string{
+		`time="2026/12/23 19:30:00" level=ERROR host=github.com msg="old-error"`,
+		`time="2026/12/23 19:46:00" level=WARN host=github.com msg="match-1"`,
+		`time="2026/12/23 19:47:00" level=INFO host=github.com msg="info-skip"`,
+		`time="2026/12/23 19:48:00" level=ERROR host=example.com msg="host-skip"`,
+		`time="2026/12/23 19:49:00" level=ERROR host=github.com msg="match-2"`,
+		`time="2026/12/23 19:50:00" level=DEBUG host=github.com msg="debug-skip"`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(p, []byte(initial), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("tail returns last N matching lines", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := tailLogFileFiltered(context.Background(), p, 1, false, filter, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered: %v", err)
+		}
+		want := `time="2026/12/23 19:49:00" level=ERROR host=github.com msg="match-2"` + "\n"
+		if out.String() != want {
+			t.Fatalf("got %q, want %q", out.String(), want)
+		}
+	})
+
+	t.Run("follow filters newly appended lines", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var out syncBuffer
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- tailLogFileFiltered(ctx, p, 1, true, filter, &out)
+		}()
+
+		waitFor := func(substr string) {
+			t.Helper()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if strings.Contains(out.String(), substr) {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %q in %q", substr, out.String())
+		}
+
+		waitFor("match-2")
+
+		f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(`time="2026/12/23 19:51:00" level=INFO host=github.com msg="follow-info-skip"` + "\n")
+		_, _ = f.WriteString("\x1b[90m[19:52:00]\x1b[0m [\x1b[33mWARN\x1b[0m] github.com follow-match-3\n")
+		_ = f.Close()
+
+		waitFor("follow-match-3")
+		cancel()
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("follow error: %v", err)
+		}
+		got := out.String()
+		if strings.Contains(got, "follow-info-skip") || strings.Contains(got, "match-1") {
+			t.Fatalf("unexpected filtered-out lines in output:\n%s", got)
+		}
+	})
+}
+
+func TestJournalctlArgsAndStreamFilter(t *testing.T) {
+	now := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	filter, err := parseLogFilter("warn", "github.com", "15m", now)
+	if err != nil {
+		t.Fatalf("parseLogFilter: %v", err)
+	}
+
+	args := buildJournalctlArgs(50, true, filter)
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"-n 50", "-f", "--since 2026-12-23 19:45:00 UTC"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("journalctl args %q missing %q", joined, want)
+		}
+	}
+
+	stream := strings.Join([]string{
+		"Dec 23 19:50:00 host snirect[1]: \x1b[90m[19:50:00]\x1b[0m [\x1b[32mINFO\x1b[0m] github.com ok",
+		"Dec 23 19:51:00 host snirect[1]: \x1b[90m[19:51:00]\x1b[0m [\x1b[33mWARN\x1b[0m] github.com retry",
+		"Dec 23 19:52:00 host snirect[1]: \x1b[90m[19:52:00]\x1b[0m [\x1b[31mERROR\x1b[0m] other.com fail",
+		"",
+	}, "\n")
+	var out bytes.Buffer
+	stdoutFilter := logFilter{hasLevel: filter.hasLevel, minLevel: filter.minLevel, grepLower: filter.grepLower, now: now}
+	if err := filterLogStream(strings.NewReader(stream), &out, stdoutFilter); err != nil {
+		t.Fatalf("filterLogStream: %v", err)
+	}
+	if !strings.Contains(out.String(), "github.com retry") {
+		t.Fatalf("expected matching warn line in output, got %q", out.String())
+	}
+	if strings.Contains(out.String(), "github.com ok") || strings.Contains(out.String(), "other.com fail") {
+		t.Fatalf("unexpected non-matching lines in output: %q", out.String())
+	}
+
+	t.Run("linux delegates filtered logs to runJournalctlFilteredFn", func(t *testing.T) {
+		resetLogSeams(t)
+		loadAppConfigFn = func() (*config.Config, string, error) {
+			return &config.Config{}, t.TempDir(), nil
+		}
+		cliGOOS = func() string { return "linux" }
+
+		var gotFilter logFilter
+		runJournalctlFilteredFn = func(ctx context.Context, lines int, follow bool, f logFilter, out, errOut io.Writer) error {
+			gotFilter = f
+			_, _ = io.WriteString(out, "filtered journal\n")
+			return nil
+		}
+
+		var outBuf, errBuf bytes.Buffer
+		if err := runLogsWithFilter(context.Background(), &outBuf, &errBuf, 20, false, filter); err != nil {
+			t.Fatalf("runLogsWithFilter: %v", err)
+		}
+		if !gotFilter.hasLevel || !gotFilter.hasSince || gotFilter.grepLower != "github.com" {
+			t.Fatalf("unexpected filter forwarded to journalctl: %+v", gotFilter)
 		}
 	})
 }

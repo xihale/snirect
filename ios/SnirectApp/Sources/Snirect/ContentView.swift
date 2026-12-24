@@ -25,9 +25,11 @@ struct ContentView: View {
             get: { vpn.activeError != nil },
             set: { if !$0 { vpn.clearError() } }
         )) {
-            Button(L10n.string("action.retryConnect", locale: locale)) {
-                vpn.clearError()
-                vpn.reconnect()
+            if vpn.activeError?.supportsRetryConnect == true {
+                Button(L10n.string("action.retryConnect", locale: locale)) {
+                    vpn.clearError()
+                    vpn.reconnect()
+                }
             }
             Button(L10n.string("action.viewLogs", locale: locale)) {
                 vpn.clearError()
@@ -43,7 +45,10 @@ struct ContentView: View {
     }
 
     private func openLogs() {
-        tab = .logs
-        Task { await vpn.refreshStatusAndLogs() }
+        if tab == .logs {
+            Task { await vpn.refreshStatusAndLogs() }
+        } else {
+            tab = .logs
+        }
     }
 }

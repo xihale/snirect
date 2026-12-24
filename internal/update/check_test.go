@@ -116,13 +116,13 @@ func TestCheckAndDownload(t *testing.T) {
 			t.Error("missing User-Agent")
 		}
 		fmt.Fprintf(w, `[
-			{"tag_name": "android-v1.6.0", "html_url": "http://example/releases/android-v1.6.0", "body": "app notes",
-			 "assets": [{"name": "snirect-android-arm64-v1.6.0.apk", "browser_download_url": "http://%s/snirect-android-arm64-v1.6.0.apk"}]},
+			{"tag_name": "android-v1.6.0", "html_url": "https://example/releases/android-v1.6.0", "body": "app notes",
+			 "assets": [{"name": "snirect-android-arm64-v1.6.0.apk", "browser_download_url": "https://%s/snirect-android-arm64-v1.6.0.apk"}]},
 			{"tag_name": "v1.9.0", "prerelease": true},
-			{"tag_name": "v1.5.0", "html_url": "http://example/releases/v1.5.0", "body": "notes",
+			{"tag_name": "v1.5.0", "html_url": "https://example/releases/v1.5.0", "body": "notes",
 			 "assets": [
-				{"name": "snirect-linux-amd64", "browser_download_url": "http://%s/snirect-linux-amd64"},
-				{"name": "checksums.txt", "browser_download_url": "http://%s/checksums.txt"}
+				{"name": "snirect-linux-amd64", "browser_download_url": "https://%s/snirect-linux-amd64"},
+				{"name": "checksums.txt", "browser_download_url": "https://%s/checksums.txt"}
 			 ]}
 		]`, r.Host, r.Host, r.Host)
 	})
@@ -132,7 +132,7 @@ func TestCheckAndDownload(t *testing.T) {
 	mux.HandleFunc("/snirect-linux-amd64", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(payload)
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewTLSServer(mux)
 	defer srv.Close()
 
 	c := &Client{APIBase: srv.URL, Do: srv.Client().Do}
@@ -180,7 +180,7 @@ func TestDownloadRejectsBadHash(t *testing.T) {
 	mux.HandleFunc("/bin", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "hello")
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewTLSServer(mux)
 	defer srv.Close()
 
 	c := &Client{Do: srv.Client().Do}
@@ -200,7 +200,7 @@ func TestDownloadRejectsBadHash(t *testing.T) {
 }
 
 func TestCheckSkipsDraft(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `[{"tag_name":"v1.0.0","draft":true},{"tag_name":"android-v2.0.0"}]`)
 	}))
 	defer srv.Close()
@@ -226,10 +226,10 @@ func TestCheckPagesUntilLineMatch(t *testing.T) {
 				{"tag_name":"android-v1.6.2"},{"tag_name":"android-v1.6.1"},
 				{"tag_name":"android-v1.6.0"}]`)
 		default:
-			io.WriteString(w, `[{"tag_name":"v1.6.0","html_url":"http://example/releases/v1.6.0","body":"notes"}]`)
+			io.WriteString(w, `[{"tag_name":"v1.6.0","html_url":"https://example/releases/v1.6.0","body":"notes"}]`)
 		}
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewTLSServer(mux)
 	defer srv.Close()
 
 	c := &Client{APIBase: srv.URL, Do: srv.Client().Do}
@@ -249,21 +249,21 @@ func TestCheckIOSLineAndPrerelease(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/xihale/snirect/releases", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `[
-			{"tag_name": "v2.0.0", "html_url": "http://example/releases/v2.0.0"},
-			{"tag_name": "android-v1.8.0", "html_url": "http://example/releases/android-v1.8.0"},
-			{"tag_name": "ios-v0.2.0-beta.2", "prerelease": true, "html_url": "http://example/releases/ios-v0.2.0-beta.2",
+			{"tag_name": "v2.0.0", "html_url": "https://example/releases/v2.0.0"},
+			{"tag_name": "android-v1.8.0", "html_url": "https://example/releases/android-v1.8.0"},
+			{"tag_name": "ios-v0.2.0-beta.2", "prerelease": true, "html_url": "https://example/releases/ios-v0.2.0-beta.2",
 			 "assets": [
-				{"name": "snirect-ios-arm64-v0.2.0-beta.2.ipa", "browser_download_url": "http://%s/beta2.ipa"},
-				{"name": "checksums.txt", "browser_download_url": "http://%s/checksums.txt"}
+				{"name": "snirect-ios-arm64-v0.2.0-beta.2.ipa", "browser_download_url": "https://%s/beta2.ipa"},
+				{"name": "checksums.txt", "browser_download_url": "https://%s/checksums.txt"}
 			 ]},
-			{"tag_name": "ios-v0.1.0", "html_url": "http://example/releases/ios-v0.1.0",
+			{"tag_name": "ios-v0.1.0", "html_url": "https://example/releases/ios-v0.1.0",
 			 "assets": [
-				{"name": "snirect-ios-arm64-v0.1.0.ipa", "browser_download_url": "http://%s/stable.ipa"},
-				{"name": "checksums.txt", "browser_download_url": "http://%s/checksums.txt"}
+				{"name": "snirect-ios-arm64-v0.1.0.ipa", "browser_download_url": "https://%s/stable.ipa"},
+				{"name": "checksums.txt", "browser_download_url": "https://%s/checksums.txt"}
 			 ]}
 		]`, r.Host, r.Host, r.Host, r.Host)
 	})
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewTLSServer(mux)
 	defer srv.Close()
 
 	c := &Client{APIBase: srv.URL, Do: srv.Client().Do}
