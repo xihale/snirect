@@ -59,15 +59,15 @@
 <span class="c-dim">CertVerify:   </span>default (true)
 <span class="c-dim">IgnoreExpiry: </span>false</pre>
       <p class="term-bar">snirect rules list</p>
-      <pre><span class="c-dim">=== Built-in Rules ===</span>
+      <pre><span class="c-dim">=== Active Rules (layers: built-in) ===</span>
 <span class="c-hi">[alter_hostname]</span>
   <span class="c-dim">...</span>
-  *wikipedia.org <span class="c-dim">-&gt;</span> None
+  *wikipedia.org <span class="c-dim">-&gt;</span> None <span class="c-dim">[built-in]</span>
   <span class="c-dim">...</span>
 
 <span class="c-hi">[hosts]</span>
   <span class="c-dim">...</span>
-  *wikipedia.org <span class="c-dim">-&gt;</span> 185.15.59.224
+  *wikipedia.org <span class="c-dim">-&gt;</span> 185.15.59.224 <span class="c-dim">[built-in]</span>
   <span class="c-dim">...</span>
 
 <span class="c-hi">[cert_verify]</span>
@@ -85,8 +85,10 @@
   <span class="c-dim">Port:      </span><span class="c-ok">7654 in use by snirect</span>  (proxy running)
 
 <span class="c-dim">Certificate</span>
-  <span class="c-dim">File:      </span><span class="c-ok">exists</span>
-  <span class="c-dim">Trust:     </span><span class="c-ok">installed</span>
+  <span class="c-dim">File:       </span><span class="c-ok">exists</span>
+  <span class="c-dim">System:     </span><span class="c-ok">installed</span>
+  <span class="c-dim">Chrome NSS: </span><span class="c-ok">installed</span>
+  <span class="c-dim">Firefox:    </span><span class="c-ok">installed</span>
 
 <span class="c-dim">Proxy</span>
   <span class="c-dim">System:    </span><span class="c-ok">enabled</span>
@@ -154,7 +156,7 @@
         <p class="path-note">TCP 直通，握手不落盘、不解密。</p>
       </article>
     </div>
-    <p class="block-foot">根 CA 只装在本机 · 规则编译进二进制 · 运行时不联网拉取</p>
+    <p class="block-foot">根 CA 只装在本机 · 内置规则默认离线运行 · 仅手动执行 <code>snirect rules update</code> 或显式开启 <code>rules.auto_update = true</code> 时联网更新</p>
   </section>
 
   <section id="install" class="install-section" aria-label="安装与下载">
