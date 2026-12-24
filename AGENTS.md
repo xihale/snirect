@@ -46,10 +46,10 @@ GOOS=android GOARCH=arm64 go build ./android/bindings/...
 - `make crossAll` cross-compiles all 6 desktop CLI targets (`linux`/`darwin`/`windows` × `amd64`/`arm64`) into `dist/`. Run `make clean-dist` afterwards if you do not want to leave build artifacts in `dist/`.
 - The `build` job also runs `make check-ios-deps` (iOS zero-gVisor dependency check) and the Android bindings compile check above.
 
-For iOS-focused changes, also run the targeted race tests and Swift unit tests from `.github/workflows/release-ios.yml`:
+For iOS-focused changes, also run the iOS Go race tests and Swift unit tests from `.github/workflows/release-ios.yml`:
 
 ```bash
-go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
+make test-ios-go
 make check-ios-deps
 make test-ios # macOS + Xcode only
 ```
@@ -111,7 +111,7 @@ pre-commit run --all-files
   - Validates Android signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) at the start of the `build` job before SDK/NDK/Gradle setup: `android-v*` tag releases require all four secrets (with valid base64 keystore), partial secret configurations fail on all triggers, and `workflow_dispatch` runs with all four secrets omitted run as unsigned dry-runs (`-unsigned.apk` filenames, skipping `apksigner verify` and `publish`).
   - Runs Go unit tests (`make test`), enables `gradle/actions/setup-gradle@v4`, and runs `./gradlew testDebugUnitTest` and `./gradlew lintDebug` before installing the NDK and assembling `arm64` and `x86_64` release APKs (requiring exactly one APK per ABI and rejecting `*-unsigned.apk` when signing is enabled), verifying signed APKs with `apksigner verify` and confirming both ABIs exist in `dist/` before checksums, artifact upload, GitHub Artifact Attestations, and GitHub Release publication.
 - **`.github/workflows/release-ios.yml`** runs on `ios-v*` tags and `workflow_dispatch`:
-  - Runs on `macos-15` with read-only permissions on `build` (`contents: read`): executes targeted Go race tests (`./internal/update ./internal/cert ./internal/proxy ./ios/core`), `make check-ios-deps`, and `make test-ios` before installing `xtool` and packaging the unsigned `arm64` IPA via `./scripts/package_ios_ipa.sh`.
+  - Runs on `macos-15` with read-only permissions on `build` (`contents: read`): executes `make test-ios-go` (Go race tests across all repository packages linked into `./ios/core`), `make check-ios-deps`, and `make test-ios` before installing `xtool` and packaging the unsigned `arm64` IPA via `./scripts/package_ios_ipa.sh`.
 
 ## Guardrails
 

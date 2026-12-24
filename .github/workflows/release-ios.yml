@@ -34,7 +34,7 @@ jobs:
 
       - name: Test and zero-gVisor check
         run: |
-          go test -race ./internal/update ./internal/cert ./internal/proxy ./ios/core
+          make test-ios-go
           make check-ios-deps
 
       - name: Run iOS Unit Tests
