@@ -8,6 +8,7 @@ import (
 
 	mdns "github.com/miekg/dns"
 	"github.com/xihale/snirect/internal/diag"
+	"github.com/xihale/snirect/internal/mobilebridge"
 )
 
 func startIOSTestDNS(t *testing.T, answerIP string) string {
@@ -69,7 +70,7 @@ func TestIOSDiagBridgeContracts(t *testing.T) {
 	// 3. exportDiagnostics redacts secrets and logs
 	globalLogSink.appendLine("[INFO] X-Snirect-Token: ios-secret-42 host=secret.example.com /Users/alice/snirect")
 	rawExport := eng.exportDiagnostics(cfgJSON, "trusted", "1.0.0-ios")
-	var exp iosDiagnosticExportResponse
+	var exp mobilebridge.DiagnosticExportResponse
 	if err := json.Unmarshal([]byte(rawExport), &exp); err != nil {
 		t.Fatalf("unmarshal exportDiagnostics: %v (raw=%s)", err, rawExport)
 	}

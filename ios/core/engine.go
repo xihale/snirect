@@ -20,6 +20,7 @@ import (
 	"github.com/xihale/snirect/internal/config"
 	coredns "github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/logger"
+	"github.com/xihale/snirect/internal/mobilebridge"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/update"
@@ -61,13 +62,6 @@ type iosConfig struct {
 	BufferSize      int      `json:"buffer_size"`
 	CustomRulesPath string   `json:"custom_rules_path,omitempty"`
 	CustomRulesJSON string   `json:"custom_rules_json,omitempty"`
-	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
-	RuleUpdateURLs  []string `json:"rule_update_urls,omitempty"`
-}
-
-type iosRuleReloadConfig struct {
-	CustomRulesPath *string  `json:"custom_rules_path,omitempty"`
-	CustomRulesJSON *string  `json:"custom_rules_json,omitempty"`
 	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
 	RuleUpdateURLs  []string `json:"rule_update_urls,omitempty"`
 }
@@ -319,7 +313,7 @@ func (e *coreEngine) startProxy(configJSON string) string {
 		addr := e.addr
 		matchDomains := append([]string(nil), e.matchDomains...)
 		e.mu.Unlock()
-		return mustMarshalJSON(startProxyResponse{
+		return mobilebridge.MarshalJSON(startProxyResponse{
 			OK:           true,
 			Port:         port,
 			Addr:         addr,
@@ -335,7 +329,7 @@ func (e *coreEngine) startProxy(configJSON string) string {
 		e.lastError = msg
 		e.mu.Unlock()
 		logger.Control().Error("iOS proxy start failed", "error", msg)
-		return mustMarshalJSON(startProxyResponse{OK: false, Error: msg})
+		return mobilebridge.MarshalJSON(startProxyResponse{OK: false, Error: msg})
 	}
 
 	coreCfg, err := e.buildCoreConfig(configJSON)
@@ -359,7 +353,7 @@ func (e *coreEngine) startProxy(configJSON string) string {
 			return fail(fmt.Errorf("load rules: %w", err))
 		}
 	} else {
-		ruleOpts := e.buildRuleLoadOptions(dataDir, parsedIC.CustomRulesPath, parsedIC.CustomRulesJSON, parsedIC.ExcludeDomains)
+		ruleOpts := mobilebridge.BuildRuleLoadOptions(dataDir, parsedIC.CustomRulesPath, parsedIC.CustomRulesJSON, parsedIC.ExcludeDomains)
 		loadedRules, err = rules.LoadLayered(ruleOpts)
 		if err != nil {
 			logger.Control().Warn("iOS layered rules load failed; falling back to built-in rules", "error", err)
@@ -419,7 +413,7 @@ func (e *coreEngine) startProxy(configJSON string) string {
 		cancel()
 		_ = ca.Close()
 		_ = resolver.Close()
-		return mustMarshalJSON(startProxyResponse{
+		return mobilebridge.MarshalJSON(startProxyResponse{
 			OK:           true,
 			Port:         existingPort,
 			Addr:         existingAddr,
@@ -459,7 +453,7 @@ func (e *coreEngine) startProxy(configJSON string) string {
 		}
 	}()
 
-	return mustMarshalJSON(startProxyResponse{
+	return mobilebridge.MarshalJSON(startProxyResponse{
 		OK:           true,
 		Port:         port,
 		Addr:         addr,
@@ -475,7 +469,7 @@ func (e *coreEngine) stopProxy() string {
 	done := e.serveDone
 	if !e.running && ps == nil {
 		e.mu.Unlock()
-		return mustMarshalJSON(simpleResponse{OK: true})
+		return mobilebridge.MarshalJSON(simpleResponse{OK: true})
 	}
 	e.proxyServer = nil
 	e.resolver = nil
@@ -521,12 +515,12 @@ func (e *coreEngine) stopProxy() string {
 		e.mu.Unlock()
 		logger.Control().Error("iOS proxy stop error", "error", msg)
 		globalLogSink.close()
-		return mustMarshalJSON(simpleResponse{OK: false, Error: msg})
+		return mobilebridge.MarshalJSON(simpleResponse{OK: false, Error: msg})
 	}
 
 	logger.Control().Info("iOS proxy stopped")
 	globalLogSink.close()
-	return mustMarshalJSON(simpleResponse{OK: true})
+	return mobilebridge.MarshalJSON(simpleResponse{OK: true})
 }
 
 func (e *coreEngine) onSleep() {
@@ -611,7 +605,7 @@ func (e *coreEngine) getStatus() string {
 		resp.StartedAtUnix = e.startedAt.Unix()
 	}
 	e.mu.Unlock()
-	return mustMarshalJSON(resp)
+	return mobilebridge.MarshalJSON(resp)
 }
 
 func (e *coreEngine) getLogs(maxLines int) string {
@@ -640,12 +634,12 @@ func (e *coreEngine) checkUpdate(currentVersion string) string {
 	}
 	info, err := clientFactory().Check(ctx, strings.TrimSpace(currentVersion), "ios", runtime.GOARCH)
 	if err != nil {
-		return mustMarshalJSON(checkUpdateResponse{
+		return mobilebridge.MarshalJSON(checkUpdateResponse{
 			HasUpdate: false,
 			Error:     err.Error(),
 		})
 	}
-	return mustMarshalJSON(checkUpdateResponse{
+	return mobilebridge.MarshalJSON(checkUpdateResponse{
 		HasUpdate:     info.Newer,
 		LatestVersion: info.Latest,
 		ReleaseURL:    info.URL,
@@ -658,11 +652,11 @@ func (e *coreEngine) startCertServer() string {
 
 	pemBytes, err := e.loadCACertPEM()
 	if err != nil {
-		return mustMarshalJSON(certServerResponse{OK: false, Error: err.Error()})
+		return mobilebridge.MarshalJSON(certServerResponse{OK: false, Error: err.Error()})
 	}
 	mobileConfig, err := buildMobileConfig(pemBytes)
 	if err != nil {
-		return mustMarshalJSON(certServerResponse{OK: false, Error: err.Error()})
+		return mobilebridge.MarshalJSON(certServerResponse{OK: false, Error: err.Error()})
 	}
 
 	// Stop any existing cert server first.
@@ -670,7 +664,7 @@ func (e *coreEngine) startCertServer() string {
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return mustMarshalJSON(certServerResponse{OK: false, Error: fmt.Errorf("listen cert server: %w", err).Error()})
+		return mobilebridge.MarshalJSON(certServerResponse{OK: false, Error: fmt.Errorf("listen cert server: %w", err).Error()})
 	}
 
 	port := ln.Addr().(*net.TCPAddr).Port
@@ -717,7 +711,7 @@ func (e *coreEngine) startCertServer() string {
 		}
 	}()
 
-	return mustMarshalJSON(certServerResponse{OK: true, URL: url})
+	return mobilebridge.MarshalJSON(certServerResponse{OK: true, URL: url})
 }
 
 func (e *coreEngine) stopCertServerInternal(onlyIf *http.Server) {
@@ -746,81 +740,49 @@ func (e *coreEngine) stopCertServerInternal(onlyIf *http.Server) {
 
 func (e *coreEngine) stopCertServer() string {
 	e.stopCertServerInternal(nil)
-	return mustMarshalJSON(simpleResponse{OK: true})
-}
-
-const iosUpstreamCacheFile = "rules_upstream.json"
-
-func (e *coreEngine) resolveRulePath(dataDir, p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" || filepath.IsAbs(p) {
-		return p
-	}
-	return filepath.Join(dataDir, p)
-}
-
-func (e *coreEngine) buildRuleLoadOptions(dataDir, customPath, customJSON string, excludes []string) rules.LoadOptions {
-	return rules.LoadOptions{
-		UpstreamCachePath: filepath.Join(dataDir, iosUpstreamCacheFile),
-		CustomFilePath:    e.resolveRulePath(dataDir, customPath),
-		CustomJSON:        customJSON,
-		Exclude:           excludes,
-	}
+	return mobilebridge.MarshalJSON(simpleResponse{OK: true})
 }
 
 func (e *coreEngine) reloadRules(configJSON string) string {
 	e.mu.Lock()
 	dataDir := e.resolvedDataDirLocked()
-	customPath := e.customRulesPath
-	customJSON := e.customRulesJSON
-	excludes := append([]string(nil), e.excludeDomains...)
-	updateURLs := append([]string(nil), e.ruleUpdateURLs...)
+	current := mobilebridge.RuleState{
+		CustomRulesPath: e.customRulesPath,
+		CustomRulesJSON: e.customRulesJSON,
+		ExcludeDomains:  append([]string(nil), e.excludeDomains...),
+		RuleUpdateURLs:  append([]string(nil), e.ruleUpdateURLs...),
+	}
 	activeRules := e.rules
 	hookDomainsFn := e.hookDomains
 	e.mu.Unlock()
 
-	if trimmed := strings.TrimSpace(configJSON); trimmed != "" {
-		var payload iosRuleReloadConfig
-		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
-			return mustMarshalJSON(ruleReloadResponse{OK: false, Error: fmt.Sprintf("invalid reload rules JSON: %v", err)})
-		}
-		if payload.CustomRulesPath != nil {
-			customPath = *payload.CustomRulesPath
-		}
-		if payload.CustomRulesJSON != nil {
-			customJSON = *payload.CustomRulesJSON
-		}
-		if payload.ExcludeDomains != nil {
-			excludes = append([]string(nil), payload.ExcludeDomains...)
-		}
-		if payload.RuleUpdateURLs != nil {
-			updateURLs = append([]string(nil), payload.RuleUpdateURLs...)
-		}
-	}
-
-	opts := e.buildRuleLoadOptions(dataDir, customPath, customJSON, excludes)
-	next, err := rules.LoadLayered(opts)
-	if err != nil {
-		return mustMarshalJSON(ruleReloadResponse{OK: false, Error: err.Error()})
-	}
-
 	if hookDomainsFn == nil {
 		hookDomainsFn = proxy.HookDomains
 	}
-	matchDomains := buildMatchDomains(next, hookDomainsFn())
-	if len(matchDomains) == 0 {
-		return mustMarshalJSON(ruleReloadResponse{OK: false, Error: "exported match domain list is empty"})
-	}
 
-	if activeRules != nil {
-		activeRules.Reload(next)
+	var matchDomains []string
+	res, err := mobilebridge.ReloadRules(mobilebridge.ReloadRulesInput{
+		DataDir:     dataDir,
+		ConfigJSON:  configJSON,
+		Current:     current,
+		ActiveRules: activeRules,
+		Validate: func(next *rules.Rules) error {
+			matchDomains = buildMatchDomains(next, hookDomainsFn())
+			if len(matchDomains) == 0 {
+				return errors.New("exported match domain list is empty")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		return mobilebridge.MarshalJSON(ruleReloadResponse{OK: false, Error: err.Error()})
 	}
 
 	e.mu.Lock()
-	e.customRulesPath = customPath
-	e.customRulesJSON = customJSON
-	e.excludeDomains = excludes
-	e.ruleUpdateURLs = updateURLs
+	e.customRulesPath = res.State.CustomRulesPath
+	e.customRulesJSON = res.State.CustomRulesJSON
+	e.excludeDomains = res.State.ExcludeDomains
+	e.ruleUpdateURLs = res.State.RuleUpdateURLs
 	e.matchDomains = matchDomains
 	e.mu.Unlock()
 
@@ -828,56 +790,53 @@ func (e *coreEngine) reloadRules(configJSON string) string {
 	runtime.GC()
 
 	logger.Control().Info("iOS rules reloaded", "match_domains", len(matchDomains))
-	return mustMarshalJSON(ruleReloadResponse{OK: true, MatchDomains: matchDomains})
+	return mobilebridge.MarshalJSON(ruleReloadResponse{OK: true, MatchDomains: matchDomains})
 }
 
 func (e *coreEngine) syncRules(urlsJSON string) string {
-	var urls []string
-	if trimmed := strings.TrimSpace(urlsJSON); trimmed != "" {
-		if err := json.Unmarshal([]byte(trimmed), &urls); err != nil {
-			return mustMarshalJSON(ruleSyncResponse{OK: false, Error: fmt.Sprintf("invalid rule URLs JSON: %v", err)})
-		}
+	urls, err := mobilebridge.ParseRuleURLs(urlsJSON)
+	if err != nil {
+		return mobilebridge.MarshalJSON(ruleSyncResponse{OK: false, Error: err.Error()})
 	}
 
 	e.mu.Lock()
 	dataDir := e.resolvedDataDirLocked()
 	activeRules := e.rules
-	if len(urls) == 0 {
-		urls = append([]string(nil), e.ruleUpdateURLs...)
-	}
+	fallbackURLs := append([]string(nil), e.ruleUpdateURLs...)
 	clientFactory := e.newRuleSyncClient
 	e.mu.Unlock()
 
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: fmt.Errorf("create data dir: %w", err).Error()})
-	}
-
-	if clientFactory == nil {
-		clientFactory = func(r *rules.Rules) *update.RuleSyncClient {
-			return update.NewRuleSyncClient(r, nil)
+	var newClient func(*rules.Rules, *net.Dialer) *update.RuleSyncClient
+	if clientFactory != nil {
+		newClient = func(r *rules.Rules, _ *net.Dialer) *update.RuleSyncClient {
+			return clientFactory(r)
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-
-	cachePath := filepath.Join(dataDir, iosUpstreamCacheFile)
-	res, err := clientFactory(activeRules).SyncToFile(ctx, urls, cachePath, false)
+	res, err := mobilebridge.SyncUpstreamRules(context.Background(), mobilebridge.SyncUpstreamRulesInput{
+		DataDir:      dataDir,
+		URLs:         urls,
+		FallbackURLs: fallbackURLs,
+		Timeout:      45 * time.Second,
+		ActiveRules:  activeRules,
+		NewClient:    newClient,
+		EnsureDir:    true,
+	})
 	if err != nil {
-		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: err.Error()})
+		return mobilebridge.MarshalJSON(ruleSyncResponse{OK: false, Error: err.Error()})
 	}
 
 	// Hot-reload active ruleset in-place if running.
 	var rr ruleReloadResponse
 	if err := json.Unmarshal([]byte(e.reloadRules("")), &rr); err != nil {
-		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: fmt.Sprintf("parse reload response: %v", err)})
+		return mobilebridge.MarshalJSON(ruleSyncResponse{OK: false, Error: fmt.Sprintf("parse reload response: %v", err)})
 	}
 	if !rr.OK {
-		return mustMarshalJSON(ruleSyncResponse{OK: false, Error: rr.Error})
+		return mobilebridge.MarshalJSON(ruleSyncResponse{OK: false, Error: rr.Error})
 	}
 
 	logger.Control().Info("iOS upstream rules synced", "source", res.SourceURL, "hosts", res.HostsCount)
-	return mustMarshalJSON(ruleSyncResponse{
+	return mobilebridge.MarshalJSON(ruleSyncResponse{
 		OK:           true,
 		SourceURL:    res.SourceURL,
 		HostsCount:   res.HostsCount,
@@ -892,17 +851,8 @@ func (e *coreEngine) resetUpstreamRules() string {
 	dataDir := e.resolvedDataDirLocked()
 	e.mu.Unlock()
 
-	cachePath := filepath.Join(dataDir, iosUpstreamCacheFile)
-	if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
-		return mustMarshalJSON(simpleResponse{OK: false, Error: fmt.Errorf("remove upstream cache: %w", err).Error()})
+	if err := mobilebridge.ResetUpstreamRulesCache(dataDir); err != nil {
+		return mobilebridge.MarshalJSON(simpleResponse{OK: false, Error: fmt.Errorf("remove upstream cache: %w", err).Error()})
 	}
 	return e.reloadRules("")
-}
-
-func mustMarshalJSON(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return `{"ok":false,"error":"json marshal failed"}`
-	}
-	return string(b)
 }
