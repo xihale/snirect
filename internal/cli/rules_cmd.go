@@ -522,7 +522,7 @@ func init() {
 	exportClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
 	rulesClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
 	exportPACCmd.Flags().StringVar(&rulesPACHost, "host", config.PreparsedDefaultConfig.Server.PACHost, "proxy host written into the PAC script")
-	exportPACCmd.Flags().IntVar(&rulesPACPort, "port", config.PreparsedDefaultConfig.Server.Port, "proxy port written into the PAC script")
+	exportPACCmd.Flags().IntVarP(&rulesPACPort, "port", "p", config.PreparsedDefaultConfig.Server.Port, "proxy port written into the PAC script")
 
 	rulesDAECmd.Hidden = true
 	rulesClashCmd.Hidden = true
