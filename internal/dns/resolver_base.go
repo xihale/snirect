@@ -34,6 +34,10 @@ type idleConnCloser interface {
 	CloseIdleConnections()
 }
 
+type cacheFlusher interface {
+	FlushCache()
+}
+
 type dnsCacheKey struct {
 	host  string
 	qType uint16
@@ -896,6 +900,10 @@ func (r *Resolver) FlushCache() {
 	}
 	for _, k := range systemKeys {
 		r.systemSF.Forget(k)
+	}
+
+	if f, ok := r.backend.(cacheFlusher); ok {
+		f.FlushCache()
 	}
 
 	logger.DNS().Debug("dns cache flushed")

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/x509"
 	"encoding/json"
@@ -16,9 +17,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
@@ -1008,4 +1011,136 @@ func TestEngineQuiesceHooks(t *testing.T) {
 		t.Fatalf("proxy listener should stay bound after quiesce hooks: %v", err)
 	}
 	_ = conn.Close()
+}
+
+func TestStartProxyInjectsNoKeepAliveOutboundDialer(t *testing.T) {
+	eng := &coreEngine{}
+	setTestDataDir(t, eng)
+
+	rawStart := eng.startProxy("{}")
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil || !startResp.OK {
+		t.Fatalf("startProxy failed: raw=%s err=%v", rawStart, err)
+	}
+	defer eng.stopProxy()
+
+	eng.mu.Lock()
+	ps := eng.proxyServer
+	eng.mu.Unlock()
+	if ps == nil {
+		t.Fatal("expected proxyServer to be initialized")
+	}
+
+	d := ps.OutboundDialer()
+	if d == nil {
+		t.Fatal("expected startProxy to inject an outbound dialer")
+	}
+	if d.KeepAlive != keepalive.Disabled {
+		t.Fatalf("expected KeepAlive == keepalive.Disabled (%v), got %v", keepalive.Disabled, d.KeepAlive)
+	}
+	if d.KeepAliveConfig.Enable {
+		t.Fatalf("expected KeepAliveConfig.Enable == false, got true")
+	}
+	wantTimeout := iosDialTimeoutSec * time.Second
+	if d.Timeout != wantTimeout {
+		t.Fatalf("expected Timeout == %v, got %v", wantTimeout, d.Timeout)
+	}
+}
+
+func TestEngineOnSleepClosesTunnelsThenFreesOSMemory(t *testing.T) {
+	var freeCalls atomic.Int32
+	eng := &coreEngine{
+		freeOSMemory: func() {
+			freeCalls.Add(1)
+		},
+	}
+	setTestDataDir(t, eng)
+
+	// No-op when not running: must not call freeOSMemory.
+	eng.onSleep()
+	if got := freeCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 freeOSMemory calls when stopped, got %d", got)
+	}
+
+	rawStart := eng.startProxy("{}")
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil || !startResp.OK {
+		t.Fatalf("startProxy failed: raw=%s err=%v", rawStart, err)
+	}
+	defer eng.stopProxy()
+
+	// Start a local echo upstream to establish an active CONNECT tunnel.
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	clientConn, err := net.DialTimeout("tcp", startResp.Addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer clientConn.Close()
+
+	if _, err := fmt.Fprintf(clientConn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", upLn.Addr().String(), upLn.Addr().String()); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(clientConn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "200") {
+		t.Fatalf("unexpected CONNECT response %q (err=%v)", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read CONNECT headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+
+	// Verify tunnel is live before sleep.
+	if _, err := clientConn.Write([]byte("ping")); err != nil {
+		t.Fatalf("write tunnel ping: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("read tunnel echo: got %q err=%v", string(buf), err)
+	}
+
+	// Confirm freeOSMemory runs AFTER ps.OnSleep() has closed the active tunnel.
+	var tunnelClosedBeforeFree atomic.Bool
+	eng.mu.Lock()
+	eng.freeOSMemory = func() {
+		freeCalls.Add(1)
+		_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
+		one := make([]byte, 1)
+		if _, err := br.Read(one); err != nil {
+			tunnelClosedBeforeFree.Store(true)
+		}
+	}
+	eng.mu.Unlock()
+
+	eng.onSleep()
+
+	if got := freeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 freeOSMemory call on onSleep, got %d", got)
+	}
+	if !tunnelClosedBeforeFree.Load() {
+		t.Fatal("expected ps.OnSleep() to close active tunnel before debug.FreeOSMemory() runs")
+	}
 }
