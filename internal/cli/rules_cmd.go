@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	coredns "github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/rules"
+	"github.com/xihale/snirect/internal/service"
 	"github.com/xihale/snirect/internal/update"
 )
 
@@ -127,95 +129,117 @@ var rulesMatchCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		host := args[0]
-		r, err := loadActiveRulesForCLI(cmd)
-		if err != nil {
-			return err
-		}
-		cfg, _, cfgErr := loadAppConfig()
-		if cfgErr != nil || cfg == nil {
-			cfgCopy := config.PreparsedDefaultConfig
-			cfg = &cfgCopy
-		}
-
-		return runRulesMatch(cmd.Context(), cmd.OutOrStdout(), host, cfg, r, rulesMatchProbe)
+		prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{loadRules: true})
+		return runRulesMatch(cmd.Context(), cmd.OutOrStdout(), host, prof.cfg, prof.rules, rulesMatchProbe)
 	},
 }
 
-func runRulesMatch(ctx context.Context, w interface{ Write([]byte) (int, error) }, host string, cfg *config.Config, r *rules.Rules, probe bool) error {
+func runRulesMatch(ctx context.Context, w io.Writer, host string, cfg *config.Config, r *rules.Rules, probe bool) error {
 	cleanHost, _, parseErr := diag.ParseHostTarget(host, "443")
 	if parseErr != nil {
 		cleanHost = host
 	}
 
 	var resolver *coredns.Resolver
-	var hostTarget string
-	if ip, ok := r.GetHost(cleanHost); ok {
-		hostTarget = ip
-	} else if ip := net.ParseIP(strings.Trim(strings.TrimSpace(cleanHost), "[]")); ip != nil {
-		hostTarget = ip.String()
+	res := r.Inspect(cleanHost)
+	if res.Excluded {
+		fmt.Fprintf(w, "Host:         <excluded>\n")
+		fmt.Fprintf(w, "SNI:          <unchanged>\n")
+		fmt.Fprintf(w, "CertVerify:   default (true)\n")
+		fmt.Fprintf(w, "IgnoreExpiry: false\n")
+		fmt.Fprintf(w, "Layer:        %s (pattern: %s)\n", rules.LayerExcluded, res.ExcludePattern)
 	} else {
-		resolver = newRulesMatchResolverFn(cfg, r, coredns.WithDisableAutoECS())
-		defer func() { _ = resolver.Close() }()
+		var hostTarget string
+		if res.IP.Matched {
+			hostTarget = fmt.Sprintf("%s [%s]", res.IP.Value, res.IP.Layer)
+		} else if ip := net.ParseIP(strings.Trim(strings.TrimSpace(cleanHost), "[]")); ip != nil {
+			hostTarget = ip.String()
+		} else {
+			if cfg == nil {
+				cfgCopy := config.PreparsedDefaultConfig
+				cfg = &cfgCopy
+			}
+			resolver = newRulesMatchResolverFn(cfg, r, coredns.WithDisableAutoECS())
+			defer func() { _ = resolver.Close() }()
 
-		resolveCtx, cancel := context.WithTimeout(ctx, diag.DefaultDNSTimeout)
-		if resolver.Backend() != nil {
-			if ips, upstream, err := resolver.ResolveUpstreamOnly(resolveCtx, cleanHost); err == nil && len(ips) > 0 {
-				hostTarget = fmt.Sprintf("%s (dns: %s)", ips[0], upstream)
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			resolveCtx, cancel := context.WithTimeout(ctx, diag.DefaultDNSTimeout)
+			if resolver.Backend() != nil {
+				if ips, upstream, err := resolver.ResolveUpstreamOnly(resolveCtx, cleanHost); err == nil && len(ips) > 0 {
+					hostTarget = fmt.Sprintf("%s (dns: %s)", ips[0], upstream)
+				} else {
+					hostTarget = "<unresolved>"
+				}
+			} else if ip, err := resolver.Resolve(resolveCtx, cleanHost, nil); err == nil && ip != "" {
+				hostTarget = fmt.Sprintf("%s (system dns)", ip)
 			} else {
 				hostTarget = "<unresolved>"
 			}
-		} else if ip, err := resolver.Resolve(resolveCtx, cleanHost, nil); err == nil && ip != "" {
-			hostTarget = fmt.Sprintf("%s (system dns)", ip)
+			cancel()
+		}
+
+		var sniTarget string
+		if res.SNI.Matched {
+			val := res.SNI.Value
+			if val == "" {
+				val = "<stripped>"
+			}
+			sniTarget = fmt.Sprintf("%s [%s]", val, res.SNI.Layer)
 		} else {
-			hostTarget = "<unresolved>"
+			sniTarget = "<unchanged>"
 		}
-		cancel()
-	}
 
-	var sniTarget string
-	if alt, ok := r.GetAlterHostname(cleanHost); ok {
-		if alt == "" {
-			sniTarget = "<stripped>"
+		var certVerifyTarget string
+		if res.CertVerify.Matched {
+			pol := res.CertVerify.Value
+			var val string
+			switch {
+			case pol.Strict:
+				val = "strict"
+			case len(pol.Allowed) > 0:
+				val = strings.Join(pol.Allowed, ", ")
+			case pol.Enabled:
+				val = "true"
+			default:
+				val = "false"
+			}
+			certVerifyTarget = fmt.Sprintf("%s [%s]", val, res.CertVerify.Layer)
 		} else {
-			sniTarget = alt
+			certVerifyTarget = "default (true)"
 		}
-	} else {
-		sniTarget = "<unchanged>"
-	}
 
-	var certVerifyTarget string
-	if pol, ok := r.GetCertVerify(cleanHost); ok {
-		switch {
-		case pol.Strict:
-			certVerifyTarget = "strict"
-		case len(pol.Allowed) > 0:
-			certVerifyTarget = strings.Join(pol.Allowed, ", ")
-		case pol.Enabled:
-			certVerifyTarget = "true"
-		default:
-			certVerifyTarget = "false"
+		ignoreStr := fmt.Sprintf("%v", res.IgnoreExpiry.Value)
+		if res.IgnoreExpiry.Matched {
+			ignoreStr = fmt.Sprintf("%v [%s]", res.IgnoreExpiry.Value, res.IgnoreExpiry.Layer)
 		}
-	} else {
-		certVerifyTarget = "default (true)"
+
+		winningLayer := string(res.WinningLayer)
+		if winningLayer == "" {
+			winningLayer = "none"
+		}
+
+		fmt.Fprintf(w, "Host:         %s\n", hostTarget)
+		fmt.Fprintf(w, "SNI:          %s\n", sniTarget)
+		fmt.Fprintf(w, "CertVerify:   %s\n", certVerifyTarget)
+		fmt.Fprintf(w, "IgnoreExpiry: %s\n", ignoreStr)
+		fmt.Fprintf(w, "Layer:        %s\n", winningLayer)
 	}
-
-	ignoreExpiry := r.GetIgnoreExpiry(cleanHost)
-
-	fmt.Fprintf(w, "Host:         %s\n", hostTarget)
-	fmt.Fprintf(w, "SNI:          %s\n", sniTarget)
-	fmt.Fprintf(w, "CertVerify:   %s\n", certVerifyTarget)
-	fmt.Fprintf(w, "IgnoreExpiry: %v\n", ignoreExpiry)
 
 	if probe {
-		res := testHostFn(ctx, host, cfg, r, diag.Options{
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		probeRes := testHostFn(ctx, host, cfg, r, diag.Options{
 			Resolver:    resolver,
 			DNSTimeout:  5 * time.Second,
 			DialTimeout: 5 * time.Second,
 			TLSTimeout:  5 * time.Second,
 		})
-		renderHostTestResult(w, res)
-		if !res.OK {
-			return failedStageError(res)
+		renderHostTestResult(w, probeRes)
+		if !probeRes.OK {
+			return failedStageError(probeRes)
 		}
 	}
 	return nil
@@ -249,6 +273,7 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to remove cached rules %s: %w", cachePath, err)
 		}
 		fmt.Fprintf(out, "Removed cached upstream rules (%s). Active rules reverted to built-in defaults.\n", cachePath)
+		notifyDaemonRulesReloaded(out, cfg)
 		return nil
 	}
 
@@ -261,6 +286,7 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 	defer cancel()
 
 	client := newRuleSyncClientFn(activeRules)
+	client.Progress = out
 	res, err := client.SyncToFile(ctx, cfg.Rules.UpstreamURLs, cachePath, rulesUpdateCheck)
 	if err != nil {
 		return fmt.Errorf("failed to update upstream rules: %w", err)
@@ -281,11 +307,40 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 	if res.Changed {
 		fmt.Fprintf(out, "Updated upstream rules from %s (%d hosts, %d SNI rules) -> %s\n",
 			res.SourceURL, res.HostsCount, res.AlterCount, res.CachePath)
+		notifyDaemonRulesReloaded(out, cfg)
 	} else {
 		fmt.Fprintf(out, "Upstream rules already up to date from %s (%d hosts, %d SNI rules) -> %s\n",
 			res.SourceURL, res.HostsCount, res.AlterCount, res.CachePath)
 	}
 	return nil
+}
+
+func notifyDaemonRulesReloaded(out io.Writer, cfg *config.Config) {
+	_, running, _ := serviceStatusFn()
+	if running {
+		if err := serviceReloadFn(); err == nil {
+			fmt.Fprintln(out, "Signaled running service to reload active rules.")
+			return
+		} else if errors.Is(err, service.ErrReloadUnsupported) {
+			fmt.Fprintln(out, "Running daemon watches rule files and reloads automatically.")
+			return
+		}
+		fmt.Fprintln(out, "Note: Snirect service is running; restart it (`snirect service restart`) to apply the updated rules.")
+		return
+	}
+	port := 0
+	if cfg != nil {
+		port = cfg.Server.Port
+	}
+	if portFlag > 0 {
+		port = portFlag
+	}
+	probe := probeProxyPortFn(port)
+	if probe.err == "" && probe.occupied && (probe.owner == "" || looksLikeSnirect(probe.owner)) {
+		fmt.Fprintln(out, "Note: Snirect appears to be running; restart Snirect to apply the updated rules.")
+		return
+	}
+	fmt.Fprintln(out, "A running Snirect daemon watches rule files and reloads automatically.")
 }
 
 func shortHash(h string) string {
@@ -349,74 +404,6 @@ func runClashExport(cmd *cobra.Command, args []string) error {
 	suffixes, exacts := r.ExportDomains()
 	fmt.Fprint(cmd.OutOrStdout(), rules.FormatClash(suffixes, exacts, rulesClashPolicy))
 	return nil
-}
-
-func printMatchResult(w io.Writer, r *rules.Rules, host string) {
-	res := r.Inspect(host)
-
-	if res.Excluded {
-		fmt.Fprintf(w, "Host:         <excluded>\n")
-		fmt.Fprintf(w, "SNI:          <unchanged>\n")
-		fmt.Fprintf(w, "CertVerify:   default (true)\n")
-		fmt.Fprintf(w, "IgnoreExpiry: false\n")
-		fmt.Fprintf(w, "Layer:        %s (pattern: %s)\n", rules.LayerExcluded, res.ExcludePattern)
-		return
-	}
-
-	var hostTarget string
-	if res.IP.Matched {
-		hostTarget = fmt.Sprintf("%s [%s]", res.IP.Value, res.IP.Layer)
-	} else if ips, err := net.LookupHost(host); err == nil && len(ips) > 0 {
-		hostTarget = fmt.Sprintf("%s (dns)", ips[0])
-	} else {
-		hostTarget = "<unresolved>"
-	}
-
-	var sniTarget string
-	if res.SNI.Matched {
-		val := res.SNI.Value
-		if val == "" {
-			val = "<stripped>"
-		}
-		sniTarget = fmt.Sprintf("%s [%s]", val, res.SNI.Layer)
-	} else {
-		sniTarget = "<unchanged>"
-	}
-
-	var certVerifyTarget string
-	if res.CertVerify.Matched {
-		pol := res.CertVerify.Value
-		var val string
-		switch {
-		case pol.Strict:
-			val = "strict"
-		case len(pol.Allowed) > 0:
-			val = strings.Join(pol.Allowed, ", ")
-		case pol.Enabled:
-			val = "true"
-		default:
-			val = "false"
-		}
-		certVerifyTarget = fmt.Sprintf("%s [%s]", val, res.CertVerify.Layer)
-	} else {
-		certVerifyTarget = "default (true)"
-	}
-
-	ignoreStr := fmt.Sprintf("%v", res.IgnoreExpiry.Value)
-	if res.IgnoreExpiry.Matched {
-		ignoreStr = fmt.Sprintf("%v [%s]", res.IgnoreExpiry.Value, res.IgnoreExpiry.Layer)
-	}
-
-	winningLayer := string(res.WinningLayer)
-	if winningLayer == "" {
-		winningLayer = "none"
-	}
-
-	fmt.Fprintf(w, "Host:         %s\n", hostTarget)
-	fmt.Fprintf(w, "SNI:          %s\n", sniTarget)
-	fmt.Fprintf(w, "CertVerify:   %s\n", certVerifyTarget)
-	fmt.Fprintf(w, "IgnoreExpiry: %s\n", ignoreStr)
-	fmt.Fprintf(w, "Layer:        %s\n", winningLayer)
 }
 
 func runPACExport(cmd *cobra.Command, args []string) error {

@@ -9,14 +9,20 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
-	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/sysproxy"
+)
+
+// Package-level seams for deterministic unit tests.
+var (
+	probeDNSFn      = diag.ProbeDNS
+	readTailLinesFn = readTailLines
 )
 
 var (
@@ -33,9 +39,9 @@ var testCmd = &cobra.Command{
 	Use:   "test <host>",
 	Short: "Run staged connectivity test (rules, DNS, SNI/TLS, cert)",
 	Long: `Run a 4-stage connectivity diagnostic for a target domain:
-  1. Built-in routing & SNI rule evaluation
+  1. Active layered routing, SNI, and exclusion rule evaluation
   2. Configured DNS upstream resolution
-  3. TCP dial & TLS handshake with effective SNI
+  3. TCP dial (direct or via configured upstream proxy) & TLS handshake with effective SNI
   4. Upstream certificate verification`,
 	Args:          cobra.ExactArgs(1),
 	SilenceUsage:  true,
@@ -71,22 +77,14 @@ func runTestCmd(cmd *cobra.Command, args []string) error {
 		target = fmt.Sprintf("%s:%d", target, testPortFlag)
 	}
 
-	cfg, _, err := loadAppConfig()
-	if err != nil {
-		cfgCopy := config.PreparsedDefaultConfig
-		cfg = &cfgCopy
-	}
-	r, err := rules.LoadRules()
-	if err != nil {
-		return fmt.Errorf("failed to load built-in rules: %w", err)
-	}
+	prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{loadRules: true})
 
 	timeout := time.Duration(testTimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = diag.DefaultDNSTimeout
 	}
 
-	res := diag.TestHost(cmd.Context(), target, cfg, r, diag.Options{
+	res := diag.TestHost(cmd.Context(), target, prof.cfg, prof.rules, diag.Options{
 		DNSTimeout:  timeout,
 		DialTimeout: timeout,
 		TLSTimeout:  timeout,
@@ -168,22 +166,51 @@ func renderHostTestResult(w io.Writer, res diag.HostTestResult) {
 }
 
 func runDoctorCmd(cmd *cobra.Command, args []string) error {
-	status := gatherStatus()
-
-	cfg := status.cfg
-	if cfg == nil {
-		cfgCopy := config.PreparsedDefaultConfig
-		cfg = &cfgCopy
-	}
+	prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{
+		loadRules:   true,
+		resolveLogs: true,
+	})
 
 	timeout := time.Duration(doctorTimeout) * time.Second
 	if timeout <= 0 {
 		timeout = diag.DefaultDNSTimeout
 	}
 
-	report := buildDoctorReport(cmd.Context(), status, cfg, readTailLines(status.logFile, 100), diag.Options{
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	opts := diag.Options{
 		DNSTimeout: timeout,
-	})
+	}
+
+	var (
+		status     statusView
+		recentLogs []string
+		dnsProbes  diag.DNSProbeSummary
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	go func() {
+		defer wg.Done()
+		status = gatherStatusFor(prof.cfg, prof.appDir, prof.configErr)
+	}()
+
+	go func() {
+		defer wg.Done()
+		recentLogs = collectRecentLogs(ctx, prof.logSource, 100)
+	}()
+
+	go func() {
+		defer wg.Done()
+		dnsProbes = probeDNSFn(ctx, prof.cfg, opts)
+	}()
+
+	wg.Wait()
+
+	report := buildDoctorReportWithRulesAndDNS(ctx, status, prof.cfg, prof.ruleMeta, recentLogs, &dnsProbes, opts)
 
 	var formatted string
 	if doctorJSONFlag {
@@ -217,6 +244,10 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 }
 
 func buildDoctorReport(ctx context.Context, v statusView, cfg *config.Config, recentLogs []string, opts diag.Options) diag.DiagnosticReport {
+	return buildDoctorReportWithRulesAndDNS(ctx, v, cfg, nil, recentLogs, nil, opts)
+}
+
+func buildDoctorReportWithRulesAndDNS(ctx context.Context, v statusView, cfg *config.Config, ruleMeta *diag.RuleLayerSummary, recentLogs []string, dnsProbes *diag.DNSProbeSummary, opts diag.Options) diag.DiagnosticReport {
 	trust := diag.TrustSummary{
 		CertExists: v.trustReport.CertExists,
 	}
@@ -268,7 +299,9 @@ func buildDoctorReport(ctx context.Context, v statusView, cfg *config.Config, re
 		PortOwner:      v.portOwner,
 		SystemProxySet: &sysProxy,
 		ServiceStatus:  svcStatus,
+		RuleLayers:     ruleMeta,
 		RecentLogs:     recentLogs,
+		DNSProbes:      dnsProbes,
 	}, opts)
 }
 
@@ -282,8 +315,25 @@ func readTailLines(path string, maxLines int) []string {
 	}
 	defer func() { _ = f.Close() }()
 
+	info, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	size := info.Size()
+	if size <= 0 {
+		return []string{}
+	}
+
+	start, err := findTailStartOffset(f, size, maxLines)
+	if err != nil {
+		return nil
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil
+	}
+
 	lines := make([]string, 0, maxLines)
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(io.LimitReader(f, size-start))
 	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 	for scanner.Scan() {
 		if len(lines) >= maxLines {

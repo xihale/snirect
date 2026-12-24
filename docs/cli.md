@@ -28,18 +28,18 @@ snirect update --check      # 检查新版本
 | :--- | :--- |
 | `snirect [run] [-s] [-p PORT] [-c FILE] [-l LEVEL] [-v]` | 前台运行代理（别名 `serve`；不带子命令直接运行 `snirect` 等价）。支持上述全部全局选项（`--set-proxy`、`--port`、`--config`、`--log-level`、`--verbose`） |
 | `snirect status` | 查看配置、端口占用、CA 信任、系统代理与后台服务状态 |
-| `snirect logs [-f\|--follow] [-n\|--lines N] [--level LEVEL] [--grep TEXT] [--since DURATION]` | 查看或实时跟踪服务日志（默认展示末尾 `100` 行，支持按最低日志级别 `--level`、不区分大小写关键字 `--grep` 与时间窗口/RFC3339 时间戳 `--since` 过滤；若配置了 `log.logfile` 则读该文件，否则 Linux 读 `journalctl --user -u snirect`，macOS/Windows 读默认服务日志文件） |
+| `snirect logs [-f\|--follow] [-n\|--lines N] [--level LEVEL] [--grep TEXT] [--since DURATION\|RFC3339]` | 查看或实时跟踪服务日志（默认展示末尾 `100` 行；支持 `--level`、`--grep`、`--since` 过滤；若配置了 `log.logfile` 则读该文件，否则 Linux 读 `journalctl --user -u snirect`，macOS/Windows 读默认服务日志文件） |
 | `snirect service install [-s\|--set-proxy] [--skip-cert-check]` | 注册并启动当前用户的后台自启服务（Linux `systemd --user` / macOS `LaunchAgent` / Windows `HKCU\...\Run`）。带 `-s` 时默认先校验系统根 CA 信任，传 `--skip-cert-check` 可跳过该检查 |
 | `snirect service uninstall` | 停止并移除后台服务（保留二进制与配置文件） |
-| `snirect service start \| stop \| restart \| status` | 启停、重启后台服务或查看服务状态 |
-| `snirect service logs [-f\|--follow] [-n\|--lines N] [--level LEVEL] [--grep TEXT] [--since DURATION]` | 等价于 `snirect logs`，查看、过滤或跟踪后台服务日志 |
+| `snirect service start \| stop \| restart \| reload \| status` | 启停、重启、重载规则（`reload`，向运行中的服务发送 SIGHUP）后台服务或查看服务状态 |
+| `snirect service logs [-f\|--follow] [-n\|--lines N] [--level LEVEL] [--grep TEXT] [--since DURATION\|RFC3339]` | 等价于 `snirect logs`，查看或跟踪后台服务日志 |
 | `snirect cert install [--firefox]` | 生成并安装根 CA 到系统信任库（系统有 `certutil` 时顺带写入 Chrome/Firefox NSS，传 `--firefox` 强制校验 Firefox 导入结果） |
 | `snirect cert uninstall [--firefox]` | 从系统信任库（及 Chrome/Firefox NSS）移除根 CA |
 | `snirect cert status` | 查看系统、Chrome NSS 与 Firefox 证书信任状态 |
-| `snirect proxy on [-m\|--mode pac\|global\|none]` | 手动开启系统代理，默认遵循 `server.proxy_mode`，可用 `--mode` 临时指定 `pac`、`global` 或 `none` |
+| `snirect proxy on [-m\|--mode pac\|global\|none] [--force]` | 手动开启系统代理，默认遵循 `server.proxy_mode`，可用 `--mode` 临时指定 `pac`、`global` 或 `none`；若 Snirect 未监听配置端口会拒绝开启，传 `--force` 可强制覆盖 |
 | `snirect proxy off \| status` | 关闭系统代理，或查看系统代理状态 |
 | `snirect proxy env [--shell SHELL] [--unset]` | 输出当前终端代理环境变量（支持 `sh`/`bash`/`zsh`/`fish`/`pwsh`/`powershell`/`cmd`，默认自动检测；传 `--unset` 输出清除命令）。POSIX：`eval "$(snirect proxy env)"`；Fish：`snirect proxy env --shell fish \| source`；PowerShell：`snirect proxy env --shell pwsh \| Invoke-Expression`；Windows CMD：`FOR /F "tokens=*" %i IN ('snirect proxy env --shell cmd') DO %i` |
-| `snirect config show \| path \| reset` | 查看生效配置、打印 `config.toml` 路径、重置默认 `config.toml`（PAC 动态生成；保留自定义 `pac.custom` 与证书） |
+| `snirect config show \| path \| reset [--yes]` | 查看生效配置、打印 `config.toml` 路径、重置默认 `config.toml`（PAC 动态生成；保留自定义 `pac.custom` 与证书；`--yes` 跳过确认提示） |
 | `snirect rules list` | 打印当前生效的分层规则表（内置、上游缓存、本地自定义与排除） |
 | `snirect rules match <host> [--probe]` | 测试单个域名命中的 IP、SNI 改写与证书策略；传 `--probe` 追加实时 TCP/TLS 与证书探测 |
 | `snirect rules update [--check] [--reset]` | 从上游 Cealing-Host 源拉取并校验规则写入本地缓存；`--check` 仅检查不写入，`--reset` 删除上游缓存并恢复内置默认规则 |
