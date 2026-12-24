@@ -2,19 +2,14 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
+	"github.com/xihale/snirect/internal/mobilebridge"
 	ruleslib "github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/update"
 )
-
-const androidUpstreamCacheFile = "rules_upstream.json"
 
 // RuleSyncInfo is the gomobile-facing summary returned by SyncUpstreamRules.
 type RuleSyncInfo struct {
@@ -24,51 +19,23 @@ type RuleSyncInfo struct {
 	Changed    bool
 }
 
-type ruleReloadPayload struct {
-	CustomRulesPath *string  `json:"custom_rules_path,omitempty"`
-	CustomRulesJSON *string  `json:"custom_rules_json,omitempty"`
-	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
-}
-
 // newAndroidRuleSyncClient is overridden in unit tests to inject a mock transport.
 var newAndroidRuleSyncClient = func(r *ruleslib.Rules, dialer *net.Dialer) *update.RuleSyncClient {
 	return update.NewRuleSyncClient(r, dialer)
 }
 
-func getUpstreamCachePath() string {
-	appState.mu.Lock()
-	dir := appState.dataDir
-	appState.mu.Unlock()
-	if dir == "" {
-		return androidUpstreamCacheFile
-	}
-	return filepath.Join(dir, androidUpstreamCacheFile)
-}
-
-func resolveAndroidRulePath(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" || filepath.IsAbs(p) {
-		return p
-	}
-	appState.mu.Lock()
-	dir := appState.dataDir
-	appState.mu.Unlock()
-	if dir == "" {
-		return p
-	}
-	return filepath.Join(dir, p)
-}
-
 func loadAndroidRules(cfg *Config) (*ruleslib.Rules, error) {
-	opts := ruleslib.LoadOptions{
-		UpstreamCachePath: getUpstreamCachePath(),
-	}
+	appState.mu.Lock()
+	dir := appState.dataDir
+	appState.mu.Unlock()
+	var customPath, customJSON string
+	var excludes []string
 	if cfg != nil {
-		opts.CustomFilePath = resolveAndroidRulePath(cfg.CustomRulesPath)
-		opts.CustomJSON = cfg.CustomRulesJSON
-		opts.Exclude = cfg.ExcludeDomains
+		customPath = cfg.CustomRulesPath
+		customJSON = cfg.CustomRulesJSON
+		excludes = cfg.ExcludeDomains
 	}
-	return ruleslib.LoadLayered(opts)
+	return ruleslib.LoadLayered(mobilebridge.BuildRuleLoadOptions(dir, customPath, customJSON, excludes))
 }
 
 // ReloadRules validates and atomically hot-reloads the active engine's layered
@@ -82,48 +49,29 @@ func loadAndroidRules(cfg *Config) (*ruleslib.Rules, error) {
 // cache. If validation fails, the previously active ruleset is left untouched.
 func ReloadRules(configJSON string) error {
 	appState.mu.Lock()
-	customPath := appState.customRulesPath
-	customJSON := appState.customRulesJSON
-	excludes := append([]string(nil), appState.excludeDomains...)
+	dataDir := appState.dataDir
+	current := mobilebridge.RuleState{
+		CustomRulesPath: appState.customRulesPath,
+		CustomRulesJSON: appState.customRulesJSON,
+		ExcludeDomains:  append([]string(nil), appState.excludeDomains...),
+	}
 	activeRules := appState.engine.rules
 	appState.mu.Unlock()
 
-	if trimmed := strings.TrimSpace(configJSON); trimmed != "" {
-		var payload ruleReloadPayload
-		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
-			return fmt.Errorf("invalid reload rules JSON: %w", err)
-		}
-		if payload.CustomRulesPath != nil {
-			customPath = *payload.CustomRulesPath
-		}
-		if payload.CustomRulesJSON != nil {
-			customJSON = *payload.CustomRulesJSON
-		}
-		if payload.ExcludeDomains != nil {
-			excludes = append([]string(nil), payload.ExcludeDomains...)
-		}
-	}
-
-	opts := ruleslib.LoadOptions{
-		UpstreamCachePath: getUpstreamCachePath(),
-		CustomFilePath:    resolveAndroidRulePath(customPath),
-		CustomJSON:        customJSON,
-		Exclude:           excludes,
-	}
-
-	next, err := ruleslib.LoadLayered(opts)
+	res, err := mobilebridge.ReloadRules(mobilebridge.ReloadRulesInput{
+		DataDir:     dataDir,
+		ConfigJSON:  configJSON,
+		Current:     current,
+		ActiveRules: activeRules,
+	})
 	if err != nil {
 		return err
 	}
 
-	if activeRules != nil {
-		activeRules.Reload(next)
-	}
-
 	appState.mu.Lock()
-	appState.customRulesPath = customPath
-	appState.customRulesJSON = customJSON
-	appState.excludeDomains = excludes
+	appState.customRulesPath = res.State.CustomRulesPath
+	appState.customRulesJSON = res.State.CustomRulesJSON
+	appState.excludeDomains = res.State.ExcludeDomains
 	appState.mu.Unlock()
 
 	LogInfo("CORE: Rules reloaded")
@@ -137,26 +85,27 @@ func ReloadRules(configJSON string) error {
 // urlsJSON is an optional JSON array of URLs; pass "" to use the configured
 // rule_update_urls or the default GitHub + mirror list.
 func SyncUpstreamRules(urlsJSON string) (*RuleSyncInfo, error) {
-	var urls []string
-	if trimmed := strings.TrimSpace(urlsJSON); trimmed != "" {
-		if err := json.Unmarshal([]byte(trimmed), &urls); err != nil {
-			return nil, fmt.Errorf("invalid rule URLs JSON: %w", err)
-		}
+	urls, err := mobilebridge.ParseRuleURLs(urlsJSON)
+	if err != nil {
+		return nil, err
 	}
 
 	appState.mu.Lock()
+	dataDir := appState.dataDir
 	activeRules := appState.engine.rules
 	bypass := appState.engine.bypassDialer
-	if len(urls) == 0 {
-		urls = append([]string(nil), appState.ruleUpdateURLs...)
-	}
+	fallbackURLs := append([]string(nil), appState.ruleUpdateURLs...)
 	appState.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	client := newAndroidRuleSyncClient(activeRules, bypass)
-	res, err := client.SyncToFile(ctx, urls, getUpstreamCachePath(), false)
+	res, err := mobilebridge.SyncUpstreamRules(context.Background(), mobilebridge.SyncUpstreamRulesInput{
+		DataDir:      dataDir,
+		URLs:         urls,
+		FallbackURLs: fallbackURLs,
+		Timeout:      60 * time.Second,
+		ActiveRules:  activeRules,
+		Dialer:       bypass,
+		NewClient:    newAndroidRuleSyncClient,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -177,8 +126,10 @@ func SyncUpstreamRules(urlsJSON string) (*RuleSyncInfo, error) {
 // ResetUpstreamRules deletes the cached upstream rules snapshot and reloads the
 // active ruleset back to built-in defaults plus any local custom overlay.
 func ResetUpstreamRules() error {
-	cachePath := getUpstreamCachePath()
-	if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
+	appState.mu.Lock()
+	dataDir := appState.dataDir
+	appState.mu.Unlock()
+	if err := mobilebridge.ResetUpstreamRulesCache(dataDir); err != nil {
 		return fmt.Errorf("remove upstream rules cache: %w", err)
 	}
 	return ReloadRules("")

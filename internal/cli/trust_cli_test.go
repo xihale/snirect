@@ -13,7 +13,7 @@ import (
 	"github.com/xihale/snirect/internal/sysproxy"
 )
 
-func resetCLISeams(t *testing.T) {
+func resetCLISeams(t testing.TB) {
 	t.Helper()
 	origSetupCA := setupCAFn
 	origLoadCfg := loadAppConfigFn

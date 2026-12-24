@@ -652,6 +652,76 @@ func TestEnsureConfig_MigratesUserModifiedLegacyPAC(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_StrictValidation(t *testing.T) {
+	t.Run("server.port range", func(t *testing.T) {
+		for _, valid := range []string{"[server]\nport = 1\n", "[server]\nport = 7654\n", "[server]\nport = 65535\n"} {
+			if _, err := LoadConfig(writeTempConfig(t, valid)); err != nil {
+				t.Fatalf("expected valid port config %q to succeed, got %v", valid, err)
+			}
+		}
+		for _, invalid := range []string{"[server]\nport = 0\n", "[server]\nport = -1\n", "[server]\nport = 65536\n"} {
+			_, err := LoadConfig(writeTempConfig(t, invalid))
+			if err == nil {
+				t.Fatalf("expected error for invalid port config %q", invalid)
+			}
+			if !strings.Contains(err.Error(), "server.port") {
+				t.Fatalf("error %q should mention server.port", err.Error())
+			}
+		}
+	})
+
+	t.Run("ca_install values", func(t *testing.T) {
+		for _, valid := range []string{`ca_install = ""`, `ca_install = "auto"`, `ca_install = "always"`, `ca_install = "never"`} {
+			if _, err := LoadConfig(writeTempConfig(t, valid+"\n")); err != nil {
+				t.Fatalf("expected valid ca_install %q to succeed, got %v", valid, err)
+			}
+		}
+		for _, invalid := range []string{`ca_install = "true"`, `ca_install = "manual"`, `ca_install = "AUTO"`} {
+			_, err := LoadConfig(writeTempConfig(t, invalid+"\n"))
+			if err == nil {
+				t.Fatalf("expected error for invalid %q", invalid)
+			}
+			if !strings.Contains(err.Error(), "ca_install") {
+				t.Fatalf("error %q should mention ca_install", err.Error())
+			}
+		}
+	})
+
+	t.Run("log.loglevel case-insensitive values", func(t *testing.T) {
+		for _, valid := range []string{"", "debug", "DEBUG", "info", "INFO", "warn", "Warn", "error", "ERROR"} {
+			toml := "[log]\nloglevel = \"" + valid + "\"\n"
+			if _, err := LoadConfig(writeTempConfig(t, toml)); err != nil {
+				t.Fatalf("expected valid loglevel %q to succeed, got %v", valid, err)
+			}
+		}
+		for _, invalid := range []string{"trace", "verbose", "warning", "fatal"} {
+			toml := "[log]\nloglevel = \"" + invalid + "\"\n"
+			_, err := LoadConfig(writeTempConfig(t, toml))
+			if err == nil {
+				t.Fatalf("expected error for invalid loglevel %q", invalid)
+			}
+			if !strings.Contains(err.Error(), "log.loglevel") {
+				t.Fatalf("error %q should mention log.loglevel", err.Error())
+			}
+		}
+	})
+
+	t.Run("timeout.dial and timeout.dns non-negative", func(t *testing.T) {
+		if _, err := LoadConfig(writeTempConfig(t, "[timeout]\ndial = 0\ndns = 0\n")); err != nil {
+			t.Fatalf("expected zero timeouts to be accepted, got %v", err)
+		}
+		if _, err := LoadConfig(writeTempConfig(t, "[timeout]\ndial = 15\ndns = 3\n")); err != nil {
+			t.Fatalf("expected positive timeouts to be accepted, got %v", err)
+		}
+		if _, err := LoadConfig(writeTempConfig(t, "[timeout]\ndial = -1\n")); err == nil || !strings.Contains(err.Error(), "timeout.dial") {
+			t.Fatalf("expected timeout.dial error for negative value, got %v", err)
+		}
+		if _, err := LoadConfig(writeTempConfig(t, "[timeout]\ndns = -5\n")); err == nil || !strings.Contains(err.Error(), "timeout.dns") {
+			t.Fatalf("expected timeout.dns error for negative value, got %v", err)
+		}
+	})
+}
+
 func TestResetConfig_CustomPathPreservesDefaultAndCustomPAC(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", tmp)
