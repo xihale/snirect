@@ -55,6 +55,9 @@ class ConfigRepositoryTest {
         repository.setAutoExcludedPackages(emptySet())
         repository.setBypassLan(true)
         repository.setIpv6Mode(ConfigRepository.IPV6_MODE_EXCLUDE_V6)
+        repository.setRunMode(ConfigRepository.MODE_VPN)
+        repository.setProxyHost(ConfigRepository.DEFAULT_PROXY_HOST)
+        repository.setProxyPort(ConfigRepository.DEFAULT_PROXY_PORT)
 
         assertFalse(VpnStatusManager.hasPendingChanges.value)
     }
@@ -108,6 +111,27 @@ class ConfigRepositoryTest {
         assertTrue(VpnStatusManager.hasPendingChanges.value)
         VpnStatusManager.clearPendingChanges()
         repository.setBypassLan(false)
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+
+        repository.setRunMode(ConfigRepository.MODE_PROXY)
+        assertEquals(ConfigRepository.MODE_PROXY, repository.runMode.first())
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+        VpnStatusManager.clearPendingChanges()
+        repository.setRunMode(ConfigRepository.MODE_PROXY)
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+
+        repository.setProxyHost("0.0.0.0")
+        assertEquals("0.0.0.0", repository.proxyHost.first())
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+        VpnStatusManager.clearPendingChanges()
+        repository.setProxyHost("0.0.0.0")
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+
+        repository.setProxyPort(8888)
+        assertEquals(8888, repository.proxyPort.first())
+        assertTrue(VpnStatusManager.hasPendingChanges.value)
+        VpnStatusManager.clearPendingChanges()
+        repository.setProxyPort(8888)
         assertFalse(VpnStatusManager.hasPendingChanges.value)
     }
 

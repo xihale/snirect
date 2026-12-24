@@ -34,6 +34,7 @@ import com.xihale.snirect.R
 import com.xihale.snirect.data.model.LogEntry
 import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.service.SnirectServiceController
 import com.xihale.snirect.service.SnirectVpnService
 import com.xihale.snirect.service.VpnStatusManager
 import com.xihale.snirect.service.VpnUiState
@@ -324,7 +325,12 @@ class MainViewModel(
                             return@launch
                         }
                     }
-                    prepareVpn(context)
+                    val runMode = repository.runMode.first()
+                    if (SnirectServiceController.isProxyMode(runMode)) {
+                        startProxy(context)
+                    } else {
+                        prepareVpn(context)
+                    }
                 }
             }
         }
@@ -363,21 +369,27 @@ class MainViewModel(
     }
 
     fun startVpn(context: Context) {
-        val intent = Intent(context, SnirectVpnService::class.java).apply {
-            action = SnirectVpnService.ACTION_START
-        }
-        // Plain started service: the app is in the foreground here, and no
-        // notification/status-bar presence is wanted for the VPN session.
-        context.startService(intent)
-        VpnStatusManager.onStarting()
+        SnirectServiceController.startServiceForMode(context, ConfigRepository.MODE_VPN)
+        VpnStatusManager.onStarting(ConfigRepository.MODE_VPN)
+    }
+
+    fun startProxy(context: Context) {
+        SnirectServiceController.startServiceForMode(context, ConfigRepository.MODE_PROXY)
+        VpnStatusManager.onStarting(ConfigRepository.MODE_PROXY)
     }
 
     private fun stopVpn(context: Context) {
-        val intent = Intent(context, SnirectVpnService::class.java).apply {
-            action = SnirectVpnService.ACTION_STOP
+        val activeMode = VpnStatusManager.activeMode.value
+        if (activeMode != null) {
+            SnirectServiceController.stopServiceForMode(context, activeMode)
+            VpnStatusManager.onStopping()
+        } else {
+            VpnStatusManager.onStopping()
+            viewModelScope.launch {
+                val savedMode = repository.runMode.first()
+                SnirectServiceController.stopServiceForMode(context, savedMode)
+            }
         }
-        context.startService(intent)
-        VpnStatusManager.onStopping()
     }
 }
 

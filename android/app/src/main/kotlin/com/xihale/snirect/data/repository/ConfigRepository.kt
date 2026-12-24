@@ -39,9 +39,17 @@ class ConfigRepository(
         val KEY_AUTO_UPDATE_CHECK = booleanPreferencesKey("auto_update_check")
         val KEY_UPDATE_CHECK_INTERVAL = intPreferencesKey("update_check_interval")
         val KEY_LAST_UPDATE_CHECK = longPreferencesKey("last_update_check")
+        val KEY_RUN_MODE = stringPreferencesKey("run_mode")
+        val KEY_PROXY_HOST = stringPreferencesKey("proxy_host")
+        val KEY_PROXY_PORT = intPreferencesKey("proxy_port")
         // Legacy keys, read once to migrate into KEY_IPV6_MODE.
         val KEY_ENABLE_IPV6 = booleanPreferencesKey("enable_ipv6")
         val KEY_BLOCK_IPV6 = booleanPreferencesKey("block_ipv6")
+
+        const val MODE_VPN = "vpn"
+        const val MODE_PROXY = "proxy"
+        const val DEFAULT_PROXY_HOST = "127.0.0.1"
+        const val DEFAULT_PROXY_PORT = 8080
 
         const val FILTER_MODE_NONE = 0
         const val FILTER_MODE_WHITELIST = 1
@@ -104,6 +112,16 @@ class ConfigRepository(
     val updateCheckInterval: Flow<Int> =
         context.dataStore.data.map { it[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY }
     val lastUpdateCheck: Flow<Long> = context.dataStore.data.map { it[KEY_LAST_UPDATE_CHECK] ?: 0L }
+    val runMode: Flow<String> = context.dataStore.data.map { prefs ->
+        when (prefs[KEY_RUN_MODE]) {
+            MODE_PROXY -> MODE_PROXY
+            else -> MODE_VPN
+        }
+    }
+    val proxyHost: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[KEY_PROXY_HOST]?.takeIf { it.isNotBlank() } ?: DEFAULT_PROXY_HOST
+    }
+    val proxyPort: Flow<Int> = context.dataStore.data.map { it[KEY_PROXY_PORT] ?: DEFAULT_PROXY_PORT }
 
     val ipv6Mode: Flow<Int> = context.dataStore.data.map { prefs ->
         prefs[KEY_IPV6_MODE] ?: when {
@@ -187,6 +205,17 @@ class ConfigRepository(
 
     suspend fun setBypassLan(enable: Boolean) =
         updatePreference(KEY_BYPASS_LAN, true, enable)
+
+    suspend fun setRunMode(mode: String) {
+        val normalized = if (mode == MODE_PROXY) MODE_PROXY else MODE_VPN
+        updatePreference(KEY_RUN_MODE, MODE_VPN, normalized)
+    }
+
+    suspend fun setProxyHost(host: String) =
+        updatePreference(KEY_PROXY_HOST, DEFAULT_PROXY_HOST, host.trim())
+
+    suspend fun setProxyPort(port: Int) =
+        updatePreference(KEY_PROXY_PORT, DEFAULT_PROXY_PORT, port)
 
     suspend fun setAutoUpdateCheck(enable: Boolean) = context.dataStore.edit { it[KEY_AUTO_UPDATE_CHECK] = enable }
     suspend fun setUpdateCheckInterval(mode: Int) = context.dataStore.edit { it[KEY_UPDATE_CHECK_INTERVAL] = mode }
@@ -285,6 +314,18 @@ class ConfigRepository(
                     if (before.bypassLan != next) vpnChanged = true
                     prefs[KEY_BYPASS_LAN] = next
                 }
+                g.runMode?.let { next ->
+                    if (before.runMode != next) vpnChanged = true
+                    prefs[KEY_RUN_MODE] = next
+                }
+                g.proxyHost?.let { next ->
+                    if (before.proxyHost != next) vpnChanged = true
+                    prefs[KEY_PROXY_HOST] = next
+                }
+                g.proxyPort?.let { next ->
+                    if (before.proxyPort != next) vpnChanged = true
+                    prefs[KEY_PROXY_PORT] = next
+                }
                 g.activateOnStartup?.let { prefs[KEY_ACTIVATE_ON_STARTUP] = it }
                 g.activateOnBoot?.let { prefs[KEY_ACTIVATE_ON_BOOT] = it }
                 g.skipCertCheck?.let { prefs[KEY_SKIP_CERT_CHECK] = it }
@@ -340,7 +381,10 @@ class ConfigRepository(
                 before.whitelistPackages.isNotEmpty() ||
                 before.autoExcludedPackages.isNotEmpty() ||
                 before.bypassLan != true ||
-                before.ipv6Mode != IPV6_MODE_EXCLUDE_V6
+                before.ipv6Mode != IPV6_MODE_EXCLUDE_V6 ||
+                before.runMode != MODE_VPN ||
+                before.proxyHost != DEFAULT_PROXY_HOST ||
+                before.proxyPort != DEFAULT_PROXY_PORT
 
             prefs -= KEY_NAMESERVERS
             prefs -= KEY_BOOTSTRAP_DNS
@@ -359,6 +403,9 @@ class ConfigRepository(
             prefs -= KEY_IPV6_MODE
             prefs -= KEY_AUTO_UPDATE_CHECK
             prefs -= KEY_UPDATE_CHECK_INTERVAL
+            prefs -= KEY_RUN_MODE
+            prefs -= KEY_PROXY_HOST
+            prefs -= KEY_PROXY_PORT
             prefs -= KEY_ENABLE_IPV6
             prefs -= KEY_BLOCK_IPV6
         }
@@ -391,6 +438,12 @@ class ConfigRepository(
             ipv6Mode = effectiveIpv6Mode,
             autoUpdateCheck = prefs[KEY_AUTO_UPDATE_CHECK] ?: true,
             updateCheckInterval = prefs[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY,
+            runMode = when (prefs[KEY_RUN_MODE]) {
+                MODE_PROXY -> MODE_PROXY
+                else -> MODE_VPN
+            },
+            proxyHost = prefs[KEY_PROXY_HOST]?.takeIf { it.isNotBlank() } ?: DEFAULT_PROXY_HOST,
+            proxyPort = prefs[KEY_PROXY_PORT] ?: DEFAULT_PROXY_PORT,
         )
     }
 }

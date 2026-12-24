@@ -1,6 +1,10 @@
 package com.xihale.snirect.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -11,6 +15,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -21,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
@@ -51,6 +57,7 @@ import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.ui.theme.pressScale
 import com.xihale.snirect.util.AppLogger
+import com.xihale.snirect.util.SettingsValidator
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import java.util.Locale
@@ -210,6 +217,10 @@ fun HomeScreen(
         ) {
             val vpnUiState = viewModel.vpnUiState
             val sessionStartElapsedMs by VpnStatusManager.sessionStartElapsedMs.collectAsState()
+            val activeMode by VpnStatusManager.activeMode.collectAsState()
+            val savedRunMode by repository.runMode.collectAsState(initial = ConfigRepository.MODE_VPN)
+            val proxyHost by repository.proxyHost.collectAsState(initial = ConfigRepository.DEFAULT_PROXY_HOST)
+            val proxyPort by repository.proxyPort.collectAsState(initial = ConfigRepository.DEFAULT_PROXY_PORT)
             val filterMode by repository.filterMode.collectAsState(initial = ConfigRepository.FILTER_MODE_NONE)
             val whitelistPackages by repository.whitelistPackages.collectAsState(initial = emptySet())
             val autoExcludedPackages by repository.autoExcludedPackages.collectAsState(initial = emptySet())
@@ -261,12 +272,26 @@ fun HomeScreen(
                 )
             }
 
-            // 1c. Compact status summary card: live uptime & active filter mode
+            // 1c. Compact status summary card: active mode, live uptime, and proxy endpoint / filter mode
+            val effectiveMode = activeMode ?: savedRunMode
+            val proxyEndpoint = SettingsValidator.formatProxyEndpoint(proxyHost, proxyPort)
+            val proxyCopiedToast = stringResource(R.string.toast_proxy_address_copied, proxyEndpoint)
             HomeStatusSummaryCard(
+                runMode = effectiveMode,
+                proxyEndpoint = proxyEndpoint,
                 uptimeElapsedMs = uptimeElapsedMs,
                 filterMode = filterMode,
                 whitelistPackages = whitelistPackages,
-                autoExcludedPackages = autoExcludedPackages
+                autoExcludedPackages = autoExcludedPackages,
+                onCopyProxyEndpoint = { endpoint ->
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("Snirect Proxy", endpoint))
+                    Toast.makeText(
+                        context,
+                        proxyCopiedToast,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             )
 
             // 2. Secondary Card: CA Certificate Status
@@ -591,11 +616,20 @@ private fun CaCertificateCard(
 
 @Composable
 private fun HomeStatusSummaryCard(
+    runMode: String,
+    proxyEndpoint: String,
     uptimeElapsedMs: Long?,
     filterMode: Int,
     whitelistPackages: Set<String>,
-    autoExcludedPackages: Set<String>
+    autoExcludedPackages: Set<String>,
+    onCopyProxyEndpoint: (String) -> Unit
 ) {
+    val isProxyMode = runMode == ConfigRepository.MODE_PROXY
+    val modeLabel = if (isProxyMode) {
+        stringResource(R.string.option_mode_proxy)
+    } else {
+        stringResource(R.string.option_mode_vpn)
+    }
     val uptimeText = uptimeElapsedMs?.let(::formatSessionUptime) ?: "—"
     val baseFilterSummary = when (filterMode) {
         ConfigRepository.FILTER_MODE_WHITELIST -> stringResource(
@@ -631,6 +665,26 @@ private fun HomeStatusSummaryCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
+                    text = stringResource(R.string.home_status_mode),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = modeLabel,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
                     text = stringResource(R.string.home_status_uptime),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -649,26 +703,58 @@ private fun HomeStatusSummaryCard(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = stringResource(R.string.home_status_filter_mode),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = filterSummary,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    textAlign = TextAlign.End,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+            if (isProxyMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onCopyProxyEndpoint(proxyEndpoint) },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.home_status_proxy_address),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = proxyEndpoint,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        imageVector = Icons.Outlined.ContentCopy,
+                        contentDescription = stringResource(R.string.action_copy_proxy_address),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.home_status_filter_mode),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = filterSummary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
     }

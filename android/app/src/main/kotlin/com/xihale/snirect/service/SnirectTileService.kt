@@ -27,6 +27,9 @@ class SnirectTileService : TileService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var statusCollectorJob: Job? = null
+    private var modeCollectorJob: Job? = null
+    @Volatile
+    private var savedRunMode: String = ConfigRepository.MODE_VPN
 
     override fun onCreate() {
         super.onCreate()
@@ -42,12 +45,18 @@ class SnirectTileService : TileService() {
         statusCollectorJob = VpnStatusManager.uiState
             .onEach { refreshTile() }
             .launchIn(serviceScope)
+        modeCollectorJob?.cancel()
+        modeCollectorJob = ConfigRepository(applicationContext).runMode
+            .onEach { savedRunMode = it }
+            .launchIn(serviceScope)
         refreshTile()
     }
 
     override fun onStopListening() {
         statusCollectorJob?.cancel()
         statusCollectorJob = null
+        modeCollectorJob?.cancel()
+        modeCollectorJob = null
         super.onStopListening()
     }
 
@@ -79,32 +88,36 @@ class SnirectTileService : TileService() {
     }
 
     private fun stopFromTile() {
+        val stopMode = SnirectServiceController.resolveStopMode(savedRunMode)
         VpnStatusManager.onStopping()
         refreshTile()
-        sendServiceAction(SnirectVpnService.ACTION_STOP)
+        sendServiceStop(stopMode)
     }
 
     private fun startFromTile() {
-        val prepare = VpnService.prepare(this)
-        if (prepare != null) {
-            // Consent has to run in an activity; after grant, MainActivity
-            // continues the start. The tile itself cannot collect the result.
-            collapseToActivity(
-                Intent(this, MainActivity::class.java).apply {
-                    action = Intent.ACTION_MAIN
-                    addCategory(Intent.CATEGORY_LAUNCHER)
-                    putExtra(MainActivity.EXTRA_START_FROM_TILE, true)
-                }
-            )
-            return
+        val mode = savedRunMode
+        if (!SnirectServiceController.isProxyMode(mode)) {
+            val prepare = VpnService.prepare(this)
+            if (prepare != null) {
+                // Consent has to run in an activity; after grant, MainActivity
+                // continues the start. The tile itself cannot collect the result.
+                collapseToActivity(
+                    Intent(this, MainActivity::class.java).apply {
+                        action = Intent.ACTION_MAIN
+                        addCategory(Intent.CATEGORY_LAUNCHER)
+                        putExtra(MainActivity.EXTRA_START_FROM_TILE, true)
+                    }
+                )
+                return
+            }
         }
 
-        VpnStatusManager.onStarting()
+        VpnStatusManager.onStarting(mode)
         refreshTile()
         // Must stay inside onClick/unlockAndRun. startService after a
         // suspend (cert scan, DataStore) is already in the cached state
         // and Android rejects it — the tile then "does nothing".
-        if (!sendServiceAction(SnirectVpnService.ACTION_START)) {
+        if (!sendServiceStart(mode)) {
             VpnStatusManager.onDisconnected()
             refreshTile()
             return
@@ -127,23 +140,33 @@ class SnirectTileService : TileService() {
         }
     }
 
-    private fun sendServiceAction(action: String): Boolean {
-        val intent = Intent(this, SnirectVpnService::class.java).apply {
-            this.action = action
-        }
-        return try {
-            startService(intent)
+    private fun sendServiceStart(mode: String): Boolean =
+        try {
+            SnirectServiceController.startServiceForMode(this, mode)
             true
         } catch (e: Exception) {
-            AppLogger.e("Tile: startService($action) failed", e)
+            AppLogger.e("Tile: startService($mode) failed", e)
             Toast.makeText(
                 applicationContext,
-                getString(R.string.toast_error, e.message ?: action),
+                getString(R.string.toast_error, e.message ?: mode),
                 Toast.LENGTH_SHORT
             ).show()
             false
         }
-    }
+
+    private fun sendServiceStop(mode: String): Boolean =
+        try {
+            SnirectServiceController.stopServiceForMode(this, mode)
+            true
+        } catch (e: Exception) {
+            AppLogger.e("Tile: stopService($mode) failed", e)
+            Toast.makeText(
+                applicationContext,
+                getString(R.string.toast_error, e.message ?: mode),
+                Toast.LENGTH_SHORT
+            ).show()
+            false
+        }
 
     private fun collapseToActivity(intent: Intent) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

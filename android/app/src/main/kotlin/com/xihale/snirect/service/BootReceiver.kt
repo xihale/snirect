@@ -48,13 +48,9 @@ class BootReceiver : BroadcastReceiver() {
                         return@launch
                     }
 
-                    AppLogger.i("BootReceiver: Auto-starting VPN service")
-                    val vpnIntent = Intent(context, SnirectVpnService::class.java).apply {
-                        action = SnirectVpnService.ACTION_START
-                    }
-                    // A running broadcast receiver keeps the app active, so a
-                    // plain startService is permitted here.
-                    context.startService(vpnIntent)
+                    val runMode = repository.runMode.first()
+                    AppLogger.i("BootReceiver: Auto-starting service in mode=$runMode")
+                    SnirectServiceController.startServiceForMode(context, runMode)
                 } else {
                     AppLogger.i("BootReceiver: Auto-start on boot is disabled")
                 }

@@ -50,6 +50,9 @@ class ConfigRepositoryBackupTest {
         repository.setWhitelistPackages(setOf("com.example.one", "com.example.two"))
         repository.setAutoBlacklistEnabled(true)
         repository.setAutoExcludedPackages(setOf("com.pinned.app"))
+        repository.setRunMode(ConfigRepository.MODE_PROXY)
+        repository.setProxyHost("0.0.0.0")
+        repository.setProxyPort(9090)
         repository.setLanguage("en")
         repository.setLastUpdateCheck(123456789L)
 
@@ -60,6 +63,9 @@ class ConfigRepositoryBackupTest {
         assertEquals(1500, repository.mtu.first())
         assertEquals(ConfigRepository.FILTER_MODE_NONE, repository.filterMode.first())
         assertTrue(repository.whitelistPackages.first().isEmpty())
+        assertEquals(ConfigRepository.MODE_VPN, repository.runMode.first())
+        assertEquals(ConfigRepository.DEFAULT_PROXY_HOST, repository.proxyHost.first())
+        assertEquals(ConfigRepository.DEFAULT_PROXY_PORT, repository.proxyPort.first())
         assertEquals(123456789L, repository.lastUpdateCheck.first())
 
         VpnStatusManager.onRunning()
@@ -82,6 +88,9 @@ class ConfigRepositoryBackupTest {
         assertEquals(setOf("com.example.one", "com.example.two"), repository.whitelistPackages.first())
         assertEquals(true, repository.autoBlacklistEnabled.first())
         assertEquals(setOf("com.pinned.app"), repository.autoExcludedPackages.first())
+        assertEquals(ConfigRepository.MODE_PROXY, repository.runMode.first())
+        assertEquals("0.0.0.0", repository.proxyHost.first())
+        assertEquals(9090, repository.proxyPort.first())
         assertEquals("en", repository.language.first())
     }
 

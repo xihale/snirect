@@ -10,6 +10,8 @@ import java.net.URI
 object SettingsValidator {
     const val MIN_MTU = 1280
     const val MAX_MTU = 9000
+    const val MIN_PROXY_PORT = 1
+    const val MAX_PROXY_PORT = 65535
 
     private val SUPPORTED_SCHEMES = setOf("https", "tls", "udp")
     private val HOSTNAME_LABEL_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
@@ -17,6 +19,16 @@ object SettingsValidator {
     sealed interface MtuValidationResult {
         data class Valid(val value: Int) : MtuValidationResult
         data object OutOfRange : MtuValidationResult
+    }
+
+    sealed interface ProxyHostValidationResult {
+        data class Valid(val normalized: String) : ProxyHostValidationResult
+        data object Invalid : ProxyHostValidationResult
+    }
+
+    sealed interface ProxyPortValidationResult {
+        data class Valid(val value: Int) : ProxyPortValidationResult
+        data object OutOfRange : ProxyPortValidationResult
     }
 
     sealed interface UpstreamDnsValidationResult {
@@ -37,6 +49,42 @@ object SettingsValidator {
             MtuValidationResult.Valid(parsed)
         } else {
             MtuValidationResult.OutOfRange
+        }
+    }
+
+    fun validateProxyHost(input: String): ProxyHostValidationResult {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) {
+            return ProxyHostValidationResult.Invalid
+        }
+        val unbracketed = if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length > 2) {
+            trimmed.substring(1, trimmed.length - 1)
+        } else {
+            trimmed
+        }
+        return when {
+            isValidIpv4(unbracketed) -> ProxyHostValidationResult.Valid(unbracketed)
+            isValidIpv6(unbracketed) -> ProxyHostValidationResult.Valid(unbracketed)
+            unbracketed.equals("localhost", ignoreCase = true) -> ProxyHostValidationResult.Valid("localhost")
+            else -> ProxyHostValidationResult.Invalid
+        }
+    }
+
+    fun validateProxyPort(input: String): ProxyPortValidationResult {
+        val parsed = input.trim().toIntOrNull() ?: return ProxyPortValidationResult.OutOfRange
+        return if (parsed in MIN_PROXY_PORT..MAX_PROXY_PORT) {
+            ProxyPortValidationResult.Valid(parsed)
+        } else {
+            ProxyPortValidationResult.OutOfRange
+        }
+    }
+
+    fun formatProxyEndpoint(host: String, port: Int): String {
+        val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
+        return if (cleanHost.contains(':')) {
+            "[$cleanHost]:$port"
+        } else {
+            "$cleanHost:$port"
         }
     }
 

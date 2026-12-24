@@ -1,6 +1,7 @@
 package com.xihale.snirect.ui.components
 
 import android.content.Intent
+import android.net.VpnService
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -33,10 +34,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
-import com.xihale.snirect.service.SnirectVpnService
+import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.service.SnirectServiceController
 import com.xihale.snirect.service.VpnStatusManager
 import com.xihale.snirect.service.VpnUiState
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectOnWarning
 import com.xihale.snirect.ui.theme.SnirectWarning
@@ -281,6 +287,7 @@ fun PendingVpnRestartBanner(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val uiState by VpnStatusManager.uiState.collectAsState()
     val isRunning = uiState is VpnUiState.Running
     val hasPendingChanges by VpnStatusManager.hasPendingChanges.collectAsState()
@@ -322,10 +329,40 @@ fun PendingVpnRestartBanner(
                 )
                 Button(
                     onClick = {
-                        val intent = Intent(context, SnirectVpnService::class.java).apply {
-                            action = SnirectVpnService.ACTION_RESTART
+                        scope.launch {
+                            val savedMode = ConfigRepository(context.applicationContext).runMode.first()
+                            val activeMode = VpnStatusManager.activeMode.value
+                            if (activeMode == null || activeMode == savedMode) {
+                                SnirectServiceController.restartServiceForMode(context, savedMode)
+                            } else {
+                                // Switching between VPN and Proxy while running: stop the active
+                                // service cleanly first so two engines never compete.
+                                VpnStatusManager.clearPendingChanges()
+                                VpnStatusManager.onStopping()
+                                SnirectServiceController.stopServiceForMode(context, activeMode)
+                                withTimeoutOrNull(5_000L) {
+                                    VpnStatusManager.uiState.first {
+                                        it is VpnUiState.Disconnected || it is VpnUiState.Failed
+                                    }
+                                }
+                                if (SnirectServiceController.isProxyMode(savedMode)) {
+                                    VpnStatusManager.onStarting(ConfigRepository.MODE_PROXY)
+                                    SnirectServiceController.startServiceForMode(context, ConfigRepository.MODE_PROXY)
+                                } else {
+                                    val prepare = VpnService.prepare(context)
+                                    if (prepare == null) {
+                                        VpnStatusManager.onStarting(ConfigRepository.MODE_VPN)
+                                        SnirectServiceController.startServiceForMode(context, ConfigRepository.MODE_VPN)
+                                    } else {
+                                        val intent = Intent(context, MainActivity::class.java).apply {
+                                            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                            putExtra(MainActivity.EXTRA_START_FROM_TILE, true)
+                                        }
+                                        context.startActivity(intent)
+                                    }
+                                }
+                            }
                         }
-                        context.startService(intent)
                     },
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(

@@ -9,6 +9,7 @@ import (
 
 	coreconfig "github.com/xihale/snirect/internal/config"
 	coredns "github.com/xihale/snirect/internal/dns"
+	"github.com/xihale/snirect/internal/keepalive"
 	ruleslib "github.com/xihale/snirect/internal/rules"
 )
 
@@ -18,6 +19,7 @@ const (
 	androidSessionCacheSize = 128
 	androidCertCacheSize    = 128
 	androidIdleTimeout      = 60 * time.Second
+	defaultProxyAddress     = "127.0.0.1"
 )
 
 // Config is the JSON-shaped engine configuration handed in from the Kotlin side
@@ -32,6 +34,8 @@ type Config struct {
 	MTU             int      `json:"mtu"`
 	EnableIPv6      bool     `json:"enable_ipv6"`
 	LogLevel        string   `json:"log_level"`
+	ProxyAddress    string   `json:"proxy_address,omitempty"`
+	ProxyPort       int      `json:"proxy_port,omitempty"`
 	CustomRulesPath string   `json:"custom_rules_path,omitempty"`
 	CustomRulesJSON string   `json:"custom_rules_json,omitempty"`
 	ExcludeDomains  []string `json:"exclude_domains,omitempty"`
@@ -39,12 +43,23 @@ type Config struct {
 }
 
 // initEngine loads the compiled built-in rules and builds the resolver from an
-// already-parsed mobile Config. It returns the expanded core config (for the
-// proxy), the resolver, the rules, and the protect() bypass dialer — the dialer
-// is shared by the resolver (DNS upstreams escape the TUN) and injected into
-// the proxy (upstream TCP dials escape the TUN). Returns an error if the DNS
-// setup cannot work on Android or rules fail to load.
+// already-parsed mobile Config for VPN (TUN) mode.
 func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredns.Resolver, *ruleslib.Rules, *net.Dialer, error) {
+	return initEngineWithMode(config, cb, false)
+}
+
+// initEngineWithMode loads rules and builds the resolver from a mobile Config.
+// In VPN mode (proxyOnly == false), outbound and DNS dialers wrap VpnService.protect
+// so sockets escape the TUN. In proxy-only mode (proxyOnly == true), unprotected
+// dialers are used so outbound traffic flows normally through the active network
+// or any third-party VPN, and proxy_address / proxy_port are validated and applied.
+func initEngineWithMode(config *Config, cb EngineCallbacks, proxyOnly bool) (*coreconfig.Config, *coredns.Resolver, *ruleslib.Rules, *net.Dialer, error) {
+	if proxyOnly {
+		if config.ProxyPort < 1 || config.ProxyPort > 65535 {
+			return nil, nil, nil, nil, fmt.Errorf("invalid proxy port: %d (must be 1-65535)", config.ProxyPort)
+		}
+	}
+
 	// DNS validation (audit B2). Android has no /etc/resolv.conf, so a Go
 	// resolver with an empty upstream list silently produces a nil backend —
 	// every query would then be dropped client-side with no error anywhere.
@@ -79,14 +94,23 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 		}
 	}
 
-	coreCfg := buildCoreConfig(config)
+	coreCfg := buildCoreConfigForMode(config, proxyOnly)
 
-	// protect() bypass dialers: all outbound sockets must escape the VPN's own
-	// TUN, but DNS upstreams disable TCP keepalive while proxy outbound tunnels
-	// use the long-idle keepalive profile.
-	proxyBypass := bypassDialer(cb)
-	dnsBypass := dnsBypassDialer(cb)
-	resolver := coredns.NewResolver(coreCfg, rules, coredns.WithDialer(dnsBypass))
+	var proxyDialer, dnsDialer *net.Dialer
+	if proxyOnly {
+		// Proxy-only mode: no VpnService is active, so use unprotected dialers.
+		// Outbound traffic flows normally through the active network or a
+		// third-party VPN.
+		proxyDialer = keepalive.NewOutboundDialer(30 * time.Second)
+		dnsDialer = keepalive.NewNoKeepAliveDialer(30 * time.Second)
+	} else {
+		// protect() bypass dialers: all outbound sockets must escape the VPN's own
+		// TUN, but DNS upstreams disable TCP keepalive while proxy outbound tunnels
+		// use the long-idle keepalive profile.
+		proxyDialer = bypassDialer(cb)
+		dnsDialer = dnsBypassDialer(cb)
+	}
+	resolver := coredns.NewResolver(coreCfg, rules, coredns.WithDialer(dnsDialer))
 
 	// NewResolver eagerly builds its backend; a nil backend means every
 	// upstream failed to parse (the empty case was rejected above). Without
@@ -95,8 +119,8 @@ func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredn
 		return nil, nil, nil, nil, fmt.Errorf("no usable DNS upstreams: all %d nameservers failed to parse", len(config.NameServers))
 	}
 
-	LogInfo("Engine: Initialized with built-in rules")
-	return coreCfg, resolver, rules, proxyBypass, nil
+	LogInfo("Engine: Initialized with built-in rules (proxyOnly=%v)", proxyOnly)
+	return coreCfg, resolver, rules, proxyDialer, nil
 }
 
 // protectControl returns a net.Dialer Control hook that routes each outbound
@@ -143,11 +167,24 @@ func hasIPLiteralBootstrap(servers []string) bool {
 	return false
 }
 
-// buildCoreConfig expands the slim mobile Config into a core config.Config so
-// the shared resolver/proxy code (which reads the richer struct) gets sensible
-// mobile-sized values. Mobile exposes only the knobs below; everything else
-// stays at zero.
+// buildCoreConfig expands the slim mobile Config into a core config.Config for
+// VPN mode (or diagnostics).
 func buildCoreConfig(c *Config) *coreconfig.Config {
+	return buildCoreConfigForMode(c, false)
+}
+
+// buildCoreConfigForMode expands the slim mobile Config into a core config.Config.
+// When proxyOnly is true, Server.Address and Server.Port reflect the configured
+// local proxy bind endpoint (defaulting address to 127.0.0.1).
+func buildCoreConfigForMode(c *Config, proxyOnly bool) *coreconfig.Config {
+	serverAddr := defaultProxyAddress
+	serverPort := 0
+	if proxyOnly {
+		if trimmed := strings.TrimSpace(c.ProxyAddress); trimmed != "" {
+			serverAddr = strings.Trim(trimmed, "[]")
+		}
+		serverPort = c.ProxyPort
+	}
 	return &coreconfig.Config{
 		IPv6: c.EnableIPv6,
 		CheckHostname: func() string {
@@ -171,8 +208,8 @@ func buildCoreConfig(c *Config) *coreconfig.Config {
 			Mode: coreconfig.IPPreferenceStandard,
 		},
 		Server: coreconfig.ServerConfig{
-			Address:    "127.0.0.1",
-			Port:       0,
+			Address:    serverAddr,
+			Port:       serverPort,
 			BufferSize: androidBufferSize,
 		},
 	}

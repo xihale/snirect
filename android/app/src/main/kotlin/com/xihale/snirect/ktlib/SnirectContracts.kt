@@ -51,6 +51,8 @@ data class SnirectEngineConfig(
     val mtu: Int = 1500,
     val enableIpv6: Boolean = false,
     val logLevel: String = "info",
+    val proxyAddress: String = "127.0.0.1",
+    val proxyPort: Int = 8080,
 ) {
     class Builder {
         private var nameservers: List<String> = emptyList()
@@ -59,6 +61,8 @@ data class SnirectEngineConfig(
         private var mtu: Int = 1500
         private var enableIpv6: Boolean = false
         private var logLevel: String = "info"
+        private var proxyAddress: String = "127.0.0.1"
+        private var proxyPort: Int = 8080
 
         fun nameservers(value: List<String>) = apply { nameservers = value }
 
@@ -72,6 +76,10 @@ data class SnirectEngineConfig(
 
         fun logLevel(value: String) = apply { logLevel = value }
 
+        fun proxyAddress(value: String) = apply { proxyAddress = value }
+
+        fun proxyPort(value: Int) = apply { proxyPort = value }
+
         fun build(): SnirectEngineConfig = SnirectEngineConfig(
             nameservers = nameservers,
             bootstrapDns = bootstrapDns,
@@ -79,6 +87,8 @@ data class SnirectEngineConfig(
             mtu = mtu,
             enableIpv6 = enableIpv6,
             logLevel = logLevel,
+            proxyAddress = proxyAddress,
+            proxyPort = proxyPort,
         )
     }
 }
