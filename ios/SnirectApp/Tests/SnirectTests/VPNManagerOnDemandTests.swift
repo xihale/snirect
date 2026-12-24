@@ -222,10 +222,10 @@ final class VPNManagerOnDemandTests: XCTestCase {
         let manager = VPNManager(
             initialCATrustStatus: .trusted,
             caTrustEvaluator: { .trusted },
+            autoInitialize: false,
             initialSettings: initialSettings,
             tunnelManagerProvider: { mock },
-            existingTunnelManager: mock,
-            autoInitialize: false
+            existingTunnelManager: mock
         )
 
         // 1. User connects -> enables On Demand and saves before starting.
@@ -267,10 +267,10 @@ final class VPNManagerOnDemandTests: XCTestCase {
         let manager = VPNManager(
             initialCATrustStatus: .trusted,
             caTrustEvaluator: { .trusted },
+            autoInitialize: false,
             initialSettings: SnirectSettings(onDemandEnabled: true, onDemandInterface: .wifiOnly),
             tunnelManagerProvider: { mock },
-            existingTunnelManager: mock,
-            autoInitialize: false
+            existingTunnelManager: mock
         )
 
         await manager.performReconnect()
@@ -291,9 +291,9 @@ final class VPNManagerOnDemandTests: XCTestCase {
         let manager = VPNManager(
             initialCATrustStatus: .untrusted,
             caTrustEvaluator: { .untrusted },
+            autoInitialize: false,
             initialSettings: SnirectSettings(onDemandEnabled: true, onDemandInterface: .any),
-            existingTunnelManager: mock,
-            autoInitialize: false
+            existingTunnelManager: mock
         )
 
         await manager.syncOnDemandPreferences(enableIfPreviouslySuspended: true)

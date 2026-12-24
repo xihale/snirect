@@ -853,24 +853,37 @@ func TestIOSLayeredRules_StartReloadSyncAndReset(t *testing.T) {
 		t.Fatal("excluded.github.com should return no match")
 	}
 
-	// Malformed reload returns error and preserves active rules.
-	var sr simpleResponse
-	if err := json.Unmarshal([]byte(eng.reloadRules(`{"custom_rules_json":"{bad json"}`)), &sr); err != nil {
+	// Malformed reload returns error and preserves active rules and matchDomains.
+	var rr ruleReloadResponse
+	if err := json.Unmarshal([]byte(eng.reloadRules(`{"custom_rules_json":"{bad json"}`)), &rr); err != nil {
 		t.Fatalf("unmarshal bad reload: %v", err)
 	}
-	if sr.OK || sr.Error == "" {
-		t.Fatalf("expected error on bad reload, got %+v", sr)
+	if rr.OK || rr.Error == "" {
+		t.Fatalf("expected error on bad reload, got %+v", rr)
 	}
 	if ip, ok := activeRules.GetHost("custom.ios.test"); !ok || ip != "10.10.0.1" {
 		t.Fatalf("active rules altered after failed reload: got (%q, %v)", ip, ok)
 	}
 
-	// Valid hot-reload updates rules in-place without restarting proxy.
-	if err := json.Unmarshal([]byte(eng.reloadRules(`{"custom_rules_json":"{\"hosts\":{\"custom.ios.test\":\"10.10.0.2\"}}"}`)), &sr); err != nil || !sr.OK {
-		t.Fatalf("valid reload failed: %+v (err=%v)", sr, err)
+	// Valid hot-reload updates rules and match_domains in-place without restarting proxy.
+	rr = ruleReloadResponse{}
+	if err := json.Unmarshal([]byte(eng.reloadRules(`{"custom_rules_json":"{\"hosts\":{\"custom.ios.test\":\"10.10.0.2\",\"added.ios.test\":\"10.10.0.3\"}}"}`)), &rr); err != nil || !rr.OK {
+		t.Fatalf("valid reload failed: %+v (err=%v)", rr, err)
 	}
 	if ip, ok := activeRules.GetHost("custom.ios.test"); !ok || ip != "10.10.0.2" {
 		t.Fatalf("hot-reloaded host = (%q, %v), want (10.10.0.2, true)", ip, ok)
+	}
+	if !slices.Contains(rr.MatchDomains, "added.ios.test") {
+		t.Fatalf("expected added.ios.test in reload match_domains (count=%d)", len(rr.MatchDomains))
+	}
+	if !slices.IsSorted(rr.MatchDomains) {
+		t.Fatalf("expected reload match_domains to be sorted")
+	}
+	eng.mu.Lock()
+	engineDomainsAfterReload := append([]string(nil), eng.matchDomains...)
+	eng.mu.Unlock()
+	if !slices.Equal(engineDomainsAfterReload, rr.MatchDomains) {
+		t.Fatalf("engine matchDomains not updated on reloadRules")
 	}
 
 	// Sync upstream rules with mirror fallback.
@@ -895,16 +908,32 @@ func TestIOSLayeredRules_StartReloadSyncAndReset(t *testing.T) {
 	if !syncResp.OK || syncResp.SourceURL != "https://mirror.ios.test/rules.json" || !syncResp.Changed {
 		t.Fatalf("unexpected syncRules response: %+v", syncResp)
 	}
+	if !slices.Contains(syncResp.MatchDomains, "synced.ios.test") {
+		t.Fatalf("expected synced.ios.test in syncRules match_domains")
+	}
 	if ip, ok := activeRules.GetHost("synced.ios.test"); !ok || ip != "12.34.56.78" {
 		t.Fatalf("synced host = (%q, %v), want (12.34.56.78, true)", ip, ok)
 	}
 
-	// Reset upstream cache and verify active ruleset updates in-place.
-	if err := json.Unmarshal([]byte(eng.resetUpstreamRules()), &sr); err != nil || !sr.OK {
-		t.Fatalf("resetUpstreamRules failed: %+v (err=%v)", sr, err)
+	// Reset upstream cache and verify active ruleset and match_domains update in-place.
+	rr = ruleReloadResponse{}
+	if err := json.Unmarshal([]byte(eng.resetUpstreamRules()), &rr); err != nil || !rr.OK {
+		t.Fatalf("resetUpstreamRules failed: %+v (err=%v)", rr, err)
 	}
 	if _, ok := activeRules.GetHost("synced.ios.test"); ok {
 		t.Fatal("synced.ios.test should be cleared after resetUpstreamRules")
+	}
+	if slices.Contains(rr.MatchDomains, "synced.ios.test") {
+		t.Fatal("synced.ios.test should be removed from match_domains after resetUpstreamRules")
+	}
+	if !slices.Contains(rr.MatchDomains, "added.ios.test") {
+		t.Fatal("custom added.ios.test should remain in match_domains after resetUpstreamRules")
+	}
+	eng.mu.Lock()
+	engineDomainsAfterReset := append([]string(nil), eng.matchDomains...)
+	eng.mu.Unlock()
+	if !slices.Equal(engineDomainsAfterReset, rr.MatchDomains) {
+		t.Fatalf("engine matchDomains not updated on resetUpstreamRules")
 	}
 }
 

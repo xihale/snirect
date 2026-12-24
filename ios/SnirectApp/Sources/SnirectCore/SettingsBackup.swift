@@ -94,6 +94,9 @@ struct SharedSettingsBackup: Codable, Equatable, Sendable {
     let logLevel: String?
     let ipv6: Bool?
     let checkHostname: CheckHostnameBackupValue?
+    let customRulesJSON: String?
+    let excludeDomains: [String]?
+    let ruleUpdateURLs: [String]?
 
     enum CodingKeys: String, CodingKey {
         case nameservers
@@ -101,6 +104,9 @@ struct SharedSettingsBackup: Codable, Equatable, Sendable {
         case logLevel = "log_level"
         case ipv6
         case checkHostname = "check_hostname"
+        case customRulesJSON = "custom_rules_json"
+        case excludeDomains = "exclude_domains"
+        case ruleUpdateURLs = "rule_update_urls"
     }
 }
 
@@ -153,7 +159,10 @@ public enum SettingsBackupCodec {
                 bootstrapDNS: settings.bootstrapDNS,
                 logLevel: settings.coreLogLevel.rawValue,
                 ipv6: settings.ipv6,
-                checkHostname: .string(settings.checkHostnameMode.rawValue)
+                checkHostname: .string(settings.checkHostnameMode.rawValue),
+                customRulesJSON: settings.customRulesJSON,
+                excludeDomains: settings.excludeDomains,
+                ruleUpdateURLs: settings.ruleUpdateURLs
             ),
             ios: IOSSettingsBackup(
                 port: settings.port,
@@ -273,6 +282,64 @@ public enum SettingsBackupCodec {
                 }
                 next.checkHostnameMode = mode
                 restoredFields.append("主机名校验（\(mode.displayName)）")
+            }
+
+            if let rawCustomRulesJSON = shared.customRulesJSON {
+                let trimmed = rawCustomRulesJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    next.customRulesJSON = ""
+                } else {
+                    let rawData = Data(trimmed.utf8)
+                    do {
+                        _ = try CustomRulesCodec.parseAndValidate(data: rawData)
+                    } catch {
+                        throw SettingsBackupError.invalidField(
+                            "自定义规则 JSON 无效：\(error.localizedDescription)"
+                        )
+                    }
+                    next.customRulesJSON = trimmed
+                    restoredFields.append("自定义规则")
+                }
+            }
+
+            if let excludeDomains = shared.excludeDomains {
+                var validated: [String] = []
+                var seen: Set<String> = []
+                for entry in excludeDomains {
+                    let result = SettingsValidator.validateRuleHostPattern(entry)
+                    guard result.isValid, let normalized = result.normalized else {
+                        throw SettingsBackupError.invalidField(
+                            "排除域名「\(entry)」无效：\(result.errorMessage ?? "格式错误")"
+                        )
+                    }
+                    if seen.insert(normalized).inserted {
+                        validated.append(normalized)
+                    }
+                }
+                next.excludeDomains = validated
+                if !validated.isEmpty {
+                    restoredFields.append("排除域名（\(validated.count) 项）")
+                }
+            }
+
+            if let ruleUpdateURLs = shared.ruleUpdateURLs {
+                var validated: [String] = []
+                var seen: Set<String> = []
+                for entry in ruleUpdateURLs {
+                    let result = SettingsValidator.validateRuleUpdateURL(entry)
+                    guard result.isValid, let normalized = result.normalized else {
+                        throw SettingsBackupError.invalidField(
+                            "规则更新源「\(entry)」无效：\(result.errorMessage ?? "格式错误")"
+                        )
+                    }
+                    if seen.insert(normalized).inserted {
+                        validated.append(normalized)
+                    }
+                }
+                next.ruleUpdateURLs = validated
+                if !validated.isEmpty {
+                    restoredFields.append("规则更新源（\(validated.count) 项）")
+                }
             }
         }
 
