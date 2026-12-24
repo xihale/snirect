@@ -78,8 +78,9 @@ func NewRuleSyncClient(r *rules.Rules, dialer *net.Dialer) *RuleSyncClient {
 	return &RuleSyncClient{
 		Rules: r,
 		HTTP: &http.Client{
-			Timeout:   0, // callers bound operations with context
-			Transport: transport,
+			Timeout:       0, // callers bound operations with context
+			Transport:     transport,
+			CheckRedirect: checkHTTPSRedirect,
 		},
 		MaxBytes: MaxRulesPayloadBytes,
 	}
@@ -89,6 +90,7 @@ func newTransportWithDialer(r *rules.Rules, dialer *net.Dialer) *http.Transport 
 	return &http.Transport{
 		Proxy:             nil, // never inherit HTTP_PROXY (loop / chicken-egg)
 		ForceAttemptHTTP2: false,
+		DialContext:       rejectPlaintextDial,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialTLSWithDialer(ctx, r, dialer, addr)
 		},
@@ -184,6 +186,9 @@ func (c *RuleSyncClient) Fetch(ctx context.Context, urls []string) ([]byte, *rul
 func (c *RuleSyncClient) fetchOne(ctx context.Context, rawURL string) ([]byte, *rules.Overlay, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := requireHTTPSURL(req.URL); err != nil {
 		return nil, nil, err
 	}
 	req.Header.Set("User-Agent", "snirect")

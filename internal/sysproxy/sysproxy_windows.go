@@ -59,14 +59,7 @@ func isCertInstalled(certPath string) bool {
 	return err == nil
 }
 
-func forceInstallCertPlatform(certPath string) (bool, error) {
-	logger.System().Info("force installing certificate", "path", certPath)
-
-	uninstallCertPlatform(certPath)
-	return installCertPlatform(certPath)
-}
-
-func uninstallCertPlatform(certPath string) error {
+func uninstallCertPlatform() error {
 	logger.System().Info("trying to uninstall certificate")
 
 	cmd := exec.Command("certutil", "-user", "-delstore", "Root", "Snirect Root CA")
@@ -83,11 +76,6 @@ func uninstallCertPlatform(certPath string) error {
 
 	logger.System().Info("certificate uninstalled")
 	return nil
-}
-
-func checkCertStatusPlatform(certPath string) (bool, error) {
-	installed := isCertInstalled(certPath)
-	return installed, nil
 }
 
 func setPACPlatform(pacURL string) error {

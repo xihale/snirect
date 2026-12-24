@@ -6,15 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
-	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
-	"github.com/xihale/snirect/internal/rules"
+	"github.com/xihale/snirect/internal/mobilebridge"
 )
 
 const (
-	iosDiagTimeout     = 5 * time.Second
 	iosDiagMaxLogLines = 100
 	iosTunnelLogName   = "tunnel.log"
 )
@@ -24,71 +21,18 @@ type iosDiagnosticExportOptions struct {
 	RecentLogs    []string `json:"recent_logs,omitempty"`
 }
 
-type iosDiagnosticExportResponse struct {
-	OK     bool                  `json:"ok"`
-	Text   string                `json:"text"`
-	Report diag.DiagnosticReport `json:"report"`
-	Error  string                `json:"error,omitempty"`
-}
-
 func (e *coreEngine) probeDNS(configJSON string) string {
 	coreCfg, err := e.buildCoreConfig(configJSON)
-	if err != nil {
-		return mustMarshalJSON(struct {
-			ProbeHost string                `json:"probe_host"`
-			OK        bool                  `json:"ok"`
-			Results   []diag.DNSProbeResult `json:"results"`
-			Error     string                `json:"error"`
-		}{
-			ProbeHost: diag.DefaultProbeHost,
-			OK:        false,
-			Results:   []diag.DNSProbeResult{},
-			Error:     err.Error(),
-		})
-	}
-	summary := diag.ProbeDNS(context.Background(), coreCfg, diag.Options{
-		DNSTimeout: iosDiagTimeout,
-	})
-	return mustMarshalJSON(summary)
+	return mobilebridge.ProbeDNSJSON(context.Background(), coreCfg, err, "", nil)
 }
 
 func (e *coreEngine) testHost(host string, configJSON string) string {
 	coreCfg, err := e.buildCoreConfig(configJSON)
-	if err != nil {
-		return mustMarshalJSON(diag.HostTestResult{
-			Host: strings.TrimSpace(host),
-			Port: "443",
-			OK:   false,
-			Stages: []diag.StageResult{
-				{
-					Name:     diag.StageRules,
-					OK:       false,
-					Category: diag.CategoryInvalidInput,
-					Error:    err.Error(),
-				},
-				{Name: diag.StageDNS, Skipped: true},
-				{Name: diag.StageTLS, Skipped: true},
-				{Name: diag.StageCert, Skipped: true},
-			},
-		})
-	}
-	r, _ := rules.LoadRules()
-	res := diag.TestHost(context.Background(), host, coreCfg, r, diag.Options{
-		DNSTimeout:  iosDiagTimeout,
-		DialTimeout: iosDiagTimeout,
-		TLSTimeout:  iosDiagTimeout,
-	})
-	return mustMarshalJSON(res)
+	return mobilebridge.TestHostJSON(context.Background(), host, coreCfg, err, "", nil)
 }
 
 func (e *coreEngine) exportDiagnostics(configJSON string, caTrustStatus string, appVersion string, optionsJSON string) string {
 	coreCfg, err := e.buildCoreConfig(configJSON)
-	cfgErr := ""
-	if err != nil {
-		cfgErr = err.Error()
-		cfgCopy := config.PreparsedDefaultConfig
-		coreCfg = &cfgCopy
-	}
 
 	var opts iosDiagnosticExportOptions
 	if trimmedOpts := strings.TrimSpace(optionsJSON); trimmedOpts != "" {
@@ -132,26 +76,16 @@ func (e *coreEngine) exportDiagnostics(configJSON string, caTrustStatus string, 
 		}
 	}
 
-	report := diag.GenerateReport(context.Background(), diag.ReportInput{
+	return mobilebridge.ExportDiagnosticsJSON(context.Background(), coreCfg, err, diag.ReportInput{
 		AppVersion:    strings.TrimSpace(appVersion),
 		Platform:      "ios",
-		Config:        coreCfg,
-		ConfigErr:     cfgErr,
 		ServiceStatus: svcStatus,
 		Trust: diag.TrustSummary{
 			CertExists: certExists,
 			Status:     trustStatus,
 		},
 		RecentLogs: logLines,
-	}, diag.Options{
-		DNSTimeout: iosDiagTimeout,
-	})
-
-	return mustMarshalJSON(iosDiagnosticExportResponse{
-		OK:     true,
-		Text:   diag.FormatReportText(report),
-		Report: report,
-	})
+	}, nil)
 }
 
 func normalizeRecentLogs(lines []string, maxLines int) []string {

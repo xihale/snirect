@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xihale/snirect/internal/mobilebridge"
 	ruleslib "github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/update"
 )
@@ -111,7 +112,7 @@ func TestAndroidLayeredRules_ReloadSyncAndPreserveOnError(t *testing.T) {
 	if ip, ok := r.GetHost("synced.android.test"); !ok || ip != "11.22.33.44" {
 		t.Fatalf("synced host = (%q, %v), want (11.22.33.44, true)", ip, ok)
 	}
-	if _, err := os.Stat(filepath.Join(dir, androidUpstreamCacheFile)); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, mobilebridge.UpstreamCacheFilename)); err != nil {
 		t.Fatalf("expected upstream cache file: %v", err)
 	}
 

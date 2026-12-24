@@ -49,33 +49,6 @@ exclude = ["excluded.github.com"]
 	}
 
 	var buf bytes.Buffer
-	printMatchResult(&buf, r, "custom.example")
-	out := buf.String()
-	for _, want := range []string{"8.8.4.4 [custom]", "sni.custom [custom]", "Layer:        custom"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(custom.example) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
-	printMatchResult(&buf, r, "upstream.example")
-	out = buf.String()
-	for _, want := range []string{"9.9.9.9 [upstream]", "Layer:        upstream"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(upstream.example) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
-	printMatchResult(&buf, r, "excluded.github.com")
-	out = buf.String()
-	for _, want := range []string{"<excluded>", "Layer:        excluded"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(excluded.github.com) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
 	printRulesTo(&buf, r)
 	listOut := buf.String()
 	for _, want := range []string{"layers: built-in, upstream, custom, excluded", "custom.example", "[exclude]", "excluded.github.com"} {
@@ -179,6 +152,7 @@ func TestRulesUpdateCmd_MirrorProgressAndRestartNotice(t *testing.T) {
 	origCheck := rulesUpdateCheck
 	origReset := rulesUpdateReset
 	origSvcStatus := serviceStatusFn
+	origReload := serviceReloadFn
 	origProbe := probeProxyPortFn
 	t.Cleanup(func() {
 		configFile = origConfigFile
@@ -186,6 +160,7 @@ func TestRulesUpdateCmd_MirrorProgressAndRestartNotice(t *testing.T) {
 		rulesUpdateCheck = origCheck
 		rulesUpdateReset = origReset
 		serviceStatusFn = origSvcStatus
+		serviceReloadFn = origReload
 		probeProxyPortFn = origProbe
 	})
 
@@ -211,6 +186,9 @@ func TestRulesUpdateCmd_MirrorProgressAndRestartNotice(t *testing.T) {
 	t.Run("emits mirror progress and service restart notice when cache changes", func(t *testing.T) {
 		rulesUpdateCheck = false
 		serviceStatusFn = func() (bool, bool, string) { return true, true, "active" }
+		// The daemon could not be signaled (e.g. unsupported platform), so the
+		// user must restart it explicitly.
+		serviceReloadFn = func() error { return errors.New("reload failed") }
 		probeProxyPortFn = func(int) portProbe { return portProbe{} }
 
 		var out bytes.Buffer

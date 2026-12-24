@@ -124,8 +124,6 @@ var proxyOffCmd = &cobra.Command{
 		}
 		if errGlobal != nil && !errors.Is(errGlobal, sysproxy.ErrUnsupportedDesktop) {
 			errs = append(errs, errGlobal)
-		} else if errPAC == nil && errGlobal != nil {
-			errs = append(errs, errGlobal)
 		}
 		return fmt.Errorf("failed to disable system proxy: %w", errors.Join(errs...))
 	},

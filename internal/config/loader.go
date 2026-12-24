@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -174,6 +175,23 @@ func validate(cfg *Config) error {
 		case "http", "socks5":
 		default:
 			return fmt.Errorf("server.upstream.scheme: %q is not one of \"http\", \"socks5\"", cfg.Server.Upstream.Scheme)
+		}
+	}
+
+	for i, raw := range cfg.Rules.UpstreamURLs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return fmt.Errorf("rules.upstream_urls[%d]: invalid URL %q: %w", i, trimmed, err)
+		}
+		if !strings.EqualFold(u.Scheme, "https") {
+			return fmt.Errorf("rules.upstream_urls[%d]: %q must use https scheme", i, trimmed)
+		}
+		if u.Hostname() == "" {
+			return fmt.Errorf("rules.upstream_urls[%d]: %q must include a host", i, trimmed)
 		}
 	}
 

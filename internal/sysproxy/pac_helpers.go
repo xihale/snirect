@@ -1,6 +1,8 @@
 package sysproxy
 
 import (
+	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 )
@@ -51,6 +53,34 @@ func IsMacOSAutoProxyEnabled(output string) bool {
 		}
 	}
 	return hasURL && enabled
+}
+
+// parseMacOSNetworkServices parses the output of `networksetup -listallnetworkservices`,
+// filtering blank lines, disabled services prefixed with '*', and the header note.
+func parseMacOSNetworkServices(output string) []string {
+	var interfaces []string
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "*") || strings.Contains(line, "An asterisk") {
+			continue
+		}
+		interfaces = append(interfaces, line)
+	}
+	return interfaces
+}
+
+func formatMacOSInterfaceError(iface string, err error, outStr string) error {
+	if outStr != "" {
+		return fmt.Errorf("%s: %w (%s)", iface, err, outStr)
+	}
+	return fmt.Errorf("%s: %w", iface, err)
+}
+
+func aggregateMacOSInterfaceErrors(prefix string, attempted, succeeded int, errs []error) error {
+	if attempted > 0 && succeeded == 0 && len(errs) > 0 {
+		return fmt.Errorf("%s: %w", prefix, errors.Join(errs...))
+	}
+	return nil
 }
 
 // FindKWriteConfig selects the KDE config writer binary, preferring KDE Plasma

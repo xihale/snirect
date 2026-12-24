@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -11,6 +12,8 @@ import (
 var (
 	svcSetProxy      bool
 	svcSkipCertCheck bool
+
+	serviceReloadFn = service.Reload
 )
 
 var serviceCmd = &cobra.Command{
@@ -137,6 +140,30 @@ var serviceRestartCmd = &cobra.Command{
 	},
 }
 
+var serviceReloadCmd = &cobra.Command{
+	Use:   "reload",
+	Short: "Reload rules and reset DNS pools in running background service",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		out := cmd.OutOrStdout()
+		err := serviceReloadFn()
+		if errors.Is(err, service.ErrReloadUnsupported) {
+			_, running, _ := serviceStatusFn()
+			if running {
+				fmt.Fprintln(out, "Rule and config changes are reloaded automatically by the file watcher on Windows (no POSIX SIGHUP).")
+				fmt.Fprintln(out, "Run 'snirect service restart' if you changed server address, port, CA, or proxy mode.")
+			} else {
+				fmt.Fprintln(out, "Service is not running. Start it with 'snirect service start'; rule changes are reloaded automatically by the file watcher on Windows.")
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "Service reloaded")
+		return nil
+	},
+}
+
 var serviceStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show background service status",
@@ -171,6 +198,7 @@ func init() {
 		serviceStartCmd,
 		serviceStopCmd,
 		serviceRestartCmd,
+		serviceReloadCmd,
 		serviceStatusCmd,
 		serviceLogsCmd,
 	)

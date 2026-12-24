@@ -72,15 +72,6 @@ func TestGetCertFingerprint_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestKDEProxyConfigPath_XDG verifies the KDE config path honors XDG_CONFIG_HOME
-// so status detection can be redirected in tests/environments that set it.
-func TestKDEProxyConfigPath_XDG(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", "/tmp/xdgtest")
-	if got := kdeProxyConfigPath(); got != "/tmp/xdgtest/kioslaverc" {
-		t.Fatalf("kdeProxyConfigPath = %q, want /tmp/xdgtest/kioslaverc", got)
-	}
-}
-
 func makeTestCA(t *testing.T, commonName string, serial int64) (*x509.Certificate, []byte) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
