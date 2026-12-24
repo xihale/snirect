@@ -103,23 +103,6 @@
         }
       }
     },
-    "backup.error.utf8EncodingFailed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to encode UTF-8 string"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法编码 UTF-8 字符串"
-          }
-        }
-      }
-    },
     "backup.field.bootstrapDNS.one": {
       "extractionState": "manual",
       "localizations": {
@@ -2581,6 +2564,142 @@
           "stringUnit": {
             "state": "translated",
             "value": "Wi-Fi 名称长度不能超过 32 字节（UTF-8）。"
+          }
+        }
+      }
+    },
+    "backup.error.bypassDomainDuplicate": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bypass rule contains duplicate entry: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "绕过规则包含重复项：%@"
+          }
+        }
+      }
+    },
+    "backup.error.bypassDomainInvalid": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bypass rule \"%@\" is invalid: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "绕过规则「%@」无效：%@"
+          }
+        }
+      }
+    },
+    "backup.error.genericFormat": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "invalid format"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "格式错误"
+          }
+        }
+      }
+    },
+    "backup.field.bypassDomains.one": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bypass Rules (%lld rule)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "绕过规则（%lld 项）"
+          }
+        }
+      }
+    },
+    "backup.field.bypassDomains.other": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bypass Rules (%lld rules)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "绕过规则（%lld 项）"
+          }
+        }
+      }
+    },
+    "backup.field.bypassLAN": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LAN Bypass (%@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "绕过局域网（%@）"
+          }
+        }
+      }
+    },
+    "backup.value.disabled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        }
+      }
+    },
+    "backup.value.enabled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启"
           }
         }
       }

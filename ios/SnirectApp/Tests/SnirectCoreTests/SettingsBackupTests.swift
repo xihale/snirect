@@ -365,6 +365,8 @@ final class SettingsBackupTests: XCTestCase {
             "Excluded Domains (1 item)",
             "Rule Update Sources (2 items)",
             "Proxy Port (8443)",
+            "Bypass Rules (0 rules)",
+            "LAN Bypass (On)",
             "Connect On Demand (On)",
             "Connect On Demand Network (Wi-Fi Only)",
             "Connect On Demand Wi-Fi Rule (Except Specific SSIDs)",
@@ -385,6 +387,8 @@ final class SettingsBackupTests: XCTestCase {
             "排除域名（1 项）",
             "规则更新源（2 项）",
             "代理端口（8443）",
+            "绕过规则（0 项）",
+            "绕过局域网（开启）",
             "按需连接（开启）",
             "按需连接网络（仅 Wi-Fi）",
             "按需连接 Wi-Fi 规则（排除指定 Wi-Fi）",
@@ -424,5 +428,142 @@ final class SettingsBackupTests: XCTestCase {
             "按需连接（关闭）",
             "按需连接 Wi-Fi SSID（1 项）",
         ])
+    }
+
+    func testExportAndImportRoundTripPreservesBypassDomainsAndBypassLAN() throws {
+        let original = SnirectSettings(
+            nameservers: ["https://dns.alidns.com/dns-query"],
+            bootstrapDNS: ["tls://223.5.5.5"],
+            checkHostname: CheckHostnameMode.strict.rawValue,
+            ipv6: true,
+            logLevel: CoreLogLevel.warn.rawValue,
+            port: 8443,
+            bypassDomains: ["bank.example.com", "*.corp.local", "192.168.50.1", "10.20.0.0/16", "fd00::/8"],
+            bypassLAN: false
+        )
+
+        let data = try original.exportBackupData(exportedAt: Date(timeIntervalSince1970: 1_766_361_600))
+        let jsonString = try XCTUnwrap(String(data: data, encoding: .utf8))
+
+        XCTAssertTrue(jsonString.contains("\"schema_version\" : 1") || jsonString.contains("\"schema_version\":1"))
+        XCTAssertTrue(jsonString.contains("\"bypass_domains\""))
+        XCTAssertTrue(jsonString.contains("\"bypass_lan\""))
+        XCTAssertFalse(jsonString.contains("ca.key"))
+        XCTAssertFalse(jsonString.contains("snirect.log"))
+
+        let preview = try SnirectSettings.previewBackup(from: data, locale: Locale(identifier: "en"))
+        XCTAssertEqual(preview.schemaVersion, 1)
+        XCTAssertEqual(preview.sourcePlatform, "ios")
+        XCTAssertEqual(preview.settings, original)
+        XCTAssertTrue(preview.restoredFields.contains { $0.contains("Bypass Rules") && $0.contains("5") })
+        XCTAssertTrue(preview.restoredFields.contains { $0.contains("LAN Bypass") })
+    }
+
+    func testImportNormalizesBypassDomains() throws {
+        let payload = """
+        {
+          "schema_version": 1,
+          "platform": "ios",
+          "ios": {
+            "bypass_domains": [" Example.COM. ", "*.Sub.Example.COM.", "[2001:db8::1]"],
+            "bypass_lan": true
+          }
+        }
+        """
+
+        let preview = try SnirectSettings.previewBackup(
+            from: Data(payload.utf8),
+            mergingInto: SnirectSettings(bypassDomains: ["old.example.com"], bypassLAN: false),
+            locale: Locale(identifier: "en")
+        )
+        XCTAssertEqual(preview.settings.bypassDomains, ["example.com", "*.sub.example.com", "2001:db8::1"])
+        XCTAssertTrue(preview.settings.bypassLAN)
+    }
+
+    func testImportRejectsInvalidAndDuplicateBypassDomains() {
+        let base = SnirectSettings(
+            bypassDomains: ["existing.example.com"],
+            bypassLAN: false
+        )
+        let cases: [(String, String)] = [
+            (#"{"schema_version": 1, "ios": {"bypass_domains": ["   "]}}"#, "empty bypass domain"),
+            (#"{"schema_version": 1, "ios": {"bypass_domains": ["https://example.com"]}}"#, "scheme in bypass domain"),
+            (#"{"schema_version": 1, "ios": {"bypass_domains": ["example.com/path"]}}"#, "path in bypass domain"),
+            (#"{"schema_version": 1, "ios": {"bypass_domains": ["example.com:443"]}}"#, "port in bypass domain"),
+            (#"{"schema_version": 1, "ios": {"bypass_domains": ["*example.com"]}}"#, "invalid wildcard bypass domain"),
+            (#"{"schema_version": 1, "ios": {"bypass_domains": ["10.0.0.0/33"]}}"#, "invalid CIDR prefix"),
+            (#"{"schema_version": 1, "ios": {"bypass_domains": ["example.com", "example.com"]}}"#, "exact duplicate bypass domain"),
+            (#"{"schema_version": 1, "ios": {"bypass_domains": ["Example.COM", "example.com."]}}"#, "normalized duplicate bypass domain"),
+            (#"{"schema_version": 1, "ios": {"bypass_domains": ["[fd00::1]", "fd00::1"]}}"#, "IPv6 duplicate bypass domain"),
+        ]
+
+        for (payload, label) in cases {
+            XCTAssertThrowsError(
+                try SnirectSettings.previewBackup(from: Data(payload.utf8), mergingInto: base),
+                "Expected invalidField error for \(label)"
+            ) { error in
+                guard case SettingsBackupError.invalidField = error else {
+                    return XCTFail("Expected .invalidField for \(label), got \(error)")
+                }
+            }
+        }
+    }
+
+    func testImportLegacyV1AndAndroidBackupsPreserveBaseBypassSettings() throws {
+        let base = SnirectSettings(
+            port: 7890,
+            bypassDomains: ["bank.example.com", "*.internal.lan"],
+            bypassLAN: false
+        )
+
+        let legacyIOSBackup = """
+        {
+          "schema_version": 1,
+          "platform": "ios",
+          "ios": {
+            "port": 8080
+          }
+        }
+        """
+        let iosPreview = try SnirectSettings.previewBackup(
+            from: Data(legacyIOSBackup.utf8),
+            mergingInto: base
+        )
+        XCTAssertEqual(iosPreview.settings.port, 8080)
+        XCTAssertEqual(iosPreview.settings.bypassDomains, base.bypassDomains)
+        XCTAssertEqual(iosPreview.settings.bypassLAN, base.bypassLAN)
+
+        let androidBackup = """
+        {
+          "schema_version": 1,
+          "platform": "android",
+          "shared": {
+            "ipv6": true,
+            "log_level": "debug"
+          },
+          "android": {
+            "mtu": 1420
+          }
+        }
+        """
+        let androidPreview = try SnirectSettings.previewBackup(
+            from: Data(androidBackup.utf8),
+            mergingInto: base
+        )
+        XCTAssertTrue(androidPreview.settings.ipv6)
+        XCTAssertEqual(androidPreview.settings.coreLogLevel, .debug)
+        XCTAssertEqual(androidPreview.settings.bypassDomains, base.bypassDomains)
+        XCTAssertEqual(androidPreview.settings.bypassLAN, base.bypassLAN)
+    }
+
+    func testImportEmptyBypassDomainsClearsBaseBypassDomains() throws {
+        let base = SnirectSettings(
+            bypassDomains: ["bank.example.com"],
+            bypassLAN: false
+        )
+        let payload = #"{"schema_version": 1, "ios": {"bypass_domains": []}}"#
+        let preview = try SnirectSettings.previewBackup(from: Data(payload.utf8), mergingInto: base)
+        XCTAssertEqual(preview.settings.bypassDomains, [])
+        XCTAssertFalse(preview.settings.bypassLAN)
     }
 }
