@@ -86,6 +86,7 @@ jobs:
     uses: ./.github/workflows/reusable-publish-release.yml
     with:
       artifact-name: snirect-ios-ipa
+      verify-ios-artifacts: true
       body: |
         ### iOS Installation Notes
 
