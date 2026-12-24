@@ -779,3 +779,34 @@ func TestResetConfig_CustomPathPreservesDefaultAndCustomPAC(t *testing.T) {
 		t.Fatalf("pac.custom was not preserved: got %q (err=%v)", string(pacAfter), err)
 	}
 }
+
+func TestLoadConfig_DoesNotMutatePreparsedDefaultConfig(t *testing.T) {
+	origNameserver := append([]string(nil), PreparsedDefaultConfig.DNS.Nameserver...)
+	origBootstrap := append([]string(nil), PreparsedDefaultConfig.DNS.BootstrapDNS...)
+	origUpstreamURLs := append([]string(nil), PreparsedDefaultConfig.Rules.UpstreamURLs...)
+
+	_, err := LoadConfig(writeTempConfig(t, `
+[DNS]
+nameserver = ["1.1.1.1"]
+bootstrap_dns = ["8.8.8.8"]
+
+[rules]
+upstream_urls = ["https://:443/rules.json"]
+`))
+	if err == nil {
+		t.Fatal("expected invalid upstream_urls config to fail validation")
+	}
+
+	if len(PreparsedDefaultConfig.DNS.Nameserver) != len(origNameserver) ||
+		PreparsedDefaultConfig.DNS.Nameserver[0] != origNameserver[0] {
+		t.Fatalf("PreparsedDefaultConfig.DNS.Nameserver was mutated: got %v, want %v", PreparsedDefaultConfig.DNS.Nameserver, origNameserver)
+	}
+	if len(PreparsedDefaultConfig.DNS.BootstrapDNS) != len(origBootstrap) ||
+		PreparsedDefaultConfig.DNS.BootstrapDNS[0] != origBootstrap[0] {
+		t.Fatalf("PreparsedDefaultConfig.DNS.BootstrapDNS was mutated: got %v, want %v", PreparsedDefaultConfig.DNS.BootstrapDNS, origBootstrap)
+	}
+	if len(PreparsedDefaultConfig.Rules.UpstreamURLs) != len(origUpstreamURLs) ||
+		PreparsedDefaultConfig.Rules.UpstreamURLs[0] != origUpstreamURLs[0] {
+		t.Fatalf("PreparsedDefaultConfig.Rules.UpstreamURLs was mutated: got %v, want %v", PreparsedDefaultConfig.Rules.UpstreamURLs, origUpstreamURLs)
+	}
+}
