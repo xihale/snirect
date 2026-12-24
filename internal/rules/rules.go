@@ -265,15 +265,20 @@ func buildRuleIndex[V any, T any](m map[string]V, transform func(V) T) ruleIndex
 }
 
 func (idx *ruleIndex[T]) lookup(host string) (T, bool) {
+	v, _, ok := idx.lookupWithPattern(host)
+	return v, ok
+}
+
+func (idx *ruleIndex[T]) lookupWithPattern(host string) (T, string, bool) {
 	var zero T
 	if host == "" {
-		return zero, false
+		return zero, "", false
 	}
 	if v, ok := idx.exact[host]; ok {
-		return v, true
+		return v, host, true
 	}
 	if idx.root == nil {
-		return zero, false
+		return zero, "", false
 	}
 
 	node := idx.root
@@ -306,9 +311,10 @@ func (idx *ruleIndex[T]) lookup(host string) (T, bool) {
 	}
 
 	if bestRank < len(idx.items) {
-		return idx.items[bestRank].value, true
+		item := idx.items[bestRank]
+		return item.value, item.pattern, true
 	}
-	return zero, false
+	return zero, "", false
 }
 
 // NewRules creates a new empty Rules instance.
@@ -328,21 +334,43 @@ func (r *Rules) Init() {
 	r.initLocked()
 }
 
-// initLocked rebuilds exact maps and wildcard tries. Caller must hold r.mu.
-func (r *Rules) initLocked() {
-	if r.AlterHostname == nil {
-		r.AlterHostname = make(map[string]string)
-	}
-	if r.CertVerify == nil {
-		r.CertVerify = make(map[string]interface{})
-	}
-	if r.Hosts == nil {
-		r.Hosts = make(map[string]string)
-	}
-	if r.IgnoreExpiry == nil {
-		r.IgnoreExpiry = make(map[string]bool)
-	}
+type compiledIndexes struct {
+	alterIdx    ruleIndex[string]
+	certIdx     ruleIndex[CertPolicy]
+	hostsIdx    ruleIndex[string]
+	ignoreIdx   ruleIndex[bool]
+	excludeIdx  ruleIndex[bool]
+	hasExcludes bool
+}
 
+func normalizeRuleMaps(
+	alter map[string]string,
+	cert map[string]interface{},
+	hosts map[string]string,
+	ignore map[string]bool,
+) (map[string]string, map[string]interface{}, map[string]string, map[string]bool) {
+	if alter == nil {
+		alter = make(map[string]string)
+	}
+	if cert == nil {
+		cert = make(map[string]interface{})
+	}
+	if hosts == nil {
+		hosts = make(map[string]string)
+	}
+	if ignore == nil {
+		ignore = make(map[string]bool)
+	}
+	return alter, cert, hosts, ignore
+}
+
+func buildRuleIndexes(
+	alter map[string]string,
+	cert map[string]interface{},
+	hosts map[string]string,
+	ignore map[string]bool,
+	exclude []string,
+) compiledIndexes {
 	idStr := func(v string) string { return v }
 	idBool := func(v bool) bool { return v }
 	parseCert := func(v interface{}) CertPolicy {
@@ -350,24 +378,38 @@ func (r *Rules) initLocked() {
 		return p
 	}
 
-	r.alterIdx = buildRuleIndex(r.AlterHostname, idStr)
-	r.certIdx = buildRuleIndex(r.CertVerify, parseCert)
-	r.hostsIdx = buildRuleIndex(r.Hosts, idStr)
-	r.ignoreIdx = buildRuleIndex(r.IgnoreExpiry, idBool)
+	out := compiledIndexes{
+		alterIdx:  buildRuleIndex(alter, idStr),
+		certIdx:   buildRuleIndex(cert, parseCert),
+		hostsIdx:  buildRuleIndex(hosts, idStr),
+		ignoreIdx: buildRuleIndex(ignore, idBool),
+	}
 
-	if len(r.Exclude) > 0 {
-		exMap := make(map[string]bool, len(r.Exclude))
-		for _, p := range r.Exclude {
+	if len(exclude) > 0 {
+		exMap := make(map[string]bool, len(exclude))
+		for _, p := range exclude {
 			if norm := normalizeHost(p); norm != "" {
 				exMap[norm] = true
 			}
 		}
-		r.excludeIdx = buildRuleIndex(exMap, idBool)
-		r.hasExcludes = len(exMap) > 0
-	} else {
-		r.excludeIdx = ruleIndex[bool]{}
-		r.hasExcludes = false
+		out.excludeIdx = buildRuleIndex(exMap, idBool)
+		out.hasExcludes = len(exMap) > 0
 	}
+	return out
+}
+
+// initLocked rebuilds exact maps and wildcard tries. Caller must hold r.mu.
+func (r *Rules) initLocked() {
+	r.AlterHostname, r.CertVerify, r.Hosts, r.IgnoreExpiry = normalizeRuleMaps(
+		r.AlterHostname, r.CertVerify, r.Hosts, r.IgnoreExpiry,
+	)
+	idx := buildRuleIndexes(r.AlterHostname, r.CertVerify, r.Hosts, r.IgnoreExpiry, r.Exclude)
+	r.alterIdx = idx.alterIdx
+	r.certIdx = idx.certIdx
+	r.hostsIdx = idx.hostsIdx
+	r.ignoreIdx = idx.ignoreIdx
+	r.excludeIdx = idx.excludeIdx
+	r.hasExcludes = idx.hasExcludes
 	r.initialized = true
 }
 
@@ -406,30 +448,45 @@ func getSortedKeys[T any](m map[string]T) []string {
 	return keys
 }
 
-// GetAlterHostname returns the target SNI for a host, or false if no rule matches.
-func (r *Rules) GetAlterHostname(host string) (string, bool) {
-	if r == nil {
-		return "", false
-	}
+func identityValue[T any](v T) T {
+	return v
+}
+
+func parseCertPolicyValue(v interface{}) CertPolicy {
+	p, _ := ParseCertPolicy(v)
+	return p
+}
+
+func lookupRule[V, T any](r *Rules, host string, idx *ruleIndex[T], raw *map[string]V, convert func(V) T) (T, bool) {
+	var zero T
 	norm := normalizeHost(host)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	if r.isExcludedLocked(norm) {
-		return "", false
+		return zero, false
 	}
 	if r.initialized {
-		return r.alterIdx.lookup(norm)
+		return idx.lookup(norm)
 	}
+	m := *raw
 	if norm != "" {
-		if val, ok := r.AlterHostname[norm]; ok {
-			return val, true
+		if val, ok := m[norm]; ok {
+			return convert(val), true
 		}
 	}
-	if val, ok := r.AlterHostname[host]; ok {
-		return val, true
+	if val, ok := m[host]; ok {
+		return convert(val), true
 	}
-	return "", false
+	return zero, false
+}
+
+// GetAlterHostname returns the target SNI for a host, or false if no rule matches.
+func (r *Rules) GetAlterHostname(host string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	return lookupRule(r, host, &r.alterIdx, &r.AlterHostname, identityValue[string])
 }
 
 // GetHost returns the mapped IP for a host, or false if no rule matches.
@@ -437,25 +494,7 @@ func (r *Rules) GetHost(host string) (string, bool) {
 	if r == nil {
 		return "", false
 	}
-	norm := normalizeHost(host)
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if r.isExcludedLocked(norm) {
-		return "", false
-	}
-	if r.initialized {
-		return r.hostsIdx.lookup(norm)
-	}
-	if norm != "" {
-		if val, ok := r.Hosts[norm]; ok {
-			return val, true
-		}
-	}
-	if val, ok := r.Hosts[host]; ok {
-		return val, true
-	}
-	return "", false
+	return lookupRule(r, host, &r.hostsIdx, &r.Hosts, identityValue[string])
 }
 
 // GetCertVerify returns the certificate verification policy for a host, or false if no rule matches.
@@ -463,27 +502,7 @@ func (r *Rules) GetCertVerify(host string) (CertPolicy, bool) {
 	if r == nil {
 		return CertPolicy{}, false
 	}
-	norm := normalizeHost(host)
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if r.isExcludedLocked(norm) {
-		return CertPolicy{}, false
-	}
-	if r.initialized {
-		return r.certIdx.lookup(norm)
-	}
-	if norm != "" {
-		if val, ok := r.CertVerify[norm]; ok {
-			p, _ := ParseCertPolicy(val)
-			return p, true
-		}
-	}
-	if val, ok := r.CertVerify[host]; ok {
-		p, _ := ParseCertPolicy(val)
-		return p, true
-	}
-	return CertPolicy{}, false
+	return lookupRule(r, host, &r.certIdx, &r.CertVerify, parseCertPolicyValue)
 }
 
 // GetIgnoreExpiry returns whether certificate expiry should be ignored for a host.
@@ -491,24 +510,6 @@ func (r *Rules) GetIgnoreExpiry(host string) bool {
 	if r == nil {
 		return false
 	}
-	norm := normalizeHost(host)
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if r.isExcludedLocked(norm) {
-		return false
-	}
-	if r.initialized {
-		v, _ := r.ignoreIdx.lookup(norm)
-		return v
-	}
-	if norm != "" {
-		if val, ok := r.IgnoreExpiry[norm]; ok {
-			return val
-		}
-	}
-	if val, ok := r.IgnoreExpiry[host]; ok {
-		return val
-	}
-	return false
+	v, _ := lookupRule(r, host, &r.ignoreIdx, &r.IgnoreExpiry, identityValue[bool])
+	return v
 }
