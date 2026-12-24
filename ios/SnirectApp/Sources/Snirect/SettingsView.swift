@@ -163,6 +163,15 @@ struct SettingsView: View {
         }
 
         NavigationLink {
+            RulesSettingsView()
+        } label: {
+            valueRow(
+                L10n.string("settings.rules", locale: locale),
+                vpn.settings.rulesSummary(locale: locale)
+            )
+        }
+
+        NavigationLink {
             BypassSettingsView()
         } label: {
             valueRow(

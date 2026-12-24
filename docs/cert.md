@@ -6,13 +6,27 @@
 - **macOS**：`~/Library/Application Support/snirect/certs/root.crt`
 - **Windows**：`%APPDATA%\snirect\certs\root.crt`
 
-执行 `snirect cert install` 会在缺少根 CA 时自动生成并安装到系统信任库（Linux 下若系统安装了 `certutil`，还会自动写入 Chrome/Chromium 的 `~/.pki/nssdb` 以及 Firefox NSS）。浏览器（Chrome / Edge / Safari）、`curl`、`git`、Go 程序默认信任系统证书库，安装后即可生效。
+执行 `snirect cert install` 会在缺少根 CA 时自动生成并安装到系统信任库：
+
+- **Linux**：安装到系统信任库；若系统安装了 `certutil`，还会自动发现并初始化（缺少 `cert9.db` 时自动执行 `certutil -N`）Chrome/Chromium/Edge/Brave 与 Steam 的 NSS 数据库（`~/.pki/nssdb`、`$XDG_DATA_HOME/pki/nssdb`、Snap Chromium、Flatpak Steam 及 Flatpak Chromium 系浏览器），并自动导入原生、Snap 与 Flatpak 版 Firefox 配置文件。
+- **macOS**：写入用户登录钥匙串；若通过 `brew install nss` 安装了 `certutil`，会自动探测 Homebrew 的 keg-only 路径（无需手动修改 `PATH`）并导入 Firefox 系配置文件。
+- **Windows**：写入当前用户 `Root` 证书库（无需管理员权限），并自动设置用户级注册表策略 `HKCU\Software\Policies\Mozilla\Firefox\Certificates\ImportEnterpriseRoots=1` 让 Firefox 信任系统根证书库。
+
+浏览器（Chrome / Edge / Safari）、`curl`、`git`、Go 程序默认信任系统证书库，安装后即可生效。
 
 对于使用证书固定（Certificate Pinning）的客户端（如网银、部分桌面端软件），它们不会信任用户安装的根 CA，应通过桌面端 `pac` 文件或 Android 排除列表让其直连。以下使用独立证书库的工具需单独配置。
 
 ## Steam
 
-Steam 内置浏览器（`steamwebhelper`）有时不读取系统证书库（尤其在 Linux 下），访问商店或社区可能报错 `Invalid SSL Certificate`（`-130` / `-202`）。可通过游戏内浏览器导入根证书：
+在 Linux 下，确保系统已安装 `certutil`（Debian/Ubuntu：`sudo apt install libnss3-tools`；Arch/Fedora：`nss`），然后执行：
+
+```bash
+snirect cert install
+```
+
+Snirect 会自动发现原生/XDG（`~/.pki/nssdb`、`$XDG_DATA_HOME/pki/nssdb`）及 Flatpak Steam（`~/.var/app/com.valvesoftware.Steam/.pki/nssdb`）的 NSS 目录，在缺少 `cert9.db` 时自动初始化数据库并导入 `Snirect Root CA`。执行完成后彻底退出并重启 Steam 即可，可使用 `snirect cert status` 确认各存储库信任状态。
+
+**手动备用方案**：如果未安装 `certutil` 或自动导入后 Steam 内置浏览器（`steamwebhelper`）访问商店/社区仍报错 `Invalid SSL Certificate`（`-130` / `-202`），可通过游戏内浏览器手动导入根证书：
 
 1. 在 `Steam` → `设置` → `游戏中` 开启**在游戏中启用 Steam 叠加界面**。
 2. 启动任意游戏，按 `Shift + Tab` 打开叠加界面，点击底部的**网页浏览器**。
@@ -23,7 +37,15 @@ Steam 内置浏览器（`steamwebhelper`）有时不读取系统证书库（尤�
 
 ## Firefox / Zen / Waterfox / LibreWolf / Floorp
 
-Firefox 系浏览器使用独立的 NSS 数据库（`cert9.db`）。先安装 `certutil`（Debian/Ubuntu：`libnss3-tools`；Arch/Fedora：`nss`；macOS：`brew install nss`），关闭浏览器后执行：
+- **Windows**：直接执行 `snirect cert install`（或 `snirect cert install --firefox`）即可，Snirect 会通过当前用户注册表策略 `HKCU\Software\Policies\Mozilla\Firefox\Certificates\ImportEnterpriseRoots=1` 启用系统根证书信任（无需管理员权限，也无需安装 `certutil`），重启浏览器生效。若使用忽略 Mozilla 策略的分支（如 Zen、Waterfox、LibreWolf），请打开 `about:config` 将 `security.enterprise_roots.enabled` 设为 `true`。
+- **macOS**：安装 Homebrew `nss` 后直接运行以下命令即可（Snirect 会自动探测 Homebrew keg-only `certutil`，无需手动修改 `PATH`）：
+
+```bash
+brew install nss
+snirect cert install --firefox
+```
+
+- **Linux**：安装 `certutil`（Debian/Ubuntu：`libnss3-tools`；Arch/Fedora：`nss`），关闭浏览器后执行以下命令（自动支持原生、Snap 与 Flatpak 版 Firefox 及 Zen/Waterfox/LibreWolf/Floorp）：
 
 ```bash
 snirect cert install --firefox

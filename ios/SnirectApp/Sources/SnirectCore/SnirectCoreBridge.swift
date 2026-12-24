@@ -337,6 +337,143 @@ public struct DiagnosticExportResult: Codable, Sendable {
     }
 }
 
+public struct RuleReloadResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let matchDomains: [String]?
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case matchDomains = "match_domains"
+        case error
+    }
+
+    public init(
+        ok: Bool,
+        matchDomains: [String]? = nil,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.matchDomains = matchDomains
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        matchDomains = try c.decodeIfPresent([String].self, forKey: .matchDomains)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct RuleSyncResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let sourceURL: String
+    public let hostsCount: Int
+    public let alterCount: Int
+    public let changed: Bool
+    public let matchDomains: [String]?
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case sourceURL = "source_url"
+        case hostsCount = "hosts_count"
+        case alterCount = "alter_count"
+        case changed
+        case matchDomains = "match_domains"
+        case error
+    }
+
+    public init(
+        ok: Bool,
+        sourceURL: String = "",
+        hostsCount: Int = 0,
+        alterCount: Int = 0,
+        changed: Bool = false,
+        matchDomains: [String]? = nil,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.sourceURL = sourceURL
+        self.hostsCount = hostsCount
+        self.alterCount = alterCount
+        self.changed = changed
+        self.matchDomains = matchDomains
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL) ?? ""
+        hostsCount = try c.decodeIfPresent(Int.self, forKey: .hostsCount) ?? 0
+        alterCount = try c.decodeIfPresent(Int.self, forKey: .alterCount) ?? 0
+        changed = try c.decodeIfPresent(Bool.self, forKey: .changed) ?? false
+        matchDomains = try c.decodeIfPresent([String].self, forKey: .matchDomains)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct TunnelRuleIPCResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let error: String?
+    public let matchDomainsCount: Int?
+    public let networkSettingsUpdated: Bool
+    public let requiresReconnect: Bool
+    public let sourceURL: String?
+    public let hostsCount: Int?
+    public let alterCount: Int?
+    public let changed: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case error
+        case matchDomainsCount = "match_domains_count"
+        case networkSettingsUpdated = "network_settings_updated"
+        case requiresReconnect = "requires_reconnect"
+        case sourceURL = "source_url"
+        case hostsCount = "hosts_count"
+        case alterCount = "alter_count"
+        case changed
+    }
+
+    public init(
+        ok: Bool,
+        error: String? = nil,
+        matchDomainsCount: Int? = nil,
+        networkSettingsUpdated: Bool = false,
+        requiresReconnect: Bool = false,
+        sourceURL: String? = nil,
+        hostsCount: Int? = nil,
+        alterCount: Int? = nil,
+        changed: Bool? = nil
+    ) {
+        self.ok = ok
+        self.error = error
+        self.matchDomainsCount = matchDomainsCount
+        self.networkSettingsUpdated = networkSettingsUpdated
+        self.requiresReconnect = requiresReconnect
+        self.sourceURL = sourceURL
+        self.hostsCount = hostsCount
+        self.alterCount = alterCount
+        self.changed = changed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        matchDomainsCount = try c.decodeIfPresent(Int.self, forKey: .matchDomainsCount)
+        networkSettingsUpdated = try c.decodeIfPresent(Bool.self, forKey: .networkSettingsUpdated) ?? false
+        requiresReconnect = try c.decodeIfPresent(Bool.self, forKey: .requiresReconnect) ?? false
+        sourceURL = try c.decodeIfPresent(String.self, forKey: .sourceURL)
+        hostsCount = try c.decodeIfPresent(Int.self, forKey: .hostsCount)
+        alterCount = try c.decodeIfPresent(Int.self, forKey: .alterCount)
+        changed = try c.decodeIfPresent(Bool.self, forKey: .changed)
+    }
+}
+
 public enum SnirectCoreBridge {
     private static let logger = Logger(subsystem: SnirectConstants.appBundleID, category: "CoreBridge")
 
@@ -476,6 +613,42 @@ public enum SnirectCoreBridge {
         }
         return decode(DiagnosticExportResult.self, from: raw)
             ?? DiagnosticExportResult(ok: false, error: raw.isEmpty ? CoreL10n.string("diagnostics.export.failed") : raw)
+    }
+
+    public static func reloadRules(configJSON: String = "{}") -> RuleReloadResult {
+        let raw = withMutableCString(configJSON) { cJSON in
+            takeCString(SnirectReloadRules(cJSON))
+        }
+        return decode(RuleReloadResult.self, from: raw)
+            ?? RuleReloadResult(ok: false, error: "Invalid core response: \(raw)")
+    }
+
+    public static func syncRules(urls: [String] = []) -> RuleSyncResult {
+        let urlsJSON: String
+        if urls.isEmpty {
+            urlsJSON = ""
+        } else if let data = try? JSONEncoder().encode(urls),
+                  let encoded = String(data: data, encoding: .utf8)
+        {
+            urlsJSON = encoded
+        } else {
+            urlsJSON = ""
+        }
+        return syncRules(urlsJSON: urlsJSON)
+    }
+
+    public static func syncRules(urlsJSON: String) -> RuleSyncResult {
+        let raw = withMutableCString(urlsJSON) { cURLs in
+            takeCString(SnirectSyncRules(cURLs))
+        }
+        return decode(RuleSyncResult.self, from: raw)
+            ?? RuleSyncResult(ok: false, error: "Invalid core response: \(raw)")
+    }
+
+    public static func resetUpstreamRules() -> RuleReloadResult {
+        let raw = takeCString(SnirectResetUpstreamRules())
+        return decode(RuleReloadResult.self, from: raw)
+            ?? RuleReloadResult(ok: false, error: "Invalid core response: \(raw)")
     }
 
     /// Reads the last `maxLines` lines from the shared `<dataDir>/tunnel.log` fallback file.
