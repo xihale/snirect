@@ -442,6 +442,16 @@ fun SettingsScreen(
             // 5. TROUBLESHOOTING GROUP
             SettingsGroup(title = stringResource(R.string.group_troubleshooting)) {
                 SettingsTile(
+                    icon = Icons.AutoMirrored.Outlined.Rule,
+                    title = stringResource(R.string.rules_title),
+                    subtitle = stringResource(R.string.rules_settings_subtitle),
+                    showChevron = true,
+                    onClick = { navController.navigate("rules") }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                SettingsTile(
                     icon = Icons.Outlined.NetworkCheck,
                     title = stringResource(R.string.diagnostics_title),
                     subtitle = stringResource(R.string.diagnostics_subtitle),

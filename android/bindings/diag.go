@@ -10,7 +10,6 @@ import (
 	coreconfig "github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
 	"github.com/xihale/snirect/internal/mobilebridge"
-	ruleslib "github.com/xihale/snirect/internal/rules"
 )
 
 func diagDialer() *net.Dialer {
@@ -72,7 +71,7 @@ func TestHost(host string, configStr string) string {
 		var loadErr error
 		r, loadErr = loadAndroidRules(mobileCfg)
 		if loadErr != nil {
-			r, _ = ruleslib.LoadRules()
+			return mobilebridge.InvalidTestHostResponse(host, loadErr, "failed to load rules: ")
 		}
 	}
 	opts := diag.Options{

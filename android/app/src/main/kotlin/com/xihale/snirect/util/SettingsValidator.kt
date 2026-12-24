@@ -43,6 +43,20 @@ object SettingsValidator {
         data class Invalid(val invalidEntry: String) : BootstrapDnsValidationResult
     }
 
+    sealed interface ExcludeDomainValidationResult {
+        data class Valid(val normalized: String) : ExcludeDomainValidationResult
+        data object Blank : ExcludeDomainValidationResult
+        data object InvalidFormat : ExcludeDomainValidationResult
+        data object Duplicate : ExcludeDomainValidationResult
+    }
+
+    sealed interface RuleUpdateUrlValidationResult {
+        data class Valid(val normalized: String) : RuleUpdateUrlValidationResult
+        data object Blank : RuleUpdateUrlValidationResult
+        data object InvalidFormat : RuleUpdateUrlValidationResult
+        data object Duplicate : RuleUpdateUrlValidationResult
+    }
+
     fun validateMtu(input: String): MtuValidationResult {
         val parsed = input.trim().toIntOrNull() ?: return MtuValidationResult.OutOfRange
         return if (parsed in MIN_MTU..MAX_MTU) {
@@ -122,6 +136,82 @@ object SettingsValidator {
         input.split(",")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+
+    /**
+     * Validates a domain or leading-wildcard pattern (e.g. `example.com`, `*.internal.corp`),
+     * mirroring `internal/rules/layers.go`'s `ValidatePattern`.
+     */
+    fun validateExcludeDomainPattern(
+        input: String,
+        existing: List<String> = emptyList(),
+    ): ExcludeDomainValidationResult {
+        val normalized = input.trim().trimEnd('.').lowercase()
+        if (normalized.isEmpty()) return ExcludeDomainValidationResult.Blank
+
+        if (normalized.contains("://") || normalized.any { it in " \t\r\n/\\:?#@" }) {
+            return ExcludeDomainValidationResult.InvalidFormat
+        }
+        if (normalized == "*" || normalized == "*.") {
+            return ExcludeDomainValidationResult.InvalidFormat
+        }
+        val body = when {
+            normalized.startsWith("*.") -> normalized.substring(2)
+            normalized.startsWith("*") -> normalized.substring(1)
+            else -> normalized
+        }
+        if (body.isEmpty() || body.contains('*')) {
+            return ExcludeDomainValidationResult.InvalidFormat
+        }
+        val validChars = body.all { c ->
+            c in 'a'..'z' || c in '0'..'9' || c == '-' || c == '.' || c == '_'
+        }
+        if (!validChars) {
+            return ExcludeDomainValidationResult.InvalidFormat
+        }
+
+        if (existing.any { it.trim().trimEnd('.').equals(normalized, ignoreCase = true) }) {
+            return ExcludeDomainValidationResult.Duplicate
+        }
+        return ExcludeDomainValidationResult.Valid(normalized)
+    }
+
+    /**
+     * Validates an HTTP(S) mirror URL for upstream rule updates.
+     */
+    fun validateRuleUpdateUrl(
+        input: String,
+        existing: List<String> = emptyList(),
+    ): RuleUpdateUrlValidationResult {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return RuleUpdateUrlValidationResult.Blank
+        if (trimmed.any { it.isWhitespace() }) return RuleUpdateUrlValidationResult.InvalidFormat
+
+        val uri = try {
+            URI(trimmed)
+        } catch (_: Exception) {
+            return RuleUpdateUrlValidationResult.InvalidFormat
+        }
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "https" && scheme != "http") {
+            return RuleUpdateUrlValidationResult.InvalidFormat
+        }
+        val host = uri.host ?: return RuleUpdateUrlValidationResult.InvalidFormat
+        if (uri.port != -1 && uri.port !in 1..65535) {
+            return RuleUpdateUrlValidationResult.InvalidFormat
+        }
+        val unbracketedHost = if (host.startsWith("[") && host.endsWith("]")) {
+            host.substring(1, host.length - 1)
+        } else {
+            host
+        }
+        if (!isValidHost(unbracketedHost, requireIpLiteral = false)) {
+            return RuleUpdateUrlValidationResult.InvalidFormat
+        }
+        if (existing.any { it.trim().equals(trimmed, ignoreCase = true) }) {
+            return RuleUpdateUrlValidationResult.Duplicate
+        }
+        return RuleUpdateUrlValidationResult.Valid(trimmed)
+    }
 
     private fun isValidDnsEndpoint(raw: String, requireIpLiteral: Boolean): Boolean {
         if (raw.isEmpty() || raw.any { it.isWhitespace() }) return false

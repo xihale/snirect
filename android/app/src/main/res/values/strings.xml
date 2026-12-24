@@ -341,6 +341,54 @@
     <string name="action_reset">Reset</string>
     <string name="reset_defaults_success">Settings restored to defaults</string>
 
+    <!-- Rules Screen -->
+    <string name="rules_settings_subtitle">Upstream sync, domain exclusions, and custom overlays</string>
+    <string name="rules_upstream_title">Cealing-Host Upstream</string>
+    <string name="rules_upstream_builtin_only">Using built-in rules</string>
+    <string name="rules_upstream_synced_summary">Synced %1$s · %2$s hosts · %3$s SNI rules</string>
+    <string name="rules_time_just_now">just now</string>
+    <string name="rules_time_minutes_ago">%1$dm ago</string>
+    <string name="rules_time_hours_ago">%1$dh ago</string>
+    <string name="rules_time_days_ago">%1$dd ago</string>
+    <string name="rules_sync_now">Sync Now</string>
+    <string name="rules_syncing">Syncing…</string>
+    <string name="rules_reset_builtin">Reset to Built-in</string>
+    <string name="rules_resetting">Resetting…</string>
+    <string name="rules_reset_confirm_title">Reset to Built-in Rules?</string>
+    <string name="rules_reset_confirm_msg">The cached upstream rules snapshot will be removed and the active ruleset will reload immediately.</string>
+    <string name="rules_mirror_urls_title">Update Mirror URLs</string>
+    <string name="rules_mirror_urls_default">Default GitHub + mirror</string>
+    <plurals name="rules_mirror_urls_custom">
+        <item quantity="one">%1$d custom URL configured</item>
+        <item quantity="other">%1$d custom URLs configured</item>
+    </plurals>
+    <string name="rules_mirror_urls_dialog_hint">Enter one HTTP(S) rule URL per line. Leave blank to use the default GitHub + mirror list.</string>
+    <string name="rules_mirror_urls_invalid">Invalid URL: %1$s</string>
+    <string name="rules_mirror_urls_duplicate">Duplicate URL: %1$s</string>
+    <string name="rules_add_excluded_domain">Add Excluded Domain</string>
+    <string name="rules_add_excluded_title">Add Excluded Domain</string>
+    <string name="rules_add_excluded_label">Domain or wildcard pattern</string>
+    <string name="rules_add_excluded_placeholder">*.internal.corp</string>
+    <string name="rules_add_excluded_hint">Exact domain or leading wildcard (e.g. api.example.com or *.example.com).</string>
+    <string name="rules_excluded_invalid">Enter a valid domain or leading wildcard without scheme or path.</string>
+    <string name="rules_remove_domain_cd">Remove %1$s</string>
+    <string name="rules_group_custom_overlay">Custom Rule Overlay</string>
+    <string name="rules_no_custom_overlay">No custom overlay</string>
+    <string name="rules_inline_json_active_title">Inline JSON overlay</string>
+    <string name="rules_file_and_inline_title">%1$s + inline JSON</string>
+    <string name="rules_overlay_active_status">Active · Hot-reloaded without VPN restart</string>
+    <string name="rules_overlay_empty_desc">Import a JSON or TOML file, or paste inline JSON rules.</string>
+    <string name="rules_clear_overlay_cd">Clear custom rule overlay</string>
+    <string name="rules_import_file">Import JSON / TOML</string>
+    <string name="rules_edit_inline_json">Edit Inline JSON</string>
+    <string name="rules_inline_json_dialog_title">Inline Custom Rules JSON</string>
+    <string name="rules_inline_json_placeholder">{"hosts": {"example.com": "1.2.3.4"}, "alter_hostname": {"example.com": ""}}</string>
+    <string name="rules_inline_json_hint">Paste an Overlay JSON object or Cealing-Host JSON array. Leave empty to clear.</string>
+    <string name="rules_overlay_file_too_large">Overlay file exceeds the 1 MiB size limit.</string>
+    <string name="rules_overlay_read_failed">Could not read the selected overlay file.</string>
+    <string name="rules_sync_success">Upstream rules synced (%1$s hosts, %2$s SNI rules)</string>
+    <string name="rules_reset_success">Reset to built-in rules</string>
+    <string name="rules_reloaded_toast">Rules applied without VPN restart</string>
     <!-- Proxy Mode -->
     <string name="setting_run_mode">Run Mode</string>
     <string name="option_mode_vpn">VPN</string>
