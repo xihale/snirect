@@ -7,6 +7,8 @@ package diag
 import (
 	"net"
 	"time"
+
+	coredns "github.com/xihale/snirect/internal/dns"
 )
 
 // Failure categories for diagnostic stage classification.
@@ -50,6 +52,11 @@ type Options struct {
 	// Dialer is an optional custom net.Dialer used for DNS upstream connections
 	// and TCP/TLS host probes (e.g. Android VpnService.protect bypass dialer).
 	Dialer *net.Dialer
+
+	// Resolver is an optional pre-constructed DNS resolver reused by TestHost.
+	// When nil, TestHost constructs a short-lived resolver with Auto-ECS disabled
+	// only when DNS resolution is actually required.
+	Resolver *coredns.Resolver
 
 	// ProbeHost is the domain queried when probing DNS upstreams.
 	// Defaults to DefaultProbeHost ("www.example.com").

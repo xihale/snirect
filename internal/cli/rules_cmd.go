@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,6 +36,10 @@ var (
 	newRuleSyncClientFn = func(r *rules.Rules) *update.RuleSyncClient {
 		return update.NewRuleSyncClient(r, nil)
 	}
+
+	// newRulesMatchResolverFn and testHostFn are overridden in unit tests to verify resolver reuse.
+	newRulesMatchResolverFn = coredns.NewResolver
+	testHostFn              = diag.TestHost
 )
 
 func resolveRulePath(appDir, configured, defaultName string) string {
@@ -133,6 +138,7 @@ func runRulesMatch(ctx context.Context, w io.Writer, host string, cfg *config.Co
 		cleanHost = host
 	}
 
+	var resolver *coredns.Resolver
 	res := r.Inspect(cleanHost)
 	if res.Excluded {
 		fmt.Fprintf(w, "Host:         <excluded>\n")
@@ -144,12 +150,14 @@ func runRulesMatch(ctx context.Context, w io.Writer, host string, cfg *config.Co
 		var hostTarget string
 		if res.IP.Matched {
 			hostTarget = fmt.Sprintf("%s [%s]", res.IP.Value, res.IP.Layer)
+		} else if ip := net.ParseIP(strings.Trim(strings.TrimSpace(cleanHost), "[]")); ip != nil {
+			hostTarget = ip.String()
 		} else {
 			if cfg == nil {
 				cfgCopy := config.PreparsedDefaultConfig
 				cfg = &cfgCopy
 			}
-			resolver := coredns.NewResolver(cfg, r)
+			resolver = newRulesMatchResolverFn(cfg, r, coredns.WithDisableAutoECS())
 			defer func() { _ = resolver.Close() }()
 
 			if ctx == nil {
@@ -221,7 +229,8 @@ func runRulesMatch(ctx context.Context, w io.Writer, host string, cfg *config.Co
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		probeRes := diag.TestHost(ctx, host, cfg, r, diag.Options{
+		probeRes := testHostFn(ctx, host, cfg, r, diag.Options{
+			Resolver:    resolver,
 			DNSTimeout:  5 * time.Second,
 			DialTimeout: 5 * time.Second,
 			TLSTimeout:  5 * time.Second,
@@ -475,7 +484,7 @@ func init() {
 	exportClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
 	rulesClashCmd.Flags().StringVar(&rulesClashPolicy, "policy", "snirect", "clash policy the rules point to")
 	exportPACCmd.Flags().StringVar(&rulesPACHost, "host", config.PreparsedDefaultConfig.Server.PACHost, "proxy host written into the PAC script")
-	exportPACCmd.Flags().IntVar(&rulesPACPort, "port", config.PreparsedDefaultConfig.Server.Port, "proxy port written into the PAC script")
+	exportPACCmd.Flags().IntVarP(&rulesPACPort, "port", "p", config.PreparsedDefaultConfig.Server.Port, "proxy port written into the PAC script")
 
 	rulesDAECmd.Hidden = true
 	rulesClashCmd.Hidden = true

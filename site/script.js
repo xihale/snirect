@@ -1,6 +1,59 @@
-// Platform tabs + OS auto-detect + copy buttons + tiny reveal on scroll. No dependencies.
+// Mobile nav drawer + platform tabs + OS auto-detect + copy buttons + tiny reveal on scroll. No dependencies.
 (function () {
   'use strict';
+
+  var menuToggle = document.querySelector('.menu-toggle');
+  var drawerId = menuToggle ? menuToggle.getAttribute('aria-controls') : null;
+  var mobileDrawer = drawerId ? document.getElementById(drawerId) : null;
+
+  function setDrawerOpen(open, restoreFocus) {
+    if (!menuToggle || !mobileDrawer) return;
+    menuToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    mobileDrawer.hidden = !open;
+    if (!open && restoreFocus) {
+      menuToggle.focus();
+    }
+  }
+
+  if (menuToggle && mobileDrawer) {
+    menuToggle.addEventListener('click', function () {
+      var expanded = menuToggle.getAttribute('aria-expanded') === 'true';
+      setDrawerOpen(!expanded, false);
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && menuToggle.getAttribute('aria-expanded') === 'true') {
+        e.preventDefault();
+        setDrawerOpen(false, true);
+      }
+    });
+
+    document.addEventListener('click', function (e) {
+      if (menuToggle.getAttribute('aria-expanded') !== 'true') return;
+      if (menuToggle.contains(e.target) || mobileDrawer.contains(e.target)) return;
+      setDrawerOpen(false, false);
+    });
+
+    mobileDrawer.querySelectorAll('a').forEach(function (link) {
+      link.addEventListener('click', function () {
+        setDrawerOpen(false, false);
+      });
+    });
+
+    if (window.matchMedia) {
+      var desktopQuery = window.matchMedia('(min-width: 621px)');
+      var closeOnDesktop = function (e) {
+        if (e.matches && menuToggle.getAttribute('aria-expanded') === 'true') {
+          setDrawerOpen(false, false);
+        }
+      };
+      if (desktopQuery.addEventListener) {
+        desktopQuery.addEventListener('change', closeOnDesktop);
+      } else if (desktopQuery.addListener) {
+        desktopQuery.addListener(closeOnDesktop);
+      }
+    }
+  }
 
   var tablist = document.querySelector('[role="tablist"]');
   var tabs = tablist ? Array.prototype.slice.call(tablist.querySelectorAll('[role="tab"]')) : [];
@@ -77,13 +130,16 @@
     selectTab(detectPlatform(), false);
   }
 
+  var isEnglish = /^en\b/i.test(document.documentElement.lang || '');
+
   document.querySelectorAll('[data-copy]').forEach(function (btn) {
     var defaultLabel = btn.textContent;
+    var copiedLabel = btn.getAttribute('data-copied') || (isEnglish ? 'Copied' : '已复制');
     var timer = null;
     btn.addEventListener('click', function () {
       var text = btn.getAttribute('data-copy');
       var done = function () {
-        btn.textContent = '已复制';
+        btn.textContent = copiedLabel;
         if (timer) clearTimeout(timer);
         timer = setTimeout(function () { btn.textContent = defaultLabel; }, 1600);
       };

@@ -12,11 +12,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ import (
 
 	mdns "github.com/miekg/dns"
 	"github.com/xihale/snirect/internal/config"
+	coredns "github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/rules"
 )
 
@@ -773,5 +776,142 @@ func TestReport_ProxyModeUpstreamAndRuleLayers(t *testing.T) {
 	}
 	if decoded.Config.RuleLayers == nil || !decoded.Config.RuleLayers.CustomFileConfigured || decoded.Config.RuleLayers.CacheFileStatus != "present" || decoded.Config.RuleLayers.ExcludeCount != 2 {
 		t.Errorf("unexpected JSON rule_layers: %+v", decoded.Config.RuleLayers)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func assertNoAutoECSGoroutines(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<16)
+	n := runtime.Stack(buf, true)
+	stack := string(buf[:n])
+	if strings.Contains(stack, "initAutoECS") || strings.Contains(stack, "detectPublicIP") {
+		t.Fatalf("unexpected leaked Auto-ECS goroutine in stack dump")
+	}
+}
+
+func TestTestHost_LiteralAndStaticRuleIPSkipResolverAndAutoECS(t *testing.T) {
+	var httpCount atomic.Int32
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		httpCount.Add(1)
+		return nil, errors.New("unexpected external HTTP request")
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	var resolverCount atomic.Int32
+	origNewResolver := newResolverFn
+	newResolverFn = func(cfg *config.Config, r *rules.Rules, opts ...coredns.ResolverOption) *coredns.Resolver {
+		resolverCount.Add(1)
+		return origNewResolver(cfg, r, opts...)
+	}
+	t.Cleanup(func() { newResolverFn = origNewResolver })
+
+	cfg := &config.Config{ECS: "auto"}
+
+	// 1. Literal IP target
+	litRes := TestHost(context.Background(), "127.0.0.1:1", cfg, &rules.Rules{}, Options{
+		DNSTimeout:  time.Second,
+		DialTimeout: 200 * time.Millisecond,
+		TLSTimeout:  200 * time.Millisecond,
+	})
+	if litRes.ResolvedIP != "127.0.0.1" || litRes.DNSSource != "literal" {
+		t.Fatalf("unexpected literal IP DNS result: ip=%q source=%q", litRes.ResolvedIP, litRes.DNSSource)
+	}
+
+	// 2. Static rule IP target
+	r := &rules.Rules{
+		Hosts: map[string]string{"static.example.test": "127.0.0.1"},
+	}
+	ruleRes := TestHost(context.Background(), "static.example.test:1", cfg, r, Options{
+		DNSTimeout:  time.Second,
+		DialTimeout: 200 * time.Millisecond,
+		TLSTimeout:  200 * time.Millisecond,
+	})
+	if ruleRes.ResolvedIP != "127.0.0.1" || ruleRes.DNSSource != "rule" {
+		t.Fatalf("unexpected rule IP DNS result: ip=%q source=%q", ruleRes.ResolvedIP, ruleRes.DNSSource)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+
+	if got := resolverCount.Load(); got != 0 {
+		t.Fatalf("expected 0 resolvers created for literal/static rule IPs, got %d", got)
+	}
+	if got := httpCount.Load(); got != 0 {
+		t.Fatalf("expected 0 Auto-ECS HTTP requests, got %d", got)
+	}
+	assertNoAutoECSGoroutines(t)
+}
+
+func TestTestHost_HostnameDisablesAutoECS(t *testing.T) {
+	var httpCount atomic.Int32
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		httpCount.Add(1)
+		return nil, errors.New("unexpected external HTTP request")
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	dnsAddr := startMockUDPDNS(t, "127.0.0.1")
+	cfg := &config.Config{
+		ECS: "auto",
+		DNS: config.DNSConfig{
+			Nameserver: []string{"udp://" + dnsAddr},
+		},
+	}
+
+	res := TestHost(context.Background(), "autoecs.example.test:1", cfg, &rules.Rules{}, Options{
+		DNSTimeout:  2 * time.Second,
+		DialTimeout: 200 * time.Millisecond,
+		TLSTimeout:  200 * time.Millisecond,
+	})
+	if res.ResolvedIP != "127.0.0.1" {
+		t.Fatalf("expected resolved IP 127.0.0.1, got %q (stages=%+v)", res.ResolvedIP, res.Stages)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+
+	if got := httpCount.Load(); got != 0 {
+		t.Fatalf("expected 0 Auto-ECS HTTP requests for hostname TestHost, got %d", got)
+	}
+	assertNoAutoECSGoroutines(t)
+}
+
+func TestTestHost_ReusesSuppliedResolver(t *testing.T) {
+	dnsAddr := startMockUDPDNS(t, "127.0.0.1")
+	cfg := &config.Config{
+		ECS: "auto",
+		DNS: config.DNSConfig{
+			Nameserver: []string{"udp://" + dnsAddr},
+		},
+	}
+
+	supplied := coredns.NewResolver(cfg, &rules.Rules{}, coredns.WithDisableAutoECS())
+	defer func() { _ = supplied.Close() }()
+
+	var resolverCount atomic.Int32
+	origNewResolver := newResolverFn
+	newResolverFn = func(cfg *config.Config, r *rules.Rules, opts ...coredns.ResolverOption) *coredns.Resolver {
+		resolverCount.Add(1)
+		return origNewResolver(cfg, r, opts...)
+	}
+	t.Cleanup(func() { newResolverFn = origNewResolver })
+
+	res := TestHost(context.Background(), "reused.example.test:1", cfg, &rules.Rules{}, Options{
+		Resolver:    supplied,
+		DNSTimeout:  2 * time.Second,
+		DialTimeout: 200 * time.Millisecond,
+		TLSTimeout:  200 * time.Millisecond,
+	})
+	if res.ResolvedIP != "127.0.0.1" {
+		t.Fatalf("expected resolved IP 127.0.0.1, got %q", res.ResolvedIP)
+	}
+	if got := resolverCount.Load(); got != 0 {
+		t.Fatalf("expected TestHost to reuse supplied resolver without creating a new one, got %d", got)
 	}
 }

@@ -56,7 +56,7 @@ diagnostic report safe for sharing in bug reports.`,
 func init() {
 	testCmd.Flags().BoolVar(&testJSONFlag, "json", false, "Output result as JSON")
 	testCmd.Flags().IntVar(&testTimeoutSec, "timeout", 5, "Per-stage timeout in seconds")
-	testCmd.Flags().IntVar(&testPortFlag, "port", 0, "Override target TCP port (default 443)")
+	testCmd.Flags().IntVarP(&testPortFlag, "port", "p", 0, "Override target TCP port (default 443)")
 
 	doctorCmd.Flags().BoolVar(&doctorJSONFlag, "json", false, "Output diagnostic report as JSON")
 	doctorCmd.Flags().BoolVar(&doctorExport, "export", false, "Write sanitized diagnostic report to a file")

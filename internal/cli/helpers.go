@@ -10,6 +10,15 @@ import (
 	"github.com/xihale/snirect/internal/logger"
 )
 
+// resolveConfigPath returns configFile when explicitly set, or the default
+// config.toml inside appDir otherwise.
+func resolveConfigPath(appDir string) string {
+	if configFile != "" {
+		return configFile
+	}
+	return filepath.Join(appDir, "config.toml")
+}
+
 // loadAppConfig ensures the app dir exists and loads config.toml (or configFile if specified).
 //
 // config.LoadConfig is intentionally lenient: on a parse error it returns a
@@ -23,10 +32,7 @@ func loadAppConfig() (*config.Config, string, error) {
 		return nil, "", fmt.Errorf("failed to initialize configuration: %w", err)
 	}
 
-	targetConfig := filepath.Join(appDir, "config.toml")
-	if configFile != "" {
-		targetConfig = configFile
-	}
+	targetConfig := resolveConfigPath(appDir)
 
 	cfg, err := config.LoadConfig(targetConfig)
 	if err != nil {

@@ -34,15 +34,15 @@ var configPathCmd = &cobra.Command{
 	Use:   "path",
 	Short: "Print path to config.toml",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if configFile != "" {
-			fmt.Println(configFile)
-			return nil
+		appDir := ""
+		if configFile == "" {
+			var err error
+			appDir, err = config.GetAppDataDir()
+			if err != nil {
+				return err
+			}
 		}
-		appDir, err := config.GetAppDataDir()
-		if err != nil {
-			return err
-		}
-		fmt.Println(filepath.Join(appDir, "config.toml"))
+		fmt.Fprintln(cmd.OutOrStdout(), resolveConfigPath(appDir))
 		return nil
 	},
 }
@@ -52,14 +52,27 @@ var configResetCmd = &cobra.Command{
 	Short: "Reset configuration to defaults",
 	Long:  "Reset config.toml to default values. PAC scripts are generated dynamically from built-in rules unless a custom override (pac.custom) exists; custom PAC overrides, certificates, and rules are preserved.",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		appDir, err := config.EnsureConfig(true)
+		appDir := ""
+		if configFile == "" {
+			var err error
+			appDir, err = config.GetAppDataDir()
+			if err != nil {
+				return fmt.Errorf("reset failed: %w", err)
+			}
+		}
+		targetPath := resolveConfigPath(appDir)
+		resetPath, err := config.ResetConfig(targetPath)
 		if err != nil {
 			return fmt.Errorf("reset failed: %w", err)
 		}
-		fmt.Printf("Configuration reset to defaults: %s\n", appDir)
-		customPAC := config.CustomPACPath(appDir)
+		fmt.Fprintf(cmd.OutOrStdout(), "Configuration reset to defaults: %s\n", resetPath)
+		pacDir := appDir
+		if pacDir == "" {
+			pacDir = filepath.Dir(resetPath)
+		}
+		customPAC := config.CustomPACPath(pacDir)
 		if _, err := os.Stat(customPAC); err == nil {
-			fmt.Printf("Custom PAC override preserved: %s\n", customPAC)
+			fmt.Fprintf(cmd.OutOrStdout(), "Custom PAC override preserved: %s\n", customPAC)
 		}
 		return nil
 	},
