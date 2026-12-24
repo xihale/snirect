@@ -763,6 +763,22 @@ func layerRank(l RuleLayer) int {
 	}
 }
 
+func lookupUninitializedMap[T any](m map[string]T, norm, raw string) (T, bool) {
+	var zero T
+	if m == nil {
+		return zero, false
+	}
+	if norm != "" {
+		if v, ok := m[norm]; ok {
+			return v, true
+		}
+	}
+	if v, ok := m[raw]; ok {
+		return v, true
+	}
+	return zero, false
+}
+
 func lookupLayer(m map[string]RuleLayer, pattern string) RuleLayer {
 	if m != nil {
 		if l, ok := m[pattern]; ok {
@@ -806,6 +822,23 @@ func (r *Rules) Inspect(host string) MatchResult {
 	}
 
 	if !r.initialized {
+		if ip, ok := lookupUninitializedMap(r.Hosts, norm, host); ok {
+			res.IP = FieldMatch[string]{Value: ip, Matched: true, Pattern: norm, Layer: LayerBuiltin}
+			res.WinningLayer = LayerBuiltin
+		}
+		if sni, ok := lookupUninitializedMap(r.AlterHostname, norm, host); ok {
+			res.SNI = FieldMatch[string]{Value: sni, Matched: true, Pattern: norm, Layer: LayerBuiltin}
+			res.WinningLayer = LayerBuiltin
+		}
+		if rawPol, ok := lookupUninitializedMap(r.CertVerify, norm, host); ok {
+			pol, _ := ParseCertPolicy(rawPol)
+			res.CertVerify = FieldMatch[CertPolicy]{Value: pol, Matched: true, Pattern: norm, Layer: LayerBuiltin}
+			res.WinningLayer = LayerBuiltin
+		}
+		if ign, ok := lookupUninitializedMap(r.IgnoreExpiry, norm, host); ok {
+			res.IgnoreExpiry = FieldMatch[bool]{Value: ign, Matched: true, Pattern: norm, Layer: LayerBuiltin}
+			res.WinningLayer = LayerBuiltin
+		}
 		return res
 	}
 

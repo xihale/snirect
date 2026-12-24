@@ -95,9 +95,9 @@ func parseIPLiteral(s string) net.IP {
 }
 
 // TestHost runs a 4-stage connectivity probe for host:
-//  1. rules: evaluate built-in Snirect routing, SNI, and cert verification rules.
+//  1. rules: evaluate active layered Snirect routing, SNI, exclusion, and cert verification rules.
 //  2. dns: resolve host via configured internal/dns.Resolver (respecting opts.Dialer).
-//  3. tls: dial TCP and perform a TLS handshake using the effective SNI.
+//  3. tls: dial TCP (directly or through configured upstream proxy) and perform a TLS handshake using the effective SNI.
 //  4. cert: verify the peer certificate via internal/proxy.VerifyCert.
 func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.Rules, opts Options) HostTestResult {
 	totalStart := time.Now()
@@ -142,30 +142,49 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 
 	// --- Stage 1: Rules evaluation ---
 	s1Start := time.Now()
-	ruleHost, hasRuleHost := r.GetHost(host)
-	if hasRuleHost {
-		res.RuleHost = ruleHost
-	}
+	match := r.Inspect(host)
 
-	// Effective SNI matches internal/proxy/proxy.go determineSNI(host, clientSNI).
-	effectiveSNI := host
-	sniAction := "unchanged"
-	if alt, ok := r.GetAlterHostname(host); ok {
-		effectiveSNI = alt
-		if alt == "" {
-			sniAction = "stripped"
-		} else if alt != host {
-			sniAction = "altered"
+	var (
+		ruleHost     string
+		hasRuleHost  bool
+		effectiveSNI = host
+		sniAction    = "unchanged"
+		policy       = cfg.CheckHostnamePolicy()
+		ignoreExpiry bool
+	)
+
+	if match.Excluded {
+		res.Excluded = true
+		res.ExcludePattern = match.ExcludePattern
+		res.RuleLayer = string(rules.LayerExcluded)
+	} else {
+		if match.IP.Matched {
+			ruleHost = match.IP.Value
+			hasRuleHost = true
+			res.RuleHost = ruleHost
+		}
+		// Effective SNI matches internal/proxy/proxy.go determineSNI(host, clientSNI).
+		if match.SNI.Matched {
+			effectiveSNI = match.SNI.Value
+			if match.SNI.Value == "" {
+				sniAction = "stripped"
+			} else if match.SNI.Value != host {
+				sniAction = "altered"
+			}
+		}
+		if match.CertVerify.Matched {
+			policy = match.CertVerify.Value
+		}
+		if match.IgnoreExpiry.Matched {
+			ignoreExpiry = match.IgnoreExpiry.Value
+		}
+		if match.WinningLayer != "" {
+			res.RuleLayer = string(match.WinningLayer)
 		}
 	}
+
 	res.EffectiveSNI = effectiveSNI
 	res.SNIAction = sniAction
-
-	policy, hasRulePolicy := r.GetCertVerify(host)
-	if !hasRulePolicy {
-		policy = cfg.CheckHostnamePolicy()
-	}
-	ignoreExpiry := r.GetIgnoreExpiry(host)
 	res.CertPolicy = formatCertPolicy(policy)
 	res.IgnoreExpiry = ignoreExpiry
 
@@ -173,9 +192,17 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 	if sniAction == "stripped" {
 		sniDesc = "<stripped>"
 	}
-	ruleDetail := fmt.Sprintf("SNI=%s (%s), cert_verify=%s", sniDesc, sniAction, res.CertPolicy)
-	if hasRuleHost && ruleHost != "" {
-		ruleDetail = fmt.Sprintf("host_rule=%s, %s", ruleHost, ruleDetail)
+	var ruleDetail string
+	if res.Excluded {
+		ruleDetail = fmt.Sprintf("excluded (pattern=%s), SNI=%s (%s), cert_verify=%s", res.ExcludePattern, sniDesc, sniAction, res.CertPolicy)
+	} else {
+		ruleDetail = fmt.Sprintf("SNI=%s (%s), cert_verify=%s", sniDesc, sniAction, res.CertPolicy)
+		if hasRuleHost && ruleHost != "" {
+			ruleDetail = fmt.Sprintf("host_rule=%s, %s", ruleHost, ruleDetail)
+		}
+		if res.RuleLayer != "" {
+			ruleDetail += fmt.Sprintf(", layer=%s", res.RuleLayer)
+		}
 	}
 	res.Stages = append(res.Stages, StageResult{
 		Name:       StageRules,
@@ -288,27 +315,42 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 		Detail:     fmt.Sprintf("%s (%s)", resolvedIP, dnsSource),
 	})
 
-	// --- Stage 3: TCP dial + TLS handshake with effective SNI ---
+	// --- Stage 3: TCP dial (direct or via upstream proxy) + TLS handshake with effective SNI ---
 	s3Start := time.Now()
 	remoteAddr := net.JoinHostPort(resolvedIP, port)
-	dialer := opts.Dialer
-	if dialer == nil {
-		dialer = &net.Dialer{Timeout: opts.dialTimeout()}
+	dialTimeout := opts.dialTimeout()
+	baseDialer := opts.Dialer
+	if baseDialer == nil {
+		baseDialer = &net.Dialer{Timeout: dialTimeout}
 	}
 
-	dialCtx, dialCancel := context.WithTimeout(ctx, opts.dialTimeout())
-	netConn, dialErr := dialer.DialContext(dialCtx, "tcp", remoteAddr)
+	outboundRoute := "direct"
+	if cfg.Server.Upstream.Enabled() {
+		if redacted := cfg.Server.Upstream.RedactedURL(); redacted != "" {
+			outboundRoute = "upstream:" + redacted
+		} else {
+			outboundRoute = "upstream:<invalid>"
+		}
+	}
+	res.OutboundRoute = outboundRoute
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
+	netConn, dialErr := proxy.DialOutbound(dialCtx, baseDialer, cfg.Server.Upstream, remoteAddr, dialTimeout)
 	dialCancel()
 	if dialErr != nil {
 		cat, hint := classifyTCPError(dialErr)
+		detail := fmt.Sprintf("dial %s", remoteAddr)
+		if cfg.Server.Upstream.Enabled() {
+			detail = fmt.Sprintf("dial %s via %s", remoteAddr, outboundRoute)
+		}
 		res.Stages = append(res.Stages,
 			StageResult{
 				Name:       StageTLS,
 				OK:         false,
 				DurationMs: time.Since(s3Start).Milliseconds(),
 				Category:   cat,
-				Detail:     fmt.Sprintf("dial %s", remoteAddr),
-				Error:      dialErr.Error(),
+				Detail:     detail,
+				Error:      SanitizeText(dialErr.Error()),
 				Hint:       hint,
 			},
 			StageResult{Name: StageCert, Skipped: true},
@@ -330,14 +372,18 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 	s3Dur := time.Since(s3Start).Milliseconds()
 	if hsErr != nil {
 		cat, hint := classifyTLSError(hsErr)
+		detail := fmt.Sprintf("addr=%s sni=%s", remoteAddr, sniDesc)
+		if cfg.Server.Upstream.Enabled() {
+			detail += " route=" + outboundRoute
+		}
 		res.Stages = append(res.Stages,
 			StageResult{
 				Name:       StageTLS,
 				OK:         false,
 				DurationMs: s3Dur,
 				Category:   cat,
-				Detail:     fmt.Sprintf("addr=%s sni=%s", remoteAddr, sniDesc),
-				Error:      hsErr.Error(),
+				Detail:     detail,
+				Error:      SanitizeText(hsErr.Error()),
 				Hint:       hint,
 			},
 			StageResult{Name: StageCert, Skipped: true},
@@ -352,6 +398,9 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 	tlsDetail := fmt.Sprintf("%s, sni=%s", res.TLSVersion, sniDesc)
 	if res.ALPN != "" {
 		tlsDetail += ", alpn=" + res.ALPN
+	}
+	if cfg.Server.Upstream.Enabled() {
+		tlsDetail += ", route=" + outboundRoute
 	}
 	res.Stages = append(res.Stages, StageResult{
 		Name:       StageTLS,

@@ -1,6 +1,7 @@
 package diag
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,12 +9,19 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -374,5 +382,396 @@ func TestReportSanitization(t *testing.T) {
 	}
 	if !strings.Contains(textOut, "[REDACTED PRIVATE KEY]") {
 		t.Errorf("expected private key redaction marker in report")
+	}
+}
+
+func startDiagFakeHTTPConnectProxy(t *testing.T, wantUser, wantPass string) (string, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen http connect proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	wantAuth := ""
+	if wantUser != "" || wantPass != "" {
+		wantAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(wantUser+":"+wantPass))
+	}
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(client net.Conn) {
+				defer func() { _ = client.Close() }()
+				br := bufio.NewReader(client)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != http.MethodConnect {
+					_, _ = io.WriteString(client, "HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+					return
+				}
+				if wantAuth != "" && req.Header.Get("Proxy-Authorization") != wantAuth {
+					_, _ = io.WriteString(client, "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+					return
+				}
+				hits.Add(1)
+				target, err := net.DialTimeout("tcp", req.Host, 5*time.Second)
+				if err != nil {
+					_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer func() { _ = target.Close() }()
+				_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(target, br); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(client, target); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), &hits
+}
+
+func startDiagFakeSOCKS5Proxy(t *testing.T, wantUser, wantPass string) (string, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen socks5 proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	requireAuth := wantUser != "" || wantPass != ""
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(client net.Conn) {
+				defer func() { _ = client.Close() }()
+				hdr := make([]byte, 2)
+				if _, err := io.ReadFull(client, hdr); err != nil || hdr[0] != 0x05 {
+					return
+				}
+				methods := make([]byte, hdr[1])
+				if _, err := io.ReadFull(client, methods); err != nil {
+					return
+				}
+				if requireAuth {
+					_, _ = client.Write([]byte{0x05, 0x02})
+					ahdr := make([]byte, 2)
+					if _, err := io.ReadFull(client, ahdr); err != nil {
+						return
+					}
+					ubuf := make([]byte, ahdr[1])
+					if _, err := io.ReadFull(client, ubuf); err != nil {
+						return
+					}
+					plen := make([]byte, 1)
+					if _, err := io.ReadFull(client, plen); err != nil {
+						return
+					}
+					pbuf := make([]byte, plen[0])
+					if _, err := io.ReadFull(client, pbuf); err != nil {
+						return
+					}
+					if string(ubuf) != wantUser || string(pbuf) != wantPass {
+						_, _ = client.Write([]byte{0x01, 0x01})
+						return
+					}
+					_, _ = client.Write([]byte{0x01, 0x00})
+				} else {
+					_, _ = client.Write([]byte{0x05, 0x00})
+				}
+
+				req := make([]byte, 4)
+				if _, err := io.ReadFull(client, req); err != nil || req[0] != 0x05 || req[1] != 0x01 {
+					return
+				}
+				var targetHost string
+				switch req[3] {
+				case 0x01:
+					ip := make([]byte, 4)
+					if _, err := io.ReadFull(client, ip); err != nil {
+						return
+					}
+					targetHost = net.IP(ip).String()
+				case 0x03:
+					dlen := make([]byte, 1)
+					if _, err := io.ReadFull(client, dlen); err != nil {
+						return
+					}
+					dom := make([]byte, dlen[0])
+					if _, err := io.ReadFull(client, dom); err != nil {
+						return
+					}
+					targetHost = string(dom)
+				case 0x04:
+					ip := make([]byte, 16)
+					if _, err := io.ReadFull(client, ip); err != nil {
+						return
+					}
+					targetHost = net.IP(ip).String()
+				default:
+					return
+				}
+				portBuf := make([]byte, 2)
+				if _, err := io.ReadFull(client, portBuf); err != nil {
+					return
+				}
+				port := int(binary.BigEndian.Uint16(portBuf))
+				hits.Add(1)
+				target, err := net.DialTimeout("tcp", net.JoinHostPort(targetHost, strconv.Itoa(port)), 5*time.Second)
+				if err != nil {
+					_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				defer func() { _ = target.Close() }()
+				_, _ = client.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(target, client); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(client, target); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), &hits
+}
+
+func TestTestHost_UpstreamProxyAndDialerControl(t *testing.T) {
+	cert := generateSelfSignedCert(t, []string{"upstream.example.test"}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatalf("tls listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_ = conn.(*tls.Conn).Handshake()
+			}(c)
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	dnsAddr := startMockUDPDNS(t, "127.0.0.1")
+
+	user := strings.Join([]string{"proxy", "user"}, "_")
+	pass := strings.Join([]string{"super", "secret", "pass"}, "_")
+
+	httpAddr, httpHits := startDiagFakeHTTPConnectProxy(t, user, pass)
+	socksAddr, socksHits := startDiagFakeSOCKS5Proxy(t, user, pass)
+
+	for _, tc := range []struct {
+		name      string
+		upstream  config.UpstreamConfig
+		wantRoute string
+		hits      *atomic.Int32
+	}{
+		{
+			name: "http connect",
+			upstream: config.UpstreamConfig{
+				URL: "http://" + user + ":" + pass + "@" + httpAddr,
+			},
+			wantRoute: "upstream:http://***@" + httpAddr,
+			hits:      httpHits,
+		},
+		{
+			name: "socks5",
+			upstream: config.UpstreamConfig{
+				URL:      "socks5://" + socksAddr,
+				Username: user,
+				Password: pass,
+			},
+			wantRoute: "upstream:socks5://***@" + socksAddr,
+			hits:      socksHits,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var controlCalls atomic.Int32
+			baseDialer := &net.Dialer{
+				Timeout: 2 * time.Second,
+				Control: func(network, address string, c syscall.RawConn) error {
+					controlCalls.Add(1)
+					return nil
+				},
+			}
+			cfg := &config.Config{
+				CheckHostname: "off",
+				DNS:           config.DNSConfig{Nameserver: []string{"udp://" + dnsAddr}},
+				Server:        config.ServerConfig{Upstream: tc.upstream},
+			}
+			res := TestHost(context.Background(), "upstream.example.test:"+port, cfg, &rules.Rules{}, Options{
+				Dialer:      baseDialer,
+				DNSTimeout:  2 * time.Second,
+				DialTimeout: 2 * time.Second,
+				TLSTimeout:  2 * time.Second,
+			})
+			if !res.OK {
+				t.Fatalf("expected TestHost OK via %s, got %+v", tc.name, res)
+			}
+			if tc.hits.Load() == 0 {
+				t.Fatalf("expected upstream proxy %s to receive connection", tc.name)
+			}
+			if controlCalls.Load() == 0 {
+				t.Fatalf("expected injected opts.Dialer.Control hook to be called")
+			}
+			if res.OutboundRoute != tc.wantRoute {
+				t.Fatalf("OutboundRoute = %q, want %q", res.OutboundRoute, tc.wantRoute)
+			}
+			if !strings.Contains(res.Stages[2].Detail, tc.wantRoute) {
+				t.Fatalf("Stage 3 detail missing route %q: %q", tc.wantRoute, res.Stages[2].Detail)
+			}
+			rawJSON, err := json.Marshal(res)
+			if err != nil {
+				t.Fatalf("marshal result: %v", err)
+			}
+			for _, secret := range []string{user, pass} {
+				if strings.Contains(string(rawJSON), secret) {
+					t.Fatalf("HostTestResult leaked credential %q: %s", secret, string(rawJSON))
+				}
+			}
+		})
+	}
+}
+
+func TestTestHost_ExcludedHost(t *testing.T) {
+	dnsAddr := startMockUDPDNS(t, "127.0.0.1")
+	cert := generateSelfSignedCert(t, []string{"excluded.example.test"}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatalf("tls listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_ = conn.(*tls.Conn).Handshake()
+			}(c)
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+
+	r := &rules.Rules{
+		AlterHostname: map[string]string{"excluded.example.test": "should-not-apply.test"},
+		Exclude:       []string{"excluded.example.test"},
+	}
+	r.Init()
+
+	cfg := &config.Config{
+		CheckHostname: "off",
+		DNS:           config.DNSConfig{Nameserver: []string{"udp://" + dnsAddr}},
+	}
+	res := TestHost(context.Background(), "excluded.example.test:"+port, cfg, r, Options{
+		DNSTimeout:  2 * time.Second,
+		DialTimeout: 2 * time.Second,
+		TLSTimeout:  2 * time.Second,
+	})
+	if !res.OK {
+		t.Fatalf("expected OK for excluded host test, got %+v", res)
+	}
+	if !res.Excluded || res.ExcludePattern != "excluded.example.test" || res.RuleLayer != string(rules.LayerExcluded) {
+		t.Fatalf("unexpected exclusion fields: %+v", res)
+	}
+	if res.SNIAction != "unchanged" || res.EffectiveSNI != "excluded.example.test" {
+		t.Fatalf("expected unchanged SNI for excluded host, got action=%q sni=%q", res.SNIAction, res.EffectiveSNI)
+	}
+	if !strings.Contains(res.Stages[0].Detail, "excluded") {
+		t.Fatalf("expected Stage 1 detail to mention excluded, got %q", res.Stages[0].Detail)
+	}
+}
+
+func TestReport_ProxyModeUpstreamAndRuleLayers(t *testing.T) {
+	user := strings.Join([]string{"corp", "user"}, "_")
+	pass := strings.Join([]string{"top", "secret", "99"}, "_")
+
+	precomputedDNS := DNSProbeSummary{
+		ProbeHost: DefaultProbeHost,
+		OK:        true,
+		Results:   []DNSProbeResult{},
+	}
+
+	report := GenerateReport(context.Background(), ReportInput{
+		AppVersion: "1.2.3",
+		Config: &config.Config{
+			CheckHostname: "loose",
+			Server: config.ServerConfig{
+				Address:   "127.0.0.1",
+				Port:      7654,
+				ProxyMode: config.ProxyModeGlobal,
+				Upstream: config.UpstreamConfig{
+					URL: "socks5://" + user + ":" + pass + "@127.0.0.1:1080",
+				},
+			},
+			Rules: config.RulesConfig{
+				CustomFile: "/home/alice/my-custom-rules.toml",
+				Exclude:    []string{"*.corp.local"},
+			},
+		},
+		RuleLayers: &RuleLayerSummary{
+			ActiveLayers:         []string{"built-in", "upstream", "custom", "excluded"},
+			CustomFileConfigured: true,
+			CacheFileStatus:      "present",
+			ExcludeCount:         2,
+		},
+		DNSProbes: &precomputedDNS,
+		RecentLogs: []string{
+			"2026-01-01 [WARN] upstream dial failed for socks5://" + user + ":" + pass + "@127.0.0.1:1080",
+		},
+	}, Options{})
+
+	textOut := FormatReportText(report)
+	jsonOut, err := FormatReportJSON(report)
+	if err != nil {
+		t.Fatalf("FormatReportJSON: %v", err)
+	}
+
+	for _, secret := range []string{user, pass, "/home/alice/my-custom-rules.toml"} {
+		if strings.Contains(textOut, secret) {
+			t.Errorf("text report leaked %q:\n%s", secret, textOut)
+		}
+		if strings.Contains(jsonOut, secret) {
+			t.Errorf("JSON report leaked %q:\n%s", secret, jsonOut)
+		}
+	}
+
+	for _, want := range []string{
+		"Proxy Mode:     global",
+		"Upstream Proxy: socks5://***@127.0.0.1:1080",
+		"Rule Layers:    built-in, upstream, custom, excluded",
+		"Custom Rules:   true",
+		"Rules Cache:    present",
+		"Rule Excludes:  2",
+	} {
+		if !strings.Contains(textOut, want) {
+			t.Errorf("text report missing %q:\n%s", want, textOut)
+		}
+	}
+
+	var decoded DiagnosticReport
+	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
+		t.Fatalf("unmarshal JSON: %v", err)
+	}
+	if decoded.Config.ProxyMode != "global" {
+		t.Errorf("JSON proxy_mode = %q, want global", decoded.Config.ProxyMode)
+	}
+	if decoded.Config.Upstream != "socks5://***@127.0.0.1:1080" {
+		t.Errorf("JSON upstream = %q, want redacted socks5 URL", decoded.Config.Upstream)
+	}
+	if decoded.Config.RuleLayers == nil || !decoded.Config.RuleLayers.CustomFileConfigured || decoded.Config.RuleLayers.CacheFileStatus != "present" || decoded.Config.RuleLayers.ExcludeCount != 2 {
+		t.Errorf("unexpected JSON rule_layers: %+v", decoded.Config.RuleLayers)
 	}
 }

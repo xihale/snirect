@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
-	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/sysproxy"
 )
 
@@ -34,9 +32,9 @@ var testCmd = &cobra.Command{
 	Use:   "test <host>",
 	Short: "Run staged connectivity test (rules, DNS, SNI/TLS, cert)",
 	Long: `Run a 4-stage connectivity diagnostic for a target domain:
-  1. Built-in routing & SNI rule evaluation
+  1. Active layered routing, SNI, and exclusion rule evaluation
   2. Configured DNS upstream resolution
-  3. TCP dial & TLS handshake with effective SNI
+  3. TCP dial (direct or via configured upstream proxy) & TLS handshake with effective SNI
   4. Upstream certificate verification`,
 	Args:          cobra.ExactArgs(1),
 	SilenceUsage:  true,
@@ -72,22 +70,14 @@ func runTestCmd(cmd *cobra.Command, args []string) error {
 		target = fmt.Sprintf("%s:%d", target, testPortFlag)
 	}
 
-	cfg, _, err := loadAppConfig()
-	if err != nil {
-		cfgCopy := config.PreparsedDefaultConfig
-		cfg = &cfgCopy
-	}
-	r, err := rules.LoadRules()
-	if err != nil {
-		return fmt.Errorf("failed to load built-in rules: %w", err)
-	}
+	prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{loadRules: true})
 
 	timeout := time.Duration(testTimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = diag.DefaultDNSTimeout
 	}
 
-	res := diag.TestHost(cmd.Context(), target, cfg, r, diag.Options{
+	res := diag.TestHost(cmd.Context(), target, prof.cfg, prof.rules, diag.Options{
 		DNSTimeout:  timeout,
 		DialTimeout: timeout,
 		TLSTimeout:  timeout,
@@ -169,30 +159,19 @@ func renderHostTestResult(w io.Writer, res diag.HostTestResult) {
 }
 
 func runDoctorCmd(cmd *cobra.Command, args []string) error {
-	status := gatherStatus()
-
-	var cfg *config.Config
-	if status.configErr == "" {
-		targetCfg := filepath.Join(status.appDir, "config.toml")
-		if configFile != "" {
-			targetCfg = configFile
-		}
-		loaded, err := config.LoadConfig(targetCfg)
-		if err == nil {
-			cfg = loaded
-		}
-	}
-	if cfg == nil {
-		cfgCopy := config.PreparsedDefaultConfig
-		cfg = &cfgCopy
-	}
+	prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{
+		loadRules:   true,
+		resolveLogs: true,
+	})
+	status := gatherStatusFor(prof.cfg, prof.appDir, prof.configErr)
 
 	timeout := time.Duration(doctorTimeout) * time.Second
 	if timeout <= 0 {
 		timeout = diag.DefaultDNSTimeout
 	}
 
-	report := buildDoctorReport(cmd.Context(), status, cfg, readTailLines(status.logFile, 100), diag.Options{
+	recentLogs := collectRecentLogs(cmd.Context(), prof.logSource, 100)
+	report := buildDoctorReportWithRules(cmd.Context(), status, prof.cfg, prof.ruleMeta, recentLogs, diag.Options{
 		DNSTimeout: timeout,
 	})
 
@@ -228,6 +207,10 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 }
 
 func buildDoctorReport(ctx context.Context, v statusView, cfg *config.Config, recentLogs []string, opts diag.Options) diag.DiagnosticReport {
+	return buildDoctorReportWithRules(ctx, v, cfg, nil, recentLogs, opts)
+}
+
+func buildDoctorReportWithRules(ctx context.Context, v statusView, cfg *config.Config, ruleMeta *diag.RuleLayerSummary, recentLogs []string, opts diag.Options) diag.DiagnosticReport {
 	trust := diag.TrustSummary{
 		CertExists: v.trustReport.CertExists,
 	}
@@ -279,6 +262,7 @@ func buildDoctorReport(ctx context.Context, v statusView, cfg *config.Config, re
 		PortOwner:      v.portOwner,
 		SystemProxySet: &sysProxy,
 		ServiceStatus:  svcStatus,
+		RuleLayers:     ruleMeta,
 		RecentLogs:     recentLogs,
 	}, opts)
 }

@@ -2,19 +2,62 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	mdns "github.com/miekg/dns"
 	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/update"
 )
 
+func startCountingMockDNS(t *testing.T, answerIP string) (string, *atomic.Int32) {
+	t.Helper()
+	var queries atomic.Int32
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	srv := &mdns.Server{
+		PacketConn: pc,
+		Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) {
+			queries.Add(1)
+			resp := new(mdns.Msg)
+			resp.SetReply(r)
+			for _, q := range r.Question {
+				if q.Qtype == mdns.TypeA {
+					resp.Answer = append(resp.Answer, &mdns.A{
+						Hdr: mdns.RR_Header{Name: q.Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60},
+						A:   net.ParseIP(answerIP).To4(),
+					})
+				}
+			}
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	return pc.LocalAddr().String(), &queries
+}
+
 func TestRulesMatchAndList_LayeredOutput(t *testing.T) {
+	resetCLISeams(t)
+	origProbe := rulesMatchProbe
+	t.Cleanup(func() {
+		rulesMatchProbe = origProbe
+		rulesMatchCmd.SetOut(nil)
+		rulesMatchCmd.SetErr(nil)
+	})
+	rulesMatchProbe = false
+
 	dir := t.TempDir()
 	cachePath := filepath.Join(dir, "rules_upstream.json")
 	customPath := filepath.Join(dir, "custom.toml")
@@ -32,6 +75,76 @@ exclude = ["excluded.github.com"]
 		t.Fatal(err)
 	}
 
+	dnsAddr, dnsQueries := startCountingMockDNS(t, "198.51.100.77")
+	cfg := &config.Config{
+		DNS: config.DNSConfig{
+			Nameserver: []string{"udp://" + dnsAddr},
+		},
+		Rules: config.RulesConfig{
+			CacheFile:  "rules_upstream.json",
+			CustomFile: "custom.toml",
+		},
+	}
+	loadAppConfigFn = func() (*config.Config, string, error) {
+		return cfg, dir, nil
+	}
+
+	execMatch := func(host string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		rulesMatchCmd.SetOut(&out)
+		rulesMatchCmd.SetErr(&errBuf)
+		rulesMatchCmd.SetContext(context.Background())
+		if err := rulesMatchCmd.RunE(rulesMatchCmd, []string{host}); err != nil {
+			t.Fatalf("rules match %s error = %v (stderr=%s)", host, err, errBuf.String())
+		}
+		return out.String()
+	}
+
+	// Custom rule layer
+	out := execMatch("custom.example")
+	for _, want := range []string{"8.8.4.4 [custom]", "sni.custom [custom]", "Layer:        custom"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("match(custom.example) missing %q in:\n%s", want, out)
+		}
+	}
+
+	// Upstream cache layer
+	out = execMatch("upstream.example")
+	for _, want := range []string{"9.9.9.9 [upstream]", "front.upstream [upstream]", "Layer:        upstream"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("match(upstream.example) missing %q in:\n%s", want, out)
+		}
+	}
+
+	// Built-in rule layer (github.com is in built-in rules)
+	out = execMatch("github.com")
+	if !strings.Contains(out, "[built-in]") || !strings.Contains(out, "Layer:        built-in") {
+		t.Errorf("match(github.com) expected built-in layer tags, got:\n%s", out)
+	}
+
+	// Excluded host must print <excluded> and trigger ZERO DNS queries.
+	beforeQueries := dnsQueries.Load()
+	out = execMatch("excluded.github.com")
+	if got := dnsQueries.Load(); got != beforeQueries {
+		t.Fatalf("expected zero DNS queries for excluded host, got %d new queries", got-beforeQueries)
+	}
+	for _, want := range []string{"<excluded>", "Layer:        excluded (pattern: excluded.github.com)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("match(excluded.github.com) missing %q in:\n%s", want, out)
+		}
+	}
+
+	// Non-excluded unmatched host should resolve via configured internal/dns resolver.
+	beforeQueries = dnsQueries.Load()
+	out = execMatch("unmatched.example.test")
+	if got := dnsQueries.Load(); got <= beforeQueries {
+		t.Fatalf("expected DNS query for non-excluded unmatched host")
+	}
+	if !strings.Contains(out, "198.51.100.77") || !strings.Contains(out, "Layer:        none") {
+		t.Errorf("match(unmatched.example.test) unexpected output:\n%s", out)
+	}
+
 	r, err := rules.LoadLayered(rules.LoadOptions{
 		UpstreamCachePath: cachePath,
 		CustomFilePath:    customPath,
@@ -41,33 +154,6 @@ exclude = ["excluded.github.com"]
 	}
 
 	var buf bytes.Buffer
-	printMatchResult(&buf, r, "custom.example")
-	out := buf.String()
-	for _, want := range []string{"8.8.4.4 [custom]", "sni.custom [custom]", "Layer:        custom"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(custom.example) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
-	printMatchResult(&buf, r, "upstream.example")
-	out = buf.String()
-	for _, want := range []string{"9.9.9.9 [upstream]", "Layer:        upstream"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(upstream.example) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
-	printMatchResult(&buf, r, "excluded.github.com")
-	out = buf.String()
-	for _, want := range []string{"<excluded>", "Layer:        excluded"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(excluded.github.com) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
 	printRulesTo(&buf, r)
 	listOut := buf.String()
 	for _, want := range []string{"layers: built-in, upstream, custom, excluded", "custom.example", "[exclude]", "excluded.github.com"} {

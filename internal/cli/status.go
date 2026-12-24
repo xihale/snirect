@@ -68,11 +68,17 @@ func gatherStatus() statusView {
 		appDir = "unknown"
 	}
 	cfg, cfgErr := config.LoadConfig(filepath.Join(appDir, "config.toml"))
+	return gatherStatusFor(cfg, appDir, cfgErr)
+}
 
+func gatherStatusFor(cfg *config.Config, appDir string, cfgErr error) statusView {
+	if appDir == "" {
+		appDir = "unknown"
+	}
 	v := statusView{appDir: appDir}
 	if cfgErr != nil {
 		v.configErr = cfgErr.Error()
-	} else {
+	} else if cfg != nil {
 		v.configPort = cfg.Server.Port
 		v.logFile = cfg.Log.File
 	}
