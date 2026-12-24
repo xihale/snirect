@@ -52,6 +52,7 @@ make check-ios-deps
 - Runs `./gradlew testDebugUnitTest` inside `android/` (JUnit + Robolectric tests under `android/app/src/test/kotlin/com/xihale/snirect/`).
 - Requires JDK 17+ and the Android SDK (`compileSdk 36`).
 - Does **not** require building `android/app/libs/core.aar` with `gomobile` first: when `core.aar` is absent, `android/app/build.gradle` adds a compile-only dependency on `:core-stub` (`android/core-stub/`), which provides the `core.Core`, `core.EngineCallbacks`, and `core.UpdateInfo` signatures and is never packaged into APKs. When `core.aar` is present (e.g. after `make core`), `:core-stub` is omitted automatically.
+- Resolves Robolectric `org.robolectric:android-all-instrumented` SDK jars through per-API Gradle configurations (`robolectricSdkCoordinates` + `syncRobolectricSdks` task) and runs Robolectric in offline mode (`-Drobolectric.offline=true`, `-Drobolectric.dependency.dir=...`) so jars are cached in `~/.gradle/caches` instead of downloaded at test runtime into `~/.m2/repository`. When adding tests with a new `@Config(sdk = [...])` API level (or upgrading `org.robolectric:robolectric`), add or update the matching `android-all-instrumented` coordinate in `android/app/build.gradle`.
 - Keep `android/gradle.properties` build cache (`org.gradle.caching=true`) and configuration cache (`org.gradle.configuration-cache=true`) settings intact.
 
 ### Go Toolchain Note (`make lint`)

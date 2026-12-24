@@ -1,3 +1,9 @@
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.process.CommandLineArgumentProvider
+
 plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.plugin.compose'
@@ -126,6 +132,29 @@ android {
     }
 }
 
+// Robolectric 4.14.1 pre-instrumented SDK jars resolved via Gradle so unit tests run offline
+// without runtime MavenArtifactFetcher downloads. Each SDK gets its own configuration because
+// all coordinates share org.robolectric:android-all-instrumented and would otherwise be
+// collapsed to a single highest version by Gradle conflict resolution.
+// Add an entry here when introducing tests with a new @Config(sdk = [...]) API level or when
+// upgrading Robolectric / compileSdk.
+def robolectricSdkCoordinates = [
+    30: 'org.robolectric:android-all-instrumented:11-robolectric-6757853-i7', // @Config(sdk = [30])
+    33: 'org.robolectric:android-all-instrumented:13-robolectric-9030017-i7', // @Config(sdk = [33])
+    34: 'org.robolectric:android-all-instrumented:14-robolectric-10818077-i7', // @Config(sdk = [34])
+    35: 'org.robolectric:android-all-instrumented:15-robolectric-12650502-i7', // compileSdk 36 resource loading
+]
+
+def robolectricSdkConfigs = robolectricSdkCoordinates.collect { apiLevel, coordinate ->
+    def cfg = configurations.create("robolectricSdk${apiLevel}") {
+        canBeConsumed = false
+        canBeResolved = true
+        transitive = false
+    }
+    dependencies.add(cfg.name, coordinate)
+    return configurations.named(cfg.name)
+}
+
 dependencies {
     implementation 'androidx.core:core-ktx:1.17.0'
     implementation 'androidx.appcompat:appcompat:1.7.0'
@@ -155,4 +184,34 @@ dependencies {
     testImplementation 'org.robolectric:robolectric:4.14.1'
     androidTestImplementation 'androidx.test.ext:junit:1.3.0'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.7.0'
+}
+
+abstract class RobolectricOfflineArgsProvider implements CommandLineArgumentProvider {
+    @InputDirectory
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract DirectoryProperty getSdkDir()
+
+    @Override
+    Iterable<String> asArguments() {
+        return [
+            '-Drobolectric.offline=true',
+            "-Drobolectric.dependency.dir=${sdkDir.get().asFile.absolutePath}"
+        ]
+    }
+}
+
+def robolectricSdkDir = layout.buildDirectory.dir('robolectric-sdks')
+
+def syncRobolectricSdks = tasks.register('syncRobolectricSdks', Sync) {
+    robolectricSdkConfigs.each { sdkConfig ->
+        from(sdkConfig)
+    }
+    into(robolectricSdkDir)
+}
+
+tasks.withType(Test).configureEach {
+    dependsOn(syncRobolectricSdks)
+    def argsProvider = objects.newInstance(RobolectricOfflineArgsProvider)
+    argsProvider.sdkDir.set(layout.dir(syncRobolectricSdks.map { it.destinationDir }))
+    jvmArgumentProviders.add(argsProvider)
 }
