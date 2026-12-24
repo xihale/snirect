@@ -1,3 +1,4 @@
+import CoreTelephony
 import Foundation
 import NetworkExtension
 import SnirectCore
@@ -62,6 +63,32 @@ private final class SystemTunnelManagerController: TunnelManagerControlling {
 
     func stopTunnel() {
         manager.connection.stopVPNTunnel()
+    }
+}
+
+protocol CellularDataStateProviding: AnyObject {
+    var restrictedState: CTCellularDataRestrictedState { get }
+    var onRestrictedStateDidUpdate: ((CTCellularDataRestrictedState) -> Void)? { get set }
+}
+
+private final class SystemCellularDataStateProvider: CellularDataStateProviding {
+    private let cellularData: CTCellularData
+
+    init(cellularData: CTCellularData = CTCellularData()) {
+        self.cellularData = cellularData
+    }
+
+    var restrictedState: CTCellularDataRestrictedState {
+        cellularData.restrictedState
+    }
+
+    var onRestrictedStateDidUpdate: ((CTCellularDataRestrictedState) -> Void)? {
+        get { cellularData.cellularDataRestrictionDidUpdateNotifier }
+        set { cellularData.cellularDataRestrictionDidUpdateNotifier = newValue }
+    }
+
+    deinit {
+        cellularData.cellularDataRestrictionDidUpdateNotifier = nil
     }
 }
 
@@ -135,6 +162,7 @@ final class VPNManager: ObservableObject {
     typealias LocalSyncRulesHandler = @Sendable (_ urls: [String]) -> RuleSyncResult
     typealias LocalResetUpstreamRulesHandler = @Sendable () -> RuleReloadResult
     typealias FallbackLogReader = @Sendable (_ maxLines: Int) -> String
+    typealias WirelessProbeExecutor = @Sendable (_ request: URLRequest) async throws -> Void
 
     @Published private(set) var caTrustStatus: CATrustStatus = .unknown
     @Published private(set) var isCheckingCATrust: Bool = false
@@ -158,6 +186,8 @@ final class VPNManager: ObservableObject {
     private let localSyncRulesHandler: LocalSyncRulesHandler
     private let localResetUpstreamRulesHandler: LocalResetUpstreamRulesHandler
     private let fallbackLogReader: FallbackLogReader
+    private let cellularDataStateProvider: CellularDataStateProviding
+    private let wirelessProbeExecutor: WirelessProbeExecutor
     private let settingsDefaults: UserDefaults?
     private var appliedSettings: SnirectSettings?
     private var manager: NETunnelProviderManager?
@@ -180,6 +210,7 @@ final class VPNManager: ObservableObject {
     private static let logPollIntervalSeconds: Double = 5.0
     private static let diagnosticMaxLogLines = 100
     static let diagnosticIPCTimeoutSeconds: TimeInterval = 3.0
+    static let wirelessProbeCompletedDefaultsKey = "snirect.wirelessProbeCompleted.v1"
 
     static let fallbackShortVersion = "0.1.0"
     static let betaPrereleaseSuffix = "-beta.1"
@@ -225,7 +256,11 @@ final class VPNManager: ObservableObject {
             SnirectCoreBridge.readFallbackTunnelLog(maxLines: maxLines)
         },
         tunnelManagerProvider: TunnelManagerProvider? = nil,
-        existingTunnelManager: TunnelManagerControlling? = nil
+        existingTunnelManager: TunnelManagerControlling? = nil,
+        cellularDataStateProvider: CellularDataStateProviding? = nil,
+        wirelessProbeExecutor: @escaping WirelessProbeExecutor = { request in
+            _ = try await URLSession.shared.data(for: request)
+        }
     ) {
         self.caTrustStatus = initialCATrustStatus
         self.caTrustEvaluator = caTrustEvaluator
@@ -239,6 +274,8 @@ final class VPNManager: ObservableObject {
         self.localSyncRulesHandler = localSyncRulesHandler
         self.localResetUpstreamRulesHandler = localResetUpstreamRulesHandler
         self.fallbackLogReader = fallbackLogReader
+        self.cellularDataStateProvider = cellularDataStateProvider ?? SystemCellularDataStateProvider()
+        self.wirelessProbeExecutor = wirelessProbeExecutor
         self.vpnStatus = initialVPNStatus
         if let initialSettings {
             self.settings = initialSettings
@@ -250,6 +287,12 @@ final class VPNManager: ObservableObject {
         }
         if initialVPNStatus == .connected {
             self.appliedSettings = self.settings
+        }
+
+        self.cellularDataStateProvider.onRestrictedStateDidUpdate = { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.handleCellularDataRestrictionUpdate(state)
+            }
         }
 
         guard autoInitialize else { return }
@@ -283,6 +326,7 @@ final class VPNManager: ObservableObject {
         if let statusObserver {
             NotificationCenter.default.removeObserver(statusObserver)
         }
+        cellularDataStateProvider.onRestrictedStateDidUpdate = nil
         pollTask?.cancel()
         onDemandSyncTask?.cancel()
         wirelessProbeTask?.cancel()
@@ -1312,18 +1356,76 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Private
 
+    private var wirelessProbeDefaults: UserDefaults {
+        settingsDefaults ?? .standard
+    }
+
+    private var hasCompletedWirelessProbe: Bool {
+        wirelessProbeDefaults.bool(forKey: Self.wirelessProbeCompletedDefaultsKey)
+    }
+
+    private func setWirelessProbeCompleted(_ completed: Bool) {
+        if completed {
+            wirelessProbeDefaults.set(true, forKey: Self.wirelessProbeCompletedDefaultsKey)
+        } else {
+            wirelessProbeDefaults.removeObject(forKey: Self.wirelessProbeCompletedDefaultsKey)
+        }
+    }
+
+    private func handleCellularDataRestrictionUpdate(_ state: CTCellularDataRestrictedState) {
+        switch state {
+        case .notRestricted:
+            setWirelessProbeCompleted(true)
+        case .restricted:
+            setWirelessProbeCompleted(false)
+        case .restrictedStateUnknown:
+            break
+        @unknown default:
+            break
+        }
+    }
+
     /// Triggers iOS's native "Allow Wireless Data" prompt on CH/A devices asynchronously
     /// without blocking tunnel startup. PacketTunnelProvider extensions cannot show this
     /// prompt themselves and otherwise fail all outbound dials with EHOSTUNREACH ("no route to host").
-    private func triggerWirelessDataPermissionAsync() {
-        guard wirelessProbeTask == nil else { return }
-        wirelessProbeTask = Task(priority: .utility) { [weak self] in
+    @discardableResult
+    func triggerWirelessDataPermissionAsync() -> Task<Void, Never>? {
+        switch cellularDataStateProvider.restrictedState {
+        case .notRestricted:
+            setWirelessProbeCompleted(true)
+            return nil
+        case .restrictedStateUnknown:
+            if hasCompletedWirelessProbe {
+                return nil
+            }
+        case .restricted:
+            setWirelessProbeCompleted(false)
+        @unknown default:
+            if hasCompletedWirelessProbe {
+                return nil
+            }
+        }
+
+        if let existingTask = wirelessProbeTask {
+            return existingTask
+        }
+
+        let executor = wirelessProbeExecutor
+        let task = Task(priority: .utility) { [weak self] in
             defer { self?.wirelessProbeTask = nil }
             guard let url = URL(string: "https://captive.apple.com/hotspot-detect.html") else { return }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
             req.httpMethod = "HEAD"
-            _ = try? await URLSession.shared.data(for: req)
+            do {
+                try await executor(req)
+                guard !Task.isCancelled else { return }
+                self?.setWirelessProbeCompleted(true)
+            } catch {
+                // Leave the completion flag unset so offline or blocked launches retry.
+            }
         }
+        wirelessProbeTask = task
+        return task
     }
 
     private func resetLogCursor() {
