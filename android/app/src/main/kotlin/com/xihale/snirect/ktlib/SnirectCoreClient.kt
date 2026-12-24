@@ -20,6 +20,10 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import java.io.ByteArrayInputStream
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
@@ -187,6 +191,38 @@ class SnirectClient private constructor(
         SnirectCoreBridge.exportDiagnostics(config, caInstalled, appVersion, recentLogs)
     }
 
+    /**
+     * Validates and atomically hot-reloads the layered ruleset without
+     * restarting the VPN. Runs on Dispatchers.IO.
+     */
+    suspend fun reloadRules(
+        customRulesJson: String? = null,
+        excludeDomains: List<String>? = null,
+        customRulesPath: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.reloadRules(
+            customRulesJson = customRulesJson,
+            excludeDomains = excludeDomains,
+            customRulesPath = customRulesPath,
+        )
+    }
+
+    /**
+     * Fetches the latest upstream Cealing-Host rules, writes the local cache
+     * atomically, and hot-reloads the running engine in-place. Runs on Dispatchers.IO.
+     */
+    suspend fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncInfo = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.syncUpstreamRules(urls)
+    }
+
+    /**
+     * Deletes the cached upstream rules snapshot and reloads back to bundled
+     * defaults plus any local custom overlay. Runs on Dispatchers.IO.
+     */
+    suspend fun resetUpstreamRules() = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.resetUpstreamRules()
+    }
+
     /** Entry point for the gomobile adapter; called on Go runtime threads. */
     internal fun handleEngineEvent(event: EngineEvent) {
         callbackScope.launch {
@@ -256,6 +292,10 @@ internal data class CoreConfig(
     @SerialName("mtu") val mtu: Int = 1500,
     @SerialName("enable_ipv6") val enableIpv6: Boolean = false,
     @SerialName("log_level") val logLevel: String = "info",
+    @SerialName("custom_rules_path") val customRulesPath: String? = null,
+    @SerialName("custom_rules_json") val customRulesJson: String? = null,
+    @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
+    @SerialName("rule_update_urls") val ruleUpdateUrls: List<String>? = null,
 )
 
 internal object SnirectCoreBridge {
@@ -392,6 +432,42 @@ internal object SnirectCoreBridge {
         return json.decodeFromString(DiagnosticExportResult.serializer(), raw)
     }
 
+    fun reloadRules(
+        customRulesJson: String? = null,
+        excludeDomains: List<String>? = null,
+        customRulesPath: String? = null,
+    ) {
+        requireInitialized()
+        val payload = buildJsonObject {
+            if (customRulesPath != null) put("custom_rules_path", customRulesPath)
+            if (customRulesJson != null) put("custom_rules_json", customRulesJson)
+            if (excludeDomains != null) {
+                putJsonArray("exclude_domains") {
+                    excludeDomains.forEach { add(JsonPrimitive(it)) }
+                }
+            }
+        }.toString()
+        Core.reloadRules(payload)
+    }
+
+    fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncInfo {
+        requireInitialized()
+        val urlsJson = if (urls.isEmpty()) "" else json.encodeToString(urls)
+        val info = Core.syncUpstreamRules(urlsJson)
+            ?: throw IllegalStateException("core returned null rule sync info")
+        return RuleSyncInfo(
+            sourceUrl = info.sourceURL.orEmpty(),
+            hostsCount = info.hostsCount.toInt(),
+            alterCount = info.alterCount.toInt(),
+            changed = info.changed,
+        )
+    }
+
+    fun resetUpstreamRules() {
+        requireInitialized()
+        Core.resetUpstreamRules()
+    }
+
     private fun requireInitialized() {
         check(initializedDataDir != null) {
             "SnirectClient has not been initialized. Create it via SnirectClient.from(context) or SnirectClient.fromDataDir(dataDir)."
@@ -440,6 +516,10 @@ internal object SnirectCoreBridge {
         checkHostname = checkHostname,
         mtu = mtu,
         enableIpv6 = enableIpv6,
-        logLevel = logLevel
+        logLevel = logLevel,
+        customRulesPath = customRulesPath.takeIf { it.isNotBlank() },
+        customRulesJson = customRulesJson.takeIf { it.isNotBlank() },
+        excludeDomains = excludeDomains.takeIf { it.isNotEmpty() },
+        ruleUpdateUrls = ruleUpdateUrls.takeIf { it.isNotEmpty() },
     )
 }

@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -40,14 +39,21 @@ func IsLegacyDefaultPAC(data []byte) bool {
 	return hex.EncodeToString(sum[:]) == legacyDefaultPACSHA256
 }
 
+// cloneDefaultConfig returns a deep copy of PreparsedDefaultConfig so that
+// TOML decoding cannot overwrite elements of the shared default slices.
+func cloneDefaultConfig() Config {
+	cfg := PreparsedDefaultConfig
+	cfg.CheckHostnameAllow = append([]string(nil), cfg.CheckHostnameAllow...)
+	cfg.DNS.Nameserver = append([]string(nil), cfg.DNS.Nameserver...)
+	cfg.DNS.BootstrapDNS = append([]string(nil), cfg.DNS.BootstrapDNS...)
+	cfg.Rules.Exclude = append([]string(nil), cfg.Rules.Exclude...)
+	cfg.Rules.UpstreamURLs = append([]string(nil), cfg.Rules.UpstreamURLs...)
+	return cfg
+}
+
 // LoadConfig loads configuration from a file.
 func LoadConfig(path string) (*Config, error) {
-	cfg := PreparsedDefaultConfig
-	cfg.CheckHostnameAllow = slices.Clone(cfg.CheckHostnameAllow)
-	cfg.DNS.Nameserver = slices.Clone(cfg.DNS.Nameserver)
-	cfg.DNS.BootstrapDNS = slices.Clone(cfg.DNS.BootstrapDNS)
-	cfg.Rules.UpstreamURLs = slices.Clone(cfg.Rules.UpstreamURLs)
-	cfg.Rules.Exclude = slices.Clone(cfg.Rules.Exclude)
+	cfg := cloneDefaultConfig()
 
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {

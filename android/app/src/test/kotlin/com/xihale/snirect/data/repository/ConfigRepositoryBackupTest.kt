@@ -179,4 +179,45 @@ class ConfigRepositoryBackupTest {
         assertTrue(VpnStatusManager.hasPendingChanges.value)
         assertEquals(1500, repository.mtu.first())
     }
+
+    @Test
+    fun customRulesAndExcludes_persistRoundTripAndDoNotMarkPendingVpnChanges() = runTest {
+        VpnStatusManager.onRunning()
+        VpnStatusManager.clearPendingChanges()
+
+        val rulesJson = """{"alter_hostname":{"*.example.com":"front.example.com"},"hosts":{"*.example.com":"104.18.0.1"}}"""
+        repository.setCustomRulesJson(rulesJson)
+        repository.setExcludeDomains(listOf("excluded.example.com", "*.pinned.test"))
+        repository.setRuleUpdateUrls(listOf("https://mirror.example.com/rules.json"))
+        repository.setLastRuleSyncMetadata(
+            RuleSyncMetadata(
+                syncedAtMs = 1700000000000L,
+                sourceUrl = "https://mirror.example.com/rules.json",
+                hostsCount = 120,
+                alterCount = 340,
+            )
+        )
+
+        // Hot-reloaded rule changes must not trigger pending VPN restart banner.
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+        assertEquals(rulesJson, repository.customRulesJson.first())
+        assertEquals(listOf("excluded.example.com", "*.pinned.test"), repository.excludeDomains.first())
+        assertTrue(repository.lastRuleSyncMetadata.first().hasSynced)
+
+        val exported = repository.exportBackupJson()
+
+        // Factory reset clears custom rules, excluded domains, URLs, and sync metadata.
+        repository.resetToDefaults()
+        assertEquals("", repository.customRulesJson.first())
+        assertTrue(repository.excludeDomains.first().isEmpty())
+        assertTrue(repository.ruleUpdateUrls.first().isEmpty())
+        assertFalse(repository.lastRuleSyncMetadata.first().hasSynced)
+
+        // Re-import restores custom rules and excluded domains cleanly.
+        val importResult = repository.importBackupJson(exported)
+        assertTrue(importResult.restoredGeneralSettings)
+        assertEquals(rulesJson, repository.customRulesJson.first())
+        assertEquals(listOf("*.pinned.test", "excluded.example.com"), repository.excludeDomains.first())
+        assertEquals(listOf("https://mirror.example.com/rules.json"), repository.ruleUpdateUrls.first())
+    }
 }
