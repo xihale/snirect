@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,17 +18,25 @@ import (
 	"github.com/xihale/snirect/internal/sysproxy"
 )
 
-func resetStatusSeams(t *testing.T) {
+func resetStatusSeams(t testing.TB) {
 	t.Helper()
 	resetCLISeams(t)
 	origFetch := fetchProxyStatsFn
 	origProbe := probeProxyPortFn
 	origTimeout := statusHTTPTimeout
+	origSysProxyStatus := systemProxyStatusFn
+	origSvcStatus := serviceStatusFn
+	origAppDir := getAppDataDirFn
+	origLoadCfg := loadConfigFn
 
 	t.Cleanup(func() {
 		fetchProxyStatsFn = origFetch
 		probeProxyPortFn = origProbe
 		statusHTTPTimeout = origTimeout
+		systemProxyStatusFn = origSysProxyStatus
+		serviceStatusFn = origSvcStatus
+		getAppDataDirFn = origAppDir
+		loadConfigFn = origLoadCfg
 	})
 }
 
@@ -200,4 +209,134 @@ func TestRenderStatusTo_WithAndWithoutStats(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestGatherStatus_RunsProbesConcurrently(t *testing.T) {
+	resetStatusSeams(t)
+
+	appDir := t.TempDir()
+	var loadCalls atomic.Int32
+	getAppDataDirFn = func() (string, error) { return appDir, nil }
+	loadConfigFn = func(path string) (*config.Config, error) {
+		loadCalls.Add(1)
+		return &config.Config{
+			Server: config.ServerConfig{Port: 7654},
+			Log:    config.LogConfig{File: "snirect.log"},
+		}, nil
+	}
+	fetchProxyStatsFn = func(port int) (*proxy.Stats, error) {
+		return nil, errors.New("connection refused")
+	}
+
+	started := make(chan string, 4)
+	release := make(chan struct{})
+	waitBarrier := func(name string) {
+		started <- name
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	inspectTrustFn = func(cp string) sysproxy.TrustReport {
+		waitBarrier("trust")
+		return sysproxy.TrustReport{
+			CertPath:   cp,
+			CertExists: true,
+			System:     sysproxy.StoreTrust{Name: "System", Present: true, State: sysproxy.TrustInstalled},
+		}
+	}
+	systemProxyStatusFn = func() sysproxy.ProxyStatus {
+		waitBarrier("sysproxy")
+		return sysproxy.ProxyStatus{Enabled: true, Mode: sysproxy.ProxyModeGlobal}
+	}
+	serviceStatusFn = func() (bool, bool, string) {
+		waitBarrier("service")
+		return true, true, "active"
+	}
+	probeProxyPortFn = func(port int) portProbe {
+		waitBarrier("port")
+		return portProbe{occupied: true, owner: "snirect"}
+	}
+
+	done := make(chan statusView, 1)
+	go func() {
+		done <- gatherStatus()
+	}()
+
+	seen := make(map[string]bool, 4)
+	timeout := time.After(1 * time.Second)
+	for len(seen) < 4 {
+		select {
+		case name := <-started:
+			seen[name] = true
+		case <-timeout:
+			close(release)
+			t.Fatalf("expected all 4 status probes to overlap concurrently, only saw %v", seen)
+		}
+	}
+	close(release)
+
+	v := <-done
+
+	if got := loadCalls.Load(); got != 1 {
+		t.Fatalf("loadConfigFn calls = %d, want 1", got)
+	}
+	if v.appDir != appDir {
+		t.Fatalf("appDir = %q, want %q", v.appDir, appDir)
+	}
+	if v.configPort != 7654 || v.logFile != "snirect.log" || v.configErr != "" {
+		t.Fatalf("unexpected config fields: port=%d logFile=%q err=%q", v.configPort, v.logFile, v.configErr)
+	}
+	if !v.trustReport.CertExists || v.trustReport.System.State != sysproxy.TrustInstalled {
+		t.Fatalf("unexpected trustReport: %+v", v.trustReport)
+	}
+	if !v.systemProxy {
+		t.Fatal("expected systemProxy=true")
+	}
+	if !v.svcInstalled || !v.svcRunning || v.svcDetail != "active" {
+		t.Fatalf("unexpected service status: installed=%v running=%v detail=%q", v.svcInstalled, v.svcRunning, v.svcDetail)
+	}
+	if !v.portOccupied || v.portOwner != "snirect" || v.portErr != "" {
+		t.Fatalf("unexpected port probe: occupied=%v owner=%q err=%q", v.portOccupied, v.portOwner, v.portErr)
+	}
+}
+
+func BenchmarkGatherStatus(b *testing.B) {
+	resetStatusSeams(b)
+
+	appDir := b.TempDir()
+	const probeDelay = 20 * time.Millisecond
+
+	getAppDataDirFn = func() (string, error) { return appDir, nil }
+	loadConfigFn = func(path string) (*config.Config, error) {
+		return &config.Config{
+			Server: config.ServerConfig{Port: 7654},
+			Log:    config.LogConfig{File: "snirect.log"},
+		}, nil
+	}
+	fetchProxyStatsFn = func(port int) (*proxy.Stats, error) {
+		return nil, errors.New("connection refused")
+	}
+	inspectTrustFn = func(cp string) sysproxy.TrustReport {
+		time.Sleep(probeDelay)
+		return sysproxy.TrustReport{CertPath: cp, CertExists: true}
+	}
+	systemProxyStatusFn = func() sysproxy.ProxyStatus {
+		time.Sleep(probeDelay)
+		return sysproxy.ProxyStatus{Enabled: true, Mode: sysproxy.ProxyModeGlobal}
+	}
+	serviceStatusFn = func() (bool, bool, string) {
+		time.Sleep(probeDelay)
+		return true, true, "active"
+	}
+	probeProxyPortFn = func(port int) portProbe {
+		time.Sleep(probeDelay)
+		return portProbe{occupied: true, owner: "snirect"}
+	}
+
+	b.ResetTimer()
+	for b.Loop() {
+		_ = gatherStatus()
+	}
 }

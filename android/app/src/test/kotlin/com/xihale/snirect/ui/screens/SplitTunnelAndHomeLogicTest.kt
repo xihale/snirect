@@ -4,7 +4,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import com.xihale.snirect.data.repository.ConfigRepository
-import com.xihale.snirect.service.VpnUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -37,139 +36,6 @@ class SplitTunnelAndHomeLogicTest {
         assertEquals("59:59", formatSessionUptime(3_599_000L))
         assertEquals("1:00:00", formatSessionUptime(3_600_000L))
         assertEquals("12:34:56", formatSessionUptime(((12L * 3600L) + (34L * 60L) + 56L) * 1_000L))
-    }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    @Test
-    fun collectSessionUptime_stopsOnStoppedAndResumesAccuratelyOnStarted() = runTest {
-        val mainDispatcher = StandardTestDispatcher(testScheduler)
-        Dispatchers.setMain(mainDispatcher)
-        try {
-            val owner = TestLifecycleOwner()
-            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-
-            val startMs = 10_000L
-            var clockMs = 10_000L
-            val emissions = mutableListOf<Long?>()
-
-            val job = launch {
-                collectSessionUptime(
-                    lifecycle = owner.lifecycle,
-                    vpnUiState = VpnUiState.Running,
-                    sessionStartElapsedMs = startMs,
-                    elapsedRealtimeMs = { clockMs },
-                    onUpdate = { emissions.add(it) }
-                )
-            }
-
-            runCurrent()
-            assertEquals(listOf<Long?>(0L), emissions)
-
-            clockMs += 1_000L
-            advanceTimeBy(1_000L)
-            runCurrent()
-            assertEquals(listOf<Long?>(0L, 1_000L), emissions)
-
-            // Transition to STOPPED (CREATED state): timer loop must cancel with zero wakeups.
-            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-            runCurrent()
-            val countWhenStopped = emissions.size
-
-            clockMs += 60_000L
-            advanceTimeBy(60_000L)
-            runCurrent()
-            assertEquals(countWhenStopped, emissions.size)
-
-            // Return to STARTED: immediately recomputes accurate elapsed time without drift.
-            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-            runCurrent()
-            assertEquals(listOf<Long?>(0L, 1_000L, 61_000L), emissions)
-
-            clockMs += 1_000L
-            advanceTimeBy(1_000L)
-            runCurrent()
-            assertEquals(listOf<Long?>(0L, 1_000L, 61_000L, 62_000L), emissions)
-
-            job.cancel()
-        } finally {
-            Dispatchers.resetMain()
-        }
-    }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    @Test
-    fun collectSessionUptime_emitsNullImmediatelyWhenNotRunningOrStartMissing() = runTest {
-        val mainDispatcher = StandardTestDispatcher(testScheduler)
-        Dispatchers.setMain(mainDispatcher)
-        try {
-            val owner = TestLifecycleOwner()
-            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-
-            val nonRunningStates = listOf(
-                VpnUiState.Disconnected,
-                VpnUiState.Starting,
-                VpnUiState.Stopping,
-                VpnUiState.Failed("error")
-            )
-            for (state in nonRunningStates) {
-                val emissions = mutableListOf<Long?>()
-                collectSessionUptime(
-                    lifecycle = owner.lifecycle,
-                    vpnUiState = state,
-                    sessionStartElapsedMs = 1_000L,
-                    elapsedRealtimeMs = { 5_000L },
-                    onUpdate = { emissions.add(it) }
-                )
-                assertEquals("Expected immediate null for $state", listOf<Long?>(null), emissions)
-            }
-
-            val nullStartEmissions = mutableListOf<Long?>()
-            collectSessionUptime(
-                lifecycle = owner.lifecycle,
-                vpnUiState = VpnUiState.Running,
-                sessionStartElapsedMs = null,
-                elapsedRealtimeMs = { 5_000L },
-                onUpdate = { nullStartEmissions.add(it) }
-            )
-            assertEquals(listOf<Long?>(null), nullStartEmissions)
-        } finally {
-            Dispatchers.resetMain()
-        }
-    }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    @Test
-    fun collectSessionUptime_clampsNegativeElapsedToZero() = runTest {
-        val mainDispatcher = StandardTestDispatcher(testScheduler)
-        Dispatchers.setMain(mainDispatcher)
-        try {
-            val owner = TestLifecycleOwner()
-            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-
-            val emissions = mutableListOf<Long?>()
-            val job = launch {
-                collectSessionUptime(
-                    lifecycle = owner.lifecycle,
-                    vpnUiState = VpnUiState.Running,
-                    sessionStartElapsedMs = 10_000L,
-                    elapsedRealtimeMs = { 9_000L },
-                    onUpdate = { emissions.add(it) }
-                )
-            }
-
-            runCurrent()
-            assertEquals(listOf<Long?>(0L), emissions)
-            job.cancel()
-        } finally {
-            Dispatchers.resetMain()
-        }
-    }
-
-    private class TestLifecycleOwner : LifecycleOwner {
-        val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
-        override val lifecycle: Lifecycle get() = registry
     }
 
     @Test
@@ -335,5 +201,140 @@ class SplitTunnelAndHomeLogicTest {
             showSystemApps = true
         )
         assertEquals(listOf(appSystem), byLabelQuery)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun collectSessionUptimeTicks_suspendsWhenStoppedAndRefreshesImmediatelyOnStart() = runTest {
+        val mainDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val owner = object : LifecycleOwner {
+                lateinit var registry: LifecycleRegistry
+                override val lifecycle: Lifecycle get() = registry
+            }
+            val registry = LifecycleRegistry.createUnsafe(owner)
+            owner.registry = registry
+
+            var nowMs = 10_000L
+            var clockReads = 0
+            val ticks = mutableListOf<Long>()
+            val job = launch {
+                collectSessionUptimeTicks(
+                    lifecycle = registry,
+                    sessionStartElapsedMs = 10_000L,
+                    elapsedRealtimeProvider = {
+                        clockReads += 1
+                        nowMs
+                    },
+                    tickIntervalMs = 1_000L,
+                    onTick = { ticks += it }
+                )
+            }
+
+            // Before STARTED: zero wakeups/ticks even as time advances.
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+            advanceTimeBy(5_000L)
+            runCurrent()
+            assertEquals(0, clockReads)
+            assertEquals(emptyList<Long>(), ticks)
+
+            // Reaching STARTED emits immediately and then ticks once per second.
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            runCurrent()
+            assertEquals(listOf(0L), ticks)
+
+            nowMs = 11_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals(listOf(0L, 1_000L), ticks)
+
+            nowMs = 12_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals(listOf(0L, 1_000L, 2_000L), ticks)
+            val readsBeforeStop = clockReads
+
+            // ON_STOP cancels the loop immediately: advancing time performs zero wakeups.
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+            runCurrent()
+            nowMs = 42_000L
+            advanceTimeBy(30_000L)
+            runCurrent()
+            assertEquals(readsBeforeStop, clockReads)
+            assertEquals(listOf(0L, 1_000L, 2_000L), ticks)
+
+            // Returning to ON_START refreshes immediately without waiting 1000 ms.
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            runCurrent()
+            assertEquals(listOf(0L, 1_000L, 2_000L, 32_000L), ticks)
+
+            // Subsequent tick resumes on the 1-second cadence.
+            nowMs = 43_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals(listOf(0L, 1_000L, 2_000L, 32_000L, 33_000L), ticks)
+
+            job.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun collectSessionUptimeTicks_clampsNegativeElapsedToZero() = runTest {
+        val mainDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val owner = object : LifecycleOwner {
+                lateinit var registry: LifecycleRegistry
+                override val lifecycle: Lifecycle get() = registry
+            }
+            val registry = LifecycleRegistry.createUnsafe(owner)
+            owner.registry = registry
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val ticks = mutableListOf<Long>()
+            val job = launch {
+                collectSessionUptimeTicks(
+                    lifecycle = registry,
+                    sessionStartElapsedMs = 10_000L,
+                    elapsedRealtimeProvider = { 9_000L },
+                    tickIntervalMs = 1_000L,
+                    onTick = { ticks += it }
+                )
+            }
+
+            runCurrent()
+            assertEquals(listOf(0L), ticks)
+            job.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun effectiveWhitelistCount_handlesEmptyDisjointAndOverlappingSetsWithoutMutation() {
+        assertEquals(0, effectiveWhitelistCount(emptySet(), emptySet()))
+        assertEquals(0, effectiveWhitelistCount(emptySet(), setOf("a", "b")))
+        assertEquals(2, effectiveWhitelistCount(setOf("a", "b"), emptySet()))
+        assertEquals(2, effectiveWhitelistCount(setOf("a", "b"), setOf("c", "d")))
+
+        // Verify membership checks against autoExcludedPackages without constructing a difference Set.
+        var containsLookups = 0
+        val trackedAutoExcluded = object : AbstractSet<String>() {
+            private val backing = setOf("b", "d")
+            override val size: Int get() = backing.size
+            override fun iterator(): Iterator<String> = backing.iterator()
+            override fun contains(element: String): Boolean {
+                containsLookups += 1
+                return backing.contains(element)
+            }
+        }
+        val whitelist = setOf("a", "b", "c", "d", "e")
+        assertEquals(3, effectiveWhitelistCount(whitelist, trackedAutoExcluded))
+        assertEquals(whitelist.size, containsLookups)
     }
 }

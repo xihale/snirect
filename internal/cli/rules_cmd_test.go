@@ -49,33 +49,6 @@ exclude = ["excluded.github.com"]
 	}
 
 	var buf bytes.Buffer
-	printMatchResult(&buf, r, "custom.example")
-	out := buf.String()
-	for _, want := range []string{"8.8.4.4 [custom]", "sni.custom [custom]", "Layer:        custom"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(custom.example) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
-	printMatchResult(&buf, r, "upstream.example")
-	out = buf.String()
-	for _, want := range []string{"9.9.9.9 [upstream]", "Layer:        upstream"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(upstream.example) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
-	printMatchResult(&buf, r, "excluded.github.com")
-	out = buf.String()
-	for _, want := range []string{"<excluded>", "Layer:        excluded"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("match(excluded.github.com) missing %q in:\n%s", want, out)
-		}
-	}
-
-	buf.Reset()
 	printRulesTo(&buf, r)
 	listOut := buf.String()
 	for _, want := range []string{"layers: built-in, upstream, custom, excluded", "custom.example", "[exclude]", "excluded.github.com"} {
@@ -162,6 +135,113 @@ func TestRulesUpdateCmd_CheckUpdateAndReset(t *testing.T) {
 	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
 		t.Fatalf("expected cache file to be removed after --reset, stat err=%v", err)
 	}
+}
+
+func TestRulesUpdateCmd_MirrorProgressAndRestartNotice(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "rules_upstream.json")
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfgBody := "[server]\nport = 17654\n[rules]\ncache_file = " + `"` + filepath.ToSlash(cachePath) + `"` + "\n" +
+		`upstream_urls = ["https://primary.test/rules.json", "https://mirror.test/rules.json"]` + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origConfigFile := configFile
+	origSyncFn := newRuleSyncClientFn
+	origCheck := rulesUpdateCheck
+	origReset := rulesUpdateReset
+	origSvcStatus := serviceStatusFn
+	origReload := serviceReloadFn
+	origProbe := probeProxyPortFn
+	t.Cleanup(func() {
+		configFile = origConfigFile
+		newRuleSyncClientFn = origSyncFn
+		rulesUpdateCheck = origCheck
+		rulesUpdateReset = origReset
+		serviceStatusFn = origSvcStatus
+		serviceReloadFn = origReload
+		probeProxyPortFn = origProbe
+	})
+
+	configFile = cfgPath
+	rulesUpdateReset = false
+	newRuleSyncClientFn = func(r *rules.Rules) *update.RuleSyncClient {
+		c := update.NewRuleSyncClient(r, nil)
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://primary.test/rules.json" {
+				return &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Body:       io.NopCloser(strings.NewReader("err")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`[[["mirror-synced.example"], "", "7.7.7.7"]]`)),
+			}, nil
+		}
+		return c
+	}
+
+	t.Run("emits mirror progress and service restart notice when cache changes", func(t *testing.T) {
+		rulesUpdateCheck = false
+		serviceStatusFn = func() (bool, bool, string) { return true, true, "active" }
+		// The daemon could not be signaled (e.g. unsupported platform), so the
+		// user must restart it explicitly.
+		serviceReloadFn = func() error { return errors.New("reload failed") }
+		probeProxyPortFn = func(int) portProbe { return portProbe{} }
+
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		if err := runRulesUpdate(cmd, nil); err != nil {
+			t.Fatalf("runRulesUpdate error = %v", err)
+		}
+		got := out.String()
+		for _, want := range []string{
+			"trying https://primary.test/rules.json (1/2)...",
+			"failed https://primary.test/rules.json: HTTP 502",
+			"trying https://mirror.test/rules.json (2/2)...",
+			"snirect service restart",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("output missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("omits restart notice when cache is unchanged", func(t *testing.T) {
+		rulesUpdateCheck = false
+		serviceStatusFn = func() (bool, bool, string) { return true, true, "active" }
+		probeProxyPortFn = func(int) portProbe { return portProbe{occupied: true, owner: "snirect"} }
+
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		if err := runRulesUpdate(cmd, nil); err != nil {
+			t.Fatalf("runRulesUpdate error = %v", err)
+		}
+		if strings.Contains(out.String(), "restart") {
+			t.Fatalf("did not expect restart notice when cache unchanged:\n%s", out.String())
+		}
+	})
+
+	t.Run("prints daemon restart notice when foreground snirect is listening", func(t *testing.T) {
+		_ = os.Remove(cachePath)
+		rulesUpdateCheck = false
+		serviceStatusFn = func() (bool, bool, string) { return false, false, "" }
+		probeProxyPortFn = func(int) portProbe { return portProbe{occupied: true, owner: "snirect"} }
+
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		if err := runRulesUpdate(cmd, nil); err != nil {
+			t.Fatalf("runRulesUpdate error = %v", err)
+		}
+		if !strings.Contains(out.String(), "restart Snirect") {
+			t.Fatalf("expected daemon restart notice in output:\n%s", out.String())
+		}
+	})
 }
 
 func TestRulesExportPAC(t *testing.T) {

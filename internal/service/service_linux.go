@@ -50,19 +50,7 @@ func installPlatform(exe string, args []string) error {
 		execStart = fmt.Sprintf(`"%s"`, exe)
 	}
 
-	unitContent := fmt.Sprintf(`[Unit]
-Description=Snirect - SNI RST bypass proxy
-Documentation=https://github.com/xihale/snirect
-After=network.target
-
-[Service]
-ExecStart=%s
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-`, execStart)
+	unitContent := renderLinuxUnit(execStart)
 
 	if err := os.WriteFile(unit, []byte(unitContent), 0644); err != nil {
 		return fmt.Errorf("writing unit file: %w", err)
@@ -72,6 +60,23 @@ WantedBy=default.target
 		return err
 	}
 	return runSystemdUser("enable", "--now", ServiceName)
+}
+
+func renderLinuxUnit(execStart string) string {
+	return fmt.Sprintf(`[Unit]
+Description=Snirect - SNI RST bypass proxy
+Documentation=https://github.com/xihale/snirect
+After=network.target
+
+[Service]
+ExecStart=%s
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+`, execStart)
 }
 
 func uninstallPlatform() error {
@@ -94,6 +99,14 @@ func stopPlatform() error {
 
 func restartPlatform() error {
 	return runSystemdUser("restart", ServiceName)
+}
+
+func reloadPlatform() error {
+	err := runSystemdUser("reload", ServiceName)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "not applicable") {
+		return runSystemdUser("kill", "-s", "HUP", ServiceName)
+	}
+	return err
 }
 
 func statusPlatform() (installed, running bool, detail string) {
