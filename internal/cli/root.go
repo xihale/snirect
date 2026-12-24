@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/logger"
 )
 
 var (
@@ -52,14 +53,20 @@ var runCmd = &cobra.Command{
 	},
 }
 
+func registerRunFlags(cmd *cobra.Command) {
+	cmd.Flags().BoolVarP(&setProxy, "set-proxy", "s", false, "Set system proxy on start")
+	cmd.Flags().IntVarP(&portFlag, "port", "p", 0, "Override listen port (0 = use config)")
+	cmd.Flags().StringVarP(&logLevel, "log-level", "l", "", "Log level (debug, info, warn, error)")
+	cmd.Flags().BoolVarP(&verboseFlag, "verbose", "v", false, "Verbose output (shorthand for --log-level debug)")
+}
+
 func init() {
 	rootCmd.Version = Version
 
-	rootCmd.PersistentFlags().BoolVarP(&setProxy, "set-proxy", "s", false, "Set system proxy on start")
-	rootCmd.PersistentFlags().IntVarP(&portFlag, "port", "p", 0, "Override listen port (0 = use config)")
 	rootCmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "Custom config.toml path")
-	rootCmd.PersistentFlags().StringVarP(&logLevel, "log-level", "l", "", "Log level (debug, info, warn, error)")
-	rootCmd.PersistentFlags().BoolVarP(&verboseFlag, "verbose", "v", false, "Verbose output (shorthand for --log-level debug)")
+
+	registerRunFlags(rootCmd)
+	registerRunFlags(runCmd)
 
 	rootCmd.AddCommand(
 		runCmd,
@@ -81,6 +88,8 @@ func init() {
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		_ = logger.Close()
 		os.Exit(1)
 	}
+	_ = logger.Close()
 }

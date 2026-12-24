@@ -34,6 +34,10 @@ type idleConnCloser interface {
 	CloseIdleConnections()
 }
 
+type cacheFlusher interface {
+	FlushCache()
+}
+
 type dnsCacheKey struct {
 	host  string
 	qType uint16
@@ -81,9 +85,15 @@ type Resolver struct {
 	staticECSOnce sync.Once
 	staticECSNet  *net.IPNet
 
-	autoECSNet4  *net.IPNet
-	autoECSNet6  *net.IPNet
-	autoECSNetMu sync.RWMutex
+	autoECSNet4      *net.IPNet
+	autoECSNet6      *net.IPNet
+	autoECSNetMu     sync.RWMutex
+	disableAutoECS   bool
+	autoECSWg        sync.WaitGroup
+	autoECSTransport http.RoundTripper
+
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	negativeCacheTTL time.Duration // Optional override for testing; defaults to 60s
 	systemLookup     func(ctx context.Context, host string) ([]string, error)
@@ -102,12 +112,30 @@ func WithDialer(d *net.Dialer) ResolverOption {
 	}
 }
 
+// WithDisableAutoECS disables background Auto-ECS public IP detection even when
+// cfg.ECS is set to "auto". This is intended for short-lived diagnostic resolvers.
+func WithDisableAutoECS() ResolverOption {
+	return func(r *Resolver) {
+		r.disableAutoECS = true
+	}
+}
+
+// withAutoECSTransport overrides the HTTP RoundTripper used by detectPublicIP in tests.
+func withAutoECSTransport(rt http.RoundTripper) ResolverOption {
+	return func(r *Resolver) {
+		r.autoECSTransport = rt
+	}
+}
+
 // NewResolver creates a new Resolver instance based on the provided configuration.
 func NewResolver(cfg *config.Config, rules *rules.Rules, opts ...ResolverOption) *Resolver {
+	ctx, cancel := context.WithCancel(context.Background())
 	r := &Resolver{
 		Config: cfg,
 		Rules:  rules,
 		cache:  make(map[dnsCacheKey]*cacheEntry),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 
 	for _, opt := range opts {
@@ -117,7 +145,8 @@ func NewResolver(cfg *config.Config, rules *rules.Rules, opts ...ResolverOption)
 	r.initStaticECS()
 	r.backend = newBackend(cfg, rules, r.dialer)
 
-	if cfg.ECS == "auto" {
+	if cfg != nil && cfg.ECS == "auto" && !r.disableAutoECS {
+		r.autoECSWg.Add(1)
 		go r.initAutoECS()
 	}
 
@@ -125,6 +154,11 @@ func NewResolver(cfg *config.Config, rules *rules.Rules, opts ...ResolverOption)
 }
 
 func (r *Resolver) initAutoECS() {
+	defer r.autoECSWg.Done()
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -147,17 +181,37 @@ func (r *Resolver) initAutoECS() {
 
 func (r *Resolver) detectPublicIP(family int, services []string, wg *sync.WaitGroup) {
 	defer wg.Done()
-	client := &http.Client{Timeout: 5 * time.Second}
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client := &http.Client{
+		Transport: r.autoECSTransport,
+		Timeout:   5 * time.Second,
+	}
 
 	var detectedIP net.IP
 	for _, svc := range services {
-		resp, err := client.Get(svc)
+		if ctx.Err() != nil {
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, svc, nil)
 		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			continue
 		}
 		data, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			continue
 		}
 
@@ -168,6 +222,10 @@ func (r *Resolver) detectPublicIP(family int, services []string, wg *sync.WaitGr
 				break
 			}
 		}
+	}
+
+	if ctx.Err() != nil {
+		return
 	}
 
 	if detectedIP == nil {
@@ -898,6 +956,10 @@ func (r *Resolver) FlushCache() {
 		r.systemSF.Forget(k)
 	}
 
+	if f, ok := r.backend.(cacheFlusher); ok {
+		f.FlushCache()
+	}
+
 	logger.DNS().Debug("dns cache flushed")
 }
 
@@ -912,8 +974,15 @@ func (r *Resolver) CloseIdleConnections() {
 	}
 }
 
-// Close gracefully shuts down the resolver and closes its underlying backend if applicable.
+// Close gracefully shuts down the resolver, cancels background Auto-ECS tasks,
+// and closes its underlying backend if applicable.
 func (r *Resolver) Close() error {
+	if r == nil {
+		return nil
+	}
+	if r.cancel != nil {
+		r.cancel()
+	}
 	if c, ok := r.backend.(io.Closer); ok {
 		return c.Close()
 	}
@@ -924,6 +993,26 @@ func (r *Resolver) Close() error {
 // This is useful for forwarding raw DNS queries (e.g., from a TUN interface).
 func (r *Resolver) Backend() dnsBackend {
 	return r.backend
+}
+
+// ExchangeContext sends a raw DNS message through the configured upstream
+// backend while honoring ctx cancellation. It is intended for callers such as
+// TUN DNS forwarders that forward non-A/AAAA record types (e.g., HTTPS, SVCB,
+// TXT) with caller-scoped cancellation.
+func (r *Resolver) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, string, error) {
+	if r == nil || r.backend == nil {
+		return nil, "", errors.New("dns backend not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if cb, ok := r.backend.(dnsContextBackend); ok {
+		return cb.ExchangeContext(ctx, m)
+	}
+	return r.backend.Exchange(m)
 }
 
 // ResolveUpstreamOnly resolves host strictly through configured DNS upstreams
