@@ -272,7 +272,7 @@ func loadLinuxSystemRootsFrom(files, dirs []string, explicitDir bool) *x509.Cert
 	return pool
 }
 
-func uninstallCertPlatform(certPath string) error {
+func uninstallCertPlatform() error {
 	logger.System().Info("trying to uninstall certificate")
 
 	// Clean p11-kit trust source entries

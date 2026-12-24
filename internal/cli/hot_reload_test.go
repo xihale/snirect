@@ -1,0 +1,464 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/diag"
+	"github.com/xihale/snirect/internal/dns"
+	"github.com/xihale/snirect/internal/proxy"
+	"github.com/xihale/snirect/internal/rules"
+	"github.com/xihale/snirect/internal/service"
+	"github.com/xihale/snirect/internal/update"
+)
+
+func TestRuleFileWatcher_AtomicRenameAndDebounce(t *testing.T) {
+	dir := t.TempDir()
+	upstreamPath := filepath.Join(dir, "rules_upstream.json")
+	customPath := filepath.Join(dir, "custom.toml")
+	unrelatedPath := filepath.Join(dir, "unrelated.txt")
+
+	w, err := newRuleFileWatcher([]string{upstreamPath, customPath}, 80*time.Millisecond)
+	if err != nil {
+		t.Fatalf("newRuleFileWatcher: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// 1. Unrelated file writes must not trigger reload.
+	if err := os.WriteFile(unrelatedPath, []byte("ignore me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w.Events():
+		t.Fatal("unrelated file triggered watcher event")
+	case <-time.After(180 * time.Millisecond):
+	}
+
+	// 2. Rapid burst of writes to custom.toml debounces to a single event within 1s.
+	for i := 0; i < 5; i++ {
+		body := fmt.Sprintf("[hosts]\n\"burst%d.example\" = \"1.2.3.4\"\n", i)
+		if err := os.WriteFile(customPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case <-w.Events():
+	case <-time.After(time.Second):
+		t.Fatal("expected debounced event after custom.toml write burst")
+	}
+	// Ensure no extra trailing duplicate event fires.
+	select {
+	case <-w.Events():
+		t.Fatal("unexpected duplicate debounced event")
+	case <-time.After(180 * time.Millisecond):
+	}
+
+	// 3. Atomic write-temp + rename to rules_upstream.json triggers reload within 1s.
+	tmpPath := upstreamPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(`[[["atomic.example"], "front.atomic", "9.9.9.9"]]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpPath, upstreamPath); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w.Events():
+	case <-time.After(time.Second):
+		t.Fatal("expected event after atomic rename of rules_upstream.json")
+	}
+}
+
+func TestLiveHotReload_FileWatcherSIGHUPAndInvalidFiles(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	upstreamPath := filepath.Join(dir, "rules_upstream.json")
+	customPath := filepath.Join(dir, "custom.toml")
+
+	// Start a local TCP echo server to verify active CONNECT tunnels stay open.
+	upstreamLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upstreamLn.Close()
+	go func() {
+		for {
+			c, err := upstreamLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	_, upstreamPort, err := net.SplitHostPort(upstreamLn.Addr().String())
+	if err != nil {
+		t.Fatalf("split upstream addr: %v", err)
+	}
+
+	initialCfg := fmt.Sprintf("[rules]\ncustom_file = %q\n", "custom.toml")
+	if err := os.WriteFile(cfgPath, []byte(initialCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upstreamPath, []byte(`[[["initial-upstream.example"], "front.init", "198.51.100.1"]]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customPath, []byte("[hosts]\n\"tunnel.live\" = \"127.0.0.1\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Server.Address = "127.0.0.1"
+	cfg.Server.Port = 0
+	cfg.Server.PACHost = "127.0.0.1"
+
+	r, err := loadActiveRules(cfg, dir)
+	if err != nil {
+		t.Fatalf("loadActiveRules: %v", err)
+	}
+
+	resolver := dns.NewResolver(cfg, r)
+	defer resolver.Close()
+	srv := proxy.NewProxyServer(cfg, r, nil, resolver)
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	proxyErr := make(chan error, 1)
+	go func() { proxyErr <- srv.Serve() }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	env := &ProxyEnv{
+		Cfg:        cfg,
+		AppDir:     dir,
+		ConfigPath: cfgPath,
+		resolver:   resolver,
+		Server:     srv,
+	}
+
+	watcher, err := newRuleFileWatcher(env.watchedRulePaths(cfg), 80*time.Millisecond)
+	if err != nil {
+		t.Fatalf("newRuleFileWatcher: %v", err)
+	}
+	defer func() { _ = watcher.Close() }()
+
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	loopDone := make(chan error, 1)
+	onReload := func() {
+		if updatedPaths, err := env.ReloadRules(); err == nil {
+			watcher.UpdatePaths(updatedPaths)
+		}
+	}
+	go func() {
+		loopDone <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, watcher.Events(), onReload, nil, 0)
+	}()
+	defer func() {
+		stopSig <- syscall.SIGTERM
+		<-loopDone
+	}()
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", cfg.Server.Port)
+	fetchPACBody := func() string {
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Get("http://" + proxyAddr + "/pac/")
+		if err != nil {
+			t.Fatalf("GET /pac/: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+
+	waitPACContains := func(want string, expectPresent bool) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			body := fetchPACBody()
+			if strings.Contains(body, want) == expectPresent {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for PAC contains(%q)==%v", want, expectPresent)
+	}
+
+	// 1. Open an active CONNECT tunnel before any file edits.
+	conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+	if _, err := fmt.Fprintf(conn, "CONNECT tunnel.live:%s HTTP/1.1\r\nHost: tunnel.live:%s\r\n\r\n", upstreamPort, upstreamPort); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT failed: resp=%v err=%v", resp, err)
+	}
+
+	// 2. Atomically replace rules_upstream.json -> live reload within 1s, tunnel stays open.
+	tmp := upstreamPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(`[[["live-upstream.example"], "front.live", "198.51.100.2"]]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, upstreamPath); err != nil {
+		t.Fatal(err)
+	}
+	waitPACContains(`"live-upstream.example": 1`, true)
+
+	// Verify active tunnel is still alive after upstream reload.
+	if _, err := io.WriteString(conn, "ping-1\n"); err != nil {
+		t.Fatalf("write ping-1: %v", err)
+	}
+	if line, err := br.ReadString('\n'); err != nil || line != "ping-1\n" {
+		t.Fatalf("tunnel broken after upstream reload: got (%q, %v)", line, err)
+	}
+
+	// 3. Edit custom.toml -> live reload within 1s.
+	customV2 := "[hosts]\n\"tunnel.live\" = \"127.0.0.1\"\n\"live-custom.example\" = \"203.0.113.55\"\n[alter_hostname]\n\"live-custom.example\" = \"sni.custom\"\n"
+	if err := os.WriteFile(customPath, []byte(customV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitPACContains(`"live-custom.example": 1`, true)
+
+	// 4. Write malformed JSON to rules_upstream.json -> previous active rules stay intact!
+	if err := os.WriteFile(upstreamPath, []byte(`{not valid json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	pacAfterBadJSON := fetchPACBody()
+	if !strings.Contains(pacAfterBadJSON, `"live-upstream.example": 1`) || !strings.Contains(pacAfterBadJSON, `"live-custom.example": 1`) {
+		t.Fatalf("invalid upstream JSON wiped active rules:\n%s", pacAfterBadJSON)
+	}
+
+	// Restore valid upstream JSON, then test invalid TOML in custom.toml.
+	if err := os.WriteFile(upstreamPath, []byte(`[[["live-upstream.example"], "front.live", "198.51.100.2"]]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := os.WriteFile(customPath, []byte(`[hosts\nbroken =`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	pacAfterBadTOML := fetchPACBody()
+	if !strings.Contains(pacAfterBadTOML, `"live-custom.example": 1`) {
+		t.Fatalf("invalid custom TOML wiped active rules:\n%s", pacAfterBadTOML)
+	}
+
+	// Restore valid custom.toml, then update config.toml with exclude and trigger SIGHUP.
+	if err := os.WriteFile(customPath, []byte(customV2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgWithExclude := "[rules]\ncustom_file = \"custom.toml\"\nexclude = [\"live-upstream.example\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgWithExclude), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloadSig <- syscall.SIGHUP
+	waitPACContains(`"live-upstream.example": 1`, false)
+
+	// Active tunnel must STILL be open after SIGHUP!
+	if _, err := io.WriteString(conn, "ping-after-sighup\n"); err != nil {
+		t.Fatalf("write ping-after-sighup: %v", err)
+	}
+	if line, err := br.ReadString('\n'); err != nil || line != "ping-after-sighup\n" {
+		t.Fatalf("tunnel broken after SIGHUP: got (%q, %v)", line, err)
+	}
+}
+
+func TestServiceReloadCmd_SuccessAndWindowsUnsupported(t *testing.T) {
+	origReload := serviceReloadFn
+	origStatus := serviceStatusFn
+	t.Cleanup(func() {
+		serviceReloadFn = origReload
+		serviceStatusFn = origStatus
+	})
+
+	t.Run("success", func(t *testing.T) {
+		var called atomic.Int32
+		serviceReloadFn = func() error {
+			called.Add(1)
+			return nil
+		}
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		if err := serviceReloadCmd.RunE(cmd, nil); err != nil {
+			t.Fatalf("service reload error: %v", err)
+		}
+		if called.Load() != 1 || !strings.Contains(out.String(), "Service reloaded") {
+			t.Fatalf("unexpected result: calls=%d out=%q", called.Load(), out.String())
+		}
+	})
+
+	t.Run("windows unsupported while running", func(t *testing.T) {
+		serviceReloadFn = func() error { return service.ErrReloadUnsupported }
+		serviceStatusFn = func() (bool, bool, string) { return true, true, "running" }
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		if err := serviceReloadCmd.RunE(cmd, nil); err != nil {
+			t.Fatalf("expected nil error on Windows fallback, got: %v", err)
+		}
+		if !strings.Contains(out.String(), "file watcher") {
+			t.Fatalf("expected file watcher guidance in output, got: %q", out.String())
+		}
+	})
+}
+
+func TestRulesUpdateCmd_SignalsRunningService(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "rules_upstream.json")
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfgBody := "[rules]\ncache_file = " + `"` + filepath.ToSlash(cachePath) + `"` + "\n" +
+		`upstream_urls = ["https://primary.test/rules.json"]` + "\n"
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origConfigFile := configFile
+	origSyncFn := newRuleSyncClientFn
+	origCheck := rulesUpdateCheck
+	origReset := rulesUpdateReset
+	origReload := serviceReloadFn
+	origStatus := serviceStatusFn
+	t.Cleanup(func() {
+		configFile = origConfigFile
+		newRuleSyncClientFn = origSyncFn
+		rulesUpdateCheck = origCheck
+		rulesUpdateReset = origReset
+		serviceReloadFn = origReload
+		serviceStatusFn = origStatus
+	})
+
+	configFile = cfgPath
+	rulesUpdateCheck = false
+	rulesUpdateReset = false
+	newRuleSyncClientFn = func(r *rules.Rules) *update.RuleSyncClient {
+		c := update.NewRuleSyncClient(r, nil)
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`[[["reloaded.example"], "", "7.7.7.7"]]`)),
+			}, nil
+		}
+		return c
+	}
+
+	var reloadCalls atomic.Int32
+	serviceStatusFn = func() (bool, bool, string) { return true, true, "running" }
+	serviceReloadFn = func() error {
+		reloadCalls.Add(1)
+		return nil
+	}
+
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	if err := runRulesUpdate(cmd, nil); err != nil {
+		t.Fatalf("runRulesUpdate error: %v", err)
+	}
+	if reloadCalls.Load() != 1 {
+		t.Fatalf("expected 1 explicit service reload signal, got %d", reloadCalls.Load())
+	}
+	if !strings.Contains(out.String(), "Signaled running service") {
+		t.Fatalf("expected reload signal message in output, got:\n%s", out.String())
+	}
+}
+
+func TestRunTestCmd_UsesLayeredRulesConsistentlyWithRulesMatch(t *testing.T) {
+	dir := t.TempDir()
+	upstreamPath := filepath.Join(dir, "rules_upstream.json")
+	customPath := filepath.Join(dir, "custom.toml")
+
+	if err := os.WriteFile(upstreamPath, []byte(`[[["upstream-only.test"], "front.upstream.test", "127.0.0.1"]]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customPath, []byte(`
+[hosts]
+"custom-only.test" = "127.0.0.1"
+[alter_hostname]
+"custom-only.test" = "front.custom.test"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Rules: config.RulesConfig{
+			CacheFile:  "rules_upstream.json",
+			CustomFile: "custom.toml",
+			Exclude:    []string{"github.com"},
+		},
+	}
+
+	origLoadCfg := loadAppConfigFn
+	origJSON := testJSONFlag
+	origTimeout := testTimeoutSec
+	origPort := testPortFlag
+	t.Cleanup(func() {
+		loadAppConfigFn = origLoadCfg
+		testJSONFlag = origJSON
+		testTimeoutSec = origTimeout
+		testPortFlag = origPort
+	})
+
+	loadAppConfigFn = func() (*config.Config, string, error) {
+		return cfg, dir, nil
+	}
+	testJSONFlag = true
+	testTimeoutSec = 1
+	testPortFlag = 1 // unused loopback port so stage 3 fails fast without external network
+
+	runStage1Detail := func(host string) string {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetContext(context.Background())
+		_ = runTestCmd(cmd, []string{host}) // stage 3 TCP dial is expected to fail on port 1
+
+		var res diag.HostTestResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal test JSON for %s: %v\nraw:\n%s", host, err, out.String())
+		}
+		if len(res.Stages) == 0 {
+			t.Fatalf("no stages returned for %s", host)
+		}
+		return res.Stages[0].Detail
+	}
+
+	if got := runStage1Detail("upstream-only.test"); !strings.Contains(got, "front.upstream.test") {
+		t.Errorf("snirect test(upstream-only.test) stage 1 = %q, want front.upstream.test", got)
+	}
+	if got := runStage1Detail("custom-only.test"); !strings.Contains(got, "front.custom.test") {
+		t.Errorf("snirect test(custom-only.test) stage 1 = %q, want front.custom.test", got)
+	}
+	if got := runStage1Detail("github.com"); !strings.Contains(got, "unchanged") {
+		t.Errorf("snirect test(github.com) excluded host stage 1 = %q, want unchanged SNI", got)
+	}
+}

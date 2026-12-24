@@ -120,14 +120,6 @@ struct CertificateHelpView: View {
     @Environment(\.locale) private var locale
     @State private var showCASetup = false
 
-    private var statusColor: Color {
-        switch vpn.caTrustStatus {
-        case .trusted: return Theme.success
-        case .untrusted, .notGenerated: return Theme.warning
-        case .unknown: return Theme.secondary
-        }
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -156,7 +148,7 @@ struct CertificateHelpView: View {
             HStack(spacing: 10) {
                 Image(systemName: vpn.caTrustStatus == .trusted ? "checkmark.seal.fill" : "exclamationmark.shield.fill")
                     .font(.title3)
-                    .foregroundStyle(statusColor)
+                    .foregroundStyle(vpn.caTrustStatus.statusColor)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L10n.format("caHelp.status.title", locale: locale, vpn.caTrustStatus.displayName(locale: locale)))

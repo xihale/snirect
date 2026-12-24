@@ -99,6 +99,15 @@ func restartPlatform() error {
 	return nil
 }
 
+func reloadPlatform() error {
+	target := guiDomain() + "/" + plistLabel
+	out, err := exec.Command("launchctl", "kill", "SIGHUP", target).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("launchctl kill SIGHUP: %s (%w)", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
 func statusPlatform() (installed, running bool, detail string) {
 	if !isInstalled() {
 		return false, false, ""

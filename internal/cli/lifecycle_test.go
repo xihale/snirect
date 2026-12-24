@@ -47,7 +47,10 @@ type fakeLifecycleProxy struct {
 	sleepCalls   atomic.Int32
 	wakeCalls    atomic.Int32
 	networkCalls atomic.Int32
+	reloadCalls  atomic.Int32
 	shutdowns    atomic.Int32
+	swapCalls    atomic.Int32
+	lastRules    atomic.Pointer[rules.Rules]
 }
 
 func (f *fakeLifecycleProxy) Listen() error                  { return nil }
@@ -56,6 +59,8 @@ func (f *fakeLifecycleProxy) Shutdown(context.Context) error { f.shutdowns.Add(1
 func (f *fakeLifecycleProxy) OnSleep()                       { f.sleepCalls.Add(1) }
 func (f *fakeLifecycleProxy) OnWake()                        { f.wakeCalls.Add(1) }
 func (f *fakeLifecycleProxy) OnNetworkChange()               { f.networkCalls.Add(1) }
+func (f *fakeLifecycleProxy) OnReload()                      { f.reloadCalls.Add(1) }
+func (f *fakeLifecycleProxy) SwapRules(r *rules.Rules)       { f.lastRules.Store(r); f.swapCalls.Add(1) }
 
 func waitForCount(t *testing.T, counter *atomic.Int32, want int32, label string) {
 	t.Helper()
@@ -77,12 +82,16 @@ func TestRunProxyLoop_DispatchesLifecycleEventsAndSignals(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, events, 20*time.Millisecond)
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, 20*time.Millisecond)
 	}()
 
-	// SIGHUP must call OnNetworkChange immediately without stopping the loop.
+	// SIGHUP must call OnReload (not OnNetworkChange, which closes active
+	// tunnels) without stopping the loop.
 	reloadSig <- syscall.SIGHUP
-	waitForCount(t, &srv.networkCalls, 1, "OnNetworkChange on SIGHUP")
+	waitForCount(t, &srv.reloadCalls, 1, "OnReload on SIGHUP")
+	if got := srv.networkCalls.Load(); got != 0 {
+		t.Fatalf("SIGHUP must not call OnNetworkChange, got %d calls", got)
+	}
 
 	// EventSleep -> OnSleep immediately.
 	events <- EventSleep
@@ -94,7 +103,7 @@ func TestRunProxyLoop_DispatchesLifecycleEventsAndSignals(t *testing.T) {
 
 	// EventNetworkChange -> OnNetworkChange after debounce.
 	events <- EventNetworkChange
-	waitForCount(t, &srv.networkCalls, 2, "OnNetworkChange on EventNetworkChange")
+	waitForCount(t, &srv.networkCalls, 1, "OnNetworkChange on EventNetworkChange")
 
 	// Closing the watcher channel must not exit or busy-spin the loop.
 	close(events)
@@ -118,7 +127,7 @@ func TestRunProxyLoop_DispatchesLifecycleEventsAndSignals(t *testing.T) {
 
 	// Verify proxyErr propagation.
 	proxyErr <- errors.New("listener closed")
-	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, 20*time.Millisecond)
+	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, nil, 20*time.Millisecond)
 	if err == nil {
 		t.Fatal("expected error when proxyErr fires")
 	}
@@ -134,7 +143,7 @@ func TestRunProxyLoop_DebouncesNetworkChangeBursts(t *testing.T) {
 	const debounce = 40 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, events, debounce)
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, debounce)
 	}()
 
 	// Rapid burst of 10 network-change events must coalesce into a single call.
@@ -153,15 +162,16 @@ func TestRunProxyLoop_DebouncesNetworkChangeBursts(t *testing.T) {
 	events <- EventNetworkChange
 	waitForCount(t, &srv.networkCalls, 2, "coalesced second burst")
 
-	// SIGHUP arriving during a pending debounce window fires immediately and
-	// cancels the pending debounce so OnNetworkChange is not invoked twice.
+	// SIGHUP arriving during a pending debounce window triggers OnReload
+	// immediately without cancelling the pending OnNetworkChange debounce.
 	events <- EventNetworkChange
 	time.Sleep(5 * time.Millisecond)
 	reloadSig <- syscall.SIGHUP
-	waitForCount(t, &srv.networkCalls, 3, "SIGHUP cancels pending debounce")
+	waitForCount(t, &srv.reloadCalls, 1, "SIGHUP triggers OnReload during pending debounce")
+	waitForCount(t, &srv.networkCalls, 3, "pending OnNetworkChange still fires after SIGHUP")
 	time.Sleep(2 * debounce)
 	if got := srv.networkCalls.Load(); got != 3 {
-		t.Fatalf("expected pending debounce to be cancelled by SIGHUP, got %d calls", got)
+		t.Fatalf("expected exactly 3 OnNetworkChange calls, got %d", got)
 	}
 
 	stopSig <- syscall.SIGINT
@@ -243,11 +253,11 @@ func TestStartLifecycleWatcherSafe_ShutdownAndGracefulDegradation(t *testing.T) 
 
 		done := make(chan error, 1)
 		go func() {
-			done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, evCh, 20*time.Millisecond)
+			done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, evCh, 20*time.Millisecond)
 		}()
 
 		reloadSig <- syscall.SIGHUP
-		waitForCount(t, &srv.networkCalls, 1, "SIGHUP with nil watcher")
+		waitForCount(t, &srv.reloadCalls, 1, "SIGHUP with nil watcher")
 
 		stopSig <- syscall.SIGTERM
 		select {
@@ -308,7 +318,7 @@ func TestRunProxyLoop_RealProxyServer_LifecycleHooksAndZeroIdleWakeups(t *testin
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, events, 20*time.Millisecond)
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, 20*time.Millisecond)
 	}()
 
 	// Idle window: zero lifecycle callbacks must fire without OS events.
@@ -370,7 +380,7 @@ func TestProxyEnvCleanup_FlushesShutdownLogs(t *testing.T) {
 	reloadSig := make(chan os.Signal, 1)
 
 	stopSig <- syscall.SIGTERM
-	if err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, 0); err != nil {
+	if err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, nil, 0); err != nil {
 		t.Fatalf("runProxyLoop() error = %v", err)
 	}
 
