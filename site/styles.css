@@ -47,18 +47,65 @@ body{
   border:2px solid var(--ink);box-shadow:2px 2px 0 var(--ink);
 }
 .brand-name{font-family:var(--mono);font-weight:700;font-size:17px;letter-spacing:.18em}
-.top-nav{margin-left:auto;display:flex;align-items:center;gap:28px}
+.top-nav{margin-left:auto;display:flex;align-items:center;gap:20px}
+.nav-links{display:flex;align-items:center;gap:28px}
 .top-nav a{
   font-family:var(--mono);font-size:13px;letter-spacing:.1em;text-decoration:none;color:var(--ink);
 }
-.top-nav a:not(.btn):hover{text-decoration:underline;text-underline-offset:4px}
+.nav-links a:hover{text-decoration:underline;text-underline-offset:4px}
+.lang-switch{
+  display:inline-flex;align-items:center;justify-content:center;
+  height:40px;padding:0 12px;
+  background:var(--white);color:var(--ink);
+  border:var(--rule);
+  font-family:var(--mono);font-size:12px;letter-spacing:.08em;font-weight:700;
+  white-space:nowrap;
+}
+.lang-switch:hover{background:var(--ink);color:var(--paper)}
+.menu-toggle{
+  display:none;align-items:center;gap:6px;
+  height:40px;padding:0 12px;
+  background:var(--white);color:var(--ink);
+  border:var(--rule);
+  font-family:var(--mono);font-size:12px;letter-spacing:.08em;font-weight:700;
+  cursor:pointer;white-space:nowrap;
+}
+.menu-toggle svg{width:14px;height:14px;flex-shrink:0}
+.menu-toggle[aria-expanded="false"] .menu-icon-close{display:none}
+.menu-toggle[aria-expanded="true"] .menu-icon-open{display:none}
+.menu-toggle[aria-expanded="true"]{background:var(--ink);color:var(--paper)}
 .btn{
-  display:inline-block;background:var(--acid);color:var(--ink);
+  display:inline-flex;align-items:center;justify-content:center;
+  background:var(--acid);color:var(--ink);
   border:var(--rule);box-shadow:var(--shadow-sm);
   padding:9px 18px;font-family:var(--mono);font-size:13px;letter-spacing:.1em;font-weight:700;
+  white-space:nowrap;
 }
 .btn:hover{transform:translate(-2px,-2px);box-shadow:8px 8px 0 var(--ink)}
 .btn:active{transform:translate(3px,3px);box-shadow:2px 2px 0 var(--ink)}
+
+/* ---------- mobile drawer ---------- */
+.mobile-drawer{
+  display:none;
+  padding:12px 16px 0;
+}
+.mobile-drawer[hidden]{display:none}
+.mobile-drawer-list{
+  margin:0;padding:0;list-style:none;
+  background:var(--white);
+  border:var(--rule);
+  box-shadow:var(--shadow-sm);
+}
+.mobile-drawer-list li + li{border-top:2px solid var(--ink)}
+.mobile-drawer-list a{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:14px 16px;
+  font-family:var(--mono);font-size:14px;font-weight:700;letter-spacing:.06em;
+  text-decoration:none;color:var(--ink);
+}
+.mobile-drawer-list a:hover{background:var(--acid)}
+.drawer-arrow{color:var(--muted);font-family:var(--mono);font-size:14px}
+.mobile-drawer-list a:hover .drawer-arrow{color:var(--ink)}
 
 /* ---------- hero ---------- */
 .hero{
@@ -211,7 +258,10 @@ h1 .hl{
 .copy:focus-visible,
 .action-primary:focus-visible,
 .action-secondary:focus-visible,
-.top-nav a:focus-visible{
+.top-nav a:focus-visible,
+.menu-toggle:focus-visible,
+.mobile-drawer-list a:focus-visible,
+.foot a:focus-visible{
   outline:3px solid var(--indigo);
   outline-offset:2px;
   z-index:3;
@@ -246,6 +296,10 @@ h1 .hl{
   display:flex;align-items:center;gap:16px;flex-wrap:wrap;
   margin-top:4px;padding:14px 16px;
   background:#1A1A18;border:2px solid #3A3A35;
+}
+.install-cmd-label{
+  margin:4px 0 -8px;
+  font-family:var(--mono);font-size:12px;letter-spacing:.06em;color:#A8A89E;
 }
 .install-cmd code{
   font-family:var(--mono);font-size:16px;font-weight:700;color:var(--paper);
@@ -287,6 +341,7 @@ h1 .hl{
   padding:24px 40px;border-top:var(--rule);
   font-family:var(--mono);font-size:12.5px;letter-spacing:.08em;color:var(--muted);
 }
+.foot-nav{display:flex;align-items:center;gap:20px;flex-wrap:wrap}
 .foot a{color:var(--ink);text-decoration:none}
 .foot a:hover{text-decoration:underline;text-underline-offset:4px}
 .foot span{margin-left:auto}
@@ -308,10 +363,22 @@ h1 .hl{
   .install-actions{border-left:0;border-top:var(--rule);padding:24px}
   .install-term{padding:24px}
   .top{padding:0 24px}
-  .top-nav{gap:18px}
+  .top-nav{gap:14px}
+  .nav-links{gap:18px}
   .foot{padding:24px}
 }
 @media (max-width:620px){
+  .top{padding:0 14px;height:64px;gap:8px}
+  .brand{gap:8px}
+  .brand-name{font-size:15px;letter-spacing:.12em}
+  .top-nav{gap:8px}
+  .nav-links{display:none}
+  .lang-switch{height:36px;padding:0 10px;font-size:12px;letter-spacing:.06em}
+  .menu-toggle{display:inline-flex;height:36px;padding:0 10px;font-size:12px;letter-spacing:.06em}
+  .btn{height:36px;padding:0 12px;font-size:12px;letter-spacing:.06em;box-shadow:3px 3px 0 var(--ink)}
+  .btn:hover{transform:translate(-1px,-1px);box-shadow:4px 4px 0 var(--ink)}
+  .btn:active{transform:translate(2px,2px);box-shadow:1px 1px 0 var(--ink)}
+  .mobile-drawer:not([hidden]){display:block}
   h1{font-size:52px}
   .lede{font-size:17px}
   .term pre{font-size:12.5px}
@@ -321,5 +388,6 @@ h1 .hl{
   .install-cmd{flex-direction:column;align-items:flex-start;gap:12px}
   .install-cmd code{font-size:13.5px}
   .copy{margin-left:0}
-  .top-nav a:not(.btn){display:none}
+  .foot{padding:20px 16px;gap:14px}
+  .foot span{margin-left:0}
 }
