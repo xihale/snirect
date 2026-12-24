@@ -8,6 +8,10 @@
 set -euo pipefail
 
 ver="${1:?usage: aur-update.sh <version-without-v> [aur-repo ...]}"
+if [[ ! "$ver" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+  echo "error: invalid or prerelease version '${ver}' (expected stable numeric version like 1.2.3)" >&2
+  exit 1
+fi
 shift || true
 [ $# -gt 0 ] || set -- snirect snirect-bin
 

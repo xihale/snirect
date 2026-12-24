@@ -330,7 +330,7 @@ func installBrowserNSSCerts(p string) {
 	}
 
 	if hasChromeNSSDBFn() {
-		if hasToolFn("certutil") {
+		if hasToolFn("certutil") || hasNSSCertutilFn() {
 			if err := installChromeCertFn(p); err != nil {
 				logger.Control().Warn("Chrome NSS CA install failed", "error", err, "hint", "snirect cert install")
 			} else {
@@ -343,7 +343,7 @@ func installBrowserNSSCerts(p string) {
 	}
 
 	if hasFirefoxProfilesFn() {
-		if hasToolFn("certutil") {
+		if cliGOOS() == "windows" || hasToolFn("certutil") || hasNSSCertutilFn() {
 			if err := installFirefoxCertFn(p); err != nil {
 				logger.Control().Warn("Firefox NSS CA install failed", "error", err, "hint", "snirect cert install --firefox")
 			} else {

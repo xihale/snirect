@@ -35,7 +35,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test test-android test-ios lint check-ios-deps core app debug release install run clean help
+        test test-android test-ios lint lint-android check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -55,6 +55,7 @@ help:
 	@echo ""
 	@echo "Android 指令:"
 	@echo "  make test-android    - 运行 Android Kotlin 单元测试 (./gradlew testDebugUnitTest)"
+	@echo "  make lint-android    - 运行 Android Lint 静态检查 (./gradlew lintDebug)"
 	@echo "  make core            - 编译 Go runtime AAR (当前 ARCH=$(ARCH))"
 	@echo "  make app             - 编译 Android APK (当前 BUILD_TYPE=$(BUILD_TYPE), 可选 ABI=x86_64 覆盖默认 arm64)"
 	@echo "  make debug           - 一键编译 Debug 版 (全 ABI core.aar + Debug APK)"
@@ -130,6 +131,10 @@ test:
 test-android:
 	@echo ">>> 运行 Android 单元测试..."
 	@cd $(ANDROID_DIR) && $(GRADLE) testDebugUnitTest
+
+lint-android:
+	@echo ">>> 运行 Android Lint..."
+	@cd $(ANDROID_DIR) && $(GRADLE) lintDebug
 
 test-ios:
 	@if [ "$$(uname -s)" != "Darwin" ]; then \

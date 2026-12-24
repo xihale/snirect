@@ -127,6 +127,9 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
     public var port: Int
     public var bypassDomains: [String]
     public var bypassLAN: Bool
+    public var customRulesJSON: String
+    public var excludeDomains: [String]
+    public var ruleUpdateURLs: [String]
 
     enum CodingKeys: String, CodingKey {
         case nameservers
@@ -137,6 +140,9 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         case port
         case bypassDomains = "bypass_domains"
         case bypassLAN = "bypass_lan"
+        case customRulesJSON = "custom_rules_json"
+        case excludeDomains = "exclude_domains"
+        case ruleUpdateURLs = "rule_update_urls"
     }
 
     public init(
@@ -147,7 +153,10 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         logLevel: String = CoreLogLevel.info.rawValue,
         port: Int = 0,
         bypassDomains: [String] = [],
-        bypassLAN: Bool = true
+        bypassLAN: Bool = true,
+        customRulesJSON: String = "",
+        excludeDomains: [String] = [],
+        ruleUpdateURLs: [String] = []
     ) {
         self.nameservers = nameservers
         self.bootstrapDNS = bootstrapDNS
@@ -157,6 +166,9 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         self.port = port
         self.bypassDomains = bypassDomains
         self.bypassLAN = bypassLAN
+        self.customRulesJSON = customRulesJSON
+        self.excludeDomains = excludeDomains
+        self.ruleUpdateURLs = ruleUpdateURLs
     }
 
     public init(from decoder: Decoder) throws {
@@ -169,6 +181,9 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 0
         bypassDomains = try c.decodeIfPresent([String].self, forKey: .bypassDomains) ?? []
         bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
+        customRulesJSON = try c.decodeIfPresent(String.self, forKey: .customRulesJSON) ?? ""
+        excludeDomains = try c.decodeIfPresent([String].self, forKey: .excludeDomains) ?? []
+        ruleUpdateURLs = try c.decodeIfPresent([String].self, forKey: .ruleUpdateURLs) ?? []
     }
 
     public var checkHostnameMode: CheckHostnameMode {
@@ -224,6 +239,56 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
             ? "bypass.summary.count.one"
             : "bypass.summary.count.other"
         return CoreL10n.format(key, locale: locale, Int64(bypassDomains.count))
+    }
+
+    public func parsedCustomRulesOverlay() -> CustomRulesOverlay {
+        CustomRulesCodec.decodeStoredOverlay(customRulesJSON)
+    }
+
+    public var customRulesCount: Int {
+        let overlay = parsedCustomRulesOverlay()
+        return overlay.alterHostname.count + overlay.hosts.count + excludeDomains.count
+    }
+
+    public var rulesSummary: String {
+        rulesSummary(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func rulesSummary(locale: Locale) -> String {
+        let count = customRulesCount
+        if count == 0 {
+            return CoreL10n.string("rules.summary.builtin", locale: locale)
+        }
+        let key = count == 1 ? "rules.summary.count.one" : "rules.summary.count.other"
+        return CoreL10n.format(key, locale: locale, Int64(count))
+    }
+
+    /// Encodes the rule-only reload payload consumed by `SnirectReloadRules`.
+    public func ruleReloadConfigJSON() -> String {
+        struct Payload: Encodable {
+            let customRulesJSON: String
+            let excludeDomains: [String]
+            let ruleUpdateURLs: [String]
+
+            enum CodingKeys: String, CodingKey {
+                case customRulesJSON = "custom_rules_json"
+                case excludeDomains = "exclude_domains"
+                case ruleUpdateURLs = "rule_update_urls"
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let payload = Payload(
+            customRulesJSON: customRulesJSON,
+            excludeDomains: excludeDomains,
+            ruleUpdateURLs: ruleUpdateURLs
+        )
+        guard let data = try? encoder.encode(payload),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return "{}"
+        }
+        return json
     }
 
     /// Builds the `NEProxySettings.exceptionList` entries.

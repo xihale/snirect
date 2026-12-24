@@ -24,6 +24,9 @@ make test
 # Run Android Kotlin unit tests (./gradlew testDebugUnitTest, JUnit + Robolectric)
 make test-android
 
+# Run Android Lint (./gradlew lintDebug)
+make lint-android
+
 # Run iOS Swift unit tests on an iOS Simulator (macOS + Xcode only)
 make test-ios
 
@@ -51,11 +54,12 @@ make check-ios-deps
 make test-ios # macOS + Xcode only
 ```
 
-### Android Unit Tests (`make test-android`)
+### Android Unit Tests & Lint (`make test-android`, `make lint-android`)
 
-- Runs `./gradlew testDebugUnitTest` inside `android/` (JUnit + Robolectric tests under `android/app/src/test/kotlin/com/xihale/snirect/`).
-- Requires JDK 17+ and the Android SDK (`compileSdk 36`).
-- Does **not** require building `android/app/libs/core.aar` with `gomobile` first: when `core.aar` is absent, `android/app/build.gradle` adds a compile-only dependency on `:core-stub` (`android/core-stub/`), which provides the `core.Core`, `core.EngineCallbacks`, and `core.UpdateInfo` signatures and is never packaged into APKs. When `core.aar` is present (e.g. after `make core`), `:core-stub` is omitted automatically.
+- `make test-android` runs `./gradlew testDebugUnitTest` inside `android/` (JUnit + Robolectric tests under `android/app/src/test/kotlin/com/xihale/snirect/`).
+- `make lint-android` runs `./gradlew lintDebug` inside `android/`, writes XML/HTML reports under `android/app/build/reports/`, and checks against `android/app/lint-baseline.xml` so new lint errors fail the build.
+- Both require JDK 17+ and the Android SDK (`compileSdk 36`).
+- Neither requires building `android/app/libs/core.aar` with `gomobile` first: when `core.aar` is absent, `android/app/build.gradle` adds a compile-only dependency on `:core-stub` (`android/core-stub/`), which provides the `core.Core`, `core.EngineCallbacks`, and `core.UpdateInfo` signatures and is never packaged into APKs. When `core.aar` is present (e.g. after `make core`), `:core-stub` is omitted automatically.
 - Keep `android/gradle.properties` build cache (`org.gradle.caching=true`) and configuration cache (`org.gradle.configuration-cache=true`) settings intact.
 
 ### iOS Unit Tests (`make test-ios`)
@@ -100,10 +104,10 @@ pre-commit run --all-files
   - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`).
   - `test` (`ubuntu-latest`): `make test`.
   - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
-  - `android-unit-tests` (`ubuntu-latest`): Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` in `android/`.
+  - `android-unit-tests` (`ubuntu-latest`): Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, `./gradlew testDebugUnitTest`, and `./gradlew lintDebug` in `android/` (uploading lint reports on failure).
   - `ios-unit-tests` (`macos-15`): Go setup with module caching and `make test-ios` (builds the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework` and runs `xcodebuild test -scheme SnirectApp-Package` for `SnirectCoreTests` and `SnirectTests`).
 - **`.github/workflows/release-android.yml`** runs on `android-v*` tags and `workflow_dispatch`:
-  - Runs Go unit tests (`make test`), enables `gradle/actions/setup-gradle@v4`, and runs `./gradlew testDebugUnitTest` before assembling `arm64` and `x86_64` release APKs, checksums, and GitHub Artifact Attestations.
+  - Runs Go unit tests (`make test`), enables `gradle/actions/setup-gradle@v4`, and runs `./gradlew testDebugUnitTest` and `./gradlew lintDebug` before installing the NDK and assembling `arm64` and `x86_64` release APKs, checksums, and GitHub Artifact Attestations.
 - **`.github/workflows/release-ios.yml`** runs on `ios-v*` tags and `workflow_dispatch`:
   - Runs on `macos-15` with read-only permissions on `build` (`contents: read`): executes targeted Go race tests (`./internal/update ./internal/cert ./internal/proxy ./ios/core`), `make check-ios-deps`, and `make test-ios` before installing `xtool` and packaging the unsigned `arm64` IPA via `./scripts/package_ios_ipa.sh`.
 
