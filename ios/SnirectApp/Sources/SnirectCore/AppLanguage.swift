@@ -147,7 +147,7 @@ enum CoreL10n {
         locale: Locale = AppLanguagePreference.resolvedLocale,
         _ arguments: CVarArg...
     ) -> String {
-        let template = string(key, bundle: .module, locale: locale)
+        let template = string(key, locale: locale)
         return String(format: template, locale: locale, arguments: arguments)
     }
 }

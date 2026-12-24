@@ -12,6 +12,8 @@ BINARY_NAME := snirect
 CMD_PATH := ./cmd/snirect
 MOBILE_PKG := ./android/bindings
 IOS_CORE_PKG ?= ./ios/core
+IOS_APP_DIR := ios/SnirectApp
+IOS_SIMULATOR_DESTINATION ?=
 ANDROID_DIR := android
 CORE_AAR := $(ANDROID_DIR)/app/libs/core.aar
 
@@ -33,7 +35,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test test-android lint lint-android check-ios-deps core app debug release install run clean help
+        test test-android test-ios lint lint-android check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -60,6 +62,9 @@ help:
 	@echo "  make release         - 一键编译 Release 版 (arm64 core.aar + Release APK)"
 	@echo "  make install         - 安装 APK 到连接的 Android 设备"
 	@echo "  make run             - 安装并启动 Android 应用"
+	@echo ""
+	@echo "iOS 指令:"
+	@echo "  make test-ios        - 构建 Simulator XCFramework 并运行 iOS Swift 单元测试 (仅 macOS/Xcode)"
 	@echo ""
 	@echo "通用指令:"
 	@echo "  make clean           - 清理所有构建产物 ($(BUILD_DIR), core.aar, Gradle cache)"
@@ -130,6 +135,25 @@ test-android:
 lint-android:
 	@echo ">>> 运行 Android Lint..."
 	@cd $(ANDROID_DIR) && $(GRADLE) lintDebug
+
+test-ios:
+	@if [ "$$(uname -s)" != "Darwin" ]; then \
+		echo "ERROR: make test-ios requires macOS with Xcode and an iOS Simulator runtime." >&2; \
+		exit 1; \
+	fi
+	@echo ">>> 构建 iOS Simulator Go 核心 (SnirectCoreGo.xcframework)..."
+	@./scripts/build_ios_core.sh --simulator
+	@dest="$(IOS_SIMULATOR_DESTINATION)"; \
+	if [ -z "$$dest" ]; then \
+		sim_udid=$$(xcrun simctl list devices available -j | python3 -c 'import json, re, sys; data = json.load(sys.stdin); vk = lambda r: tuple(int(x) for x in m.groups(default="0")) if (m := re.search(r"iOS-(\d+)(?:-(\d+))?(?:-(\d+))?", r)) else (); c = [(vk(r), 1 if d.get("state") == "Booted" else 0, d.get("name", ""), d["udid"]) for r, ds in data.get("devices", {}).items() if "SimRuntime.iOS-" in r and vk(r) >= (17, 0, 0) for d in ds if d.get("isAvailable", True) and "iPhone" in d.get("name", "")]; sys.exit(1) if not c else print(sorted(c, reverse=True)[0][3])'); \
+		if [ -z "$$sim_udid" ]; then \
+			echo "ERROR: no available iOS 17+ iPhone Simulator device found (override with IOS_SIMULATOR_DESTINATION)." >&2; \
+			exit 1; \
+		fi; \
+		dest="platform=iOS Simulator,id=$$sim_udid"; \
+	fi; \
+	echo ">>> 运行 iOS Swift 单元测试 (xcodebuild test, destination=$$dest)..."; \
+	cd $(IOS_APP_DIR) && xcodebuild test -scheme SnirectApp-Package -destination "$$dest"
 
 # golangci-lint 2.12 的 staticcheck(v0.7.0) 只认到 Go 1.26 的 IR：本机装了
 # go 1.27（Arch extra 2:1.27.0）时 go/types 会拒绝加载 stdlib（"file requires
