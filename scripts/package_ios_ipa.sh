@@ -136,7 +136,7 @@ fi
 echo "==> Building Snirect.app (release) with xtool..."
 (cd "$APP_DIR" && xtool dev build -c release)
 
-if [[ ! -d "$BUNDLE_PATH" || ! -d "$BUNDLE_PATH/PlugIns/SnirectTunnel.appex" ]]; then
+if [[ ! -d "$BUNDLE_PATH" || ! -d "$BUNDLE_PATH/PlugIns/SnirectTunnel.appex" || ! -d "$BUNDLE_PATH/PlugIns/SnirectWidgets.appex" ]]; then
   echo "error: built bundle not found at $BUNDLE_PATH" >&2
   exit 1
 fi
@@ -150,26 +150,29 @@ cp -R "$BUNDLE_PATH" "$PAYLOAD_APP"
 
 APP_BIN="$PAYLOAD_APP/Snirect"
 TUNNEL_BIN="$PAYLOAD_APP/PlugIns/SnirectTunnel.appex/SnirectTunnel"
+WIDGETS_BIN="$PAYLOAD_APP/PlugIns/SnirectWidgets.appex/SnirectWidgets"
 FW_BIN="$PAYLOAD_APP/Frameworks/SnirectCoreGo.framework/SnirectCoreGo"
-DUP_FW="$PAYLOAD_APP/PlugIns/SnirectTunnel.appex/Frameworks/SnirectCoreGo.framework"
 
 if [[ ! -f "$FW_BIN" ]]; then
   echo "error: SnirectCoreGo.framework not embedded in Snirect.app/Frameworks/" >&2
   exit 1
 fi
-if [[ -e "$DUP_FW" ]]; then
-  echo "==> Deduplicating SnirectCoreGo.framework from SnirectTunnel.appex/Frameworks/..."
-  rm -rf "$DUP_FW"
-  rmdir "$PAYLOAD_APP/PlugIns/SnirectTunnel.appex/Frameworks" 2>/dev/null || true
-fi
-if [[ -e "$DUP_FW" ]]; then
-  echo "error: duplicate SnirectCoreGo.framework found in SnirectTunnel.appex/Frameworks/" >&2
-  exit 1
-fi
+for ext_name in SnirectTunnel SnirectWidgets; do
+  DUP_FW="$PAYLOAD_APP/PlugIns/${ext_name}.appex/Frameworks/SnirectCoreGo.framework"
+  if [[ -e "$DUP_FW" ]]; then
+    echo "==> Deduplicating SnirectCoreGo.framework from ${ext_name}.appex/Frameworks/..."
+    rm -rf "$DUP_FW"
+    rmdir "$PAYLOAD_APP/PlugIns/${ext_name}.appex/Frameworks" 2>/dev/null || true
+  fi
+  if [[ -e "$DUP_FW" ]]; then
+    echo "error: duplicate SnirectCoreGo.framework found in ${ext_name}.appex/Frameworks/" >&2
+    exit 1
+  fi
+done
 
 echo "==> Verifying localization resource bundles (en, zh-Hans)..."
-for target_bundle in SnirectApp_Snirect.bundle SnirectApp_SnirectCore.bundle; do
-  bundle_dir="$(find "$PAYLOAD_APP" -maxdepth 2 -type d -name "$target_bundle" | head -n 1)"
+for target_bundle in SnirectApp_Snirect.bundle SnirectApp_SnirectCore.bundle SnirectApp_SnirectWidgets.bundle; do
+  bundle_dir="$(find "$PAYLOAD_APP" -maxdepth 3 -type d -name "$target_bundle" | head -n 1)"
   if [[ -z "$bundle_dir" ]]; then
     echo "error: missing localization resource bundle '$target_bundle' in $PAYLOAD_APP" >&2
     exit 1
@@ -183,32 +186,39 @@ for target_bundle in SnirectApp_Snirect.bundle SnirectApp_SnirectCore.bundle; do
 done
 
 if [[ "$HOST_OS" == "Darwin" ]] && command -v otool >/dev/null 2>&1 && command -v install_name_tool >/dev/null 2>&1; then
-  if ! otool -l "$TUNNEL_BIN" | grep -Fq "@executable_path/../../Frameworks"; then
-    echo "==> Adding LC_RPATH @executable_path/../../Frameworks to SnirectTunnel..."
-    install_name_tool -add_rpath "@executable_path/../../Frameworks" "$TUNNEL_BIN"
-  fi
+  for ext_bin in "$TUNNEL_BIN" "$WIDGETS_BIN"; do
+    if ! otool -l "$ext_bin" | grep -Fq "@executable_path/../../Frameworks"; then
+      echo "==> Adding LC_RPATH @executable_path/../../Frameworks to $(basename "$ext_bin")..."
+      install_name_tool -add_rpath "@executable_path/../../Frameworks" "$ext_bin"
+    fi
+  done
 fi
 
 echo "==> Stamping CFBundleShortVersionString=${SHORT_VERSION} into staged Info.plists..."
 stamp_plist_version "$PAYLOAD_APP/Info.plist" "$SHORT_VERSION"
 stamp_plist_version "$PAYLOAD_APP/PlugIns/SnirectTunnel.appex/Info.plist" "$SHORT_VERSION"
+stamp_plist_version "$PAYLOAD_APP/PlugIns/SnirectWidgets.appex/Info.plist" "$SHORT_VERSION"
 stamp_plist_version "$PAYLOAD_APP/Frameworks/SnirectCoreGo.framework/Info.plist" "$SHORT_VERSION"
 
 echo "==> Stripping Mach-O binaries (${STRIP} -x)..."
 "$STRIP" -x "$APP_BIN"
 "$STRIP" -x "$TUNNEL_BIN"
+"$STRIP" -x "$WIDGETS_BIN"
 "$STRIP" -x "$FW_BIN"
 
 app_hdr=""
 tun_hdr=""
+wid_hdr=""
 if [[ "$HOST_OS" == "Darwin" ]] && command -v otool >/dev/null 2>&1; then
   echo "==> Verifying @rpath and LC_LOAD_DYLIB (otool)..."
   app_hdr="$(otool -l "$APP_BIN")"
   tun_hdr="$(otool -l "$TUNNEL_BIN")"
+  wid_hdr="$(otool -l "$WIDGETS_BIN")"
 elif command -v llvm-objdump >/dev/null 2>&1; then
   echo "==> Verifying @rpath and LC_LOAD_DYLIB (llvm-objdump)..."
   app_hdr="$(llvm-objdump --macho --private-headers "$APP_BIN")"
   tun_hdr="$(llvm-objdump --macho --private-headers "$TUNNEL_BIN")"
+  wid_hdr="$(llvm-objdump --macho --private-headers "$WIDGETS_BIN")"
 fi
 
 if [[ -n "$app_hdr" ]]; then
@@ -228,6 +238,14 @@ if [[ -n "$app_hdr" ]]; then
     echo "error: SnirectTunnel missing LC_LOAD_DYLIB @rpath/SnirectCoreGo.framework/SnirectCoreGo" >&2
     exit 1
   }
+  grep -Fq "@executable_path/../../Frameworks" <<<"$wid_hdr" || {
+    echo "error: SnirectWidgets missing LC_RPATH @executable_path/../../Frameworks" >&2
+    exit 1
+  }
+  grep -Fq "@rpath/SnirectCoreGo.framework/SnirectCoreGo" <<<"$wid_hdr" || {
+    echo "error: SnirectWidgets missing LC_LOAD_DYLIB @rpath/SnirectCoreGo.framework/SnirectCoreGo" >&2
+    exit 1
+  }
 fi
 
 IPA_NAME="snirect-ios-arm64-${VERSION_TAG}.ipa"
@@ -243,15 +261,17 @@ echo "==> Packaging zip-9 IPA: $IPA_PATH"
 
 APP_BYTES="$(file_size "$APP_BIN")"
 TUNNEL_BYTES="$(file_size "$TUNNEL_BIN")"
+WIDGETS_BYTES="$(file_size "$WIDGETS_BIN")"
 FW_BYTES="$(file_size "$FW_BIN")"
 BUNDLE_BYTES="$(dir_size "$PAYLOAD_APP")"
 IPA_BYTES="$(file_size "$IPA_PATH")"
 
 echo "==> Packaged successfully (tag=${TAG}, short_version=${SHORT_VERSION}, asset=${IPA_NAME}):"
-echo "  Snirect:       ${APP_BYTES} bytes"
-echo "  SnirectTunnel: ${TUNNEL_BYTES} bytes"
-echo "  SnirectCoreGo: ${FW_BYTES} bytes"
-echo "  Snirect.app:   ${BUNDLE_BYTES} bytes"
-echo "  IPA (zip -9):  ${IPA_BYTES} bytes"
-echo "  Output:        $IPA_PATH"
-echo "  SHA256:        $(cat "$SHA_PATH")"
+echo "  Snirect:        ${APP_BYTES} bytes"
+echo "  SnirectTunnel:  ${TUNNEL_BYTES} bytes"
+echo "  SnirectWidgets: ${WIDGETS_BYTES} bytes"
+echo "  SnirectCoreGo:  ${FW_BYTES} bytes"
+echo "  Snirect.app:    ${BUNDLE_BYTES} bytes"
+echo "  IPA (zip -9):   ${IPA_BYTES} bytes"
+echo "  Output:         $IPA_PATH"
+echo "  SHA256:         $(cat "$SHA_PATH")"

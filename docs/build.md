@@ -57,7 +57,9 @@ make check-ios-deps
 ./scripts/package_ios_ipa.sh ios-v0.1.0-beta.1
 ```
 
-产出的 IPA 为未签名包（仅 `arm64`，iOS 17+）：可通过 **TrollStore** 直接安装，或使用**付费 Apple Developer 证书**重签主程序与 `PlugIns/SnirectTunnel.appex`（需 `packet-tunnel-provider` 权限与共享 App Group，免费 Apple ID 不支持）。
+产出的 IPA 为未签名包（仅 `arm64`，iOS 17+；控制中心开关需 iOS 18+）：可通过 **TrollStore** 直接安装，或使用**付费 Apple Developer 证书**重签主程序（`com.xihale.snirect`）、`PlugIns/SnirectTunnel.appex`（`com.xihale.snirect.tunnel`）与 `PlugIns/SnirectWidgets.appex`（`com.xihale.snirect.widgets`），均需 `packet-tunnel-provider` 权限与共享 App Group（`group.com.xihale.snirect`）。
+
+> **免费 Apple ID / AltStore / SideStore 侧载说明**：新增控制中心小组件扩展（`com.xihale.snirect.widgets`）后，完整 IPA 共占用 **3 个 App ID**（`com.xihale.snirect`、`com.xihale.snirect.tunnel`、`com.xihale.snirect.widgets`）。免费 Apple ID 不仅不支持 `packet-tunnel-provider` Network Extension 权限，还会受到 AltStore / SideStore 的 3 个活跃 App ID 配额限制；若通过免费账号侧载测试或保留扩展，需注意该 3-App-ID 配额占用（如不需要控制中心组件，重签工具可选择移除 `PlugIns/SnirectWidgets.appex`）。
 
 ## CI 与发版流程
 
