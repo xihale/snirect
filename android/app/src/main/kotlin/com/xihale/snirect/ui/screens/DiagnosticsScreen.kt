@@ -1,6 +1,8 @@
 package com.xihale.snirect.ui.screens
 
+import android.content.Context
 import android.content.Intent
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,7 +30,6 @@ import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
-import com.xihale.snirect.ktlib.DiagnosticStageResult
 import com.xihale.snirect.ktlib.DnsProbeSummary
 import com.xihale.snirect.ktlib.HostTestResult
 import com.xihale.snirect.ktlib.SnirectClient
@@ -39,9 +40,162 @@ import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.DnsProbe
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 private val QUICK_TEST_DOMAINS = listOf("github.com", "google.com", "wikipedia.org")
 
+internal fun buildDiagnosticsEngineConfig(
+    nameservers: List<String>,
+    bootstrapDns: List<String>,
+    checkHostname: Boolean,
+    ipv6Mode: Int,
+    mtu: Int,
+    logLevel: String,
+    customRulesPath: String = "",
+    customRulesJson: String = "",
+    excludeDomains: List<String> = emptyList(),
+    ruleUpdateUrls: List<String> = emptyList(),
+): SnirectEngineConfig = SnirectEngineConfig(
+    nameservers = nameservers,
+    bootstrapDns = bootstrapDns,
+    checkHostname = checkHostname,
+    mtu = mtu,
+    enableIpv6 = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6,
+    logLevel = logLevel,
+    customRulesPath = customRulesPath,
+    customRulesJson = customRulesJson,
+    excludeDomains = excludeDomains,
+    ruleUpdateUrls = ruleUpdateUrls,
+)
+
+@StringRes
+internal fun diagnosticStageStringRes(stageName: String): Int? =
+    when (stageName.trim().lowercase(Locale.ROOT)) {
+        "rules" -> R.string.diag_stage_rules
+        "dns" -> R.string.diag_stage_dns
+        "tls" -> R.string.diag_stage_tls
+        "cert" -> R.string.diag_stage_cert
+        else -> null
+    }
+
+@StringRes
+internal fun diagnosticCategoryStringRes(category: String): Int? =
+    when (category.trim().lowercase(Locale.ROOT)) {
+        "dns_timeout" -> R.string.diag_category_dns_timeout
+        "dns_error" -> R.string.diag_category_dns_error
+        "sinkhole_ip" -> R.string.diag_category_sinkhole_ip
+        "tcp_timeout" -> R.string.diag_category_tcp_timeout
+        "tcp_refused" -> R.string.diag_category_tcp_refused
+        "tcp_reset" -> R.string.diag_category_tcp_reset
+        "tcp_error" -> R.string.diag_category_tcp_error
+        "tls_timeout" -> R.string.diag_category_tls_timeout
+        "tls_handshake_abort" -> R.string.diag_category_tls_handshake_abort
+        "tls_error" -> R.string.diag_category_tls_error
+        "cert_expired" -> R.string.diag_category_cert_expired
+        "cert_untrusted" -> R.string.diag_category_cert_untrusted
+        "cert_mismatch" -> R.string.diag_category_cert_mismatch
+        "cert_missing" -> R.string.diag_category_cert_missing
+        "cert_error" -> R.string.diag_category_cert_error
+        "invalid_input" -> R.string.diag_category_invalid_input
+        else -> null
+    }
+
+internal fun formatFallbackDiagnosticToken(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    return trimmed
+        .split('_', '-', ' ')
+        .filter { it.isNotEmpty() }
+        .joinToString(" ") { part ->
+            part.lowercase(Locale.ROOT).replaceFirstChar { ch ->
+                if (ch.isLowerCase()) ch.titlecase(Locale.ROOT) else ch.toString()
+            }
+        }
+}
+
+internal fun resolveDiagnosticStageLabel(context: Context, stageName: String): String {
+    val resId = diagnosticStageStringRes(stageName)
+    return if (resId != null) context.getString(resId) else formatFallbackDiagnosticToken(stageName)
+}
+
+internal fun resolveDiagnosticCategoryLabel(context: Context, category: String): String {
+    val resId = diagnosticCategoryStringRes(category)
+    return if (resId != null) context.getString(resId) else formatFallbackDiagnosticToken(category)
+}
+
+internal fun formatDiagnosticErrorLine(
+    categoryLabel: String,
+    error: String,
+    fallback: String,
+): String {
+    val trimmedCategory = categoryLabel.trim()
+    val trimmedError = error.trim()
+    return when {
+        trimmedCategory.isNotEmpty() && trimmedError.isNotEmpty() -> "$trimmedCategory: $trimmedError"
+        trimmedCategory.isNotEmpty() -> trimmedCategory
+        trimmedError.isNotEmpty() -> trimmedError
+        else -> fallback
+    }
+}
+
+internal fun formatDiagnosticException(throwable: Throwable, fallback: String): String =
+    throwable.message?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
+
+internal fun resolveTopLevelDnsProbeError(
+    caughtError: String?,
+    summary: DnsProbeSummary?,
+): String? =
+    caughtError?.trim()?.takeIf { it.isNotEmpty() }
+        ?: summary?.error?.trim()?.takeIf { it.isNotEmpty() }
+
+@Composable
+private fun localizedStageLabel(stageName: String): String {
+    val resId = diagnosticStageStringRes(stageName)
+    return if (resId != null) stringResource(resId) else formatFallbackDiagnosticToken(stageName)
+}
+
+@Composable
+private fun localizedCategoryLabel(category: String): String {
+    val resId = diagnosticCategoryStringRes(category)
+    return if (resId != null) stringResource(resId) else formatFallbackDiagnosticToken(category)
+}
+
+@Composable
+private fun DiagnosticErrorBanner(
+    message: String,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ErrorOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier
+                    .padding(top = 1.dp)
+                    .size(18.dp),
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DiagnosticsScreen(
     navController: NavController,
@@ -49,11 +203,18 @@ fun DiagnosticsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val hostTestFailedFallback = stringResource(R.string.diag_host_test_failed)
+    val dnsProbeFailedFallback = stringResource(R.string.diag_dns_probe_failed)
+    val exportFailedFallback = stringResource(R.string.diag_export_failed)
+    val exportSubject = stringResource(R.string.diag_export_subject)
+    val exportShareTitle = stringResource(R.string.diag_export_share)
 
     var nameservers by remember { mutableStateOf<List<String>>(emptyList()) }
     var bootstrapDns by remember { mutableStateOf<List<String>>(emptyList()) }
     var checkHostname by remember { mutableStateOf(true) }
     var ipv6Mode by remember { mutableIntStateOf(ConfigRepository.IPV6_MODE_EXCLUDE_V6) }
+    var mtu by remember { mutableIntStateOf(1500) }
+    var logLevel by remember { mutableStateOf("info") }
     var customRulesPath by remember { mutableStateOf("") }
     var customRulesJson by remember { mutableStateOf("") }
     var excludeDomains by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -62,9 +223,11 @@ fun DiagnosticsScreen(
     var hostInput by remember { mutableStateOf("github.com") }
     var testingHost by remember { mutableStateOf(false) }
     var hostResult by remember { mutableStateOf<HostTestResult?>(null) }
+    var hostError by remember { mutableStateOf<String?>(null) }
 
     var probingDns by remember { mutableStateOf(false) }
     var dnsSummary by remember { mutableStateOf<DnsProbeSummary?>(null) }
+    var dnsProbeError by remember { mutableStateOf<String?>(null) }
 
     var exporting by remember { mutableStateOf(false) }
     var exportError by remember { mutableStateOf<String?>(null) }
@@ -73,16 +236,20 @@ fun DiagnosticsScreen(
     LaunchedEffect(Unit) { repository.bootstrapDns.collect { bootstrapDns = it } }
     LaunchedEffect(Unit) { repository.checkHostname.collect { checkHostname = it } }
     LaunchedEffect(Unit) { repository.ipv6Mode.collect { ipv6Mode = it } }
+    LaunchedEffect(Unit) { repository.mtu.collect { mtu = it } }
+    LaunchedEffect(Unit) { repository.logLevel.collect { logLevel = it } }
     LaunchedEffect(Unit) { repository.customRulesPath.collect { customRulesPath = it } }
     LaunchedEffect(Unit) { repository.customRulesJson.collect { customRulesJson = it } }
     LaunchedEffect(Unit) { repository.excludeDomains.collect { excludeDomains = it } }
     LaunchedEffect(Unit) { repository.ruleUpdateUrls.collect { ruleUpdateUrls = it } }
 
-    fun currentConfig(): SnirectEngineConfig = SnirectEngineConfig(
+    fun currentConfig(): SnirectEngineConfig = buildDiagnosticsEngineConfig(
         nameservers = nameservers,
         bootstrapDns = bootstrapDns,
         checkHostname = checkHostname,
-        enableIpv6 = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6,
+        ipv6Mode = ipv6Mode,
+        mtu = mtu,
+        logLevel = logLevel,
         customRulesPath = customRulesPath,
         customRulesJson = customRulesJson,
         excludeDomains = excludeDomains,
@@ -94,23 +261,14 @@ fun DiagnosticsScreen(
         if (trimmed.isEmpty() || testingHost) return
         hostInput = trimmed
         testingHost = true
+        hostError = null
         scope.launch {
             try {
                 hostResult = SnirectClient.from(context).testHost(trimmed, currentConfig())
             } catch (e: Exception) {
                 AppLogger.e("domain test failed", e)
-                hostResult = HostTestResult(
-                    host = trimmed,
-                    port = "443",
-                    ok = false,
-                    stages = listOf(
-                        DiagnosticStageResult(
-                            name = "rules",
-                            ok = false,
-                            error = e.message ?: e.toString(),
-                        )
-                    )
-                )
+                hostResult = null
+                hostError = formatDiagnosticException(e, hostTestFailedFallback)
             } finally {
                 testingHost = false
             }
@@ -151,9 +309,10 @@ fun DiagnosticsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         QUICK_TEST_DOMAINS.forEach { domain ->
                             AssistChip(
@@ -183,6 +342,10 @@ fun DiagnosticsScreen(
                         }
                     }
 
+                    hostError?.let { err ->
+                        DiagnosticErrorBanner(message = err)
+                    }
+
                     hostResult?.let { res ->
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow)
                         HostTestResultView(res)
@@ -202,11 +365,19 @@ fun DiagnosticsScreen(
                         onClick = {
                             if (probingDns) return@OutlinedButton
                             probingDns = true
+                            dnsProbeError = null
                             scope.launch {
                                 try {
-                                    dnsSummary = DnsProbe.testAll(context, nameservers, bootstrapDns)
+                                    val summary = DnsProbe.testAll(context, nameservers, bootstrapDns)
+                                    dnsSummary = summary
+                                    dnsProbeError = summary.error.trim().takeIf { it.isNotEmpty() }
                                 } catch (e: Exception) {
                                     AppLogger.e("DNS probe failed", e)
+                                    dnsSummary = null
+                                    dnsProbeError = formatDiagnosticException(
+                                        e,
+                                        dnsProbeFailedFallback,
+                                    )
                                 } finally {
                                     probingDns = false
                                 }
@@ -226,19 +397,29 @@ fun DiagnosticsScreen(
                         }
                     }
 
+                    resolveTopLevelDnsProbeError(dnsProbeError, dnsSummary)?.let { err ->
+                        DiagnosticErrorBanner(message = err)
+                    }
+
+                    val unknownErrorFallback = stringResource(R.string.dns_test_error_unknown)
                     dnsSummary?.results?.forEach { item ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Icon(
                                 imageVector = if (item.ok) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
                                 contentDescription = null,
                                 tint = if (item.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier
+                                    .padding(top = 1.dp)
+                                    .size(18.dp),
                             )
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
                                 Text(
                                     text = item.upstream,
                                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
@@ -247,11 +428,22 @@ fun DiagnosticsScreen(
                                     text = if (item.ok) {
                                         stringResource(R.string.dns_test_ok, item.durationMs)
                                     } else {
-                                        item.error.ifBlank { item.category }
+                                        formatDiagnosticErrorLine(
+                                            categoryLabel = localizedCategoryLabel(item.category),
+                                            error = item.error,
+                                            fallback = unknownErrorFallback,
+                                        )
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (item.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
                                 )
+                                if (!item.ok && item.hint.isNotBlank()) {
+                                    Text(
+                                        text = item.hint,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
                             }
                         }
                     }
@@ -290,18 +482,23 @@ fun DiagnosticsScreen(
                                         recentLogs = recentLogs,
                                     )
                                     if (!exported.ok || exported.text.isBlank()) {
-                                        exportError = exported.error.ifBlank { "export failed" }
+                                        exportError = exported.error.ifBlank {
+                                            exportFailedFallback
+                                        }
                                     } else {
                                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                             type = "text/plain"
-                                            putExtra(Intent.EXTRA_SUBJECT, "Snirect Diagnostic Report")
+                                            putExtra(Intent.EXTRA_SUBJECT, exportSubject)
                                             putExtra(Intent.EXTRA_TEXT, exported.text)
                                         }
-                                        context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.diag_export_share)))
+                                        context.startActivity(Intent.createChooser(shareIntent, exportShareTitle))
                                     }
                                 } catch (e: Exception) {
                                     AppLogger.e("diagnostic export failed", e)
-                                    exportError = e.message ?: e.toString()
+                                    exportError = formatDiagnosticException(
+                                        e,
+                                        exportFailedFallback,
+                                    )
                                 } finally {
                                     exporting = false
                                 }
@@ -325,11 +522,7 @@ fun DiagnosticsScreen(
                         }
                     }
                     exportError?.let { err ->
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
+                        DiagnosticErrorBanner(message = err)
                     }
                 }
             }
@@ -339,6 +532,7 @@ fun DiagnosticsScreen(
 
 @Composable
 private fun HostTestResultView(res: HostTestResult) {
+    val unknownErrorFallback = stringResource(R.string.dns_test_error_unknown)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -350,7 +544,11 @@ private fun HostTestResultView(res: HostTestResult) {
                 style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
             )
             Text(
-                text = if (res.ok) "PASS (${res.totalDurationMs} ms)" else "FAIL (${res.totalDurationMs} ms)",
+                text = if (res.ok) {
+                    stringResource(R.string.diag_result_pass, res.totalDurationMs)
+                } else {
+                    stringResource(R.string.diag_result_fail, res.totalDurationMs)
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = if (res.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
             )
@@ -372,24 +570,33 @@ private fun HostTestResultView(res: HostTestResult) {
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.Top,
             ) {
-                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(18.dp),
+                )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = stage.name.uppercase(),
+                            text = localizedStageLabel(stage.name),
                             style = MaterialTheme.typography.labelMedium,
                             color = tint,
                         )
-                        if (!stage.skipped) {
-                            Text(
-                                text = "${stage.durationMs} ms",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Text(
+                            text = if (stage.skipped) {
+                                stringResource(R.string.diag_stage_skipped)
+                            } else {
+                                stringResource(R.string.diag_duration_ms, stage.durationMs)
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     if (stage.detail.isNotBlank()) {
                         Text(
@@ -399,13 +606,16 @@ private fun HostTestResultView(res: HostTestResult) {
                         )
                     }
                     if (!stage.skipped && !stage.ok) {
-                        if (stage.error.isNotBlank()) {
-                            Text(
-                                text = if (stage.category.isNotBlank()) "[${stage.category}] ${stage.error}" else stage.error,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        }
+                        val errorLine = formatDiagnosticErrorLine(
+                            categoryLabel = localizedCategoryLabel(stage.category),
+                            error = stage.error,
+                            fallback = unknownErrorFallback,
+                        )
+                        Text(
+                            text = errorLine,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
                         if (stage.hint.isNotBlank()) {
                             Text(
                                 text = stage.hint,
