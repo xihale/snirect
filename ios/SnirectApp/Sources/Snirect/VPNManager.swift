@@ -82,6 +82,15 @@ enum VPNError: Equatable {
     case loadConfigFailed(String)
     case raw(String)
 
+    var supportsRetryConnect: Bool {
+        switch self {
+        case .startFailed, .reconnectFailed, .loadConfigFailed:
+            return true
+        case .certServerStartFailed, .openSafariFailed, .caNotGenerated, .raw:
+            return false
+        }
+    }
+
     func localizedMessage(locale: Locale) -> String {
         switch self {
         case .startFailed(let detail):

@@ -416,6 +416,12 @@ struct HostnameCheckView: View {
 
     var body: some View {
         List {
+            if vpn.hasPendingConfigChanges && vpn.isConnected {
+                PendingBanner()
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
             Section {
                 ForEach(CheckHostnameMode.allCases) { mode in
                     Button {
@@ -465,7 +471,7 @@ struct DNSSettingsView: View {
     @EnvironmentObject private var vpn: VPNManager
     @Environment(\.locale) private var locale
 
-    private enum UpstreamProbeFailure {
+    enum UpstreamProbeFailure: Equatable {
         case unreachable
         case noResponse
         case raw(String)
@@ -482,10 +488,10 @@ struct DNSSettingsView: View {
         }
     }
 
-    private enum UpstreamProbeState {
+    enum UpstreamProbeState: Equatable {
         case running
         case ok(Int64)
-        case failed(UpstreamProbeFailure)
+        case failed(UpstreamProbeFailure, hint: String? = nil)
     }
 
     @State private var bootstrap = ""
@@ -495,12 +501,31 @@ struct DNSSettingsView: View {
     @State private var probeStates: [String: UpstreamProbeState] = [:]
     @State private var probingAll = false
 
+    private var savedBootstrapText: String {
+        vpn.settings.bootstrapDNS.joined(separator: ", ")
+    }
+
+    private var hasUnsavedBootstrapChanges: Bool {
+        bootstrap != savedBootstrapText
+    }
+
+    private var canSaveBootstrap: Bool {
+        hasUnsavedBootstrapChanges
+            && SettingsValidator.validateBootstrapDNSList(bootstrap, locale: locale).isValid
+    }
+
     var body: some View {
         List {
+            if vpn.hasPendingConfigChanges && vpn.isConnected {
+                PendingBanner()
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
             Section { presets } header: { SectionTitle(L10n.string("dns.section.presets", locale: locale)) }
             Section {
                 ForEach(Array(vpn.settings.nameservers.enumerated()), id: \.offset) { index, server in
-                    HStack(spacing: 10) {
+                    HStack(alignment: .top, spacing: 10) {
                         Button {
                             editorRequest = EditorRequest(index: index, initialValue: server)
                         } label: {
@@ -525,11 +550,17 @@ struct DNSSettingsView: View {
                                         Text("\(ms) ms")
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(Theme.success)
-                                    case .failed(let failure):
+                                    case .failed(let failure, let hint):
                                         Text(failure.message(locale: locale))
                                             .font(.caption2)
                                             .foregroundStyle(Theme.danger)
-                                            .lineLimit(1)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        if let hint, !hint.isEmpty {
+                                            Text(hint)
+                                                .font(.caption2)
+                                                .foregroundStyle(Theme.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
                                     }
                                 }
                             }
@@ -591,6 +622,17 @@ struct DNSSettingsView: View {
                         }
                     }
                     .onSubmit(saveBootstrap)
+                HStack {
+                    Button(L10n.string("action.revert", locale: locale), action: revertBootstrap)
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(hasUnsavedBootstrapChanges ? Theme.secondary : Theme.secondary.opacity(0.4))
+                        .disabled(!hasUnsavedBootstrapChanges)
+                    Spacer()
+                    Button(L10n.string("action.save", locale: locale), action: saveBootstrap)
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(canSaveBootstrap ? Theme.accent : Theme.accent.opacity(0.4))
+                        .disabled(!canSaveBootstrap)
+                }
             } header: {
                 SectionTitle(L10n.string("dns.section.bootstrap", locale: locale))
             } footer: {
@@ -683,13 +725,53 @@ struct DNSSettingsView: View {
         }
     }
 
+    private func revertBootstrap() {
+        bootstrap = savedBootstrapText
+        bootstrapError = nil
+    }
+
     private func saveBootstrap() {
         let validation = SettingsValidator.validateBootstrapDNSList(bootstrap, locale: locale)
         bootstrapError = validation.errorMessage
         guard validation.isValid else { return }
+        let resolved = validation.entries.isEmpty ? SnirectSettings.defaultBootstrapDNS : validation.entries
         vpn.updateSettings {
-            $0.bootstrapDNS = validation.entries.isEmpty ? SnirectSettings.defaultBootstrapDNS : validation.entries
+            $0.bootstrapDNS = resolved
         }
+        bootstrap = resolved.joined(separator: ", ")
+    }
+
+    static func probeState(for result: DNSProbeResult) -> UpstreamProbeState {
+        if result.ok {
+            return .ok(result.durationMs)
+        }
+        let rawMsg = result.error.isEmpty ? result.category : result.error
+        let trimmedHint = result.hint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .failed(
+            rawMsg.isEmpty ? .unreachable : .raw(rawMsg),
+            hint: trimmedHint.isEmpty ? nil : trimmedHint
+        )
+    }
+
+    static func resolvedProbeStates(
+        for servers: [String],
+        summary: DNSProbeSummary
+    ) -> [String: UpstreamProbeState] {
+        let resultsByUpstream = Dictionary(
+            summary.results.map { ($0.upstream, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let fallbackFailure: UpstreamProbeFailure = summary.error.isEmpty ? .noResponse : .raw(summary.error)
+        var resolved: [String: UpstreamProbeState] = [:]
+        resolved.reserveCapacity(servers.count)
+        for server in servers {
+            if let res = resultsByUpstream[server] {
+                resolved[server] = probeState(for: res)
+            } else {
+                resolved[server] = .failed(fallbackFailure, hint: nil)
+            }
+        }
+        return resolved
     }
 
     private func probeUpstream(_ server: String) {
@@ -701,14 +783,9 @@ struct DNSSettingsView: View {
             let summary = SnirectCoreBridge.probeDNS(configJSON: configJSON)
             await MainActor.run {
                 if let res = summary.results.first {
-                    if res.ok {
-                        probeStates[server] = .ok(res.durationMs)
-                    } else {
-                        let rawMsg = res.error.isEmpty ? res.category : res.error
-                        probeStates[server] = .failed(rawMsg.isEmpty ? .unreachable : .raw(rawMsg))
-                    }
+                    probeStates[server] = Self.probeState(for: res)
                 } else {
-                    probeStates[server] = .failed(summary.error.isEmpty ? .noResponse : .raw(summary.error))
+                    probeStates[server] = .failed(summary.error.isEmpty ? .noResponse : .raw(summary.error), hint: nil)
                 }
             }
         }
@@ -725,13 +802,9 @@ struct DNSSettingsView: View {
         Task.detached(priority: .userInitiated) {
             let summary = SnirectCoreBridge.probeDNS(configJSON: configJSON)
             await MainActor.run {
-                for res in summary.results {
-                    if res.ok {
-                        probeStates[res.upstream] = .ok(res.durationMs)
-                    } else {
-                        let rawMsg = res.error.isEmpty ? res.category : res.error
-                        probeStates[res.upstream] = .failed(rawMsg.isEmpty ? .unreachable : .raw(rawMsg))
-                    }
+                let resolved = Self.resolvedProbeStates(for: servers, summary: summary)
+                for (server, state) in resolved {
+                    probeStates[server] = state
                 }
                 probingAll = false
             }

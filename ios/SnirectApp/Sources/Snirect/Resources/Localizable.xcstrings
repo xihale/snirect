@@ -154,6 +154,23 @@
         }
       }
     },
+    "action.revert": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Revert"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还原"
+          }
+        }
+      }
+    },
     "action.save": {
       "extractionState": "manual",
       "localizations": {
@@ -1922,6 +1939,23 @@
         }
       }
     },
+    "logs.a11y.copied": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied logs"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已复制日志"
+          }
+        }
+      }
+    },
     "logs.a11y.copy": {
       "extractionState": "manual",
       "localizations": {
@@ -1986,6 +2020,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "分享日志"
+          }
+        }
+      }
+    },
+    "logs.action.clearFilters": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Filters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除筛选"
           }
         }
       }
