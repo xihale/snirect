@@ -187,6 +187,35 @@ class SnirectClient private constructor(
         SnirectCoreBridge.exportDiagnostics(config, caInstalled, appVersion, recentLogs)
     }
 
+    /**
+     * Validates and atomically hot-reloads the active engine's layered ruleset
+     * without restarting the VPN. Throws on invalid overlay JSON or patterns,
+     * leaving any running engine ruleset untouched.
+     */
+    suspend fun reloadRules(
+        customRulesPath: String? = null,
+        customRulesJson: String? = null,
+        excludeDomains: List<String>? = null,
+    ) = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.reloadRules(customRulesPath, customRulesJson, excludeDomains)
+    }
+
+    /**
+     * Fetches the latest Cealing-Host upstream rules, caches them atomically,
+     * and hot-reloads the active engine ruleset in place.
+     */
+    suspend fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncResult = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.syncUpstreamRules(urls)
+    }
+
+    /**
+     * Deletes the cached upstream rules snapshot and reloads back to built-in
+     * rules plus any configured local custom overlays.
+     */
+    suspend fun resetUpstreamRules() = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.resetUpstreamRules()
+    }
+
     /** Entry point for the gomobile adapter; called on Go runtime threads. */
     internal fun handleEngineEvent(event: EngineEvent) {
         callbackScope.launch {
@@ -256,6 +285,17 @@ internal data class CoreConfig(
     @SerialName("mtu") val mtu: Int = 1500,
     @SerialName("enable_ipv6") val enableIpv6: Boolean = false,
     @SerialName("log_level") val logLevel: String = "info",
+    @SerialName("custom_rules_path") val customRulesPath: String? = null,
+    @SerialName("custom_rules_json") val customRulesJson: String? = null,
+    @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
+    @SerialName("rule_update_urls") val ruleUpdateUrls: List<String>? = null,
+)
+
+@Serializable
+internal data class RuleReloadPayload(
+    @SerialName("custom_rules_path") val customRulesPath: String? = null,
+    @SerialName("custom_rules_json") val customRulesJson: String? = null,
+    @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
 )
 
 internal object SnirectCoreBridge {
@@ -392,6 +432,44 @@ internal object SnirectCoreBridge {
         return json.decodeFromString(DiagnosticExportResult.serializer(), raw)
     }
 
+    fun reloadRules(
+        customRulesPath: String? = null,
+        customRulesJson: String? = null,
+        excludeDomains: List<String>? = null,
+    ) {
+        requireInitialized()
+        val payload = if (customRulesPath == null && customRulesJson == null && excludeDomains == null) {
+            ""
+        } else {
+            json.encodeToString(
+                RuleReloadPayload(
+                    customRulesPath = customRulesPath,
+                    customRulesJson = customRulesJson,
+                    excludeDomains = excludeDomains,
+                )
+            )
+        }
+        Core.reloadRules(payload)
+    }
+
+    fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncResult {
+        requireInitialized()
+        val urlsJson = if (urls.isEmpty()) "" else json.encodeToString(urls)
+        val info = Core.syncUpstreamRules(urlsJson)
+            ?: throw IllegalStateException("core returned null rule sync info")
+        return RuleSyncResult(
+            sourceUrl = info.sourceURL.orEmpty(),
+            hostsCount = info.hostsCount.toInt(),
+            alterCount = info.alterCount.toInt(),
+            changed = info.changed,
+        )
+    }
+
+    fun resetUpstreamRules() {
+        requireInitialized()
+        Core.resetUpstreamRules()
+    }
+
     private fun requireInitialized() {
         check(initializedDataDir != null) {
             "SnirectClient has not been initialized. Create it via SnirectClient.from(context) or SnirectClient.fromDataDir(dataDir)."
@@ -440,6 +518,10 @@ internal object SnirectCoreBridge {
         checkHostname = checkHostname,
         mtu = mtu,
         enableIpv6 = enableIpv6,
-        logLevel = logLevel
+        logLevel = logLevel,
+        customRulesPath = customRulesPath.ifBlank { null },
+        customRulesJson = customRulesJson.ifBlank { null },
+        excludeDomains = excludeDomains.takeIf { it.isNotEmpty() },
+        ruleUpdateUrls = ruleUpdateUrls.takeIf { it.isNotEmpty() },
     )
 }

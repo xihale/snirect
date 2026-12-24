@@ -292,4 +292,56 @@
     <string name="reset_defaults_msg">所有自定义 DNS 服务器、网络规则与应用过滤列表都将恢复为出厂默认值。您已安装的 CA 根证书将保持不变。</string>
     <string name="action_reset">恢复默认</string>
     <string name="reset_defaults_success">已恢复默认设置</string>
+
+    <!-- 规则管理页面 -->
+    <string name="rules_title">规则管理</string>
+    <string name="rules_settings_subtitle">上游规则同步、域名排除与自定义规则叠加</string>
+    <string name="rules_group_upstream">上游规则</string>
+    <string name="rules_upstream_title">Cealing-Host 上游规则</string>
+    <string name="rules_upstream_builtin_only">当前使用内置规则</string>
+    <string name="rules_upstream_synced_summary">已同步 %1$s · %2$s 条 Hosts · %3$s 条 SNI 规则</string>
+    <string name="rules_time_just_now">刚刚</string>
+    <string name="rules_time_minutes_ago">%1$d 分钟前</string>
+    <string name="rules_time_hours_ago">%1$d 小时前</string>
+    <string name="rules_time_days_ago">%1$d 天前</string>
+    <string name="rules_sync_now">立即同步</string>
+    <string name="rules_syncing">正在同步…</string>
+    <string name="rules_reset_builtin">恢复内置规则</string>
+    <string name="rules_resetting">正在重置…</string>
+    <string name="rules_reset_confirm_title">恢复内置规则？</string>
+    <string name="rules_reset_confirm_msg">将删除本地缓存的上游规则快照，并立即热重载当前生效规则。</string>
+    <string name="rules_mirror_urls_title">更新镜像源 URL</string>
+    <string name="rules_mirror_urls_default">默认 GitHub + 镜像源</string>
+    <plurals name="rules_mirror_urls_custom">
+        <item quantity="other">已配置 %1$d 个自定义源</item>
+    </plurals>
+    <string name="rules_mirror_urls_dialog_hint">每行输入一个 HTTP(S) 规则地址；留空则使用默认 GitHub 与镜像列表。</string>
+    <string name="rules_mirror_urls_invalid">无效的 URL：%1$s</string>
+    <string name="rules_mirror_urls_duplicate">重复的 URL：%1$s</string>
+    <string name="rules_group_excluded">排除域名</string>
+    <string name="rules_add_excluded_domain">添加排除域名</string>
+    <string name="rules_add_excluded_title">添加排除域名</string>
+    <string name="rules_add_excluded_label">域名或通配符</string>
+    <string name="rules_add_excluded_placeholder">*.internal.corp</string>
+    <string name="rules_add_excluded_hint">支持精确域名或前缀通配符（如 api.example.com 或 *.example.com）。</string>
+    <string name="rules_excluded_invalid">请输入有效的域名或前缀通配符（不含协议与路径）。</string>
+    <string name="rules_excluded_duplicate">该域名规则已在排除列表中。</string>
+    <string name="rules_remove_domain_cd">移除 %1$s</string>
+    <string name="rules_group_custom_overlay">自定义规则叠加</string>
+    <string name="rules_no_custom_overlay">未配置自定义规则</string>
+    <string name="rules_inline_json_active_title">内联 JSON 规则</string>
+    <string name="rules_file_and_inline_title">%1$s + 内联 JSON</string>
+    <string name="rules_overlay_active_status">已生效 · 无需重启 VPN 热重载</string>
+    <string name="rules_overlay_empty_desc">可导入本地 JSON / TOML 文件，或粘贴内联 JSON 规则。</string>
+    <string name="rules_clear_overlay_cd">清除自定义规则叠加</string>
+    <string name="rules_import_file">导入 JSON / TOML</string>
+    <string name="rules_edit_inline_json">编辑内联 JSON</string>
+    <string name="rules_inline_json_dialog_title">编辑内联规则 JSON</string>
+    <string name="rules_inline_json_placeholder">{"hosts": {"example.com": "1.2.3.4"}, "alter_hostname": {"example.com": ""}}</string>
+    <string name="rules_inline_json_hint">粘贴 Overlay JSON 对象或 Cealing-Host 数组；留空保存即可清除。</string>
+    <string name="rules_overlay_file_too_large">规则文件超过 1 MiB 大小限制。</string>
+    <string name="rules_overlay_read_failed">无法读取所选规则文件。</string>
+    <string name="rules_sync_success">上游规则已同步（%1$s 条 Hosts，%2$s 条 SNI 规则）</string>
+    <string name="rules_reset_success">已恢复内置规则</string>
+    <string name="rules_reloaded_toast">规则已热重载，无需重启 VPN</string>
 </resources>

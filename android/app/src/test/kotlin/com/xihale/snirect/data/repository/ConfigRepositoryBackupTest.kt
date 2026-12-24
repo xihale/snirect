@@ -52,6 +52,9 @@ class ConfigRepositoryBackupTest {
         repository.setAutoExcludedPackages(setOf("com.pinned.app"))
         repository.setLanguage("en")
         repository.setLastUpdateCheck(123456789L)
+        repository.setExcludeDomains(listOf("api.broken-site.org", "*.internal.corp"))
+        repository.setCustomRulesJson("""{"hosts":{"custom.example":"10.1.2.3"}}""")
+        repository.setRuleUpdateUrls(listOf("https://mirror.example.com/rules.json"))
 
         val exported = repository.exportBackupJson()
         assertFalse(exported.contains("last_update_check"))
@@ -60,6 +63,9 @@ class ConfigRepositoryBackupTest {
         assertEquals(1500, repository.mtu.first())
         assertEquals(ConfigRepository.FILTER_MODE_NONE, repository.filterMode.first())
         assertTrue(repository.whitelistPackages.first().isEmpty())
+        assertTrue(repository.excludeDomains.first().isEmpty())
+        assertEquals("", repository.customRulesJson.first())
+        assertTrue(repository.ruleUpdateUrls.first().isEmpty())
         assertEquals(123456789L, repository.lastUpdateCheck.first())
 
         VpnStatusManager.onRunning()
@@ -83,6 +89,35 @@ class ConfigRepositoryBackupTest {
         assertEquals(true, repository.autoBlacklistEnabled.first())
         assertEquals(setOf("com.pinned.app"), repository.autoExcludedPackages.first())
         assertEquals("en", repository.language.first())
+        assertEquals(listOf("api.broken-site.org", "*.internal.corp"), repository.excludeDomains.first())
+        assertEquals("""{"hosts":{"custom.example":"10.1.2.3"}}""", repository.customRulesJson.first())
+        assertEquals(listOf("https://mirror.example.com/rules.json"), repository.ruleUpdateUrls.first())
+    }
+
+    @Test
+    fun ruleEdits_doNotMarkPendingVpnChangesWhenRunning() = runTest {
+        VpnStatusManager.onRunning()
+        VpnStatusManager.clearPendingChanges()
+
+        repository.setExcludeDomains(listOf("*.internal.corp"))
+        repository.setCustomRulesPath("custom_rules.json")
+        repository.setCustomRulesJson("""{"hosts":{"a.test":"1.2.3.4"}}""")
+        repository.setRuleUpdateUrls(listOf("https://mirror.example.com/rules.json"))
+        repository.setRulesSyncMetadata(1_700_000_000_000L, "https://mirror.example.com/rules.json", 1420, 680)
+
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
+        assertEquals(listOf("*.internal.corp"), repository.excludeDomains.first())
+        assertEquals("custom_rules.json", repository.customRulesPath.first())
+        assertEquals("""{"hosts":{"a.test":"1.2.3.4"}}""", repository.customRulesJson.first())
+        assertEquals(listOf("https://mirror.example.com/rules.json"), repository.ruleUpdateUrls.first())
+        val meta = repository.rulesSyncMetadata.first()
+        assertTrue(meta.hasSynced)
+        assertEquals(1420, meta.hostsCount)
+        assertEquals(680, meta.alterCount)
+
+        repository.clearRulesSyncMetadata()
+        assertFalse(repository.rulesSyncMetadata.first().hasSynced)
+        assertFalse(VpnStatusManager.hasPendingChanges.value)
     }
 
     @Test

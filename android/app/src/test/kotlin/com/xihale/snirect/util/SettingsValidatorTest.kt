@@ -107,4 +107,52 @@ class SettingsValidatorTest {
         assertTrue(mixedResult is SettingsValidator.BootstrapDnsValidationResult.Invalid)
         assertEquals("https://dns.google/dns-query", (mixedResult as SettingsValidator.BootstrapDnsValidationResult.Invalid).invalidEntry)
     }
+
+    @Test
+    fun validateExcludeDomainPattern_acceptsDomainsAndLeadingWildcards() {
+        val exact = SettingsValidator.validateExcludeDomainPattern("  API.Broken-Site.org. ")
+        assertTrue(exact is SettingsValidator.ExcludeDomainValidationResult.Valid)
+        assertEquals("api.broken-site.org", (exact as SettingsValidator.ExcludeDomainValidationResult.Valid).normalized)
+
+        val wildcard = SettingsValidator.validateExcludeDomainPattern("*.internal.corp")
+        assertTrue(wildcard is SettingsValidator.ExcludeDomainValidationResult.Valid)
+        assertEquals("*.internal.corp", (wildcard as SettingsValidator.ExcludeDomainValidationResult.Valid).normalized)
+    }
+
+    @Test
+    fun validateExcludeDomainPattern_rejectsBlankDuplicatesAndInvalidPatterns() {
+        assertTrue(SettingsValidator.validateExcludeDomainPattern("   ") is SettingsValidator.ExcludeDomainValidationResult.Blank)
+        assertTrue(
+            SettingsValidator.validateExcludeDomainPattern("example.com", listOf("EXAMPLE.COM"))
+                is SettingsValidator.ExcludeDomainValidationResult.Duplicate
+        )
+        listOf("*", "*.", "https://example.com", "example.com/path", "foo.*.bar", "example.com:443").forEach { bad ->
+            assertTrue(
+                "Expected invalid for $bad",
+                SettingsValidator.validateExcludeDomainPattern(bad) is SettingsValidator.ExcludeDomainValidationResult.InvalidFormat
+            )
+        }
+    }
+
+    @Test
+    fun validateRuleUpdateUrl_acceptsHttpAndHttpsAndRejectsInvalid() {
+        val https = SettingsValidator.validateRuleUpdateUrl(" https://raw.githubusercontent.com/org/repo/main/rules.json ")
+        assertTrue(https is SettingsValidator.RuleUpdateUrlValidationResult.Valid)
+        assertEquals(
+            "https://raw.githubusercontent.com/org/repo/main/rules.json",
+            (https as SettingsValidator.RuleUpdateUrlValidationResult.Valid).normalized
+        )
+
+        assertTrue(SettingsValidator.validateRuleUpdateUrl("") is SettingsValidator.RuleUpdateUrlValidationResult.Blank)
+        assertTrue(
+            SettingsValidator.validateRuleUpdateUrl("https://a.example/r.json", listOf("https://a.example/r.json"))
+                is SettingsValidator.RuleUpdateUrlValidationResult.Duplicate
+        )
+        listOf("ftp://example.com/rules.json", "not a url", "https://", "file:///etc/hosts").forEach { bad ->
+            assertTrue(
+                "Expected invalid for $bad",
+                SettingsValidator.validateRuleUpdateUrl(bad) is SettingsValidator.RuleUpdateUrlValidationResult.InvalidFormat
+            )
+        }
+    }
 }

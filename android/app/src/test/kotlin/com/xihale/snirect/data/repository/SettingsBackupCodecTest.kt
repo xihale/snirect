@@ -29,6 +29,9 @@ class SettingsBackupCodecTest {
         ipv6Mode = ConfigRepository.IPV6_MODE_FULL_V6,
         autoUpdateCheck = false,
         updateCheckInterval = ConfigRepository.UPDATE_INTERVAL_WEEKLY,
+        excludeDomains = listOf("api.broken-site.org", "*.internal.corp"),
+        customRulesJson = """{"hosts":{"custom.example":"10.1.2.3"}}""",
+        ruleUpdateUrls = listOf("https://mirror.example.com/rules.json"),
     )
 
     @Test
@@ -59,6 +62,9 @@ class SettingsBackupCodecTest {
         assertEquals(snapshot.ipv6Mode, parsed.general.ipv6Mode)
         assertEquals(snapshot.autoUpdateCheck, parsed.general.autoUpdateCheck)
         assertEquals(snapshot.updateCheckInterval, parsed.general.updateCheckInterval)
+        assertEquals(snapshot.excludeDomains, parsed.general.excludeDomains)
+        assertEquals(snapshot.customRulesJson, parsed.general.customRulesJson)
+        assertEquals(snapshot.ruleUpdateUrls, parsed.general.ruleUpdateUrls)
 
         assertEquals(snapshot.filterMode, parsed.appFilters.filterMode)
         assertEquals(snapshot.whitelistPackages, parsed.appFilters.whitelistPackages)
@@ -145,6 +151,11 @@ class SettingsBackupCodecTest {
             """{"schema_version": 1, "android": {"language": "fr"}}""" to "invalid language",
             """{"schema_version": 1, "android": {"update_check_interval": 4}}""" to "invalid update interval",
             """{"schema_version": 1, "android": {"whitelist_packages": ["com.bad,pkg"]}}""" to "comma in package name",
+            """{"schema_version": 1, "shared": {"exclude_domains": ["https://bad.example.com"]}}""" to "scheme in exclude_domains",
+            """{"schema_version": 1, "shared": {"exclude_domains": ["example.com", "EXAMPLE.COM"]}}""" to "duplicate exclude_domains",
+            """{"schema_version": 1, "shared": {"custom_rules_json": "{not valid json"}}""" to "malformed custom_rules_json",
+            """{"schema_version": 1, "shared": {"custom_rules_json": "\"just a string\""}}""" to "non-container custom_rules_json",
+            """{"schema_version": 1, "shared": {"rule_update_urls": ["ftp://mirror.example.com/rules.json"]}}""" to "non-http rule_update_urls",
         )
 
         for ((payload, label) in invalidPayloads) {

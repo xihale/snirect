@@ -6,7 +6,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import java.time.Instant
@@ -64,6 +66,9 @@ internal data class SharedSettingsBackup(
     @SerialName("log_level") val logLevel: String? = null,
     @SerialName("ipv6") val ipv6: Boolean? = null,
     @SerialName("check_hostname") val checkHostname: JsonElement? = null,
+    @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
+    @SerialName("custom_rules_json") val customRulesJson: String? = null,
+    @SerialName("rule_update_urls") val ruleUpdateUrls: List<String>? = null,
 )
 
 @Serializable
@@ -88,6 +93,9 @@ internal data class ValidatedGeneralSettings(
     val bootstrapDns: List<String>? = null,
     val logLevel: String? = null,
     val checkHostname: Boolean? = null,
+    val excludeDomains: List<String>? = null,
+    val customRulesJson: String? = null,
+    val ruleUpdateUrls: List<String>? = null,
     val mtu: Int? = null,
     val ipv6Mode: Int? = null,
     val bypassLan: Boolean? = null,
@@ -103,6 +111,9 @@ internal data class ValidatedGeneralSettings(
             bootstrapDns == null &&
             logLevel == null &&
             checkHostname == null &&
+            excludeDomains == null &&
+            customRulesJson == null &&
+            ruleUpdateUrls == null &&
             mtu == null &&
             ipv6Mode == null &&
             bypassLan == null &&
@@ -163,6 +174,9 @@ internal data class AndroidSettingsSnapshot(
     val ipv6Mode: Int,
     val autoUpdateCheck: Boolean,
     val updateCheckInterval: Int,
+    val excludeDomains: List<String> = emptyList(),
+    val customRulesJson: String = "",
+    val ruleUpdateUrls: List<String> = emptyList(),
 )
 
 /**
@@ -212,6 +226,9 @@ object SettingsBackupCodec {
                 logLevel = snapshot.logLevel.lowercase(),
                 ipv6 = snapshot.ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6,
                 checkHostname = JsonPrimitive(if (snapshot.checkHostname) "loose" else "off"),
+                excludeDomains = snapshot.excludeDomains,
+                customRulesJson = snapshot.customRulesJson,
+                ruleUpdateUrls = snapshot.ruleUpdateUrls,
             ),
             android = AndroidSettingsBackup(
                 mtu = snapshot.mtu,
@@ -269,6 +286,9 @@ object SettingsBackupCodec {
         val validatedBootstrapDns = shared?.bootstrapDns?.let { validateBootstrapDns(it) }
         val validatedLogLevel = shared?.logLevel?.let { validateLogLevel(it) }
         val validatedCheckHostname = shared?.checkHostname?.let { parseCheckHostname(it) }
+        val validatedExcludeDomains = shared?.excludeDomains?.let { validateExcludeDomains(it) }
+        val validatedCustomRulesJson = shared?.customRulesJson?.let { validateCustomRulesJson(it) }
+        val validatedRuleUpdateUrls = shared?.ruleUpdateUrls?.let { validateRuleUpdateUrls(it) }
 
         val validatedMtu = android?.mtu?.let { mtu ->
             when (val result = SettingsValidator.validateMtu(mtu.toString())) {
@@ -326,6 +346,9 @@ object SettingsBackupCodec {
             bootstrapDns = validatedBootstrapDns,
             logLevel = validatedLogLevel,
             checkHostname = validatedCheckHostname,
+            excludeDomains = validatedExcludeDomains,
+            customRulesJson = validatedCustomRulesJson,
+            ruleUpdateUrls = validatedRuleUpdateUrls,
             mtu = validatedMtu,
             ipv6Mode = validatedIpv6Mode,
             bypassLan = android?.bypassLan,
@@ -427,5 +450,53 @@ object SettingsBackupCodec {
             result.add(trimmed)
         }
         return result
+    }
+
+    private fun validateExcludeDomains(entries: List<String>): List<String> {
+        val validated = mutableListOf<String>()
+        for (raw in entries) {
+            when (val result = SettingsValidator.validateExcludeDomainPattern(raw, validated)) {
+                is SettingsValidator.ExcludeDomainValidationResult.Valid -> validated.add(result.normalized)
+                SettingsValidator.ExcludeDomainValidationResult.Blank ->
+                    throw BackupValidationException("Excluded domain list contains an empty entry.")
+                SettingsValidator.ExcludeDomainValidationResult.InvalidFormat ->
+                    throw BackupValidationException("Invalid excluded domain pattern: '$raw'.")
+                SettingsValidator.ExcludeDomainValidationResult.Duplicate ->
+                    throw BackupValidationException("Duplicate excluded domain pattern: '$raw'.")
+            }
+        }
+        return validated
+    }
+
+    private fun validateCustomRulesJson(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val element = try {
+            json.parseToJsonElement(trimmed)
+        } catch (e: SerializationException) {
+            throw BackupValidationException("Invalid custom_rules_json: ${e.message ?: "malformed JSON"}", e)
+        } catch (e: IllegalArgumentException) {
+            throw BackupValidationException("Invalid custom_rules_json: ${e.message ?: "malformed JSON"}", e)
+        }
+        if (element !is JsonObject && element !is JsonArray) {
+            throw BackupValidationException("Invalid custom_rules_json: expected a JSON object or array.")
+        }
+        return trimmed
+    }
+
+    private fun validateRuleUpdateUrls(entries: List<String>): List<String> {
+        val validated = mutableListOf<String>()
+        for (raw in entries) {
+            when (val result = SettingsValidator.validateRuleUpdateUrl(raw, validated)) {
+                is SettingsValidator.RuleUpdateUrlValidationResult.Valid -> validated.add(result.normalized)
+                SettingsValidator.RuleUpdateUrlValidationResult.Blank ->
+                    throw BackupValidationException("Rule update URL list contains an empty entry.")
+                SettingsValidator.RuleUpdateUrlValidationResult.InvalidFormat ->
+                    throw BackupValidationException("Invalid rule update URL: '$raw'.")
+                SettingsValidator.RuleUpdateUrlValidationResult.Duplicate ->
+                    throw BackupValidationException("Duplicate rule update URL: '$raw'.")
+            }
+        }
+        return validated
     }
 }

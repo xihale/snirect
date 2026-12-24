@@ -11,6 +11,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.BugReport
@@ -346,6 +347,16 @@ fun SettingsScreen(
                     subtitle = dnsSummary,
                     showChevron = true,
                     onClick = { navController.navigate("dns") }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                SettingsTile(
+                    icon = Icons.AutoMirrored.Outlined.Rule,
+                    title = stringResource(R.string.rules_title),
+                    subtitle = stringResource(R.string.rules_settings_subtitle),
+                    showChevron = true,
+                    onClick = { navController.navigate("rules") }
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)

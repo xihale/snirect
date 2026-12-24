@@ -3,6 +3,8 @@ package core
 import (
 	"encoding/json"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -81,5 +83,69 @@ func TestAndroidDiagBridgeContracts(t *testing.T) {
 		if strings.Contains(exp.Text, secret) || strings.Contains(rawExport, secret) {
 			t.Errorf("ExportDiagnostics leaked %q", secret)
 		}
+	}
+}
+
+func TestAndroidDiagTestHost_UsesLayeredRules(t *testing.T) {
+	dir := t.TempDir()
+	appState.mu.Lock()
+	origDir := appState.dataDir
+	appState.mu.Unlock()
+	t.Cleanup(func() { SetDataDir(origDir) })
+	SetDataDir(dir)
+
+	// 1. Write cached upstream rules snapshot.
+	upstreamJSON := `[[["upstream-diag.test"], "front.upstream.test", ""]]`
+	if err := os.WriteFile(filepath.Join(dir, androidUpstreamCacheFile), []byte(upstreamJSON), 0o600); err != nil {
+		t.Fatalf("write upstream cache: %v", err)
+	}
+
+	sinkDNS := startAndroidTestDNS(t, "0.0.0.0")
+	baseCfg := func(extra string) string {
+		if extra == "" {
+			return `{"nameservers":["udp://` + sinkDNS + `"],"check_hostname":true}`
+		}
+		return `{"nameservers":["udp://` + sinkDNS + `"],"check_hostname":true,` + extra + `}`
+	}
+
+	// Upstream cached rule should be reflected in StageRules (effective SNI).
+	rawUpstream := TestHost("upstream-diag.test", baseCfg(""))
+	var resUpstream diag.HostTestResult
+	if err := json.Unmarshal([]byte(rawUpstream), &resUpstream); err != nil {
+		t.Fatalf("unmarshal upstream TestHost: %v", err)
+	}
+	if resUpstream.EffectiveSNI != "front.upstream.test" || resUpstream.SNIAction != "altered" {
+		t.Fatalf("expected upstream rule to apply, got sni=%q action=%q stages=%+v", resUpstream.EffectiveSNI, resUpstream.SNIAction, resUpstream.Stages)
+	}
+
+	// 2. Inline custom_rules_json should override SNI.
+	customJSON := `"custom_rules_json":"{\"alter_hostname\":{\"custom-diag.test\":\"front.custom.test\"}}"`
+	rawCustom := TestHost("custom-diag.test", baseCfg(customJSON))
+	var resCustom diag.HostTestResult
+	if err := json.Unmarshal([]byte(rawCustom), &resCustom); err != nil {
+		t.Fatalf("unmarshal custom TestHost: %v", err)
+	}
+	if resCustom.EffectiveSNI != "front.custom.test" || resCustom.SNIAction != "altered" {
+		t.Fatalf("expected custom overlay rule to apply, got sni=%q action=%q", resCustom.EffectiveSNI, resCustom.SNIAction)
+	}
+
+	// 3. exclude_domains should suppress upstream rule for upstream-diag.test.
+	rawExcluded := TestHost("upstream-diag.test", baseCfg(`"exclude_domains":["upstream-diag.test"]`))
+	var resExcluded diag.HostTestResult
+	if err := json.Unmarshal([]byte(rawExcluded), &resExcluded); err != nil {
+		t.Fatalf("unmarshal excluded TestHost: %v", err)
+	}
+	if resExcluded.EffectiveSNI == "front.upstream.test" || resExcluded.SNIAction != "unchanged" {
+		t.Fatalf("expected excluded domain to bypass upstream rule, got sni=%q action=%q", resExcluded.EffectiveSNI, resExcluded.SNIAction)
+	}
+
+	// 4. Invalid custom_rules_json should fail StageRules cleanly.
+	rawInvalid := TestHost("upstream-diag.test", baseCfg(`"custom_rules_json":"{bad json"`))
+	var resInvalid diag.HostTestResult
+	if err := json.Unmarshal([]byte(rawInvalid), &resInvalid); err != nil {
+		t.Fatalf("unmarshal invalid TestHost: %v", err)
+	}
+	if resInvalid.OK || len(resInvalid.Stages) != 4 || resInvalid.Stages[0].OK || !strings.Contains(resInvalid.Stages[0].Error, "failed to load rules") {
+		t.Fatalf("expected StageRules error for invalid custom_rules_json, got %+v", resInvalid)
 	}
 }

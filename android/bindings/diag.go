@@ -10,7 +10,6 @@ import (
 
 	coreconfig "github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
-	ruleslib "github.com/xihale/snirect/internal/rules"
 )
 
 const mobileDiagTimeout = 5 * time.Second
@@ -39,21 +38,26 @@ func diagDialer() *net.Dialer {
 	return bypassDialer(cb)
 }
 
-func parseMobileDiagConfig(configStr string) (*coreconfig.Config, error) {
+func parseMobileDiagConfigs(configStr string) (*Config, *coreconfig.Config, error) {
 	trimmed := strings.TrimSpace(configStr)
 	if trimmed == "" || trimmed == "{}" {
 		cfgCopy := coreconfig.PreparsedDefaultConfig
-		return &cfgCopy, nil
+		return nil, &cfgCopy, nil
 	}
 	var cfg Config
 	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	coreCfg := buildCoreConfig(&cfg)
 	if len(coreCfg.DNS.Nameserver) == 0 {
 		coreCfg.DNS.Nameserver = append([]string(nil), coreconfig.PreparsedDefaultConfig.DNS.Nameserver...)
 	}
-	return coreCfg, nil
+	return &cfg, coreCfg, nil
+}
+
+func parseMobileDiagConfig(configStr string) (*coreconfig.Config, error) {
+	_, coreCfg, err := parseMobileDiagConfigs(configStr)
+	return coreCfg, err
 }
 
 func marshalDiagJSON(v any) string {
@@ -96,7 +100,7 @@ func ProbeDNS(configStr string) string {
 // handshake, certificate verification) for host and returns a JSON-encoded
 // diag.HostTestResult.
 func TestHost(host string, configStr string) string {
-	coreCfg, err := parseMobileDiagConfig(configStr)
+	mobileCfg, coreCfg, err := parseMobileDiagConfigs(configStr)
 	if err != nil {
 		return marshalDiagJSON(diag.HostTestResult{
 			Host: strings.TrimSpace(host),
@@ -116,7 +120,25 @@ func TestHost(host string, configStr string) string {
 		})
 	}
 
-	r, _ := ruleslib.LoadRules()
+	r, err := loadAndroidRules(mobileCfg)
+	if err != nil {
+		return marshalDiagJSON(diag.HostTestResult{
+			Host: strings.TrimSpace(host),
+			Port: "443",
+			OK:   false,
+			Stages: []diag.StageResult{
+				{
+					Name:     diag.StageRules,
+					OK:       false,
+					Category: diag.CategoryInvalidInput,
+					Error:    "failed to load rules: " + err.Error(),
+				},
+				{Name: diag.StageDNS, Skipped: true},
+				{Name: diag.StageTLS, Skipped: true},
+				{Name: diag.StageCert, Skipped: true},
+			},
+		})
+	}
 	opts := diag.Options{
 		Dialer:      diagDialer(),
 		DNSTimeout:  mobileDiagTimeout,
