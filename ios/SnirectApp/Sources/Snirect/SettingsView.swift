@@ -22,6 +22,7 @@ struct SettingsView: View {
     @State private var showResetConfirm = false
     @State private var backupNoticeTitle = ""
     @State private var backupNoticeMessage = ""
+    @State private var backupNoticeOffersReconnect = false
     @State private var showBackupNotice = false
 
     private let github = URL(string: "https://github.com/xihale/snirect")!
@@ -32,12 +33,6 @@ struct SettingsView: View {
 
     var body: some View {
         List {
-            if vpn.hasPendingConfigChanges && vpn.isConnected {
-                PendingBanner()
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-            }
-
             Section { general } header: { SectionTitle(L10n.string("settings.section.general", locale: locale)) }
             Section { network } header: { SectionTitle(L10n.string("settings.section.network", locale: locale)) }
             Section { security } header: { SectionTitle(L10n.string("settings.section.security", locale: locale)) }
@@ -51,14 +46,25 @@ struct SettingsView: View {
             Section {
                 backupAndReset
             } header: {
-                SectionTitle("备份与重置")
+                SectionTitle(L10n.string("settings.section.backupAndReset", locale: locale))
             } footer: {
-                SectionTitle("导出文件仅包含网络与解析偏好设置，不包含 Root CA 私钥或日志。")
+                SectionTitle(L10n.string("settings.backup.footer", locale: locale))
             }
             Section { about } header: { SectionTitle(L10n.string("settings.section.about", locale: locale)) }
         }
         .scrollContentBackground(.hidden)
         .background(Theme.background)
+        .safeAreaInset(edge: .bottom) {
+            if vpn.hasPendingConfigChanges && vpn.isConnected {
+                PendingBanner()
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 12)
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: vpn.hasPendingConfigChanges && vpn.isConnected)
         .navigationTitle(L10n.string("tab.settings", locale: locale))
         .sheet(isPresented: $showPort) {
             PortEditorSheet(initialPort: vpn.settings.port) { port in
@@ -89,9 +95,15 @@ struct SettingsView: View {
         ) { result in
             switch result {
             case .success:
-                presentBackupNotice(title: "导出成功", message: "设置已保存为 JSON 备份文件。")
+                presentBackupNotice(
+                    title: L10n.string("settings.backup.exportSuccess.title", locale: locale),
+                    message: L10n.string("settings.backup.exportSuccess.message", locale: locale)
+                )
             case let .failure(error):
-                presentBackupNotice(title: "导出失败", message: error.localizedDescription)
+                presentBackupNotice(
+                    title: L10n.string("settings.backup.exportFailed.title", locale: locale),
+                    message: error.localizedDescription
+                )
             }
         }
         .fileImporter(
@@ -100,36 +112,59 @@ struct SettingsView: View {
         ) { result in
             handleImportSelection(result)
         }
-        .alert("确认导入设置", isPresented: $showImportConfirm, presenting: pendingImport) { preview in
-            Button("导入") {
+        .alert(
+            L10n.string("settings.backup.importConfirm.title", locale: locale),
+            isPresented: $showImportConfirm,
+            presenting: pendingImport
+        ) { preview in
+            Button(L10n.string("settings.backup.importConfirm.action", locale: locale)) {
                 vpn.applyImportedSettings(preview.settings)
                 pendingImport = nil
+                let needsReconnect = vpn.hasPendingConfigChanges && vpn.isConnected
                 presentBackupNotice(
-                    title: "导入成功",
-                    message: "已恢复：\(preview.restoredFields.joined(separator: "、"))。"
+                    title: L10n.string("settings.backup.importSuccess.title", locale: locale),
+                    message: importSuccessMessage(preview, needsReconnect: needsReconnect),
+                    offersReconnect: needsReconnect
                 )
             }
-            Button("取消", role: .cancel) {
+            Button(L10n.string("action.cancel", locale: locale), role: .cancel) {
                 pendingImport = nil
             }
         } message: { preview in
             Text(importPreviewMessage(preview))
         }
         .confirmationDialog(
-            "恢复默认设置？",
+            L10n.string("settings.backup.resetConfirm.title", locale: locale),
             isPresented: $showResetConfirm,
             titleVisibility: .visible
         ) {
-            Button("恢复默认", role: .destructive) {
+            Button(L10n.string("settings.backup.resetConfirm.action", locale: locale), role: .destructive) {
                 vpn.resetSettingsToDefaults()
-                presentBackupNotice(title: "已恢复默认设置", message: "所有偏好设置已重置为出厂默认值，Root CA 证书保持不变。")
+                let needsReconnect = vpn.hasPendingConfigChanges && vpn.isConnected
+                presentBackupNotice(
+                    title: L10n.string("settings.backup.resetSuccess.title", locale: locale),
+                    message: L10n.string(
+                        needsReconnect
+                            ? "settings.backup.resetSuccess.messageReconnect"
+                            : "settings.backup.resetSuccess.message",
+                        locale: locale
+                    ),
+                    offersReconnect: needsReconnect
+                )
             }
-            Button("取消", role: .cancel) {}
+            Button(L10n.string("action.cancel", locale: locale), role: .cancel) {}
         } message: {
-            Text("所有自定义 DNS、端口、IPv6 与日志级别都将恢复为出厂默认值，已安装的 Root CA 证书不受影响。")
+            Text(resetConfirmationMessage)
         }
         .alert(backupNoticeTitle, isPresented: $showBackupNotice) {
-            Button("好", role: .cancel) {}
+            if backupNoticeOffersReconnect && vpn.hasPendingConfigChanges && vpn.isConnected {
+                Button(L10n.string("action.reconnect", locale: locale)) {
+                    vpn.reconnect()
+                }
+                Button(L10n.string("action.later", locale: locale), role: .cancel) {}
+            } else {
+                Button(L10n.string("action.ok", locale: locale), role: .cancel) {}
+            }
         } message: {
             Text(backupNoticeMessage)
         }
@@ -281,22 +316,25 @@ struct SettingsView: View {
                 exportDocument = SettingsBackupDocument(data: data)
                 showExporter = true
             } catch {
-                presentBackupNotice(title: "导出失败", message: error.localizedDescription)
+                presentBackupNotice(
+                    title: L10n.string("settings.backup.exportFailed.title", locale: locale),
+                    message: error.localizedDescription
+                )
             }
         } label: {
-            Label("导出设置", systemImage: "square.and.arrow.up")
+            Label(L10n.string("settings.backup.export", locale: locale), systemImage: "square.and.arrow.up")
         }
 
         Button {
             showImporter = true
         } label: {
-            Label("导入设置", systemImage: "square.and.arrow.down")
+            Label(L10n.string("settings.backup.import", locale: locale), systemImage: "square.and.arrow.down")
         }
 
         Button(role: .destructive) {
             showResetConfirm = true
         } label: {
-            Label("恢复默认设置", systemImage: "arrow.counterclockwise")
+            Label(L10n.string("settings.backup.reset", locale: locale), systemImage: "arrow.counterclockwise")
         }
     }
 
@@ -320,27 +358,52 @@ struct SettingsView: View {
             }
 
             let data = try Data(contentsOf: url)
-            let preview = try vpn.previewSettingsBackup(from: data)
+            let preview = try vpn.previewSettingsBackup(from: data, locale: locale)
             pendingImport = preview
             showImportConfirm = true
         } catch {
-            presentBackupNotice(title: "导入失败", message: error.localizedDescription)
+            presentBackupNotice(
+                title: L10n.string("settings.backup.importFailed.title", locale: locale),
+                message: error.localizedDescription
+            )
         }
+    }
+
+    private var resetConfirmationMessage: String {
+        let count = vpn.settings.bypassDomains.count
+        guard count > 0 else {
+            return L10n.string("settings.backup.resetConfirm.message", locale: locale)
+        }
+        let key = count == 1
+            ? "settings.backup.resetConfirm.messageWithCount.one"
+            : "settings.backup.resetConfirm.messageWithCount.other"
+        return L10n.format(key, locale: locale, Int64(count))
     }
 
     private func importPreviewMessage(_ preview: SettingsBackupImportPreview) -> String {
         var lines: [String] = []
         if let platform = preview.sourcePlatform {
-            lines.append("来源平台：\(platform.uppercased())")
+            lines.append(L10n.format("settings.backup.importPreview.platform", locale: locale, platform.uppercased()))
         }
-        lines.append("将恢复以下设置：")
-        lines.append(preview.restoredFields.joined(separator: "、"))
+        let separator = L10n.string("settings.backup.listSeparator", locale: locale)
+        lines.append(L10n.string("settings.backup.importPreview.fieldsHeader", locale: locale))
+        lines.append(preview.restoredFields.joined(separator: separator))
         return lines.joined(separator: "\n")
     }
 
-    private func presentBackupNotice(title: String, message: String) {
+    private func importSuccessMessage(_ preview: SettingsBackupImportPreview, needsReconnect: Bool) -> String {
+        let separator = L10n.string("settings.backup.listSeparator", locale: locale)
+        let fields = preview.restoredFields.joined(separator: separator)
+        let key = needsReconnect
+            ? "settings.backup.importSuccess.messageReconnect"
+            : "settings.backup.importSuccess.message"
+        return L10n.format(key, locale: locale, fields)
+    }
+
+    private func presentBackupNotice(title: String, message: String, offersReconnect: Bool = false) {
         backupNoticeTitle = title
         backupNoticeMessage = message
+        backupNoticeOffersReconnect = offersReconnect
         showBackupNotice = true
     }
 

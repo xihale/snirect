@@ -747,8 +747,11 @@ final class VPNManager: ObservableObject {
         try settings.exportBackupData()
     }
 
-    func previewSettingsBackup(from data: Data) throws -> SettingsBackupImportPreview {
-        try SnirectSettings.previewBackup(from: data, mergingInto: settings)
+    func previewSettingsBackup(
+        from data: Data,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) throws -> SettingsBackupImportPreview {
+        try SnirectSettings.previewBackup(from: data, mergingInto: settings, locale: locale)
     }
 
     func applyImportedSettings(_ imported: SnirectSettings) {
