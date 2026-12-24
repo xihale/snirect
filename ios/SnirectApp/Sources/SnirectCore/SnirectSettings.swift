@@ -45,6 +45,110 @@ public enum CoreLogLevel: String, CaseIterable, Codable, Identifiable, Sendable 
     }
 }
 
+public enum OnDemandInterface: String, CaseIterable, Codable, Identifiable, Sendable {
+    case any
+    case wifiOnly
+    case cellularOnly
+
+    public var id: String { rawValue }
+
+    public init?(backupRawValue: String) {
+        let normalized = backupRawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "any":
+            self = .any
+        case "wifionly", "wifi_only":
+            self = .wifiOnly
+        case "cellularonly", "cellular_only":
+            self = .cellularOnly
+        default:
+            return nil
+        }
+    }
+
+    public var displayName: String {
+        displayName(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func displayName(locale: Locale) -> String {
+        switch self {
+        case .any:
+            return CoreL10n.string("onDemand.interface.any.name", locale: locale)
+        case .wifiOnly:
+            return CoreL10n.string("onDemand.interface.wifiOnly.name", locale: locale)
+        case .cellularOnly:
+            return CoreL10n.string("onDemand.interface.cellularOnly.name", locale: locale)
+        }
+    }
+
+    public var subtitle: String {
+        subtitle(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func subtitle(locale: Locale) -> String {
+        switch self {
+        case .any:
+            return CoreL10n.string("onDemand.interface.any.subtitle", locale: locale)
+        case .wifiOnly:
+            return CoreL10n.string("onDemand.interface.wifiOnly.subtitle", locale: locale)
+        case .cellularOnly:
+            return CoreL10n.string("onDemand.interface.cellularOnly.subtitle", locale: locale)
+        }
+    }
+}
+
+public enum OnDemandSSIDMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case any
+    case onlySpecific
+    case exceptSpecific
+
+    public var id: String { rawValue }
+
+    public init?(backupRawValue: String) {
+        let normalized = backupRawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "any":
+            self = .any
+        case "onlyspecific", "only_specific":
+            self = .onlySpecific
+        case "exceptspecific", "except_specific":
+            self = .exceptSpecific
+        default:
+            return nil
+        }
+    }
+
+    public var displayName: String {
+        displayName(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func displayName(locale: Locale) -> String {
+        switch self {
+        case .any:
+            return CoreL10n.string("onDemand.ssidMode.any.name", locale: locale)
+        case .onlySpecific:
+            return CoreL10n.string("onDemand.ssidMode.onlySpecific.name", locale: locale)
+        case .exceptSpecific:
+            return CoreL10n.string("onDemand.ssidMode.exceptSpecific.name", locale: locale)
+        }
+    }
+
+    public var subtitle: String {
+        subtitle(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func subtitle(locale: Locale) -> String {
+        switch self {
+        case .any:
+            return CoreL10n.string("onDemand.ssidMode.any.subtitle", locale: locale)
+        case .onlySpecific:
+            return CoreL10n.string("onDemand.ssidMode.onlySpecific.subtitle", locale: locale)
+        case .exceptSpecific:
+            return CoreL10n.string("onDemand.ssidMode.exceptSpecific.subtitle", locale: locale)
+        }
+    }
+}
+
 public struct DNSPreset: Identifiable, Sendable {
     public let id: String
     private let nameKey: String
@@ -127,6 +231,10 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
     public var port: Int
     public var bypassDomains: [String]
     public var bypassLAN: Bool
+    public var onDemandEnabled: Bool
+    public var onDemandInterface: OnDemandInterface
+    public var onDemandSSIDMode: OnDemandSSIDMode
+    public var onDemandSSIDs: [String]
     public var customRulesJSON: String
     public var excludeDomains: [String]
     public var ruleUpdateURLs: [String]
@@ -140,6 +248,10 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         case port
         case bypassDomains = "bypass_domains"
         case bypassLAN = "bypass_lan"
+        case onDemandEnabled = "on_demand_enabled"
+        case onDemandInterface = "on_demand_interface"
+        case onDemandSSIDMode = "on_demand_ssid_mode"
+        case onDemandSSIDs = "on_demand_ssids"
         case customRulesJSON = "custom_rules_json"
         case excludeDomains = "exclude_domains"
         case ruleUpdateURLs = "rule_update_urls"
@@ -154,6 +266,10 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         port: Int = 0,
         bypassDomains: [String] = [],
         bypassLAN: Bool = true,
+        onDemandEnabled: Bool = false,
+        onDemandInterface: OnDemandInterface = .any,
+        onDemandSSIDMode: OnDemandSSIDMode = .any,
+        onDemandSSIDs: [String] = [],
         customRulesJSON: String = "",
         excludeDomains: [String] = [],
         ruleUpdateURLs: [String] = []
@@ -166,6 +282,10 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         self.port = port
         self.bypassDomains = bypassDomains
         self.bypassLAN = bypassLAN
+        self.onDemandEnabled = onDemandEnabled
+        self.onDemandInterface = onDemandInterface
+        self.onDemandSSIDMode = onDemandSSIDMode
+        self.onDemandSSIDs = onDemandSSIDs
         self.customRulesJSON = customRulesJSON
         self.excludeDomains = excludeDomains
         self.ruleUpdateURLs = ruleUpdateURLs
@@ -181,6 +301,18 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 0
         bypassDomains = try c.decodeIfPresent([String].self, forKey: .bypassDomains) ?? []
         bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
+        onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? false
+        if let rawInterface = try c.decodeIfPresent(String.self, forKey: .onDemandInterface) {
+            onDemandInterface = OnDemandInterface(backupRawValue: rawInterface) ?? .any
+        } else {
+            onDemandInterface = .any
+        }
+        if let rawSSIDMode = try c.decodeIfPresent(String.self, forKey: .onDemandSSIDMode) {
+            onDemandSSIDMode = OnDemandSSIDMode(backupRawValue: rawSSIDMode) ?? .any
+        } else {
+            onDemandSSIDMode = .any
+        }
+        onDemandSSIDs = try c.decodeIfPresent([String].self, forKey: .onDemandSSIDs) ?? []
         customRulesJSON = try c.decodeIfPresent(String.self, forKey: .customRulesJSON) ?? ""
         excludeDomains = try c.decodeIfPresent([String].self, forKey: .excludeDomains) ?? []
         ruleUpdateURLs = try c.decodeIfPresent([String].self, forKey: .ruleUpdateURLs) ?? []
@@ -239,6 +371,55 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
             ? "bypass.summary.count.one"
             : "bypass.summary.count.other"
         return CoreL10n.format(key, locale: locale, Int64(bypassDomains.count))
+    }
+
+    public var onDemandSummary: String {
+        onDemandSummary(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func onDemandSummary(locale: Locale) -> String {
+        guard onDemandEnabled else {
+            return CoreL10n.string("onDemand.summary.off", locale: locale)
+        }
+        let interfaceLabel = onDemandInterface.displayName(locale: locale)
+        guard onDemandInterface != .cellularOnly, onDemandSSIDMode != .any else {
+            return interfaceLabel
+        }
+        let count = SettingsValidator.normalizeSSIDs(onDemandSSIDs).count
+        let key: String
+        switch onDemandSSIDMode {
+        case .any:
+            return interfaceLabel
+        case .onlySpecific:
+            key = count == 1 ? "onDemand.summary.onlySSID.one" : "onDemand.summary.onlySSID.other"
+        case .exceptSpecific:
+            key = count == 1 ? "onDemand.summary.exceptSSID.one" : "onDemand.summary.exceptSSID.other"
+        }
+        return CoreL10n.format(key, locale: locale, interfaceLabel, Int64(count))
+    }
+
+    /// Returns `true` when fields that require restarting the active packet tunnel differ from `other`.
+    /// On-Demand preferences are synced directly to `NETunnelProviderManager` and do not require a tunnel restart.
+    public func hasTunnelConfigChanges(comparedTo other: SnirectSettings) -> Bool {
+        nameservers != other.nameservers
+            || bootstrapDNS != other.bootstrapDNS
+            || checkHostname != other.checkHostname
+            || ipv6 != other.ipv6
+            || logLevel != other.logLevel
+            || port != other.port
+            || bypassDomains != other.bypassDomains
+            || bypassLAN != other.bypassLAN
+            || customRulesJSON != other.customRulesJSON
+            || excludeDomains != other.excludeDomains
+            || ruleUpdateURLs != other.ruleUpdateURLs
+    }
+
+    /// Returns `true` when any Connect On Demand preference differs from `other`.
+    public func hasOnDemandChanges(comparedTo other: SnirectSettings) -> Bool {
+        onDemandEnabled != other.onDemandEnabled
+            || onDemandInterface != other.onDemandInterface
+            || onDemandSSIDMode != other.onDemandSSIDMode
+            || onDemandSSIDs != other.onDemandSSIDs
     }
 
     public func parsedCustomRulesOverlay() -> CustomRulesOverlay {

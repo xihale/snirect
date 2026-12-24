@@ -9,6 +9,56 @@ struct TunnelHealthIssue: Equatable {
     let isDegraded: Bool
 }
 
+@MainActor
+protocol TunnelManagerControlling: AnyObject {
+    var isOnDemandEnabled: Bool { get set }
+    var onDemandRules: [NEOnDemandRule]? { get set }
+    var connectionStatus: NEVPNStatus { get }
+    func savePreferences() async throws
+    func loadPreferences() async throws
+    func startTunnel(options: [String: NSObject]?) throws
+    func stopTunnel()
+}
+
+@MainActor
+private final class SystemTunnelManagerController: TunnelManagerControlling {
+    let manager: NETunnelProviderManager
+
+    init(_ manager: NETunnelProviderManager) {
+        self.manager = manager
+    }
+
+    var isOnDemandEnabled: Bool {
+        get { manager.isOnDemandEnabled }
+        set { manager.isOnDemandEnabled = newValue }
+    }
+
+    var onDemandRules: [NEOnDemandRule]? {
+        get { manager.onDemandRules }
+        set { manager.onDemandRules = newValue }
+    }
+
+    var connectionStatus: NEVPNStatus {
+        manager.connection.status
+    }
+
+    func savePreferences() async throws {
+        try await manager.saveToPreferences()
+    }
+
+    func loadPreferences() async throws {
+        try await manager.loadFromPreferences()
+    }
+
+    func startTunnel(options: [String: NSObject]?) throws {
+        try manager.connection.startVPNTunnel(options: options)
+    }
+
+    func stopTunnel() {
+        manager.connection.stopVPNTunnel()
+    }
+}
+
 enum RuleOperationOutcome: Equatable {
     case appliedLive(matchDomainsCount: Int?)
     case savedOffline
@@ -64,6 +114,7 @@ final class VPNManager: ObservableObject {
     typealias CATrustEvaluator = @Sendable () -> CATrustStatus
     typealias TunnelStartHandler = @MainActor (_ settings: SnirectSettings, _ isReconnect: Bool) async throws -> Void
     typealias TunnelStopHandler = @MainActor () async throws -> Void
+    typealias TunnelManagerProvider = @MainActor () async throws -> TunnelManagerControlling
     typealias ProviderMessageSender = @MainActor (_ command: String) async -> Data?
     typealias LocalReloadRulesHandler = @Sendable (_ configJSON: String) -> RuleReloadResult
     typealias LocalSyncRulesHandler = @Sendable (_ urls: [String]) -> RuleSyncResult
@@ -75,7 +126,7 @@ final class VPNManager: ObservableObject {
     @Published var isShowingCATrustGuard: Bool = false
     @Published private(set) var isBusy: Bool = false
     @Published private(set) var isRefreshing: Bool = false
-    @Published private(set) var settings: SnirectSettings = SnirectSettings.load()
+    @Published private(set) var settings: SnirectSettings
     @Published private(set) var hasPendingConfigChanges: Bool = false
     @Published private(set) var ruleSyncMetadata: RuleSyncMetadata? = RuleSyncMetadata.load()
     @Published private(set) var isRuleOperationInProgress: Bool = false
@@ -84,6 +135,8 @@ final class VPNManager: ObservableObject {
     private let caTrustEvaluator: CATrustEvaluator
     private let tunnelStartHandler: TunnelStartHandler?
     private let tunnelStopHandler: TunnelStopHandler?
+    private let tunnelManagerProvider: TunnelManagerProvider?
+    private var injectedTunnelManager: TunnelManagerControlling?
     private let providerMessageSender: ProviderMessageSender?
     private let localReloadRulesHandler: LocalReloadRulesHandler
     private let localSyncRulesHandler: LocalSyncRulesHandler
@@ -93,6 +146,7 @@ final class VPNManager: ObservableObject {
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var pollTask: Task<Void, Never>?
+    private var onDemandSyncTask: Task<Void, Never>?
     private var wirelessProbeTask: Task<Void, Never>?
     private var certServerExpiryTask: Task<Void, Never>?
     private var certBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -147,13 +201,17 @@ final class VPNManager: ObservableObject {
         localResetUpstreamRulesHandler: @escaping LocalResetUpstreamRulesHandler = {
             SnirectCoreBridge.configureSharedDataDir()
             return SnirectCoreBridge.resetUpstreamRules()
-        }
+        },
+        tunnelManagerProvider: TunnelManagerProvider? = nil,
+        existingTunnelManager: TunnelManagerControlling? = nil
     ) {
         self.caTrustStatus = initialCATrustStatus
         self.caTrustEvaluator = caTrustEvaluator
         self.tunnelStartHandler = tunnelStartHandler
         self.tunnelStopHandler = tunnelStopHandler
         self.settingsDefaults = settingsDefaults
+        self.tunnelManagerProvider = tunnelManagerProvider
+        self.injectedTunnelManager = existingTunnelManager
         self.providerMessageSender = providerMessageSender
         self.localReloadRulesHandler = localReloadRulesHandler
         self.localSyncRulesHandler = localSyncRulesHandler
@@ -161,7 +219,7 @@ final class VPNManager: ObservableObject {
         self.vpnStatus = initialVPNStatus
         if let initialSettings {
             self.settings = initialSettings
-        } else if let settingsDefaults {
+        } else {
             self.settings = SnirectSettings.load(from: settingsDefaults)
         }
         if let settingsDefaults {
@@ -203,6 +261,7 @@ final class VPNManager: ObservableObject {
             NotificationCenter.default.removeObserver(statusObserver)
         }
         pollTask?.cancel()
+        onDemandSyncTask?.cancel()
         wirelessProbeTask?.cancel()
         certServerExpiryTask?.cancel()
     }
@@ -327,15 +386,140 @@ final class VPNManager: ObservableObject {
     // MARK: - Settings
 
     func updateSettings(_ mutate: (inout SnirectSettings) -> Void) {
+        let previous = settings
         var next = settings
         mutate(&next)
-        guard next != settings else { return }
+        guard next != previous else { return }
         settings = next
         settings.save(to: settingsDefaults)
-        if isConnected {
-            hasPendingConfigChanges = (appliedSettings != nil && appliedSettings != settings)
+        if isConnected, let appliedSettings {
+            hasPendingConfigChanges = appliedSettings.hasTunnelConfigChanges(comparedTo: settings)
         } else {
             hasPendingConfigChanges = false
+        }
+        if settings.hasOnDemandChanges(comparedTo: previous) {
+            let toggledOn = !previous.onDemandEnabled && settings.onDemandEnabled
+            scheduleOnDemandSync(enableIfPreviouslySuspended: toggledOn)
+        }
+    }
+
+    /// Maps saved Connect On Demand settings to ordered `NEOnDemandRule` instances.
+    static func makeOnDemandRules(for settings: SnirectSettings) -> [NEOnDemandRule] {
+        guard settings.onDemandEnabled else { return [] }
+
+        let ssids = SettingsValidator.normalizeSSIDs(settings.onDemandSSIDs)
+
+        func connectRule(
+            interface: NEOnDemandRuleInterfaceType,
+            ssids: [String]? = nil
+        ) -> NEOnDemandRuleConnect {
+            let rule = NEOnDemandRuleConnect()
+            rule.interfaceTypeMatch = interface
+            rule.ssidMatch = ssids
+            return rule
+        }
+
+        func disconnectRule(
+            interface: NEOnDemandRuleInterfaceType,
+            ssids: [String]? = nil
+        ) -> NEOnDemandRuleDisconnect {
+            let rule = NEOnDemandRuleDisconnect()
+            rule.interfaceTypeMatch = interface
+            rule.ssidMatch = ssids
+            return rule
+        }
+
+        switch settings.onDemandInterface {
+        case .cellularOnly:
+            return [
+                connectRule(interface: .cellular),
+                disconnectRule(interface: .wiFi),
+            ]
+
+        case .wifiOnly:
+            var rules: [NEOnDemandRule] = []
+            switch settings.onDemandSSIDMode {
+            case .any:
+                rules.append(connectRule(interface: .wiFi))
+            case .onlySpecific:
+                if !ssids.isEmpty {
+                    rules.append(connectRule(interface: .wiFi, ssids: ssids))
+                }
+                rules.append(disconnectRule(interface: .wiFi))
+            case .exceptSpecific:
+                if !ssids.isEmpty {
+                    rules.append(disconnectRule(interface: .wiFi, ssids: ssids))
+                }
+                rules.append(connectRule(interface: .wiFi))
+            }
+            rules.append(disconnectRule(interface: .cellular))
+            return rules
+
+        case .any:
+            switch settings.onDemandSSIDMode {
+            case .any:
+                return [connectRule(interface: .any)]
+            case .onlySpecific:
+                var rules: [NEOnDemandRule] = []
+                if !ssids.isEmpty {
+                    rules.append(connectRule(interface: .wiFi, ssids: ssids))
+                }
+                rules.append(disconnectRule(interface: .wiFi))
+                rules.append(connectRule(interface: .any))
+                return rules
+            case .exceptSpecific:
+                var rules: [NEOnDemandRule] = []
+                if !ssids.isEmpty {
+                    rules.append(disconnectRule(interface: .wiFi, ssids: ssids))
+                }
+                rules.append(connectRule(interface: .any))
+                return rules
+            }
+        }
+    }
+
+    /// Syncs `isOnDemandEnabled` and `onDemandRules` to an existing `NETunnelProviderManager` profile
+    /// without creating a new VPN profile before first-time connection or bypassing the Root CA trust guard.
+    func syncOnDemandPreferences(enableIfPreviouslySuspended: Bool = false) async {
+        let controller: TunnelManagerControlling?
+        if let injectedTunnelManager {
+            controller = injectedTunnelManager
+        } else if let manager {
+            controller = SystemTunnelManagerController(manager)
+        } else {
+            controller = nil
+        }
+
+        guard let controller else { return }
+
+        let rules = Self.makeOnDemandRules(for: settings)
+        controller.onDemandRules = rules
+
+        let shouldEnable: Bool
+        if !settings.onDemandEnabled || caTrustStatus != .trusted || rules.isEmpty {
+            shouldEnable = false
+        } else if enableIfPreviouslySuspended || controller.isOnDemandEnabled || isConnectedOrTransitioning {
+            shouldEnable = true
+        } else {
+            // Preserve manual disconnect suspension until the user reconnects.
+            shouldEnable = false
+        }
+
+        controller.isOnDemandEnabled = shouldEnable
+
+        do {
+            try await controller.savePreferences()
+            try await controller.loadPreferences()
+        } catch {
+            activeError = .loadConfigFailed(error.localizedDescription)
+        }
+    }
+
+    private func scheduleOnDemandSync(enableIfPreviouslySuspended: Bool) {
+        onDemandSyncTask?.cancel()
+        onDemandSyncTask = Task { [weak self] in
+            guard let self else { return }
+            await self.syncOnDemandPreferences(enableIfPreviouslySuspended: enableIfPreviouslySuspended)
         }
     }
 
@@ -364,7 +548,11 @@ final class VPNManager: ObservableObject {
             {
                 if response.ok && !response.requiresReconnect {
                     syncAppliedRuleFields()
-                    hasPendingConfigChanges = (appliedSettings != nil && appliedSettings != settings)
+                    if let appliedSettings {
+                        hasPendingConfigChanges = appliedSettings.hasTunnelConfigChanges(comparedTo: settings)
+                    } else {
+                        hasPendingConfigChanges = false
+                    }
                     liveReloadNotice = nil
                     return .appliedLive(matchDomainsCount: response.matchDomainsCount)
                 }
@@ -620,28 +808,30 @@ final class VPNManager: ObservableObject {
                     isExpectingConnection = true
                     lastDisconnectError = nil
                     hasReceivedProxyStatus = false
-                    settings.save()
+                    settings.save(to: settingsDefaults)
                     try await tunnelStartHandler(settings, false)
                     appliedSettings = settings
                     hasPendingConfigChanges = false
                     return
                 }
 
-                let activeManager = try await ensureManager()
-                switch activeManager.connection.status {
+                let controller = try await resolveTunnelManager(onDemandEnabled: settings.onDemandEnabled)
+                switch controller.connectionStatus {
                 case .connected, .connecting, .reasserting:
                     return
                 default:
-                    triggerWirelessDataPermissionAsync()
+                    if tunnelManagerProvider == nil {
+                        triggerWirelessDataPermissionAsync()
+                    }
                     isUserInitiatedDisconnect = false
                     isExpectingConnection = true
                     lastDisconnectError = nil
                     hasReceivedProxyStatus = false
-                    settings.save()
+                    settings.save(to: settingsDefaults)
                     let options: [String: NSObject] = [
                         "configJSON": settings.toConfigJSON() as NSString,
                     ]
-                    try activeManager.connection.startVPNTunnel(options: options)
+                    try controller.startTunnel(options: options)
                     appliedSettings = settings
                     hasPendingConfigChanges = false
                 }
@@ -654,13 +844,21 @@ final class VPNManager: ObservableObject {
                     return
                 }
 
-                let activeManager = try await ensureManager()
-                switch activeManager.connection.status {
+                guard let controller = try await resolveExistingTunnelManagerForStop() else {
+                    return
+                }
+
+                // Suspend On Demand before stopping so iOS does not immediately restart the tunnel.
+                controller.isOnDemandEnabled = false
+                try await controller.savePreferences()
+                try await controller.loadPreferences()
+
+                switch controller.connectionStatus {
                 case .connected, .connecting, .reasserting:
                     isUserInitiatedDisconnect = true
                     isExpectingConnection = false
                     lastDisconnectError = nil
-                    activeManager.connection.stopVPNTunnel()
+                    controller.stopTunnel()
                 default:
                     return
                 }
@@ -697,36 +895,44 @@ final class VPNManager: ObservableObject {
                 isExpectingConnection = true
                 lastDisconnectError = nil
                 hasReceivedProxyStatus = false
-                settings.save()
+                settings.save(to: settingsDefaults)
                 try await tunnelStartHandler(settings, true)
                 appliedSettings = settings
                 hasPendingConfigChanges = false
                 return
             }
 
-            let activeManager = try await ensureManager()
-            if activeManager.connection.status != .disconnected && activeManager.connection.status != .invalid {
+            // Suspend On Demand before stopping so iOS does not race with the reconnect polling loop.
+            let controller = try await resolveTunnelManager(onDemandEnabled: false)
+            if controller.connectionStatus != .disconnected && controller.connectionStatus != .invalid {
                 isUserInitiatedDisconnect = true
                 isExpectingConnection = false
-                activeManager.connection.stopVPNTunnel()
+                controller.stopTunnel()
                 for _ in 0..<30 {
-                    if activeManager.connection.status == .disconnected || activeManager.connection.status == .invalid {
+                    if controller.connectionStatus == .disconnected || controller.connectionStatus == .invalid {
                         break
                     }
                     try? await Task.sleep(for: .milliseconds(100))
                 }
             }
 
-            triggerWirelessDataPermissionAsync()
+            // Restore On Demand rules and enabled state from saved settings before starting.
+            applyOnDemandConfiguration(to: controller, enabled: settings.onDemandEnabled)
+            try await controller.savePreferences()
+            try await controller.loadPreferences()
+
+            if tunnelManagerProvider == nil {
+                triggerWirelessDataPermissionAsync()
+            }
             isUserInitiatedDisconnect = false
             isExpectingConnection = true
             lastDisconnectError = nil
             hasReceivedProxyStatus = false
-            settings.save()
+            settings.save(to: settingsDefaults)
             let options: [String: NSObject] = [
                 "configJSON": settings.toConfigJSON() as NSString,
             ]
-            try activeManager.connection.startVPNTunnel(options: options)
+            try controller.startTunnel(options: options)
             appliedSettings = settings
             hasPendingConfigChanges = false
         } catch {
@@ -1111,7 +1317,48 @@ final class VPNManager: ObservableObject {
         }
     }
 
-    private func ensureManager() async throws -> NETunnelProviderManager {
+    private func applyOnDemandConfiguration(
+        to controller: TunnelManagerControlling,
+        enabled: Bool
+    ) {
+        let rules = Self.makeOnDemandRules(for: settings)
+        controller.onDemandRules = rules
+        controller.isOnDemandEnabled = enabled && settings.onDemandEnabled && caTrustStatus == .trusted && !rules.isEmpty
+    }
+
+    private func resolveTunnelManager(onDemandEnabled: Bool) async throws -> TunnelManagerControlling {
+        if let tunnelManagerProvider {
+            let controller = try await tunnelManagerProvider()
+            injectedTunnelManager = controller
+            applyOnDemandConfiguration(to: controller, enabled: onDemandEnabled)
+            try await controller.savePreferences()
+            try await controller.loadPreferences()
+            return controller
+        }
+        let target = try await ensureManager(onDemandEnabled: onDemandEnabled)
+        return SystemTunnelManagerController(target)
+    }
+
+    private func resolveExistingTunnelManagerForStop() async throws -> TunnelManagerControlling? {
+        if let tunnelManagerProvider {
+            let controller = try await tunnelManagerProvider()
+            injectedTunnelManager = controller
+            return controller
+        }
+        if let existing = manager {
+            return SystemTunnelManagerController(existing)
+        }
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        if let existing = managers.first(where: {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == SnirectConstants.tunnelBundleID
+        }) {
+            manager = existing
+            return SystemTunnelManagerController(existing)
+        }
+        return nil
+    }
+
+    private func ensureManager(onDemandEnabled: Bool) async throws -> NETunnelProviderManager {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         let target: NETunnelProviderManager
         if let existing = managers.first(where: {
@@ -1129,6 +1376,9 @@ final class VPNManager: ObservableObject {
         target.protocolConfiguration = proto
         target.localizedDescription = "Snirect"
         target.isEnabled = true
+
+        let controller = SystemTunnelManagerController(target)
+        applyOnDemandConfiguration(to: controller, enabled: onDemandEnabled)
 
         try await target.saveToPreferences()
         try await target.loadFromPreferences()

@@ -180,6 +180,15 @@ struct SettingsView: View {
             )
         }
 
+        NavigationLink {
+            OnDemandSettingsView()
+        } label: {
+            valueRow(
+                L10n.string("settings.onDemand", locale: locale),
+                vpn.settings.onDemandSummary(locale: locale)
+            )
+        }
+
         Picker(L10n.string("settings.logLevel", locale: locale), selection: Binding(
             get: { vpn.settings.coreLogLevel },
             set: { v in vpn.updateSettings { $0.coreLogLevel = v } }
@@ -1105,6 +1114,279 @@ private struct BypassDomainEditorSheet: View {
 
     private func commit() {
         guard canSave, let normalized = validation.normalized else { return }
+        onSave(normalized)
+        dismiss()
+    }
+}
+
+// MARK: - Connect On Demand
+
+struct OnDemandSettingsView: View {
+    private struct EditorRequest: Identifiable {
+        let id = UUID()
+        let index: Int?
+        let initialValue: String
+    }
+
+    @EnvironmentObject private var vpn: VPNManager
+    @Environment(\.locale) private var locale
+    @State private var editorRequest: EditorRequest?
+    @State private var showCASetup = false
+
+    private var canEnableOnDemand: Bool {
+        vpn.caTrustStatus == .trusted
+    }
+
+    private var showsSSIDSection: Bool {
+        vpn.settings.onDemandEnabled && vpn.settings.onDemandInterface != .cellularOnly
+    }
+
+    private var showsSSIDList: Bool {
+        showsSSIDSection && vpn.settings.onDemandSSIDMode != .any
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Toggle(L10n.string("onDemand.enable.toggle", locale: locale), isOn: Binding(
+                    get: { vpn.settings.onDemandEnabled },
+                    set: { enabled in
+                        if enabled && !canEnableOnDemand {
+                            showCASetup = true
+                            return
+                        }
+                        vpn.updateSettings { $0.onDemandEnabled = enabled }
+                    }
+                ))
+                .disabled(!vpn.settings.onDemandEnabled && !canEnableOnDemand)
+
+                if !canEnableOnDemand {
+                    Button {
+                        showCASetup = true
+                    } label: {
+                        Label(
+                            L10n.string("onDemand.caRequired.action", locale: locale),
+                            systemImage: "exclamationmark.shield"
+                        )
+                        .foregroundStyle(Theme.warning)
+                    }
+                }
+            } header: {
+                SectionTitle(L10n.string("onDemand.section.general", locale: locale))
+            } footer: {
+                Text(L10n.string(
+                    canEnableOnDemand ? "onDemand.enable.footer" : "onDemand.caRequired.footer",
+                    locale: locale
+                ))
+                .foregroundStyle(Theme.secondary)
+            }
+
+            if vpn.settings.onDemandEnabled {
+                Section {
+                    Picker(L10n.string("onDemand.interface.label", locale: locale), selection: Binding(
+                        get: { vpn.settings.onDemandInterface },
+                        set: { value in vpn.updateSettings { $0.onDemandInterface = value } }
+                    )) {
+                        ForEach(OnDemandInterface.allCases) { option in
+                            Text(option.displayName(locale: locale)).tag(option)
+                        }
+                    }
+                    .tint(Theme.secondary)
+                } header: {
+                    SectionTitle(L10n.string("onDemand.section.interface", locale: locale))
+                } footer: {
+                    Text(vpn.settings.onDemandInterface.subtitle(locale: locale))
+                        .foregroundStyle(Theme.secondary)
+                }
+            }
+
+            if showsSSIDSection {
+                Section {
+                    Picker(L10n.string("onDemand.ssidMode.label", locale: locale), selection: Binding(
+                        get: { vpn.settings.onDemandSSIDMode },
+                        set: { value in vpn.updateSettings { $0.onDemandSSIDMode = value } }
+                    )) {
+                        ForEach(OnDemandSSIDMode.allCases) { mode in
+                            Text(mode.displayName(locale: locale)).tag(mode)
+                        }
+                    }
+                    .tint(Theme.secondary)
+
+                    if showsSSIDList {
+                        if vpn.settings.onDemandSSIDs.isEmpty {
+                            Text(L10n.string("onDemand.ssids.empty", locale: locale))
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.secondary)
+                        } else {
+                            ForEach(Array(vpn.settings.onDemandSSIDs.enumerated()), id: \.offset) { index, ssid in
+                                Button {
+                                    editorRequest = EditorRequest(index: index, initialValue: ssid)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "wifi")
+                                            .font(.footnote)
+                                            .foregroundStyle(Theme.secondary)
+                                        Text(ssid)
+                                            .font(.footnote.monospaced())
+                                            .foregroundStyle(Color.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                            }
+                            .onDelete(perform: handleDeleteSSIDs)
+                        }
+
+                        Button {
+                            editorRequest = EditorRequest(index: nil, initialValue: "")
+                        } label: {
+                            Label(L10n.string("onDemand.action.addSSID", locale: locale), systemImage: "plus")
+                        }
+                    }
+                } header: {
+                    SectionTitle(L10n.string("onDemand.section.ssid", locale: locale))
+                } footer: {
+                    Text(ssidSectionFooter)
+                        .foregroundStyle(Theme.secondary)
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Theme.background)
+        .navigationTitle(L10n.string("settings.onDemand", locale: locale))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if showsSSIDList && !vpn.settings.onDemandSSIDs.isEmpty {
+                EditButton()
+            }
+        }
+        .task {
+            if vpn.caTrustStatus == .unknown {
+                await vpn.refreshCATrustStatus()
+            }
+        }
+        .sheet(isPresented: $showCASetup) {
+            CASetupSheet()
+        }
+        .sheet(item: $editorRequest) { request in
+            SSIDEditorSheet(
+                title: L10n.string(
+                    request.index == nil ? "onDemand.action.addSSIDTitle" : "onDemand.action.editSSIDTitle",
+                    locale: locale
+                ),
+                initialValue: request.initialValue,
+                existingSSIDs: existingSSIDs(excluding: request.index)
+            ) { value in
+                vpn.updateSettings { s in
+                    if let i = request.index, i < s.onDemandSSIDs.count {
+                        s.onDemandSSIDs[i] = value
+                    } else {
+                        s.onDemandSSIDs.append(value)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    private var ssidSectionFooter: String {
+        switch vpn.settings.onDemandSSIDMode {
+        case .any:
+            return vpn.settings.onDemandSSIDMode.subtitle(locale: locale)
+        case .onlySpecific, .exceptSpecific:
+            return "\(vpn.settings.onDemandSSIDMode.subtitle(locale: locale)) \(L10n.string("onDemand.ssid.manualEntryNote", locale: locale))"
+        }
+    }
+
+    private func existingSSIDs(excluding index: Int?) -> Set<String> {
+        var result: Set<String> = []
+        for (i, entry) in vpn.settings.onDemandSSIDs.enumerated() where i != index {
+            result.insert(entry)
+        }
+        return result
+    }
+
+    private func handleDeleteSSIDs(at offsets: IndexSet) {
+        vpn.updateSettings { s in
+            for i in offsets.sorted(by: >) where i < s.onDemandSSIDs.count {
+                s.onDemandSSIDs.remove(at: i)
+            }
+        }
+    }
+}
+
+private struct SSIDEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
+    @FocusState private var isFocused: Bool
+    @State private var draft: String
+
+    let title: String
+    let existingSSIDs: Set<String>
+    let onSave: (String) -> Void
+
+    init(
+        title: String,
+        initialValue: String,
+        existingSSIDs: Set<String>,
+        onSave: @escaping (String) -> Void
+    ) {
+        self.title = title
+        self.existingSSIDs = existingSSIDs
+        _draft = State(initialValue: initialValue)
+        self.onSave = onSave
+    }
+
+    private var validation: SSIDValidationResult {
+        SettingsValidator.validateSSID(draft, existingSSIDs: existingSSIDs, locale: locale)
+    }
+
+    private var showInlineError: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !validation.isValid
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(L10n.string("onDemand.ssidEditor.placeholder", locale: locale), text: $draft)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
+                } header: {
+                    SectionTitle(L10n.string("onDemand.ssidEditor.sectionHeader", locale: locale))
+                } footer: {
+                    if showInlineError, let error = validation.errorMessage {
+                        Text(error)
+                            .foregroundStyle(Theme.danger)
+                    } else {
+                        Text(SettingsValidator.ssidFormatHint(locale: locale))
+                            .foregroundStyle(Theme.secondary)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.string("action.save", locale: locale), action: commit)
+                        .disabled(!validation.isValid)
+                }
+            }
+            .onAppear { isFocused = true }
+        }
+    }
+
+    private func commit() {
+        guard validation.isValid, let normalized = validation.normalized else { return }
         onSave(normalized)
         dismiss()
     }
