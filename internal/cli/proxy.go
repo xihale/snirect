@@ -277,8 +277,10 @@ func formatProxyEnv(shell, addr string, unset bool) (string, error) {
 }
 
 func init() {
+	proxyOnCmd.Flags().IntVarP(&portFlag, "port", "p", 0, "Override proxy port (0 = use config)")
 	proxyOnCmd.Flags().StringVarP(&proxyOnModeFlag, "mode", "m", "", "Proxy mode: pac, global, or none (default: from config)")
 	proxyOnCmd.Flags().BoolVar(&proxyOnForceFlag, "force", false, "Enable system proxy even if Snirect is not listening on the configured port")
+	proxyEnvCmd.Flags().IntVarP(&portFlag, "port", "p", 0, "Override proxy port (0 = use config)")
 	proxyEnvCmd.Flags().BoolVar(&proxyEnvUnset, "unset", false, "Print commands to unset proxy environment variables")
 	proxyEnvCmd.Flags().StringVar(&proxyEnvShell, "shell", "", "Target shell format (sh, bash, zsh, fish, pwsh, powershell, cmd)")
 

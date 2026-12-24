@@ -203,6 +203,27 @@ func EnsureConfig(force bool) (string, error) {
 	return appDir, nil
 }
 
+// ResetConfig writes the default sample configuration to targetPath, creating
+// parent directories if needed. When targetPath is empty, it resets the default
+// config.toml in the application data directory. Custom PAC overrides,
+// certificates, and rule files are preserved.
+func ResetConfig(targetPath string) (string, error) {
+	if targetPath == "" {
+		appDir, err := GetAppDataDir()
+		if err != nil {
+			return "", err
+		}
+		targetPath = filepath.Join(appDir, "config.toml")
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
+		return "", err
+	}
+	if err := ensureFile(targetPath, SampleConfigTOML, true); err != nil {
+		return "", err
+	}
+	return targetPath, nil
+}
+
 func handleLegacyPAC(appDir string) {
 	legacyPath := filepath.Join(appDir, LegacyPACFileName)
 	data, err := os.ReadFile(legacyPath)

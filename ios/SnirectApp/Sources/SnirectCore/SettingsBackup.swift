@@ -112,6 +112,8 @@ struct SharedSettingsBackup: Codable, Equatable, Sendable {
 
 struct IOSSettingsBackup: Codable, Equatable, Sendable {
     let port: Int?
+    let bypassDomains: [String]?
+    let bypassLAN: Bool?
     let onDemandEnabled: Bool?
     let onDemandInterface: String?
     let onDemandSSIDMode: String?
@@ -119,6 +121,8 @@ struct IOSSettingsBackup: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case port
+        case bypassDomains = "bypass_domains"
+        case bypassLAN = "bypass_lan"
         case onDemandEnabled = "on_demand_enabled"
         case onDemandInterface = "on_demand_interface"
         case onDemandSSIDMode = "on_demand_ssid_mode"
@@ -166,6 +170,8 @@ public enum SettingsBackupCodec {
             ),
             ios: IOSSettingsBackup(
                 port: settings.port,
+                bypassDomains: settings.bypassDomains,
+                bypassLAN: settings.bypassLAN,
                 onDemandEnabled: settings.onDemandEnabled,
                 onDemandInterface: settings.onDemandInterface.rawValue,
                 onDemandSSIDMode: settings.onDemandSSIDMode.rawValue,
@@ -180,7 +186,8 @@ public enum SettingsBackupCodec {
 
     public static func previewAndValidate(
         data: Data,
-        mergingInto base: SnirectSettings = SnirectSettings()
+        mergingInto base: SnirectSettings = SnirectSettings(),
+        locale: Locale = AppLanguagePreference.resolvedLocale
     ) throws -> SettingsBackupImportPreview {
         if data.count > SettingsBackupLimits.maxBackupBytes {
             throw SettingsBackupError.fileTooLarge(
@@ -353,6 +360,43 @@ public enum SettingsBackupCodec {
                 }
                 next.port = validatedPort
                 restoredFields.append("代理端口（\(validatedPort == 0 ? "自动" : String(validatedPort))）")
+            }
+
+            if let rawBypassDomains = ios.bypassDomains {
+                var validated: [String] = []
+                var seen: Set<String> = []
+                for entry in rawBypassDomains {
+                    let result = SettingsValidator.validateBypassDomain(entry, locale: locale)
+                    guard result.isValid, let normalized = result.normalized else {
+                        let reason = result.errorMessage
+                            ?? CoreL10n.string("backup.error.genericFormat", locale: locale)
+                        throw SettingsBackupError.invalidField(
+                            CoreL10n.format("backup.error.bypassDomainInvalid", locale: locale, entry, reason)
+                        )
+                    }
+                    guard seen.insert(normalized).inserted else {
+                        throw SettingsBackupError.invalidField(
+                            CoreL10n.format("backup.error.bypassDomainDuplicate", locale: locale, normalized)
+                        )
+                    }
+                    validated.append(normalized)
+                }
+                next.bypassDomains = validated
+                let fieldKey = validated.count == 1
+                    ? "backup.field.bypassDomains.one"
+                    : "backup.field.bypassDomains.other"
+                restoredFields.append(CoreL10n.format(fieldKey, locale: locale, Int64(validated.count)))
+            }
+
+            if let bypassLAN = ios.bypassLAN {
+                next.bypassLAN = bypassLAN
+                let stateLabel = CoreL10n.string(
+                    bypassLAN ? "backup.value.enabled" : "backup.value.disabled",
+                    locale: locale
+                )
+                restoredFields.append(
+                    CoreL10n.format("backup.field.bypassLAN", locale: locale, stateLabel)
+                )
             }
 
             if let onDemandEnabled = ios.onDemandEnabled {
