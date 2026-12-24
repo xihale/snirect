@@ -79,63 +79,19 @@ jobs:
     name: Publish Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
       attestations: write
-    steps:
-      - name: Download IPA artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: snirect-ios-ipa
-          path: dist
+    uses: ./.github/workflows/reusable-publish-release.yml
+    with:
+      artifact-name: snirect-ios-ipa
+      verify-ios-artifacts: true
+      body: |
+        ### iOS Installation Notes
 
-      - name: Verify release artifacts before publish
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#ios-}"
-          ipa_name="snirect-ios-arm64-${version}.ipa"
-          for f in \
-            "dist/${ipa_name}" \
-            "dist/${ipa_name}.sha256" \
-            "dist/checksums.txt"; do
-            if [ ! -s "$f" ]; then
-              echo "::error::Required release artifact missing or empty: ${f}" >&2
-              exit 1
-            fi
-          done
-          (
-            cd dist
-            sha256sum -c checksums.txt
-            mapfile -t listed < <(awk '{f=$2; sub(/^\*/, "", f); print f}' checksums.txt)
-            if [ "${#listed[@]}" -ne 1 ] || [ "${listed[0]}" != "${ipa_name}" ]; then
-              echo "::error::checksums.txt must list only ${ipa_name}" >&2
-              cat checksums.txt >&2
-              exit 1
-            fi
-          )
+        This release provides an **unsigned** `arm64` IPA (`snirect-ios-arm64-*.ipa`) for iOS 17+:
 
-      - name: Attest Build Provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-        with:
-          subject-path: dist/*
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          files: dist/*
-          generate_release_notes: true
-          draft: false
-          prerelease: ${{ contains(github.ref, '-alpha') || contains(github.ref, '-beta') || contains(github.ref, '-rc') }}
-          body: |
-            ### iOS Installation Notes
-
-            This release provides an **unsigned** `arm64` IPA (`snirect-ios-arm64-*.ipa`) for iOS 17+:
-
-            - **TrollStore**: Install the IPA directly with TrollStore (no re-signing required).
-            - **Self-sign (Paid Apple Developer Certificate)**: Re-sign the IPA — including `PlugIns/SnirectTunnel.appex` (`com.xihale.snirect.tunnel`) and `PlugIns/SnirectWidgets.appex` (`com.xihale.snirect.widgets`) with the Network Extension (`packet-tunnel-provider`) entitlement and shared App Group (`group.com.xihale.snirect`) — using your own paid Apple Developer certificate and provisioning profiles (e.g. AltStore, SideStore, Feather, ESign, or `ios-app-signer`).
-            - **Free Apple ID / AltStore / SideStore Note**: Bundling the iOS 18 Control Center widget extension adds a third App ID (`com.xihale.snirect.widgets`) alongside `com.xihale.snirect` and `com.xihale.snirect.tunnel` (3 App IDs total), which consumes the 3-App-ID free sideloading quota in AltStore/SideStore; additionally, free Apple IDs do not support the `packet-tunnel-provider` Network Extension entitlement.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        - **TrollStore**: Install the IPA directly with TrollStore (no re-signing required).
+        - **Self-sign (Paid Apple Developer Certificate)**: Re-sign the IPA — including `PlugIns/SnirectTunnel.appex` (`com.xihale.snirect.tunnel`) and `PlugIns/SnirectWidgets.appex` (`com.xihale.snirect.widgets`) with the Network Extension (`packet-tunnel-provider`) entitlement and shared App Group (`group.com.xihale.snirect`) — using your own paid Apple Developer certificate and provisioning profiles (e.g. AltStore, SideStore, Feather, ESign, or `ios-app-signer`).
+        - **Free Apple ID / AltStore / SideStore Note**: Bundling the iOS 18 Control Center widget extension adds a third App ID (`com.xihale.snirect.widgets`) alongside `com.xihale.snirect` and `com.xihale.snirect.tunnel` (3 App IDs total), which consumes the 3-App-ID free sideloading quota in AltStore/SideStore; additionally, free Apple IDs do not support the `packet-tunnel-provider` Network Extension entitlement.

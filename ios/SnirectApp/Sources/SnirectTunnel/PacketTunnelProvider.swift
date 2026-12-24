@@ -6,7 +6,11 @@ import os
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let logger = Logger(subsystem: SnirectConstants.tunnelBundleID, category: "PacketTunnel")
     private let settingsUpdateQueue = DispatchQueue(label: "com.xihale.snirect.tunnel.settingsUpdate")
+    private let pathChangeQueue = DispatchQueue(label: "com.xihale.snirect.tunnel.defaultPath")
     private var defaultPathObservation: NSKeyValueObservation?
+    private var pathChangeCoalescer = DefaultPathChangeCoalescer<NWPath>(areEqual: { $0.isEqual(to: $1) })
+    private var pendingPathChangeWorkItem: DispatchWorkItem?
+    private var isObservingDefaultPath = false
     private var activeProxyPort: Int = 0
     private var activeExceptionList: [String] = []
     private var activeMatchDomains: [String] = []
@@ -14,6 +18,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     deinit {
         defaultPathObservation?.invalidate()
         defaultPathObservation = nil
+        pendingPathChangeWorkItem?.cancel()
+        pendingPathChangeWorkItem = nil
     }
 
     override func startTunnel(
@@ -103,6 +109,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func sleep(completionHandler: @escaping () -> Void) {
         logger.info("Snirect tunnel entering sleep; quiescing core")
+        pathChangeQueue.sync {
+            _ = pathChangeCoalescer.recordSleep()
+            cancelPendingPathChangeLocked()
+        }
         SnirectCoreBridge.onSleep()
         SnirectCoreBridge.flushLogs()
         completionHandler()
@@ -110,11 +120,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func wake() {
         logger.info("Snirect tunnel waking; resetting core state")
+        let currentPath = defaultPath
+        pathChangeQueue.sync {
+            let now = ProcessInfo.processInfo.systemUptime
+            _ = pathChangeCoalescer.recordWake(
+                now: now,
+                currentPath: currentPath,
+                isSatisfied: currentPath?.status == .satisfied
+            )
+            cancelPendingPathChangeLocked()
+        }
         SnirectCoreBridge.onWake()
     }
 
     private func startObservingDefaultPath() {
         stopObservingDefaultPath()
+        let initialPath = defaultPath
+        pathChangeQueue.sync {
+            isObservingDefaultPath = true
+            pathChangeCoalescer.seedInitialPath(
+                initialPath,
+                isSatisfied: initialPath?.status == .satisfied
+            )
+        }
         defaultPathObservation = observe(\.defaultPath, options: [.old, .new]) { [weak self] _, change in
             self?.handleDefaultPathChange(oldPath: change.oldValue ?? nil, newPath: change.newValue ?? nil)
         }
@@ -123,18 +151,63 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func stopObservingDefaultPath() {
         defaultPathObservation?.invalidate()
         defaultPathObservation = nil
+        pathChangeQueue.sync {
+            isObservingDefaultPath = false
+            cancelPendingPathChangeLocked()
+            pathChangeCoalescer.reset()
+        }
     }
 
-    private func handleDefaultPathChange(oldPath: NWPath?, newPath: NWPath?) {
-        if let oldPath, let newPath, newPath.isEqual(to: oldPath) {
-            return
+    private func handleDefaultPathChange(oldPath _: NWPath?, newPath: NWPath?) {
+        pathChangeQueue.async { [weak self] in
+            guard let self, self.isObservingDefaultPath else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let isSatisfied = newPath?.status == .satisfied
+            let decision = self.pathChangeCoalescer.handlePathUpdate(
+                newPath,
+                isSatisfied: isSatisfied,
+                now: now
+            )
+            switch decision {
+            case .ignore:
+                break
+            case .cancelPending:
+                self.cancelPendingPathChangeLocked()
+            case let .scheduleReset(delay, generation):
+                self.schedulePendingPathChangeLocked(
+                    delay: delay,
+                    generation: generation,
+                    statusRawValue: newPath?.status.rawValue ?? -1
+                )
+            }
         }
-        if oldPath == nil && newPath == nil {
-            return
+    }
+
+    /// Must be called on `pathChangeQueue`.
+    private func schedulePendingPathChangeLocked(
+        delay: TimeInterval,
+        generation: UInt64,
+        statusRawValue: Int
+    ) {
+        cancelPendingPathChangeLocked()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.isObservingDefaultPath else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard self.pathChangeCoalescer.confirmPendingReset(generation: generation, now: now) else {
+                return
+            }
+            self.pendingPathChangeWorkItem = nil
+            self.logger.info("Default network path stabilized on new path (status: \(statusRawValue)); resetting core")
+            SnirectCoreBridge.onNetworkChange()
         }
-        let status = newPath?.status.rawValue ?? -1
-        logger.info("Default network path changed (status: \(status)); resetting core")
-        SnirectCoreBridge.onNetworkChange()
+        pendingPathChangeWorkItem = workItem
+        pathChangeQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    /// Must be called on `pathChangeQueue`.
+    private func cancelPendingPathChangeLocked() {
+        pendingPathChangeWorkItem?.cancel()
+        pendingPathChangeWorkItem = nil
     }
 
     override func handleAppMessage(

@@ -1,0 +1,107 @@
+name: Reusable Publish Release
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: Name of the build artifact to download and publish
+        required: true
+        type: string
+      body:
+        description: Optional release body text prepended before generated release notes
+        required: false
+        type: string
+        default: ""
+      verify-android-artifacts:
+        description: Whether to verify expected signed Android APKs and reject unsigned APKs before publishing
+        required: false
+        type: boolean
+        default: false
+      verify-ios-artifacts:
+        description: Whether to verify expected iOS IPA, sha256, and checksums.txt artifacts before publishing
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  publish:
+    name: Publish Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: dist
+
+      - name: Verify release artifacts before publish
+        if: inputs.verify-android-artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#android-}"
+          for f in \
+            "dist/snirect-android-arm64-${version}.apk" \
+            "dist/snirect-android-x86_64-${version}.apk" \
+            "dist/checksums.txt"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Required release artifact missing or empty: ${f}" >&2
+              exit 1
+            fi
+          done
+          if find dist -maxdepth 1 -type f -name '*-unsigned.apk' | grep -q .; then
+            echo "::error::Refusing to publish unsigned APK artifacts." >&2
+            exit 1
+          fi
+
+      - name: Verify iOS release artifacts before publish
+        if: inputs.verify-ios-artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#ios-}"
+          ipa_name="snirect-ios-arm64-${version}.ipa"
+          for f in \
+            "dist/${ipa_name}" \
+            "dist/${ipa_name}.sha256" \
+            "dist/checksums.txt"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Required release artifact missing or empty: ${f}" >&2
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            sha256sum -c checksums.txt
+            mapfile -t listed < <(awk '{f=$2; sub(/^\*/, "", f); print f}' checksums.txt)
+            if [ "${#listed[@]}" -ne 1 ] || [ "${listed[0]}" != "${ipa_name}" ]; then
+              echo "::error::checksums.txt must list only ${ipa_name}" >&2
+              cat checksums.txt >&2
+              exit 1
+            fi
+          )
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref, '-alpha') || contains(github.ref, '-beta') || contains(github.ref, '-rc') }}
+          body: ${{ inputs.body }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

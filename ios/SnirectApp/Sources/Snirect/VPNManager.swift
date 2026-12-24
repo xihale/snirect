@@ -1,7 +1,14 @@
+import CoreTelephony
 import Foundation
 import NetworkExtension
 import SnirectCore
 import UIKit
+import os
+
+struct DiagnosticSnapshot: Equatable, Sendable {
+    let serviceStatus: String
+    let recentLogs: [String]
+}
 
 struct TunnelHealthIssue: Equatable {
     let title: String
@@ -59,6 +66,32 @@ private final class SystemTunnelManagerController: TunnelManagerControlling {
     }
 }
 
+protocol CellularDataStateProviding: AnyObject {
+    var restrictedState: CTCellularDataRestrictedState { get }
+    var onRestrictedStateDidUpdate: ((CTCellularDataRestrictedState) -> Void)? { get set }
+}
+
+private final class SystemCellularDataStateProvider: CellularDataStateProviding {
+    private let cellularData: CTCellularData
+
+    init(cellularData: CTCellularData = CTCellularData()) {
+        self.cellularData = cellularData
+    }
+
+    var restrictedState: CTCellularDataRestrictedState {
+        cellularData.restrictedState
+    }
+
+    var onRestrictedStateDidUpdate: ((CTCellularDataRestrictedState) -> Void)? {
+        get { cellularData.cellularDataRestrictionDidUpdateNotifier }
+        set { cellularData.cellularDataRestrictionDidUpdateNotifier = newValue }
+    }
+
+    deinit {
+        cellularData.cellularDataRestrictionDidUpdateNotifier = nil
+    }
+}
+
 enum RuleOperationOutcome: Equatable {
     case appliedLive(matchDomainsCount: Int?)
     case savedOffline
@@ -81,6 +114,15 @@ enum VPNError: Equatable {
     case caNotGenerated
     case loadConfigFailed(String)
     case raw(String)
+
+    var supportsRetryConnect: Bool {
+        switch self {
+        case .startFailed, .reconnectFailed, .loadConfigFailed:
+            return true
+        case .certServerStartFailed, .openSafariFailed, .caNotGenerated, .raw:
+            return false
+        }
+    }
 
     func localizedMessage(locale: Locale) -> String {
         switch self {
@@ -119,6 +161,8 @@ final class VPNManager: ObservableObject {
     typealias LocalReloadRulesHandler = @Sendable (_ configJSON: String) -> RuleReloadResult
     typealias LocalSyncRulesHandler = @Sendable (_ urls: [String]) -> RuleSyncResult
     typealias LocalResetUpstreamRulesHandler = @Sendable () -> RuleReloadResult
+    typealias FallbackLogReader = @Sendable (_ maxLines: Int) -> String
+    typealias WirelessProbeExecutor = @Sendable (_ request: URLRequest) async throws -> Void
 
     @Published private(set) var caTrustStatus: CATrustStatus = .unknown
     @Published private(set) var isCheckingCATrust: Bool = false
@@ -141,6 +185,9 @@ final class VPNManager: ObservableObject {
     private let localReloadRulesHandler: LocalReloadRulesHandler
     private let localSyncRulesHandler: LocalSyncRulesHandler
     private let localResetUpstreamRulesHandler: LocalResetUpstreamRulesHandler
+    private let fallbackLogReader: FallbackLogReader
+    private let cellularDataStateProvider: CellularDataStateProviding
+    private let wirelessProbeExecutor: WirelessProbeExecutor
     private let settingsDefaults: UserDefaults?
     private var appliedSettings: SnirectSettings?
     private var manager: NETunnelProviderManager?
@@ -161,6 +208,9 @@ final class VPNManager: ObservableObject {
 
     private static let maxCachedLogEntries = 500
     private static let logPollIntervalSeconds: Double = 5.0
+    private static let diagnosticMaxLogLines = 100
+    static let diagnosticIPCTimeoutSeconds: TimeInterval = 3.0
+    static let wirelessProbeCompletedDefaultsKey = "snirect.wirelessProbeCompleted.v1"
 
     static let fallbackShortVersion = "0.1.0"
     static let betaPrereleaseSuffix = "-beta.1"
@@ -202,8 +252,15 @@ final class VPNManager: ObservableObject {
             SnirectCoreBridge.configureSharedDataDir()
             return SnirectCoreBridge.resetUpstreamRules()
         },
+        fallbackLogReader: @escaping FallbackLogReader = { maxLines in
+            SnirectCoreBridge.readFallbackTunnelLog(maxLines: maxLines)
+        },
         tunnelManagerProvider: TunnelManagerProvider? = nil,
-        existingTunnelManager: TunnelManagerControlling? = nil
+        existingTunnelManager: TunnelManagerControlling? = nil,
+        cellularDataStateProvider: CellularDataStateProviding? = nil,
+        wirelessProbeExecutor: @escaping WirelessProbeExecutor = { request in
+            _ = try await URLSession.shared.data(for: request)
+        }
     ) {
         self.caTrustStatus = initialCATrustStatus
         self.caTrustEvaluator = caTrustEvaluator
@@ -216,6 +273,9 @@ final class VPNManager: ObservableObject {
         self.localReloadRulesHandler = localReloadRulesHandler
         self.localSyncRulesHandler = localSyncRulesHandler
         self.localResetUpstreamRulesHandler = localResetUpstreamRulesHandler
+        self.fallbackLogReader = fallbackLogReader
+        self.cellularDataStateProvider = cellularDataStateProvider ?? SystemCellularDataStateProvider()
+        self.wirelessProbeExecutor = wirelessProbeExecutor
         self.vpnStatus = initialVPNStatus
         if let initialSettings {
             self.settings = initialSettings
@@ -227,6 +287,12 @@ final class VPNManager: ObservableObject {
         }
         if initialVPNStatus == .connected {
             self.appliedSettings = self.settings
+        }
+
+        self.cellularDataStateProvider.onRestrictedStateDidUpdate = { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.handleCellularDataRestrictionUpdate(state)
+            }
         }
 
         guard autoInitialize else { return }
@@ -260,6 +326,7 @@ final class VPNManager: ObservableObject {
         if let statusObserver {
             NotificationCenter.default.removeObserver(statusObserver)
         }
+        cellularDataStateProvider.onRestrictedStateDidUpdate = nil
         pollTask?.cancel()
         onDemandSyncTask?.cancel()
         wirelessProbeTask?.cancel()
@@ -268,16 +335,8 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Derived State
 
-    var errorMessage: String? {
-        errorMessage(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     func errorMessage(locale: Locale) -> String? {
         activeError?.localizedMessage(locale: locale)
-    }
-
-    var statusLabel: String {
-        statusLabel(locale: AppLanguagePreference.resolvedLocale)
     }
 
     func statusLabel(locale: Locale) -> String {
@@ -317,10 +376,6 @@ final class VPNManager: ObservableObject {
         !isConnectedOrTransitioning && lastDisconnectError != nil
     }
 
-    var tunnelHealthIssue: TunnelHealthIssue? {
-        tunnelHealthIssue(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     func tunnelHealthIssue(locale: Locale) -> TunnelHealthIssue? {
         if isProxyDegraded {
             let detail = proxyStatus.lastError.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -356,10 +411,6 @@ final class VPNManager: ObservableObject {
             return "127.0.0.1:\(proxyStatus.port)"
         }
         return "127.0.0.1"
-    }
-
-    var uptimeText: String {
-        uptimeText(at: Date())
     }
 
     func uptimeText(at now: Date) -> String {
@@ -405,77 +456,7 @@ final class VPNManager: ObservableObject {
 
     /// Maps saved Connect On Demand settings to ordered `NEOnDemandRule` instances.
     static func makeOnDemandRules(for settings: SnirectSettings) -> [NEOnDemandRule] {
-        guard settings.onDemandEnabled else { return [] }
-
-        let ssids = SettingsValidator.normalizeSSIDs(settings.onDemandSSIDs)
-
-        func connectRule(
-            interface: NEOnDemandRuleInterfaceType,
-            ssids: [String]? = nil
-        ) -> NEOnDemandRuleConnect {
-            let rule = NEOnDemandRuleConnect()
-            rule.interfaceTypeMatch = interface
-            rule.ssidMatch = ssids
-            return rule
-        }
-
-        func disconnectRule(
-            interface: NEOnDemandRuleInterfaceType,
-            ssids: [String]? = nil
-        ) -> NEOnDemandRuleDisconnect {
-            let rule = NEOnDemandRuleDisconnect()
-            rule.interfaceTypeMatch = interface
-            rule.ssidMatch = ssids
-            return rule
-        }
-
-        switch settings.onDemandInterface {
-        case .cellularOnly:
-            return [
-                connectRule(interface: .cellular),
-                disconnectRule(interface: .wiFi),
-            ]
-
-        case .wifiOnly:
-            var rules: [NEOnDemandRule] = []
-            switch settings.onDemandSSIDMode {
-            case .any:
-                rules.append(connectRule(interface: .wiFi))
-            case .onlySpecific:
-                if !ssids.isEmpty {
-                    rules.append(connectRule(interface: .wiFi, ssids: ssids))
-                }
-                rules.append(disconnectRule(interface: .wiFi))
-            case .exceptSpecific:
-                if !ssids.isEmpty {
-                    rules.append(disconnectRule(interface: .wiFi, ssids: ssids))
-                }
-                rules.append(connectRule(interface: .wiFi))
-            }
-            rules.append(disconnectRule(interface: .cellular))
-            return rules
-
-        case .any:
-            switch settings.onDemandSSIDMode {
-            case .any:
-                return [connectRule(interface: .any)]
-            case .onlySpecific:
-                var rules: [NEOnDemandRule] = []
-                if !ssids.isEmpty {
-                    rules.append(connectRule(interface: .wiFi, ssids: ssids))
-                }
-                rules.append(disconnectRule(interface: .wiFi))
-                rules.append(connectRule(interface: .any))
-                return rules
-            case .exceptSpecific:
-                var rules: [NEOnDemandRule] = []
-                if !ssids.isEmpty {
-                    rules.append(disconnectRule(interface: .wiFi, ssids: ssids))
-                }
-                rules.append(connectRule(interface: .any))
-                return rules
-            }
-        }
+        OnDemandRules.makeRules(for: settings)
     }
 
     /// Syncs `isOnDemandEnabled` and `onDemandRules` to an existing `NETunnelProviderManager` profile
@@ -749,22 +730,113 @@ final class VPNManager: ObservableObject {
         appliedSettings = applied
     }
 
-    private func sendTunnelCommand(_ command: String) async -> Data? {
+    private func sendTunnelCommand(_ command: String, timeoutSeconds: TimeInterval? = nil) async -> Data? {
         if let providerMessageSender {
-            return await providerMessageSender(command)
+            guard let timeoutSeconds, timeoutSeconds > 0 else {
+                return await providerMessageSender(command)
+            }
+            return await withCheckedContinuation { continuation in
+                let state = OSAllocatedUnfairLock(initialState: false)
+                let finish: @Sendable (Data?) -> Void = { data in
+                    let shouldResume = state.withLock { resumed -> Bool in
+                        if resumed { return false }
+                        resumed = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: data)
+                    }
+                }
+                let senderTask = Task { @MainActor in
+                    let data = await providerMessageSender(command)
+                    finish(data)
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) {
+                    senderTask.cancel()
+                    finish(nil)
+                }
+            }
         }
         guard let session = manager?.connection as? NETunnelProviderSession else {
             return nil
         }
-        return await sendProviderMessage(command, session: session)
+        return await sendProviderMessage(command, session: session, timeoutSeconds: timeoutSeconds)
+    }
+
+    /// Resolves live tunnel service status and recent log lines for diagnostic report export.
+    /// Uses bounded async IPC when the VPN is connected, falling back to `tunnel.log` if IPC
+    /// returns empty data or when the VPN is disconnected.
+    func collectDiagnosticSnapshot(
+        ipcTimeoutSeconds: TimeInterval = VPNManager.diagnosticIPCTimeoutSeconds
+    ) async -> DiagnosticSnapshot {
+        let maxLines = Self.diagnosticMaxLogLines
+        guard vpnStatus == .connected else {
+            let fallbackLogs = await readDiagnosticFallbackLogs(maxLines: maxLines)
+            return DiagnosticSnapshot(serviceStatus: "stopped", recentLogs: fallbackLogs)
+        }
+
+        async let statusDataTask = sendTunnelCommand("status", timeoutSeconds: ipcTimeoutSeconds)
+        async let logsDataTask = sendTunnelCommand("logs", timeoutSeconds: ipcTimeoutSeconds)
+        let (statusData, logsData) = await (statusDataTask, logsDataTask)
+
+        let serviceStatus: String
+        if let statusData,
+           let decoded = try? JSONDecoder().decode(ProxyStatus.self, from: statusData)
+        {
+            if proxyStatus != decoded {
+                proxyStatus = decoded
+            }
+            if !hasReceivedProxyStatus {
+                hasReceivedProxyStatus = true
+            }
+            let hasError = !decoded.lastError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            serviceStatus = (decoded.running && !hasError) ? "running" : "degraded"
+        } else {
+            serviceStatus = isProxyDegraded ? "degraded" : "running"
+        }
+
+        var recentLogs: [String] = []
+        if let logsData,
+           let rawLogs = String(data: logsData, encoding: .utf8)
+        {
+            recentLogs = Self.extractRecentLogLines(from: rawLogs, maxLines: maxLines)
+        }
+        if recentLogs.isEmpty {
+            recentLogs = await readDiagnosticFallbackLogs(maxLines: maxLines)
+        }
+
+        return DiagnosticSnapshot(serviceStatus: serviceStatus, recentLogs: recentLogs)
+    }
+
+    private func readDiagnosticFallbackLogs(maxLines: Int) async -> [String] {
+        let reader = fallbackLogReader
+        let raw = await Task.detached(priority: .utility) {
+            reader(maxLines)
+        }.value
+        return Self.extractRecentLogLines(from: raw, maxLines: maxLines)
+    }
+
+    private static func extractRecentLogLines(from raw: String, maxLines: Int) -> [String] {
+        guard maxLines > 0 else { return [] }
+        let lines = raw
+            .split(whereSeparator: \.isNewline)
+            .map { String($0) }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if lines.count <= maxLines {
+            return lines
+        }
+        return Array(lines.suffix(maxLines))
     }
 
     func exportSettingsBackupData() throws -> Data {
         try settings.exportBackupData()
     }
 
-    func previewSettingsBackup(from data: Data) throws -> SettingsBackupImportPreview {
-        try SnirectSettings.previewBackup(from: data, mergingInto: settings)
+    func previewSettingsBackup(
+        from data: Data,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) throws -> SettingsBackupImportPreview {
+        try SnirectSettings.previewBackup(from: data, mergingInto: settings, locale: locale)
     }
 
     func applyImportedSettings(_ imported: SnirectSettings) {
@@ -1214,18 +1286,76 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Private
 
+    private var wirelessProbeDefaults: UserDefaults {
+        settingsDefaults ?? .standard
+    }
+
+    private var hasCompletedWirelessProbe: Bool {
+        wirelessProbeDefaults.bool(forKey: Self.wirelessProbeCompletedDefaultsKey)
+    }
+
+    private func setWirelessProbeCompleted(_ completed: Bool) {
+        if completed {
+            wirelessProbeDefaults.set(true, forKey: Self.wirelessProbeCompletedDefaultsKey)
+        } else {
+            wirelessProbeDefaults.removeObject(forKey: Self.wirelessProbeCompletedDefaultsKey)
+        }
+    }
+
+    private func handleCellularDataRestrictionUpdate(_ state: CTCellularDataRestrictedState) {
+        switch state {
+        case .notRestricted:
+            setWirelessProbeCompleted(true)
+        case .restricted:
+            setWirelessProbeCompleted(false)
+        case .restrictedStateUnknown:
+            break
+        @unknown default:
+            break
+        }
+    }
+
     /// Triggers iOS's native "Allow Wireless Data" prompt on CH/A devices asynchronously
     /// without blocking tunnel startup. PacketTunnelProvider extensions cannot show this
     /// prompt themselves and otherwise fail all outbound dials with EHOSTUNREACH ("no route to host").
-    private func triggerWirelessDataPermissionAsync() {
-        guard wirelessProbeTask == nil else { return }
-        wirelessProbeTask = Task(priority: .utility) { [weak self] in
+    @discardableResult
+    func triggerWirelessDataPermissionAsync() -> Task<Void, Never>? {
+        switch cellularDataStateProvider.restrictedState {
+        case .notRestricted:
+            setWirelessProbeCompleted(true)
+            return nil
+        case .restrictedStateUnknown:
+            if hasCompletedWirelessProbe {
+                return nil
+            }
+        case .restricted:
+            setWirelessProbeCompleted(false)
+        @unknown default:
+            if hasCompletedWirelessProbe {
+                return nil
+            }
+        }
+
+        if let existingTask = wirelessProbeTask {
+            return existingTask
+        }
+
+        let executor = wirelessProbeExecutor
+        let task = Task(priority: .utility) { [weak self] in
             defer { self?.wirelessProbeTask = nil }
             guard let url = URL(string: "https://captive.apple.com/hotspot-detect.html") else { return }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
             req.httpMethod = "HEAD"
-            _ = try? await URLSession.shared.data(for: req)
+            do {
+                try await executor(req)
+                guard !Task.isCancelled else { return }
+                self?.setWirelessProbeCompleted(true)
+            } catch {
+                // Leave the completion flag unset so offline or blocked launches retry.
+            }
         }
+        wirelessProbeTask = task
+        return task
     }
 
     private func resetLogCursor() {
@@ -1500,15 +1630,34 @@ final class VPNManager: ObservableObject {
 
     private func sendProviderMessage(
         _ command: String,
-        session: NETunnelProviderSession
+        session: NETunnelProviderSession,
+        timeoutSeconds: TimeInterval? = nil
     ) async -> Data? {
         await withCheckedContinuation { continuation in
-            do {
-                try session.sendProviderMessage(Data(command.utf8)) { data in
+            let state = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable (Data?) -> Void = { data in
+                let shouldResume = state.withLock { resumed -> Bool in
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+                if shouldResume {
                     continuation.resume(returning: data)
                 }
+            }
+
+            if let timeoutSeconds, timeoutSeconds > 0 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) {
+                    finish(nil)
+                }
+            }
+
+            do {
+                try session.sendProviderMessage(Data(command.utf8)) { data in
+                    finish(data)
+                }
             } catch {
-                continuation.resume(returning: nil)
+                finish(nil)
             }
         }
     }

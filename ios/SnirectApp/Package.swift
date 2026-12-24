@@ -49,6 +49,7 @@ let package = Package(
             swiftSettings: releaseSwiftSettings,
             linkerSettings: [
                 .linkedFramework("AppIntents"),
+                .linkedFramework("CoreTelephony"),
             ] + releaseDeadStripSettings
         ),
         .target(
