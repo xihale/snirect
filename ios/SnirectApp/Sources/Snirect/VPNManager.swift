@@ -2,6 +2,12 @@ import Foundation
 import NetworkExtension
 import SnirectCore
 import UIKit
+import os
+
+struct DiagnosticSnapshot: Equatable, Sendable {
+    let serviceStatus: String
+    let recentLogs: [String]
+}
 
 struct TunnelHealthIssue: Equatable {
     let title: String
@@ -82,6 +88,15 @@ enum VPNError: Equatable {
     case loadConfigFailed(String)
     case raw(String)
 
+    var supportsRetryConnect: Bool {
+        switch self {
+        case .startFailed, .reconnectFailed, .loadConfigFailed:
+            return true
+        case .certServerStartFailed, .openSafariFailed, .caNotGenerated, .raw:
+            return false
+        }
+    }
+
     func localizedMessage(locale: Locale) -> String {
         switch self {
         case .startFailed(let detail):
@@ -119,6 +134,7 @@ final class VPNManager: ObservableObject {
     typealias LocalReloadRulesHandler = @Sendable (_ configJSON: String) -> RuleReloadResult
     typealias LocalSyncRulesHandler = @Sendable (_ urls: [String]) -> RuleSyncResult
     typealias LocalResetUpstreamRulesHandler = @Sendable () -> RuleReloadResult
+    typealias FallbackLogReader = @Sendable (_ maxLines: Int) -> String
 
     @Published private(set) var caTrustStatus: CATrustStatus = .unknown
     @Published private(set) var isCheckingCATrust: Bool = false
@@ -141,6 +157,7 @@ final class VPNManager: ObservableObject {
     private let localReloadRulesHandler: LocalReloadRulesHandler
     private let localSyncRulesHandler: LocalSyncRulesHandler
     private let localResetUpstreamRulesHandler: LocalResetUpstreamRulesHandler
+    private let fallbackLogReader: FallbackLogReader
     private let settingsDefaults: UserDefaults?
     private var appliedSettings: SnirectSettings?
     private var manager: NETunnelProviderManager?
@@ -161,6 +178,8 @@ final class VPNManager: ObservableObject {
 
     private static let maxCachedLogEntries = 500
     private static let logPollIntervalSeconds: Double = 5.0
+    private static let diagnosticMaxLogLines = 100
+    static let diagnosticIPCTimeoutSeconds: TimeInterval = 3.0
 
     static let fallbackShortVersion = "0.1.0"
     static let betaPrereleaseSuffix = "-beta.1"
@@ -202,6 +221,9 @@ final class VPNManager: ObservableObject {
             SnirectCoreBridge.configureSharedDataDir()
             return SnirectCoreBridge.resetUpstreamRules()
         },
+        fallbackLogReader: @escaping FallbackLogReader = { maxLines in
+            SnirectCoreBridge.readFallbackTunnelLog(maxLines: maxLines)
+        },
         tunnelManagerProvider: TunnelManagerProvider? = nil,
         existingTunnelManager: TunnelManagerControlling? = nil
     ) {
@@ -216,6 +238,7 @@ final class VPNManager: ObservableObject {
         self.localReloadRulesHandler = localReloadRulesHandler
         self.localSyncRulesHandler = localSyncRulesHandler
         self.localResetUpstreamRulesHandler = localResetUpstreamRulesHandler
+        self.fallbackLogReader = fallbackLogReader
         self.vpnStatus = initialVPNStatus
         if let initialSettings {
             self.settings = initialSettings
@@ -268,16 +291,8 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Derived State
 
-    var errorMessage: String? {
-        errorMessage(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     func errorMessage(locale: Locale) -> String? {
         activeError?.localizedMessage(locale: locale)
-    }
-
-    var statusLabel: String {
-        statusLabel(locale: AppLanguagePreference.resolvedLocale)
     }
 
     func statusLabel(locale: Locale) -> String {
@@ -317,10 +332,6 @@ final class VPNManager: ObservableObject {
         !isConnectedOrTransitioning && lastDisconnectError != nil
     }
 
-    var tunnelHealthIssue: TunnelHealthIssue? {
-        tunnelHealthIssue(locale: AppLanguagePreference.resolvedLocale)
-    }
-
     func tunnelHealthIssue(locale: Locale) -> TunnelHealthIssue? {
         if isProxyDegraded {
             let detail = proxyStatus.lastError.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -356,10 +367,6 @@ final class VPNManager: ObservableObject {
             return "127.0.0.1:\(proxyStatus.port)"
         }
         return "127.0.0.1"
-    }
-
-    var uptimeText: String {
-        uptimeText(at: Date())
     }
 
     func uptimeText(at now: Date) -> String {
@@ -749,22 +756,113 @@ final class VPNManager: ObservableObject {
         appliedSettings = applied
     }
 
-    private func sendTunnelCommand(_ command: String) async -> Data? {
+    private func sendTunnelCommand(_ command: String, timeoutSeconds: TimeInterval? = nil) async -> Data? {
         if let providerMessageSender {
-            return await providerMessageSender(command)
+            guard let timeoutSeconds, timeoutSeconds > 0 else {
+                return await providerMessageSender(command)
+            }
+            return await withCheckedContinuation { continuation in
+                let state = OSAllocatedUnfairLock(initialState: false)
+                let finish: @Sendable (Data?) -> Void = { data in
+                    let shouldResume = state.withLock { resumed -> Bool in
+                        if resumed { return false }
+                        resumed = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: data)
+                    }
+                }
+                let senderTask = Task { @MainActor in
+                    let data = await providerMessageSender(command)
+                    finish(data)
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) {
+                    senderTask.cancel()
+                    finish(nil)
+                }
+            }
         }
         guard let session = manager?.connection as? NETunnelProviderSession else {
             return nil
         }
-        return await sendProviderMessage(command, session: session)
+        return await sendProviderMessage(command, session: session, timeoutSeconds: timeoutSeconds)
+    }
+
+    /// Resolves live tunnel service status and recent log lines for diagnostic report export.
+    /// Uses bounded async IPC when the VPN is connected, falling back to `tunnel.log` if IPC
+    /// returns empty data or when the VPN is disconnected.
+    func collectDiagnosticSnapshot(
+        ipcTimeoutSeconds: TimeInterval = VPNManager.diagnosticIPCTimeoutSeconds
+    ) async -> DiagnosticSnapshot {
+        let maxLines = Self.diagnosticMaxLogLines
+        guard vpnStatus == .connected else {
+            let fallbackLogs = await readDiagnosticFallbackLogs(maxLines: maxLines)
+            return DiagnosticSnapshot(serviceStatus: "stopped", recentLogs: fallbackLogs)
+        }
+
+        async let statusDataTask = sendTunnelCommand("status", timeoutSeconds: ipcTimeoutSeconds)
+        async let logsDataTask = sendTunnelCommand("logs", timeoutSeconds: ipcTimeoutSeconds)
+        let (statusData, logsData) = await (statusDataTask, logsDataTask)
+
+        let serviceStatus: String
+        if let statusData,
+           let decoded = try? JSONDecoder().decode(ProxyStatus.self, from: statusData)
+        {
+            if proxyStatus != decoded {
+                proxyStatus = decoded
+            }
+            if !hasReceivedProxyStatus {
+                hasReceivedProxyStatus = true
+            }
+            let hasError = !decoded.lastError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            serviceStatus = (decoded.running && !hasError) ? "running" : "degraded"
+        } else {
+            serviceStatus = isProxyDegraded ? "degraded" : "running"
+        }
+
+        var recentLogs: [String] = []
+        if let logsData,
+           let rawLogs = String(data: logsData, encoding: .utf8)
+        {
+            recentLogs = Self.extractRecentLogLines(from: rawLogs, maxLines: maxLines)
+        }
+        if recentLogs.isEmpty {
+            recentLogs = await readDiagnosticFallbackLogs(maxLines: maxLines)
+        }
+
+        return DiagnosticSnapshot(serviceStatus: serviceStatus, recentLogs: recentLogs)
+    }
+
+    private func readDiagnosticFallbackLogs(maxLines: Int) async -> [String] {
+        let reader = fallbackLogReader
+        let raw = await Task.detached(priority: .utility) {
+            reader(maxLines)
+        }.value
+        return Self.extractRecentLogLines(from: raw, maxLines: maxLines)
+    }
+
+    private static func extractRecentLogLines(from raw: String, maxLines: Int) -> [String] {
+        guard maxLines > 0 else { return [] }
+        let lines = raw
+            .split(whereSeparator: \.isNewline)
+            .map { String($0) }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if lines.count <= maxLines {
+            return lines
+        }
+        return Array(lines.suffix(maxLines))
     }
 
     func exportSettingsBackupData() throws -> Data {
         try settings.exportBackupData()
     }
 
-    func previewSettingsBackup(from data: Data) throws -> SettingsBackupImportPreview {
-        try SnirectSettings.previewBackup(from: data, mergingInto: settings)
+    func previewSettingsBackup(
+        from data: Data,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) throws -> SettingsBackupImportPreview {
+        try SnirectSettings.previewBackup(from: data, mergingInto: settings, locale: locale)
     }
 
     func applyImportedSettings(_ imported: SnirectSettings) {
@@ -1500,15 +1598,34 @@ final class VPNManager: ObservableObject {
 
     private func sendProviderMessage(
         _ command: String,
-        session: NETunnelProviderSession
+        session: NETunnelProviderSession,
+        timeoutSeconds: TimeInterval? = nil
     ) async -> Data? {
         await withCheckedContinuation { continuation in
-            do {
-                try session.sendProviderMessage(Data(command.utf8)) { data in
+            let state = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable (Data?) -> Void = { data in
+                let shouldResume = state.withLock { resumed -> Bool in
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+                if shouldResume {
                     continuation.resume(returning: data)
                 }
+            }
+
+            if let timeoutSeconds, timeoutSeconds > 0 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) {
+                    finish(nil)
+                }
+            }
+
+            do {
+                try session.sendProviderMessage(Data(command.utf8)) { data in
+                    finish(data)
+                }
             } catch {
-                continuation.resume(returning: nil)
+                finish(nil)
             }
         }
     }

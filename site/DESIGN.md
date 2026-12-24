@@ -7,7 +7,7 @@ lang: zh-CN
 
 # Snirect Landing — New Brutalism
 
-Static files only, no build step: `index.html`, `styles.css`, `script.js`, `assets/snirect_icon_light.svg`.
+Static files only, no build step: `index.html`, `en/index.html`, `styles.css`, `script.js`, `assets/snirect_icon_light.svg`.
 Rule of the page: **show the effect, not the explanation.** Every claim is a real CLI output
 (`snirect rules match`, `snirect rules list`, `snirect status`) or a real rule row from `internal/rules/builtin_rules.go`.
 
@@ -29,7 +29,7 @@ Spacing on a 4px grid. Radius: 0. No gradients, no blurred shadows, no rounded p
 
 ## 2. Page structure
 
-1. **Header** — wordmark + `CLI / 规则 / Releases / 下载`（`下载` 平滑滚动至 `#install` 选型模块，`Releases` 保留 GitHub Releases 入口）。
+1. **Header & Mobile Drawer** — wordmark + `CLI / 规则(Rules) / Releases / EN(中文) / 下载(Download)`（`下载` 平滑滚动至 `#install` 选型模块，`Releases` 保留 GitHub Releases 入口，`EN` / `中文` 静态切换 `index.html` 与 `en/index.html`）；`≤620px` 时收起内联链接并显示 `MENU` 切换按钮，展开带 3px 边框与硬阴影的抽屉面板列出 `CLI`、`规则`/`Rules`、`Releases`，支持 `Escape` 关闭并恢复焦点。
 2. **Hero** — `改写 TLS SNI` (96px, acid underline on the latin half) + a packet card that shows the
    rewrite itself: `zh.wikipedia.org` struck through → `<stripped>`.
 3. **Results** — two terminal cards, real CLI output only:
@@ -41,8 +41,8 @@ Spacing on a 4px grid. Radius: 0. No gradients, no blurred shadows, no rounded p
    Footline explains direct TLS connection to destination IP `185.15.59.224` with SNI stripped and no third-party proxy server.
 5. **隐私边界** — 命中规则 → 本机根 CA 解密，内容本机可见；未命中 → 远端原始证书，端到端 TLS 不解密。
    Footline: 根 CA 只装在本机 · 内置规则默认离线运行 · 仅手动执行 `snirect rules update` 或显式开启 `rules.auto_update = true` 时联网更新。
-6. **Install (`#install`)** — 五平台交互标签模块（`Linux`、`macOS`、`Windows`、`Android`、`iOS (Beta)`），按访问者系统自动预选并回退至 `Linux`，支持方向键切换；左侧黑底终端区展示对应发版轨道、获取步骤、桌面端可复制命令（`snirect cert install && snirect run -s`）或移动端签名/证书前提，右侧白底动作区提供下载入口与对应 `docs/cert.md` 证书指南链接。
-7. **Footer** — 仓库地址与 MIT License。
+6. **Install (`#install`)** — 五平台交互标签模块（`Linux`、`macOS`、`Windows`、`Android`、`iOS (Beta)`），按访问者系统自动预选并回退至 `Linux`，支持方向键切换；左侧黑底终端区展示对应发版轨道、获取步骤、桌面端可直接执行的命令（Linux/macOS 含 `chmod +x` 与 `./snirect-<os>-<arch>` 显式路径，Windows 使用 PowerShell 5.1 安全的 `.\snirect-windows-amd64.exe` 分号串联语法，并附 `service install -s` 后台自启命令；复制确认按页面语言显示 `已复制` / `Copied`）或移动端签名/证书前提，右侧白底动作区提供下载入口与对应 `docs/cert.md` 证书指南链接。
+7. **Footer** — 仓库地址、无 JS 兜底导航链接（`CLI`、`规则`/`Rules`、`Releases`）与 MIT License。
 
 ## 3. Rules
 
