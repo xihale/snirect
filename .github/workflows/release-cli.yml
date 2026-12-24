@@ -98,7 +98,9 @@ jobs:
     steps:
       - name: Install tools
         run: |
-          printf 'Server = https://archive.archlinux.org/repos/2026/12/20/$repo/os/$arch\n' > /etc/pacman.d/mirrorlist
+          cat <<'EOF' > /etc/pacman.d/mirrorlist
+          Server = https://archive.archlinux.org/repos/2026/12/20/$repo/os/$arch
+          EOF
           pacman -Sy --noconfirm --needed git openssh
 
       - name: Checkout code
@@ -112,7 +114,8 @@ jobs:
             echo "::error::secret AUR_SSH_PRIVATE_KEY is not set; add the AUR account key to repo secrets"
             exit 1
           fi
-          mkdir -m 700 -p /root/.ssh
+          mkdir -p /root/.ssh
+          chmod 700 /root/.ssh
           printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /root/.ssh/aur_key
           chmod 600 /root/.ssh/aur_key
           # Official aur.archlinux.org SSH host keys (https://aur.archlinux.org/)

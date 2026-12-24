@@ -126,11 +126,16 @@ jobs:
           if [ ! -d "$sdk" ]; then echo "Android SDK missing at $sdk" >&2; exit 1; fi
           bin="$(command -v sdkmanager || true)"
           if [ -z "$bin" ]; then
-            bin="$(ls "$sdk"/cmdline-tools/latest/bin/sdkmanager "$sdk"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1)"
+            for candidate in "$sdk"/cmdline-tools/latest/bin/sdkmanager "$sdk"/cmdline-tools/*/bin/sdkmanager; do
+              if [ -x "$candidate" ]; then
+                bin="$candidate"
+                break
+              fi
+            done
           fi
           if [ -z "$bin" ] || [ ! -x "$bin" ]; then echo "sdkmanager not found under $sdk" >&2; exit 1; fi
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
-          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          dirname "$bin" >> "$GITHUB_PATH"
           yes | "$bin" --licenses >/dev/null
 
       - name: Run Android Unit Tests
@@ -329,7 +334,7 @@ jobs:
               exit 1
             fi
           done
-          if find dist -maxdepth 1 -type f -name '*-unsigned.apk' | grep -q .; then
+          if [ -n "$(find dist -maxdepth 1 -type f -name '*-unsigned.apk')" ]; then
             echo "::error::Refusing to publish unsigned APK artifacts." >&2
             exit 1
           fi

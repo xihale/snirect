@@ -33,6 +33,12 @@ make test-ios
 # Run golangci-lint (govet, ineffassign, staticcheck, unused, misspell, and gofmt)
 make lint
 
+# Lint GitHub Actions workflows with actionlint + shellcheck
+make lint-workflows
+
+# Lint repository shell scripts (scripts/*.sh) with shellcheck
+make lint-scripts
+
 # Verify ./ios/core has zero gVisor dependencies (required for the 24 MiB iOS memory cap)
 make check-ios-deps
 
@@ -81,12 +87,14 @@ GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
 
 ## Pre-commit Hooks
 
-This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, and `golangci-lint`) that run automatically on Go file changes without network fetches on each commit.
+This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `golangci-lint`, `actionlint`, and `shellcheck`) that run automatically on Go, GitHub Actions workflow, and shell script changes without network fetches on each commit.
 
 ### Prerequisites
 
 - Go (matching `go.mod`; `GOTOOLCHAIN=go1.26.2` is cached automatically on first lint run)
 - `golangci-lint` v2 (CI uses `v2.12.2`)
+- `actionlint` (CI uses `v1.7.12`)
+- `shellcheck` (CI uses `v0.12.0`, also required by `actionlint` for inline `run:` blocks)
 - `pre-commit`
 
 ### Setup & Usage
@@ -102,7 +110,7 @@ pre-commit run --all-files
 ## CI Workflows
 
 - **`.github/workflows/ci.yml`** runs five parallel jobs — four on `ubuntu-latest` and one on `macos-15` — triggered on pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags), pull requests targeting `main`, and `workflow_dispatch` (concurrency cancels in-progress runs on non-`main` refs):
-  - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`).
+  - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`), `actionlint` (`v1.7.12` with `shellcheck` integration via `make lint-workflows`), and `shellcheck` (`v0.12.0` via `make lint-scripts`).
   - `test` (`ubuntu-latest`): `make test`.
   - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
   - `android-unit-tests` (`ubuntu-latest`): Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, `./gradlew testDebugUnitTest`, and `./gradlew lintDebug` in `android/` (uploading lint reports on failure).
