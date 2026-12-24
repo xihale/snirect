@@ -3,13 +3,18 @@ package cli
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/xihale/snirect/internal/cert"
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/proxy"
+	"github.com/xihale/snirect/internal/rules"
 )
 
 func TestSkipPrivilegedCAInstall(t *testing.T) {
@@ -35,24 +40,8 @@ func TestSkipPrivilegedCAInstall(t *testing.T) {
 	installCA(&config.Config{CAInstall: "always"}, t.TempDir())
 }
 
-func TestDetectWakeJump(t *testing.T) {
-	base := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
-
-	if detectWakeJump(base, base.Add(5*time.Second), 5*time.Second, 15*time.Second) {
-		t.Fatal("normal 5s tick must not trigger wake jump")
-	}
-	if detectWakeJump(base, base.Add(19*time.Second), 5*time.Second, 15*time.Second) {
-		t.Fatal("delta below expectedInterval+threshold must not trigger wake jump")
-	}
-	if !detectWakeJump(base, base.Add(20*time.Second), 5*time.Second, 15*time.Second) {
-		t.Fatal("delta at expectedInterval+threshold must trigger wake jump")
-	}
-	if detectWakeJump(base, base.Add(-30*time.Second), 5*time.Second, 15*time.Second) {
-		t.Fatal("backward wall-clock step must not trigger wake jump")
-	}
-}
-
 type fakeLifecycleProxy struct {
+	sleepCalls   atomic.Int32
 	wakeCalls    atomic.Int32
 	networkCalls atomic.Int32
 	shutdowns    atomic.Int32
@@ -61,52 +50,55 @@ type fakeLifecycleProxy struct {
 func (f *fakeLifecycleProxy) Listen() error                  { return nil }
 func (f *fakeLifecycleProxy) Serve() error                   { return nil }
 func (f *fakeLifecycleProxy) Shutdown(context.Context) error { f.shutdowns.Add(1); return nil }
+func (f *fakeLifecycleProxy) OnSleep()                       { f.sleepCalls.Add(1) }
 func (f *fakeLifecycleProxy) OnWake()                        { f.wakeCalls.Add(1) }
 func (f *fakeLifecycleProxy) OnNetworkChange()               { f.networkCalls.Add(1) }
 
-func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
+func waitForCount(t *testing.T, counter *atomic.Int32, want int32, label string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for counter.Load() < want && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := counter.Load(); got != want {
+		t.Fatalf("%s: expected %d calls, got %d", label, want, got)
+	}
+}
+
+func TestRunProxyLoop_DispatchesLifecycleEventsAndSignals(t *testing.T) {
 	srv := &fakeLifecycleProxy{}
 	proxyErr := make(chan error, 1)
 	stopSig := make(chan os.Signal, 1)
 	reloadSig := make(chan os.Signal, 1)
-	wakeTick := make(chan time.Time, 4)
-
-	base := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
-	now := base
+	events := make(chan LifecycleEvent, 8)
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, wakeTick, 5*time.Second, 15*time.Second, func() time.Time {
-			return now
-		})
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, events, 20*time.Millisecond)
 	}()
 
-	// SIGHUP must call OnNetworkChange without stopping the loop.
+	// SIGHUP must call OnNetworkChange immediately without stopping the loop.
 	reloadSig <- syscall.SIGHUP
-	deadline := time.Now().Add(time.Second)
-	for srv.networkCalls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if srv.networkCalls.Load() != 1 {
-		t.Fatalf("expected 1 OnNetworkChange call on SIGHUP, got %d", srv.networkCalls.Load())
-	}
+	waitForCount(t, &srv.networkCalls, 1, "OnNetworkChange on SIGHUP")
 
-	// Normal tick must not trigger OnWake.
-	wakeTick <- base.Add(5 * time.Second)
-	// Clock jump tick (+30s from previous tick) must trigger OnWake without exiting.
-	wakeTick <- base.Add(35 * time.Second)
-	deadline = time.Now().Add(time.Second)
-	for srv.wakeCalls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if srv.wakeCalls.Load() != 1 {
-		t.Fatalf("expected 1 OnWake call after clock jump, got %d", srv.wakeCalls.Load())
-	}
+	// EventSleep -> OnSleep immediately.
+	events <- EventSleep
+	waitForCount(t, &srv.sleepCalls, 1, "OnSleep on EventSleep")
 
-	// Loop must still be running (no premature exit).
+	// EventWake -> OnWake immediately.
+	events <- EventWake
+	waitForCount(t, &srv.wakeCalls, 1, "OnWake on EventWake")
+
+	// EventNetworkChange -> OnNetworkChange after debounce.
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 2, "OnNetworkChange on EventNetworkChange")
+
+	// Closing the watcher channel must not exit or busy-spin the loop.
+	close(events)
+	time.Sleep(30 * time.Millisecond)
 	select {
 	case err := <-done:
-		t.Fatalf("runProxyLoop exited unexpectedly: %v", err)
+		t.Fatalf("runProxyLoop exited unexpectedly after events channel close: %v", err)
 	default:
 	}
 
@@ -123,8 +115,237 @@ func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
 
 	// Verify proxyErr propagation.
 	proxyErr <- errors.New("listener closed")
-	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, wakeTick, 5*time.Second, 15*time.Second, time.Now)
+	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, 20*time.Millisecond)
 	if err == nil {
 		t.Fatal("expected error when proxyErr fires")
+	}
+}
+
+func TestRunProxyLoop_DebouncesNetworkChangeBursts(t *testing.T) {
+	srv := &fakeLifecycleProxy{}
+	proxyErr := make(chan error, 1)
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	events := make(chan LifecycleEvent, 32)
+
+	const debounce = 40 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, events, debounce)
+	}()
+
+	// Rapid burst of 10 network-change events must coalesce into a single call.
+	for range 10 {
+		events <- EventNetworkChange
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitForCount(t, &srv.networkCalls, 1, "coalesced first burst")
+	time.Sleep(2 * debounce)
+	if got := srv.networkCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 OnNetworkChange call for first burst, got %d", got)
+	}
+
+	// A second distinct transition after the debounce window must trigger again.
+	events <- EventNetworkChange
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 2, "coalesced second burst")
+
+	// SIGHUP arriving during a pending debounce window fires immediately and
+	// cancels the pending debounce so OnNetworkChange is not invoked twice.
+	events <- EventNetworkChange
+	time.Sleep(5 * time.Millisecond)
+	reloadSig <- syscall.SIGHUP
+	waitForCount(t, &srv.networkCalls, 3, "SIGHUP cancels pending debounce")
+	time.Sleep(2 * debounce)
+	if got := srv.networkCalls.Load(); got != 3 {
+		t.Fatalf("expected pending debounce to be cancelled by SIGHUP, got %d calls", got)
+	}
+
+	stopSig <- syscall.SIGINT
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil error on SIGINT, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runProxyLoop did not exit on SIGINT")
+	}
+}
+
+type fakeLifecycleWatcher struct {
+	events chan LifecycleEvent
+	closed atomic.Int32
+}
+
+func (w *fakeLifecycleWatcher) Events() <-chan LifecycleEvent { return w.events }
+func (w *fakeLifecycleWatcher) Close() error {
+	if w.closed.Add(1) == 1 {
+		close(w.events)
+	}
+	return nil
+}
+
+func TestStartLifecycleWatcherSafe_ShutdownAndGracefulDegradation(t *testing.T) {
+	orig := newLifecycleWatcherFn
+	t.Cleanup(func() { newLifecycleWatcherFn = orig })
+
+	t.Run("closes watcher cleanly on shutdown", func(t *testing.T) {
+		fw := &fakeLifecycleWatcher{events: make(chan LifecycleEvent, 2)}
+		var observedCtx context.Context
+		newLifecycleWatcherFn = func(ctx context.Context) (lifecycleWatcher, error) {
+			observedCtx = ctx
+			return fw, nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		evCh, closeWatcher := startLifecycleWatcherSafe(ctx)
+		if evCh == nil {
+			t.Fatal("expected non-nil events channel")
+		}
+		if observedCtx == nil {
+			t.Fatal("expected context to be passed to watcher")
+		}
+
+		cancel()
+		closeWatcher()
+		if fw.closed.Load() != 1 {
+			t.Fatalf("expected Close() to be called once, got %d", fw.closed.Load())
+		}
+		select {
+		case <-observedCtx.Done():
+		default:
+			t.Fatal("expected watcher context to be cancelled")
+		}
+	})
+
+	t.Run("gracefully degrades when watcher startup fails", func(t *testing.T) {
+		newLifecycleWatcherFn = func(context.Context) (lifecycleWatcher, error) {
+			return nil, errors.New("dbus unavailable in container")
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		evCh, closeWatcher := startLifecycleWatcherSafe(ctx)
+		if evCh != nil {
+			t.Fatal("expected nil events channel on watcher startup failure")
+		}
+		defer closeWatcher()
+
+		// runProxyLoop must keep running cleanly with nil events and still handle SIGHUP + SIGTERM.
+		srv := &fakeLifecycleProxy{}
+		proxyErr := make(chan error, 1)
+		stopSig := make(chan os.Signal, 1)
+		reloadSig := make(chan os.Signal, 1)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, evCh, 20*time.Millisecond)
+		}()
+
+		reloadSig <- syscall.SIGHUP
+		waitForCount(t, &srv.networkCalls, 1, "SIGHUP with nil watcher")
+
+		stopSig <- syscall.SIGTERM
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("expected nil error on SIGTERM, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("runProxyLoop did not exit on SIGTERM")
+		}
+	})
+}
+
+type spyLifecycleResolver struct {
+	closeIdleCalls atomic.Int32
+	flushCalls     atomic.Int32
+}
+
+func (r *spyLifecycleResolver) Resolve(context.Context, string, net.IP) (string, error) {
+	return "127.0.0.1", nil
+}
+func (r *spyLifecycleResolver) Invalidate(string)     {}
+func (r *spyLifecycleResolver) Close() error          { return nil }
+func (r *spyLifecycleResolver) CloseIdleConnections() { r.closeIdleCalls.Add(1) }
+func (r *spyLifecycleResolver) FlushCache()           { r.flushCalls.Add(1) }
+
+func TestRunProxyLoop_RealProxyServer_LifecycleHooksAndZeroIdleWakeups(t *testing.T) {
+	tmp := t.TempDir()
+	cm, err := cert.NewCertificateManager(tmp+"/root.crt", tmp+"/root.key")
+	if err != nil {
+		t.Fatalf("NewCertificateManager: %v", err)
+	}
+	defer cm.Close()
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			Address: "127.0.0.1",
+			Port:    0,
+		},
+	}
+
+	res := &spyLifecycleResolver{}
+	srv := proxy.NewProxyServer(cfg, &rules.Rules{}, cm, res)
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	proxyErr := make(chan error, 1)
+	go func() { proxyErr <- srv.Serve() }()
+	defer func() {
+		sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer scancel()
+		_ = srv.Shutdown(sctx)
+	}()
+
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	events := make(chan LifecycleEvent, 8)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, events, 20*time.Millisecond)
+	}()
+
+	// Idle window: zero lifecycle callbacks must fire without OS events.
+	time.Sleep(150 * time.Millisecond)
+	if res.closeIdleCalls.Load() != 0 || res.flushCalls.Load() != 0 {
+		t.Fatalf("expected 0 idle callbacks, got closeIdle=%d flush=%d",
+			res.closeIdleCalls.Load(), res.flushCalls.Load())
+	}
+
+	// Sleep: closes idle DNS pools without flushing cache.
+	events <- EventSleep
+	waitForCount(t, &res.closeIdleCalls, 1, "CloseIdleConnections on EventSleep")
+	if res.flushCalls.Load() != 0 {
+		t.Fatalf("OnSleep must not flush DNS cache, got %d", res.flushCalls.Load())
+	}
+
+	// Wake: closes idle DNS pools and flushes cache.
+	events <- EventWake
+	waitForCount(t, &res.closeIdleCalls, 2, "CloseIdleConnections on EventWake")
+	waitForCount(t, &res.flushCalls, 1, "FlushCache on EventWake")
+
+	// Network change: closes idle DNS pools and flushes cache.
+	events <- EventNetworkChange
+	waitForCount(t, &res.closeIdleCalls, 3, "CloseIdleConnections on EventNetworkChange")
+	waitForCount(t, &res.flushCalls, 2, "FlushCache on EventNetworkChange")
+
+	// Listener must remain open across OnSleep, OnWake, and OnNetworkChange.
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Server.Port)), time.Second)
+	if err != nil {
+		t.Fatalf("proxy listener closed unexpectedly after lifecycle events: %v", err)
+	}
+	_ = conn.Close()
+
+	stopSig <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil error on SIGTERM, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runProxyLoop did not exit on SIGTERM")
 	}
 }
