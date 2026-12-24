@@ -700,54 +700,6 @@ func (r *Rules) Snapshot() RulesSnapshot {
 	return snap
 }
 
-func (idx *ruleIndex[T]) lookupWithPattern(host string) (T, string, bool) {
-	var zero T
-	if host == "" {
-		return zero, "", false
-	}
-	if v, ok := idx.exact[host]; ok {
-		return v, host, true
-	}
-	if idx.root == nil {
-		return zero, "", false
-	}
-
-	node := idx.root
-	bestRank := len(idx.items)
-	if node.anyRank >= 0 && node.anyRank < bestRank {
-		bestRank = node.anyRank
-	}
-	if node.dotRank >= 0 && host[len(host)-1] == '.' && node.dotRank < bestRank {
-		bestRank = node.dotRank
-	}
-
-	for k := len(host) - 1; k >= 0; k-- {
-		c := host[k]
-		if node.oneChild != nil && node.oneByte == c {
-			node = node.oneChild
-		} else if node.ascii != nil && c < 128 {
-			node = node.ascii[c]
-		} else {
-			node = node.findNonASCII(c)
-		}
-		if node == nil {
-			break
-		}
-		if node.anyRank >= 0 && node.anyRank < bestRank {
-			bestRank = node.anyRank
-		}
-		if node.dotRank >= 0 && (k == 0 || host[k-1] == '.') && node.dotRank < bestRank {
-			bestRank = node.dotRank
-		}
-	}
-
-	if bestRank < len(idx.items) {
-		item := idx.items[bestRank]
-		return item.value, item.pattern, true
-	}
-	return zero, "", false
-}
-
 func layerRank(l RuleLayer) int {
 	switch l {
 	case LayerBuiltin:
