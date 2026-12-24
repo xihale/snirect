@@ -64,11 +64,33 @@ struct LogsView: View {
     @State private var query = ""
     @State private var filter: LogLevel?
     @State private var confirmClear = false
-    @State private var copied = false
+    @State private var copyTrigger = 0
+    @State private var showCopiedCheckmark = false
+    @State private var copyResetTask: Task<Void, Never>?
     @State private var filterCache = LogFilterCache()
 
     private var entries: [LogEntry] {
         filterCache.hasComputed ? filterCache.filteredEntries : vpn.logEntries
+    }
+
+    private var hasActiveFilters: Bool {
+        filter != nil || !query.isEmpty
+    }
+
+    private func makeExportText() -> String {
+        Self.exportText(
+            entries: entries,
+            allLogsText: hasActiveFilters ? "" : vpn.exportLogsText(),
+            hasActiveFilters: hasActiveFilters
+        )
+    }
+
+    static func exportText(
+        entries: [LogEntry],
+        allLogsText: String,
+        hasActiveFilters: Bool
+    ) -> String {
+        hasActiveFilters ? entries.map(\.rawLine).joined(separator: "\n") : allLogsText
     }
 
     var body: some View {
@@ -80,6 +102,16 @@ struct LogsView: View {
                         systemImage: "text.alignleft"
                     )
                         .foregroundStyle(Color.primary)
+                } description: {
+                    EmptyView()
+                } actions: {
+                    if !vpn.logEntries.isEmpty && hasActiveFilters {
+                        Button(L10n.string("logs.action.clearFilters", locale: locale)) {
+                            filter = nil
+                            query = ""
+                        }
+                        .buttonStyle(SecondaryButtonStyle())
+                    }
                 }
             } else {
                 List(entries) { entry in
@@ -106,6 +138,7 @@ struct LogsView: View {
         .onChange(of: filter) { _, newFilter in
             filterCache.update(entries: vpn.logEntries, query: query, filter: newFilter)
         }
+        .onDisappear { copyResetTask?.cancel() }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Menu {
@@ -122,21 +155,39 @@ struct LogsView: View {
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    UIPasteboard.general.string = vpn.exportLogsText()
-                    copied = true
-                } label: { Image(systemName: "doc.on.doc") }
-                    .accessibilityLabel(L10n.string("logs.a11y.copy", locale: locale))
-                    .disabled(vpn.logEntries.isEmpty)
+                    UIPasteboard.general.string = makeExportText()
+                    copyTrigger += 1
+                    showCopiedCheckmark = true
+                    copyResetTask?.cancel()
+                    copyResetTask = Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        guard !Task.isCancelled else { return }
+                        showCopiedCheckmark = false
+                    }
+                } label: {
+                    if showCopiedCheckmark {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(Theme.success)
+                    } else {
+                        Image(systemName: "doc.on.doc")
+                    }
+                }
+                    .accessibilityLabel(L10n.string(showCopiedCheckmark ? "logs.a11y.copied" : "logs.a11y.copy", locale: locale))
+                    .disabled(entries.isEmpty)
                 ShareLink(
-                    item: LogExportDocument { [vpn] in
-                        vpn.exportLogsText()
+                    item: LogExportDocument { [vpn, currentEntries = entries, isFiltered = hasActiveFilters] in
+                        Self.exportText(
+                            entries: currentEntries,
+                            allLogsText: isFiltered ? "" : vpn.exportLogsText(),
+                            hasActiveFilters: isFiltered
+                        )
                     },
                     preview: SharePreview(L10n.string("tab.logs", locale: locale))
                 ) {
                     Image(systemName: "square.and.arrow.up")
                 }
                     .accessibilityLabel(L10n.string("logs.a11y.share", locale: locale))
-                    .disabled(vpn.logEntries.isEmpty)
+                    .disabled(entries.isEmpty)
                 Button {
                     Task { await vpn.refreshStatusAndLogs() }
                 } label: { Image(systemName: "arrow.clockwise") }
@@ -157,7 +208,7 @@ struct LogsView: View {
             Button(L10n.string("logs.clear.action", locale: locale), role: .destructive) { Task { await vpn.clearLogs() } }
             Button(L10n.string("action.cancel", locale: locale), role: .cancel) {}
         }
-        .sensoryFeedback(.success, trigger: copied)
+        .sensoryFeedback(.success, trigger: copyTrigger)
     }
 
     private func row(_ entry: LogEntry) -> some View {

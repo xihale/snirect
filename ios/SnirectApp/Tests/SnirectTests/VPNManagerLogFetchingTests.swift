@@ -77,8 +77,8 @@ final class VPNManagerLogFetchingTests: XCTestCase {
                 }
                 return nil
             },
-            fallbackLogReader: { "" },
-            localClearLogsHandler: {}
+            localClearLogsHandler: {},
+            fallbackLogReader: { _ in "" }
         )
         defer { manager.setLogsVisible(false) }
 
@@ -125,8 +125,8 @@ final class VPNManagerLogFetchingTests: XCTestCase {
                     lines: []
                 ))
             },
-            fallbackLogReader: { "" },
-            localClearLogsHandler: {}
+            localClearLogsHandler: {},
+            fallbackLogReader: { _ in "" }
         )
 
         // Initial delta sets cursor to (generation: 1, nextSeq: 10).
@@ -231,10 +231,10 @@ final class VPNManagerLogFetchingTests: XCTestCase {
                 }
                 return nil
             },
-            fallbackLogReader: { "" },
             localClearLogsHandler: {
                 localClearCount.withLock { $0 += 1 }
-            }
+            },
+            fallbackLogReader: { _ in "" }
         )
 
         let inFlightRefresh = Task {
@@ -260,8 +260,8 @@ final class VPNManagerLogFetchingTests: XCTestCase {
             initialCATrustStatus: .trusted,
             autoInitialize: false,
             initialVPNStatus: .connected,
-            fallbackLogReader: { "" },
-            localClearLogsHandler: {}
+            localClearLogsHandler: {},
+            fallbackLogReader: { _ in "" }
         )
 
         manager.applyLogDelta(LogDelta(
@@ -303,8 +303,8 @@ final class VPNManagerLogFetchingTests: XCTestCase {
             initialCATrustStatus: .trusted,
             autoInitialize: false,
             initialVPNStatus: .connected,
-            fallbackLogReader: { "" },
-            localClearLogsHandler: {}
+            localClearLogsHandler: {},
+            fallbackLogReader: { _ in "" }
         )
 
         let initialLines = (1...400).map { "12:00:00 [INFO] line \($0)" }
@@ -343,8 +343,8 @@ final class VPNManagerLogFetchingTests: XCTestCase {
                 }
                 return nil
             },
-            fallbackLogReader: { "12:00:00 [WARN] disk fallback" },
-            localClearLogsHandler: {}
+            localClearLogsHandler: {},
+            fallbackLogReader: { _ in "12:00:00 [WARN] disk fallback" }
         )
 
         await legacyManager.refreshStatusAndLogs()
@@ -358,8 +358,11 @@ final class VPNManagerLogFetchingTests: XCTestCase {
             autoInitialize: false,
             initialVPNStatus: .connected,
             providerMessageSender: { _ in nil },
-            fallbackLogReader: { "12:00:02 [ERROR] disk fallback line" },
-            localClearLogsHandler: {}
+            localClearLogsHandler: {},
+            fallbackLogReader: { maxLines in
+                XCTAssertEqual(maxLines, 250)
+                return "12:00:02 [ERROR] disk fallback line"
+            }
         )
 
         await diskFallbackManager.refreshStatusAndLogs()
@@ -375,8 +378,11 @@ final class VPNManagerLogFetchingTests: XCTestCase {
                 disconnectedCommands.append(command)
                 return nil
             },
-            fallbackLogReader: { "12:00:03 [INFO] offline fallback line" },
-            localClearLogsHandler: {}
+            localClearLogsHandler: {},
+            fallbackLogReader: { maxLines in
+                XCTAssertEqual(maxLines, 250)
+                return "12:00:03 [INFO] offline fallback line"
+            }
         )
 
         await disconnectedManager.refreshStatusAndLogs()
