@@ -879,3 +879,118 @@ func TestHandleDNS_FailureReturnsServfailWithoutRetry(t *testing.T) {
 		t.Fatalf("expected 1 upstream attempt without blind retry, got %d", got)
 	}
 }
+
+func TestHandleDNS_SuppressesHTTPSAndSVCB(t *testing.T) {
+	addr, upstreamCount := startTestTCPDNSServer(t, func(req *dns.Msg) *dns.Msg {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		return resp
+	})
+
+	for _, ipv6 := range []bool{false, true} {
+		cfg := &coreconfig.Config{
+			IPv6: ipv6,
+			DNS: coreconfig.DNSConfig{
+				Nameserver: []string{"tcp://" + addr},
+			},
+			Timeout: coreconfig.TimeoutConfig{DNS: 5},
+		}
+		resolver := coredns.NewResolver(cfg, nil)
+		defer resolver.Close()
+
+		bridge := &netstackBridge{
+			cfg:      cfg,
+			resolver: resolver,
+		}
+
+		for _, qtype := range []uint16{dns.TypeHTTPS, dns.TypeSVCB} {
+			resp := queryHandleDNS(t, bridge, "quic.example.com.", qtype)
+			if resp.Rcode != dns.RcodeSuccess {
+				t.Fatalf("ipv6=%v qtype=%d: expected NOERROR, got rcode=%d", ipv6, qtype, resp.Rcode)
+			}
+			if !resp.RecursionAvailable {
+				t.Fatalf("ipv6=%v qtype=%d: expected RecursionAvailable=true", ipv6, qtype)
+			}
+			if len(resp.Answer) != 0 {
+				t.Fatalf("ipv6=%v qtype=%d: expected empty Answer, got %d records", ipv6, qtype, len(resp.Answer))
+			}
+		}
+	}
+
+	if got := upstreamCount.Load(); got != 0 {
+		t.Fatalf("expected 0 upstream exchanges for suppressed HTTPS/SVCB queries, got %d", got)
+	}
+}
+
+func TestHandleDNS_NonAAAAACacheSingleflightAndFlush(t *testing.T) {
+	addr, upstreamCount := startTestTCPDNSServer(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(25 * time.Millisecond)
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.RecursionAvailable = true
+		if len(req.Question) > 0 && req.Question[0].Qtype == dns.TypeTXT {
+			resp.Answer = append(resp.Answer, &dns.TXT{
+				Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 120},
+				Txt: []string{"cached-txt"},
+			})
+		}
+		return resp
+	})
+
+	cfg := &coreconfig.Config{
+		DNS: coreconfig.DNSConfig{
+			Nameserver: []string{"tcp://" + addr},
+		},
+		Timeout: coreconfig.TimeoutConfig{DNS: 5},
+	}
+	resolver := coredns.NewResolver(cfg, nil)
+	defer resolver.Close()
+
+	bridge := &netstackBridge{
+		cfg:      cfg,
+		resolver: resolver,
+	}
+
+	// Concurrent TXT queries coalesce via singleflight.
+	const concurrent = 6
+	var wg sync.WaitGroup
+	wg.Add(concurrent)
+	for i := 0; i < concurrent; i++ {
+		go func() {
+			defer wg.Done()
+			resp := queryHandleDNS(t, bridge, "txt-sf.example.com.", dns.TypeTXT)
+			if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+				t.Errorf("concurrent TXT reply unexpected: rcode=%d answers=%d", resp.Rcode, len(resp.Answer))
+				return
+			}
+			txt, ok := resp.Answer[0].(*dns.TXT)
+			if !ok || len(txt.Txt) != 1 || txt.Txt[0] != "cached-txt" {
+				t.Errorf("unexpected concurrent TXT record: %+v", resp.Answer[0])
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := upstreamCount.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced upstream exchange for %d concurrent TXT queries, got %d", concurrent, got)
+	}
+
+	// Repeated TXT query hits cache with 0 additional upstream exchanges.
+	resp2 := queryHandleDNS(t, bridge, "TXT-SF.EXAMPLE.COM.", dns.TypeTXT)
+	if resp2.Rcode != dns.RcodeSuccess || len(resp2.Answer) != 1 {
+		t.Fatalf("cached TXT reply unexpected: rcode=%d answers=%d", resp2.Rcode, len(resp2.Answer))
+	}
+	if got := upstreamCount.Load(); got != 1 {
+		t.Fatalf("expected 0 extra upstream exchanges on cached TXT lookup, total=%d", got)
+	}
+
+	// FlushCache clears msgCache so subsequent TXT query hits upstream again.
+	resolver.FlushCache()
+	resp3 := queryHandleDNS(t, bridge, "txt-sf.example.com.", dns.TypeTXT)
+	if resp3.Rcode != dns.RcodeSuccess || len(resp3.Answer) != 1 {
+		t.Fatalf("post-flush TXT reply unexpected: rcode=%d answers=%d", resp3.Rcode, len(resp3.Answer))
+	}
+	if got := upstreamCount.Load(); got != 2 {
+		t.Fatalf("expected 2 total upstream exchanges after FlushCache, got %d", got)
+	}
+}
