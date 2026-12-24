@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -39,9 +40,18 @@ func IsLegacyDefaultPAC(data []byte) bool {
 	return hex.EncodeToString(sum[:]) == legacyDefaultPACSHA256
 }
 
+func cloneConfig(src Config) Config {
+	src.CheckHostnameAllow = slices.Clone(src.CheckHostnameAllow)
+	src.DNS.Nameserver = slices.Clone(src.DNS.Nameserver)
+	src.DNS.BootstrapDNS = slices.Clone(src.DNS.BootstrapDNS)
+	src.Rules.UpstreamURLs = slices.Clone(src.Rules.UpstreamURLs)
+	src.Rules.Exclude = slices.Clone(src.Rules.Exclude)
+	return src
+}
+
 // LoadConfig loads configuration from a file.
 func LoadConfig(path string) (*Config, error) {
-	cfg := PreparsedDefaultConfig
+	cfg := cloneConfig(PreparsedDefaultConfig)
 
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {

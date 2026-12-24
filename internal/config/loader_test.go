@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -777,5 +778,42 @@ func TestResetConfig_CustomPathPreservesDefaultAndCustomPAC(t *testing.T) {
 	pacAfter, err := os.ReadFile(customPACPath)
 	if err != nil || string(pacAfter) != pacContent {
 		t.Fatalf("pac.custom was not preserved: got %q (err=%v)", string(pacAfter), err)
+	}
+}
+
+func TestLoadConfig_DoesNotMutatePreparsedDefaults(t *testing.T) {
+	wantUpstream := slices.Clone(PreparsedDefaultConfig.Rules.UpstreamURLs)
+	wantNameservers := slices.Clone(PreparsedDefaultConfig.DNS.Nameserver)
+	wantBootstrap := slices.Clone(PreparsedDefaultConfig.DNS.BootstrapDNS)
+
+	// Unmarshal invalid upstream_urls and custom DNS lists; go-toml reuses
+	// pre-populated slice backing arrays if LoadConfig shallow-copies defaults.
+	if _, err := LoadConfig(writeTempConfig(t, `
+[DNS]
+nameserver = ["tls://1.1.1.1"]
+bootstrap_dns = ["tls://9.9.9.9"]
+
+[rules]
+upstream_urls = ["https://:443/rules.json"]
+`)); err == nil {
+		t.Fatal("expected invalid upstream_urls to fail validation")
+	}
+
+	if !slices.Equal(PreparsedDefaultConfig.Rules.UpstreamURLs, wantUpstream) {
+		t.Fatalf("PreparsedDefaultConfig.Rules.UpstreamURLs mutated: got %v, want %v", PreparsedDefaultConfig.Rules.UpstreamURLs, wantUpstream)
+	}
+	if !slices.Equal(PreparsedDefaultConfig.DNS.Nameserver, wantNameservers) {
+		t.Fatalf("PreparsedDefaultConfig.DNS.Nameserver mutated: got %v, want %v", PreparsedDefaultConfig.DNS.Nameserver, wantNameservers)
+	}
+	if !slices.Equal(PreparsedDefaultConfig.DNS.BootstrapDNS, wantBootstrap) {
+		t.Fatalf("PreparsedDefaultConfig.DNS.BootstrapDNS mutated: got %v, want %v", PreparsedDefaultConfig.DNS.BootstrapDNS, wantBootstrap)
+	}
+
+	cfg, err := LoadConfig(writeTempConfig(t, "[server]\nport = 7654\n"))
+	if err != nil {
+		t.Fatalf("subsequent LoadConfig failed: %v", err)
+	}
+	if !slices.Equal(cfg.Rules.UpstreamURLs, wantUpstream) {
+		t.Fatalf("subsequent LoadConfig upstream_urls = %v, want %v", cfg.Rules.UpstreamURLs, wantUpstream)
 	}
 }
