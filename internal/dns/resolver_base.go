@@ -34,6 +34,10 @@ type idleConnCloser interface {
 	CloseIdleConnections()
 }
 
+type cacheFlusher interface {
+	FlushCache()
+}
+
 type dnsCacheKey struct {
 	host  string
 	qType uint16
@@ -72,7 +76,7 @@ func (e *negativeDNSError) Unwrap() error { return e.err }
 
 type Resolver struct {
 	Config  *config.Config
-	Rules   *rules.Rules
+	rules   atomic.Pointer[rules.Rules]
 	backend dnsBackend
 
 	cache      map[dnsCacheKey]*cacheEntry
@@ -132,23 +136,23 @@ func withAutoECSTransport(rt http.RoundTripper) ResolverOption {
 }
 
 // NewResolver creates a new Resolver instance based on the provided configuration.
-func NewResolver(cfg *config.Config, rules *rules.Rules, opts ...ResolverOption) *Resolver {
+func NewResolver(cfg *config.Config, ruleSet *rules.Rules, opts ...ResolverOption) *Resolver {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Resolver{
 		Config:   cfg,
-		Rules:    rules,
 		cache:    make(map[dnsCacheKey]*cacheEntry),
 		msgCache: make(map[dnsCacheKey]*msgCacheEntry),
 		ctx:      ctx,
 		cancel:   cancel,
 	}
+	r.rules.Store(ruleSet)
 
 	for _, opt := range opts {
 		opt(r)
 	}
 
 	r.initStaticECS()
-	r.backend = newBackend(cfg, rules, r.dialer)
+	r.backend = newBackend(cfg, ruleSet, r.dialer)
 
 	if cfg != nil && cfg.ECS == "auto" && !r.disableAutoECS {
 		r.autoECSWg.Add(1)
@@ -156,6 +160,24 @@ func NewResolver(cfg *config.Config, rules *rules.Rules, opts ...ResolverOption)
 	}
 
 	return r
+}
+
+// Rules returns the currently active ruleset used for host IP overrides.
+func (r *Resolver) Rules() *rules.Rules {
+	if r == nil {
+		return nil
+	}
+	return r.rules.Load()
+}
+
+// SwapRules atomically replaces the active ruleset and flushes all cached DNS
+// entries so updated host overrides take effect immediately.
+func (r *Resolver) SwapRules(newRules *rules.Rules) {
+	if r == nil {
+		return
+	}
+	r.rules.Store(newRules)
+	r.FlushCache()
 }
 
 func (r *Resolver) initAutoECS() {
@@ -252,8 +274,8 @@ func (r *Resolver) detectPublicIP(family int, services []string, wg *sync.WaitGr
 // Resolve resolves a hostname to an IP address, utilizing rules, cache, and upstreams.
 func (r *Resolver) Resolve(ctx context.Context, host string, clientIP net.IP) (string, error) {
 	target := host
-	if r.Rules != nil {
-		if v, ok := r.Rules.GetHost(host); ok && v != "" {
+	if activeRules := r.Rules(); activeRules != nil {
+		if v, ok := activeRules.GetHost(host); ok && v != "" {
 			target = v
 		}
 	}
@@ -957,10 +979,6 @@ func (r *Resolver) setCache(host, ip string, qType uint16, ttl uint32) {
 	r.putCacheEntry(dnsCacheKey{host: host, qType: qType}, ip, false, dns.RcodeSuccess, time.Duration(ttl)*time.Second)
 }
 
-func (r *Resolver) setNegativeCache(host string, qType uint16, ttl time.Duration) {
-	r.setNegativeCacheWithRcode(host, qType, ttl, dns.RcodeSuccess)
-}
-
 func (r *Resolver) setNegativeCacheWithRcode(host string, qType uint16, ttl time.Duration, rcode int) {
 	if ttl <= 0 {
 		ttl = r.negCacheTTL()
@@ -1222,6 +1240,10 @@ func (r *Resolver) FlushCache() {
 		r.systemSF.Forget(k)
 	}
 
+	if f, ok := r.backend.(cacheFlusher); ok {
+		f.FlushCache()
+	}
+
 	logger.DNS().Debug("dns cache flushed")
 }
 
@@ -1255,6 +1277,26 @@ func (r *Resolver) Close() error {
 // This is useful for forwarding raw DNS queries (e.g., from a TUN interface).
 func (r *Resolver) Backend() dnsBackend {
 	return r.backend
+}
+
+// ExchangeContext sends a raw DNS message through the configured upstream
+// backend while honoring ctx cancellation. It is intended for callers such as
+// TUN DNS forwarders that forward non-A/AAAA record types (e.g., HTTPS, SVCB,
+// TXT) with caller-scoped cancellation.
+func (r *Resolver) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, string, error) {
+	if r == nil || r.backend == nil {
+		return nil, "", errors.New("dns backend not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if cb, ok := r.backend.(dnsContextBackend); ok {
+		return cb.ExchangeContext(ctx, m)
+	}
+	return r.backend.Exchange(m)
 }
 
 // ResolveUpstreamOnly resolves host strictly through configured DNS upstreams

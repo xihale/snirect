@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"runtime"
@@ -993,4 +994,452 @@ func TestHandleDNS_NonAAAAACacheSingleflightAndFlush(t *testing.T) {
 	if got := upstreamCount.Load(); got != 2 {
 		t.Fatalf("expected 2 total upstream exchanges after FlushCache, got %d", got)
 	}
+}
+
+func TestUDP53_BoundedConcurrencySemaphore(t *testing.T) {
+	const (
+		dnsCap     = 4
+		burstCount = 24
+	)
+
+	var (
+		inFlight atomic.Int32
+		peak     atomic.Int32
+		total    atomic.Int32
+	)
+	capReached := make(chan struct{})
+	var capReachedOnce sync.Once
+	release := make(chan struct{})
+	released := false
+	releaseAll := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	t.Cleanup(releaseAll)
+
+	addr, _ := startTestTCPDNSServer(t, func(req *dns.Msg) *dns.Msg {
+		cur := inFlight.Add(1)
+		total.Add(1)
+		for {
+			prev := peak.Load()
+			if cur <= prev || peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur >= dnsCap {
+			capReachedOnce.Do(func() { close(capReached) })
+		}
+		<-release
+		inFlight.Add(-1)
+
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		if len(req.Question) > 0 {
+			q := req.Question[0]
+			resp.Answer = append(resp.Answer, &dns.TXT{
+				Hdr: dns.RR_Header{
+					Name:   q.Name,
+					Rrtype: dns.TypeTXT,
+					Class:  dns.ClassINET,
+					Ttl:    60,
+				},
+				Txt: []string{"burst-ok"},
+			})
+		}
+		return resp
+	})
+
+	cfg := &coreconfig.Config{
+		DNS: coreconfig.DNSConfig{
+			Nameserver: []string{"tcp://" + addr},
+		},
+		Timeout: coreconfig.TimeoutConfig{DNS: 5},
+	}
+	resolver := coredns.NewResolver(cfg, nil)
+	defer resolver.Close()
+
+	srv := proxy.NewProxyServer(cfg, rules.NewRules(), nil, &staticProxyResolver{})
+	b, err := newNetstackBridge(newNoopTunFile(), srv, 1500, cfg, resolver, rules.NewRules())
+	if err != nil {
+		t.Fatalf("newNetstackBridge: %v", err)
+	}
+	defer b.Close()
+
+	// Use a small deterministic cap so burst shedding is exercised cleanly.
+	b.dnsSem = make(chan struct{}, dnsCap)
+
+	srcIP := [4]byte{10, 0, 0, 1}
+	dstIP := [4]byte{8, 8, 8, 8}
+	for i := 0; i < burstCount; i++ {
+		q := new(dns.Msg)
+		q.SetQuestion(fmt.Sprintf("q%d.burst.example.", i), dns.TypeTXT)
+		wire, err := q.Pack()
+		if err != nil {
+			t.Fatalf("pack query %d: %v", i, err)
+		}
+		injectPacket(b, buildIPv4UDPPacket(srcIP, dstIP, uint16(54000+i), 53, wire))
+	}
+
+	select {
+	case <-capReached:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %d concurrent DNS queries (inFlight=%d, total=%d)", dnsCap, inFlight.Load(), total.Load())
+	}
+
+	// Give any erroneously admitted goroutines a brief chance to reach upstream.
+	time.Sleep(50 * time.Millisecond)
+
+	if got := peak.Load(); got > dnsCap {
+		t.Fatalf("peak concurrent DNS handlers = %d, want <= %d", got, dnsCap)
+	}
+	if got := total.Load(); got > dnsCap {
+		t.Fatalf("total admitted DNS queries during stalled burst = %d, want <= %d", got, dnsCap)
+	}
+	if got := len(b.dnsSem); got != dnsCap {
+		t.Fatalf("semaphore occupancy = %d, want %d", got, dnsCap)
+	}
+
+	// Release the upstream and verify all admitted queries receive answers and release slots.
+	releaseAll()
+	gotReplies := 0
+	for i := 0; i < dnsCap; i++ {
+		out := readOutboundPacket(t, b, 2*time.Second)
+		if out == nil {
+			t.Fatalf("expected %d DNS replies after release, got %d", dnsCap, gotReplies)
+		}
+		ip4 := header.IPv4(out)
+		udpHdr := header.UDP(ip4.Payload())
+		resp := new(dns.Msg)
+		if err := resp.Unpack(udpHdr.Payload()); err != nil {
+			t.Fatalf("unpack DNS reply %d: %v", i, err)
+		}
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("unexpected DNS reply %d: rcode=%d answers=%d", i, resp.Rcode, len(resp.Answer))
+		}
+		gotReplies++
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for len(b.dnsSem) != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(b.dnsSem); got != 0 {
+		t.Fatalf("semaphore slots leaked after burst completion: len=%d, want 0", got)
+	}
+
+	// Subsequent query succeeds now that semaphore slots have been released.
+	qAfter := new(dns.Msg)
+	qAfter.SetQuestion("after.burst.example.", dns.TypeTXT)
+	wireAfter, err := qAfter.Pack()
+	if err != nil {
+		t.Fatalf("pack follow-up query: %v", err)
+	}
+	injectPacket(b, buildIPv4UDPPacket(srcIP, dstIP, 55000, 53, wireAfter))
+	if out := readOutboundPacket(t, b, time.Second); out == nil {
+		t.Fatal("expected follow-up DNS reply after burst slots released, got none")
+	}
+
+	// After Close(), UDP :53 packets must be shed immediately without hitting upstream.
+	beforeCloseTotal := total.Load()
+	_ = b.Close()
+	injectPacket(b, buildIPv4UDPPacket(srcIP, dstIP, 55001, 53, wireAfter))
+	time.Sleep(30 * time.Millisecond)
+	if got := total.Load(); got != beforeCloseTotal {
+		t.Fatalf("expected no upstream queries after Close, got %d new", got-beforeCloseTotal)
+	}
+}
+
+func TestHandleDNS_CloseCancelsInFlightQueries(t *testing.T) {
+	started := make(chan uint16, 4)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	addr, _ := startTestTCPDNSServer(t, func(req *dns.Msg) *dns.Msg {
+		if len(req.Question) > 0 {
+			started <- req.Question[0].Qtype
+		}
+		<-release
+		return nil
+	})
+
+	cfg := &coreconfig.Config{
+		DNS: coreconfig.DNSConfig{
+			Nameserver: []string{"tcp://" + addr},
+		},
+		Timeout: coreconfig.TimeoutConfig{DNS: 5},
+	}
+
+	t.Run("direct_handleDNS_skips_SERVFAIL", func(t *testing.T) {
+		resolver := coredns.NewResolver(cfg, nil)
+		defer resolver.Close()
+
+		srv := proxy.NewProxyServer(cfg, rules.NewRules(), nil, &staticProxyResolver{})
+		b, err := newNetstackBridge(newNoopTunFile(), srv, 1500, cfg, resolver, rules.NewRules())
+		if err != nil {
+			t.Fatalf("newNetstackBridge: %v", err)
+		}
+		defer b.Close()
+
+		qA := new(dns.Msg)
+		qA.SetQuestion("stall-a.example.", dns.TypeA)
+		wireA, err := qA.Pack()
+		if err != nil {
+			t.Fatalf("pack A: %v", err)
+		}
+		qTXT := new(dns.Msg)
+		qTXT.SetQuestion("stall-txt.example.", dns.TypeTXT)
+		wireTXT, err := qTXT.Pack()
+		if err != nil {
+			t.Fatalf("pack TXT: %v", err)
+		}
+
+		connA := &captureDNSConn{req: wireA}
+		connTXT := &captureDNSConn{req: wireTXT}
+		doneA := make(chan struct{})
+		doneTXT := make(chan struct{})
+
+		go func() {
+			defer close(doneA)
+			b.handleDNS(connA)
+		}()
+		go func() {
+			defer close(doneTXT)
+			b.handleDNS(connTXT)
+		}()
+
+		for i := 0; i < 2; i++ {
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatalf("timed out waiting for stalled upstream query %d/2", i+1)
+			}
+		}
+
+		closeStart := time.Now()
+		_ = b.Close()
+
+		for name, ch := range map[string]chan struct{}{"A": doneA, "TXT": doneTXT} {
+			select {
+			case <-ch:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("%s handleDNS goroutine did not exit promptly after Close (waited >500ms vs 5s timeout)", name)
+			}
+		}
+		if elapsed := time.Since(closeStart); elapsed >= 500*time.Millisecond {
+			t.Fatalf("teardown took %v, want < 500ms", elapsed)
+		}
+		if len(connA.resp) != 0 {
+			t.Fatalf("expected no SERVFAIL reply for canceled A query, got %d bytes", len(connA.resp))
+		}
+		if len(connTXT.resp) != 0 {
+			t.Fatalf("expected no SERVFAIL reply for canceled TXT query, got %d bytes", len(connTXT.resp))
+		}
+	})
+
+	t.Run("udp53_forwarder_releases_semaphore_on_close", func(t *testing.T) {
+		resolver := coredns.NewResolver(cfg, nil)
+		defer resolver.Close()
+
+		srv := proxy.NewProxyServer(cfg, rules.NewRules(), nil, &staticProxyResolver{})
+		b, err := newNetstackBridge(newNoopTunFile(), srv, 1500, cfg, resolver, rules.NewRules())
+		if err != nil {
+			t.Fatalf("newNetstackBridge: %v", err)
+		}
+		defer b.Close()
+
+		srcIP := [4]byte{10, 0, 0, 1}
+		dstIP := [4]byte{8, 8, 8, 8}
+
+		qA := new(dns.Msg)
+		qA.SetQuestion("udp-stall-a.example.", dns.TypeA)
+		wireA, _ := qA.Pack()
+		qTXT := new(dns.Msg)
+		qTXT.SetQuestion("udp-stall-txt.example.", dns.TypeTXT)
+		wireTXT, _ := qTXT.Pack()
+
+		injectPacket(b, buildIPv4UDPPacket(srcIP, dstIP, 56001, 53, wireA))
+		injectPacket(b, buildIPv4UDPPacket(srcIP, dstIP, 56002, 53, wireTXT))
+
+		for i := 0; i < 2; i++ {
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatalf("timed out waiting for UDP :53 stalled query %d/2", i+1)
+			}
+		}
+		if got := len(b.dnsSem); got != 2 {
+			t.Fatalf("expected 2 held DNS semaphore slots before Close, got %d", got)
+		}
+
+		closeStart := time.Now()
+		_ = b.Close()
+
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for len(b.dnsSem) != 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := len(b.dnsSem); got != 0 {
+			t.Fatalf("DNS semaphore slots did not release promptly after Close: len=%d", got)
+		}
+		if elapsed := time.Since(closeStart); elapsed >= 500*time.Millisecond {
+			t.Fatalf("semaphore release after Close took %v, want < 500ms", elapsed)
+		}
+	})
+}
+
+func BenchmarkUDP53Burst(b *testing.B) {
+	const burstSize = 192
+
+	var (
+		gatePtr  atomic.Pointer[chan struct{}]
+		inFlight atomic.Int32
+	)
+	initGate := make(chan struct{})
+	close(initGate)
+	gatePtr.Store(&initGate)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatalf("listen tcp: %v", err)
+	}
+	b.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(raw net.Conn) {
+				dc := &dns.Conn{Conn: raw}
+				defer dc.Close()
+				for {
+					req, err := dc.ReadMsg()
+					if err != nil {
+						return
+					}
+					inFlight.Add(1)
+					g := *gatePtr.Load()
+					<-g
+					inFlight.Add(-1)
+
+					resp := new(dns.Msg)
+					resp.SetReply(req)
+					if len(req.Question) > 0 {
+						q := req.Question[0]
+						resp.Answer = append(resp.Answer, &dns.TXT{
+							Hdr: dns.RR_Header{
+								Name:   q.Name,
+								Rrtype: dns.TypeTXT,
+								Class:  dns.ClassINET,
+								Ttl:    60,
+							},
+							Txt: []string{"ok"},
+						})
+					}
+					if err := dc.WriteMsg(resp); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	srcIP := [4]byte{10, 0, 0, 1}
+	dstIP := [4]byte{8, 8, 8, 8}
+	packets := make([][]byte, burstSize)
+	for i := 0; i < burstSize; i++ {
+		q := new(dns.Msg)
+		q.SetQuestion(fmt.Sprintf("b%d.bench.example.", i), dns.TypeTXT)
+		wire, err := q.Pack()
+		if err != nil {
+			b.Fatalf("pack query %d: %v", i, err)
+		}
+		packets[i] = buildIPv4UDPPacket(srcIP, dstIP, uint16(40000+i), 53, wire)
+	}
+
+	runCase := func(b *testing.B, bounded bool) {
+		cfg := &coreconfig.Config{
+			DNS: coreconfig.DNSConfig{
+				Nameserver: []string{"tcp://" + ln.Addr().String()},
+			},
+			Timeout: coreconfig.TimeoutConfig{DNS: 5},
+		}
+		resolver := coredns.NewResolver(cfg, nil)
+		defer resolver.Close()
+
+		srv := proxy.NewProxyServer(cfg, rules.NewRules(), nil, &staticProxyResolver{})
+		bridge, err := newNetstackBridge(newNoopTunFile(), srv, 1500, cfg, resolver, rules.NewRules())
+		if err != nil {
+			b.Fatalf("newNetstackBridge: %v", err)
+		}
+		defer bridge.Close()
+
+		expectedInFlight := int32(dnsMaxConcurrent)
+		if !bounded {
+			bridge.dnsSem = nil
+			expectedInFlight = burstSize
+		}
+
+		// Drain outbound packets asynchronously so gVisor channel endpoint never fills.
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			for {
+				pkt := bridge.ep.ReadContext(bridge.ctx)
+				if pkt == nil {
+					return
+				}
+				pkt.DecRef()
+			}
+		}()
+		defer func() {
+			_ = bridge.Close()
+			<-drainDone
+		}()
+
+		var maxDeltaG int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			gate := make(chan struct{})
+			gatePtr.Store(&gate)
+			baseG := runtime.NumGoroutine()
+			b.StartTimer()
+
+			for _, raw := range packets {
+				injectPacket(bridge, raw)
+			}
+
+			deadline := time.Now().Add(200 * time.Millisecond)
+			for inFlight.Load() < expectedInFlight && time.Now().Before(deadline) {
+				if d := runtime.NumGoroutine() - baseG; d > maxDeltaG {
+					maxDeltaG = d
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if d := runtime.NumGoroutine() - baseG; d > maxDeltaG {
+				maxDeltaG = d
+			}
+
+			b.StopTimer()
+			close(gate)
+			waitDeadline := time.Now().Add(2 * time.Second)
+			for (inFlight.Load() > 0 || len(bridge.dnsSem) > 0) && time.Now().Before(waitDeadline) {
+				time.Sleep(time.Millisecond)
+			}
+			b.StartTimer()
+		}
+		b.ReportMetric(float64(maxDeltaG), "peak-goroutines")
+	}
+
+	b.Run("unbounded_before", func(b *testing.B) {
+		runCase(b, false)
+	})
+	b.Run("bounded_after", func(b *testing.B) {
+		runCase(b, true)
+	})
 }

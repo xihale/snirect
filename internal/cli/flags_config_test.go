@@ -29,6 +29,7 @@ func resetCLIState(t *testing.T) {
 	origDoctorExport := doctorExport
 	origDoctorOutput := doctorOutput
 	origDoctorTimeout := doctorTimeout
+	origConfigResetYes := configResetYes
 
 	t.Cleanup(func() {
 		setProxy = origSetProxy
@@ -43,6 +44,7 @@ func resetCLIState(t *testing.T) {
 		doctorExport = origDoctorExport
 		doctorOutput = origDoctorOutput
 		doctorTimeout = origDoctorTimeout
+		configResetYes = origConfigResetYes
 
 		rootCmd.SetArgs(nil)
 		rootCmd.SetOut(os.Stdout)
@@ -322,7 +324,7 @@ func TestConfigFlag_ResetTargetsCustomPathOnly(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	rootCmd.SetOut(&out)
 	rootCmd.SetErr(&errBuf)
-	rootCmd.SetArgs([]string{"config", "reset", "-c", customCfgPath})
+	rootCmd.SetArgs([]string{"config", "reset", "--yes", "-c", customCfgPath})
 
 	if err := rootCmd.Execute(); err != nil {
 		t.Fatalf("config reset -c <custom> failed: %v", err)

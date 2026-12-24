@@ -15,61 +15,24 @@ public struct PortValidationResult: Equatable, Sendable {
     }
 }
 
-public struct DNSValidationResult: Equatable, Sendable {
+public struct StringValidationResult: Equatable, Sendable {
     public let isValid: Bool
     public let normalized: String?
     public let errorMessage: String?
 
-    public static func valid(_ normalized: String) -> DNSValidationResult {
-        DNSValidationResult(isValid: true, normalized: normalized, errorMessage: nil)
+    public static func valid(_ normalized: String) -> StringValidationResult {
+        StringValidationResult(isValid: true, normalized: normalized, errorMessage: nil)
     }
 
-    public static func invalid(_ message: String) -> DNSValidationResult {
-        DNSValidationResult(isValid: false, normalized: nil, errorMessage: message)
-    }
-}
-
-public struct BypassDomainValidationResult: Equatable, Sendable {
-    public let isValid: Bool
-    public let normalized: String?
-    public let errorMessage: String?
-
-    public static func valid(_ normalized: String) -> BypassDomainValidationResult {
-        BypassDomainValidationResult(isValid: true, normalized: normalized, errorMessage: nil)
-    }
-
-    public static func invalid(_ message: String) -> BypassDomainValidationResult {
-        BypassDomainValidationResult(isValid: false, normalized: nil, errorMessage: message)
+    public static func invalid(_ message: String) -> StringValidationResult {
+        StringValidationResult(isValid: false, normalized: nil, errorMessage: message)
     }
 }
 
-public struct SSIDValidationResult: Equatable, Sendable {
-    public let isValid: Bool
-    public let normalized: String?
-    public let errorMessage: String?
-
-    public static func valid(_ normalized: String) -> SSIDValidationResult {
-        SSIDValidationResult(isValid: true, normalized: normalized, errorMessage: nil)
-    }
-
-    public static func invalid(_ message: String) -> SSIDValidationResult {
-        SSIDValidationResult(isValid: false, normalized: nil, errorMessage: message)
-    }
-}
-
-public struct RuleFieldValidationResult: Equatable, Sendable {
-    public let isValid: Bool
-    public let normalized: String?
-    public let errorMessage: String?
-
-    public static func valid(_ normalized: String) -> RuleFieldValidationResult {
-        RuleFieldValidationResult(isValid: true, normalized: normalized, errorMessage: nil)
-    }
-
-    public static func invalid(_ message: String) -> RuleFieldValidationResult {
-        RuleFieldValidationResult(isValid: false, normalized: nil, errorMessage: message)
-    }
-}
+public typealias DNSValidationResult = StringValidationResult
+public typealias BypassDomainValidationResult = StringValidationResult
+public typealias SSIDValidationResult = StringValidationResult
+public typealias RuleFieldValidationResult = StringValidationResult
 
 public enum SettingsValidator {
     public static func dnsFormatHint(locale: Locale) -> String {

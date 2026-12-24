@@ -10,6 +10,13 @@
     <string name="action_view_logs">查看日志</string>
     <string name="action_dismiss_error">关闭错误提示</string>
 
+    <!-- VPN 通知 -->
+    <string name="notification_channel_vpn">VPN 服务</string>
+    <string name="notification_vpn_active">VPN 正在运行</string>
+    <string name="notification_vpn_paused">VPN 已暂停</string>
+    <string name="action_pause">暂停</string>
+    <string name="action_resume">恢复</string>
+
     <!-- Main Screen -->
     <string name="action_connect">连接</string>
     <string name="action_disconnect">断开</string>
@@ -42,6 +49,7 @@
     <string name="toast_export_failed">导出失败: %1$s</string>
     <string name="toast_boot_auto_start_blocked">开机自启已拦截：请先安装 CA 证书</string>
     <string name="toast_vpn_permission_denied">需要 VPN 权限才能激活</string>
+    <string name="toast_no_browser_found">未找到可打开此链接的浏览器应用</string>
     <string name="toast_error">错误: %1$s</string>
 
     <!-- Settings -->
@@ -51,6 +59,7 @@
     <string name="group_security_startup">安全与启动</string>
     <string name="group_high_risk">高危设置</string>
     <string name="group_dns_configuration">DNS 配置</string>
+    <string name="group_troubleshooting">故障排查</string>
     <string name="setting_mtu">MTU 大小</string>
     <string name="setting_check_hostname">检查主机名</string>
     <string name="setting_check_hostname_desc">验证 SSL 证书合法性</string>
@@ -167,6 +176,7 @@
     <string name="action_clear_logs">清空日志</string>
     <string name="search_logs_placeholder">搜索日志...</string>
     <string name="search_apps_placeholder">搜索应用...</string>
+    <string name="action_clear_search">清除搜索</string>
     <string name="share_logs_chooser">分享日志</string>
     <string name="tab_all">全部</string>
     <string name="tab_info">信息</string>
@@ -259,6 +269,34 @@
     <string name="diag_export_desc">生成已脱敏的诊断报告，包含版本信息、配置摘要、CA 信任状态、DNS 延迟与脱敏日志。</string>
     <string name="diag_export_share">导出并分享诊断报告</string>
     <string name="diag_exporting">正在生成报告…</string>
+    <string name="diag_export_subject">Snirect 诊断报告</string>
+    <string name="diag_export_failed">导出诊断报告失败</string>
+    <string name="diag_host_test_failed">域名连通性测试失败</string>
+    <string name="diag_dns_probe_failed">DNS 上游测速失败</string>
+    <string name="diag_result_pass">通过 (%1$d ms)</string>
+    <string name="diag_result_fail">失败 (%1$d ms)</string>
+    <string name="diag_stage_skipped">已跳过</string>
+    <string name="diag_duration_ms">%1$d ms</string>
+    <string name="diag_stage_rules">规则匹配</string>
+    <string name="diag_stage_dns">DNS 解析</string>
+    <string name="diag_stage_tls">TLS 握手</string>
+    <string name="diag_stage_cert">证书验证</string>
+    <string name="diag_category_dns_timeout">DNS 超时</string>
+    <string name="diag_category_dns_error">DNS 错误</string>
+    <string name="diag_category_sinkhole_ip">污染 IP</string>
+    <string name="diag_category_tcp_timeout">TCP 连接超时</string>
+    <string name="diag_category_tcp_refused">TCP 连接被拒绝</string>
+    <string name="diag_category_tcp_reset">TCP 连接被重置</string>
+    <string name="diag_category_tcp_error">TCP 错误</string>
+    <string name="diag_category_tls_timeout">TLS 握手超时</string>
+    <string name="diag_category_tls_handshake_abort">TLS 握手中断</string>
+    <string name="diag_category_tls_error">TLS 错误</string>
+    <string name="diag_category_cert_expired">证书已过期</string>
+    <string name="diag_category_cert_untrusted">证书不受信任</string>
+    <string name="diag_category_cert_mismatch">证书主机名不匹配</string>
+    <string name="diag_category_cert_missing">缺少证书</string>
+    <string name="diag_category_cert_error">证书错误</string>
+    <string name="diag_category_invalid_input">输入无效</string>
 
     <!-- 分流批量操作、冲突徽章与手动排除选择器 -->
     <string name="action_select_all">全选</string>
@@ -272,6 +310,7 @@
     <string name="home_status_uptime">运行时长</string>
     <string name="home_status_filter_mode">应用过滤</string>
     <string name="home_filter_summary_whitelist">白名单（%1$d 个应用）</string>
+    <string name="home_filter_summary_whitelist_fallback">白名单（0 个应用 → 全局）</string>
     <string name="home_filter_summary_blacklist">黑名单（%1$d 个应用）</string>
     <string name="home_filter_auto_excluded_suffix"> · %1$d 个已自动排除</string>
 
