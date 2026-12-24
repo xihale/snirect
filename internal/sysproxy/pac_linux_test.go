@@ -96,11 +96,14 @@ func TestLinuxKDE_Plasma6AndPlasma5_SetStatusClear(t *testing.T) {
 			if !IsSystemProxySet() {
 				t.Fatal("expected proxy enabled after SetPAC")
 			}
+			if st := SystemProxyStatus(); !st.Enabled || st.Mode != ProxyModePAC {
+				t.Fatalf("SystemProxyStatus() = %+v, want {Enabled:true Mode:pac}", st)
+			}
 			if err := ClearPAC(); err != nil {
 				t.Fatalf("ClearPAC failed: %v", err)
 			}
-			if IsSystemProxySet() {
-				t.Fatal("expected proxy disabled after ClearPAC")
+			if st := SystemProxyStatus(); st.Enabled || st.Mode != ProxyModeNone {
+				t.Fatalf("SystemProxyStatus() after clear = %+v, want {Enabled:false Mode:none}", st)
 			}
 		})
 	}
@@ -165,6 +168,9 @@ func TestLinuxGlobalProxy_GNOME_SetStatusClearAndGuardrail(t *testing.T) {
 	}
 	if !IsSystemProxySet() {
 		t.Fatal("expected proxy enabled after SetGlobalProxy")
+	}
+	if st := SystemProxyStatus(); !st.Enabled || st.Mode != ProxyModeGlobal {
+		t.Fatalf("SystemProxyStatus() = %+v, want {Enabled:true Mode:global}", st)
 	}
 	if err := ClearGlobalProxy(); err != nil {
 		t.Fatalf("ClearGlobalProxy failed: %v", err)
@@ -231,6 +237,9 @@ func TestLinuxGlobalProxy_KDE_SetStatusClearAndGuardrail(t *testing.T) {
 	}
 	if !IsSystemProxySet() {
 		t.Fatal("expected proxy enabled after SetGlobalProxy")
+	}
+	if st := SystemProxyStatus(); !st.Enabled || st.Mode != ProxyModeGlobal {
+		t.Fatalf("SystemProxyStatus() = %+v, want {Enabled:true Mode:global}", st)
 	}
 	if err := ClearGlobalProxy(); err != nil {
 		t.Fatalf("ClearGlobalProxy failed: %v", err)

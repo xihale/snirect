@@ -14,16 +14,17 @@ import (
 )
 
 var (
-	setSystemPAC      = sysproxy.SetPAC
-	clearSystemPAC    = sysproxy.ClearPAC
-	setSystemGlobal   = sysproxy.SetGlobalProxy
-	clearSystemGlobal = sysproxy.ClearGlobalProxy
-	isSystemProxySet  = sysproxy.IsSystemProxySet
-	probeProxyPortFn  = probeProxyPort
+	setSystemPAC        = sysproxy.SetPAC
+	clearSystemPAC      = sysproxy.ClearPAC
+	setSystemGlobal     = sysproxy.SetGlobalProxy
+	clearSystemGlobal   = sysproxy.ClearGlobalProxy
+	systemProxyStatusFn = sysproxy.SystemProxyStatus
+	probeProxyPortFn    = probeProxyPort
 
-	proxyOnModeFlag string
-	proxyEnvUnset   bool
-	proxyEnvShell   string
+	proxyOnModeFlag  string
+	proxyOnForceFlag bool
+	proxyEnvUnset    bool
+	proxyEnvShell    string
 )
 
 var proxyEnvVars = []string{
@@ -58,6 +59,25 @@ var proxyOnCmd = &cobra.Command{
 		}
 
 		switch mode {
+		case config.ProxyModePAC, config.ProxyModeGlobal:
+			if !proxyOnForceFlag {
+				probe := probeProxyPortFn(port)
+				if probe.err != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: unable to verify listener on port %d (%s); proceeding\n", port, probe.err)
+				} else if !probe.occupied {
+					return fmt.Errorf("Snirect is not listening on port %d; refusing to enable system proxy to avoid breaking traffic (start Snirect with `snirect run` or pass `--force` to override)", port)
+				} else if probe.owner != "" && !looksLikeSnirect(probe.owner) {
+					return fmt.Errorf("port %d is in use by %q, not snirect; refusing to enable system proxy (stop the conflicting process, change server.port, or pass `--force` to override)", port, probe.owner)
+				}
+			}
+		case config.ProxyModeNone:
+			fmt.Fprintln(cmd.OutOrStdout(), "System proxy mode is none; nothing enabled")
+			return nil
+		default:
+			return fmt.Errorf("invalid proxy mode %q: must be one of \"pac\", \"global\", \"none\"", mode)
+		}
+
+		switch mode {
 		case config.ProxyModePAC:
 			url := pacURL("127.0.0.1", port)
 			if err := setSystemPAC(url); err != nil {
@@ -70,9 +90,6 @@ var proxyOnCmd = &cobra.Command{
 				return fmt.Errorf("failed to enable global system proxy: %w", err)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "System global proxy enabled: 127.0.0.1:%d\n", port)
-			return nil
-		case config.ProxyModeNone:
-			fmt.Fprintln(cmd.OutOrStdout(), "System proxy mode is none; nothing enabled")
 			return nil
 		default:
 			return fmt.Errorf("invalid proxy mode %q: must be one of \"pac\", \"global\", \"none\"", mode)
@@ -118,10 +135,21 @@ var proxyStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show system proxy status",
 	Run: func(cmd *cobra.Command, args []string) {
-		if isSystemProxySet() {
-			fmt.Fprintln(cmd.OutOrStdout(), "System proxy: enabled")
+		st := systemProxyStatusFn()
+		if st.Enabled {
+			if st.Mode != "" && st.Mode != sysproxy.ProxyModeNone {
+				fmt.Fprintf(cmd.OutOrStdout(), "System proxy: enabled (%s)\n", st.Mode)
+			} else {
+				fmt.Fprintln(cmd.OutOrStdout(), "System proxy: enabled")
+			}
 		} else {
 			fmt.Fprintln(cmd.OutOrStdout(), "System proxy: disabled")
+		}
+
+		if cfg, _, err := loadAppConfigFn(); err == nil && cfg != nil && cfg.Server.Upstream.Enabled() {
+			if redacted := cfg.Server.Upstream.RedactedURL(); redacted != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "Upstream proxy: %s\n", redacted)
+			}
 		}
 	},
 }
@@ -250,6 +278,7 @@ func formatProxyEnv(shell, addr string, unset bool) (string, error) {
 
 func init() {
 	proxyOnCmd.Flags().StringVarP(&proxyOnModeFlag, "mode", "m", "", "Proxy mode: pac, global, or none (default: from config)")
+	proxyOnCmd.Flags().BoolVar(&proxyOnForceFlag, "force", false, "Enable system proxy even if Snirect is not listening on the configured port")
 	proxyEnvCmd.Flags().BoolVar(&proxyEnvUnset, "unset", false, "Print commands to unset proxy environment variables")
 	proxyEnvCmd.Flags().StringVar(&proxyEnvShell, "shell", "", "Target shell format (sh, bash, zsh, fish, pwsh, powershell, cmd)")
 

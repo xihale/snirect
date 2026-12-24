@@ -1,15 +1,23 @@
 package cli
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
+)
+
+var (
+	configResetYes       bool
+	isInteractiveInputFn = isTerminalReader
+	configResetNowFn     = time.Now
 )
 
 var configCmd = &cobra.Command{
@@ -50,19 +58,78 @@ var configPathCmd = &cobra.Command{
 var configResetCmd = &cobra.Command{
 	Use:   "reset",
 	Short: "Reset configuration to defaults",
-	Long:  "Reset config.toml to default values. PAC scripts are generated dynamically from built-in rules unless a custom override (pac.custom) exists; custom PAC overrides, certificates, and rules are preserved.",
+	Long:  "Reset config.toml to default values after saving a timestamped backup. PAC scripts are generated dynamically from built-in rules unless a custom override (pac.custom) exists; custom PAC overrides, certificates, and rules are preserved.",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		appDir, err := config.EnsureConfig(true)
+		out := cmd.OutOrStdout()
+
+		appDir, err := config.GetAppDataDir()
 		if err != nil {
 			return fmt.Errorf("reset failed: %w", err)
 		}
-		fmt.Printf("Configuration reset to defaults: %s\n", appDir)
+		cfgPath := filepath.Join(appDir, "config.toml")
+
+		if !configResetYes {
+			if !isInteractiveInputFn(cmd.InOrStdin()) {
+				return fmt.Errorf("refusing to reset %s in non-interactive mode without --yes", cfgPath)
+			}
+			fmt.Fprintf(out, "Reset %s to defaults? A timestamped backup will be saved first. [y/N]: ", cfgPath)
+			reader := bufio.NewReader(cmd.InOrStdin())
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil && len(line) == 0 {
+				fmt.Fprintln(out, "Configuration reset canceled.")
+				return nil
+			}
+			answer := strings.ToLower(strings.TrimSpace(line))
+			if answer != "y" && answer != "yes" {
+				fmt.Fprintln(out, "Configuration reset canceled.")
+				return nil
+			}
+		}
+
+		if backupPath, backedUp, err := backupConfigFile(cfgPath, configResetNowFn()); err != nil {
+			return fmt.Errorf("failed to back up existing config before reset: %w", err)
+		} else if backedUp {
+			fmt.Fprintf(out, "Backed up existing config to: %s\n", backupPath)
+		}
+
+		appDir, err = config.EnsureConfig(true)
+		if err != nil {
+			return fmt.Errorf("reset failed: %w", err)
+		}
+		fmt.Fprintf(out, "Configuration reset to defaults: %s\n", appDir)
 		customPAC := config.CustomPACPath(appDir)
 		if _, err := os.Stat(customPAC); err == nil {
-			fmt.Printf("Custom PAC override preserved: %s\n", customPAC)
+			fmt.Fprintf(out, "Custom PAC override preserved: %s\n", customPAC)
 		}
 		return nil
 	},
+}
+
+func backupConfigFile(cfgPath string, now time.Time) (string, bool, error) {
+	data, err := os.ReadFile(cfgPath)
+	if os.IsNotExist(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+
+	stamp := now.Format("20060102-150405")
+	backupPath := cfgPath + ".bak." + stamp
+	if _, err := os.Stat(backupPath); err == nil {
+		for i := 1; ; i++ {
+			candidate := fmt.Sprintf("%s.%d", backupPath, i)
+			if _, statErr := os.Stat(candidate); os.IsNotExist(statErr) {
+				backupPath = candidate
+				break
+			}
+		}
+	}
+
+	if err := os.WriteFile(backupPath, data, 0o600); err != nil {
+		return "", false, err
+	}
+	return backupPath, true, nil
 }
 
 func printConfig(cfg *config.Config) {
@@ -102,5 +169,6 @@ func printConfig(cfg *config.Config) {
 }
 
 func init() {
+	configResetCmd.Flags().BoolVarP(&configResetYes, "yes", "y", false, "Skip confirmation prompt")
 	configCmd.AddCommand(configShowCmd, configPathCmd, configResetCmd)
 }

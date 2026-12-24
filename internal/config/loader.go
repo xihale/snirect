@@ -127,6 +127,29 @@ func normalizeLegacyTOML(data []byte) ([]byte, error) {
 // rely on the zero-tolerant default branches in CheckHostnamePolicy and
 // the resolver.
 func validate(cfg *Config) error {
+	if cfg.Server.Port < 1 || cfg.Server.Port > 65535 {
+		return fmt.Errorf("server.port: %d is out of range (must be between 1 and 65535)", cfg.Server.Port)
+	}
+
+	switch cfg.CAInstall {
+	case "", "auto", "always", "never":
+	default:
+		return fmt.Errorf("ca_install: %q is not one of \"auto\", \"always\", \"never\"", cfg.CAInstall)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.Log.Level)) {
+	case "", "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("log.loglevel: %q is not one of \"debug\", \"info\", \"warn\", \"error\"", cfg.Log.Level)
+	}
+
+	if cfg.Timeout.Dial < 0 {
+		return fmt.Errorf("timeout.dial: %d must not be negative", cfg.Timeout.Dial)
+	}
+	if cfg.Timeout.DNS < 0 {
+		return fmt.Errorf("timeout.dns: %d must not be negative", cfg.Timeout.DNS)
+	}
+
 	switch cfg.Preference.Mode {
 	case "", IPPreferenceStandard, IPPreferenceIPv6, IPPreferenceIPv4:
 	default:
