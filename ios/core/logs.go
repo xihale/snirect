@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xihale/snirect/internal/logger"
+	"github.com/xihale/snirect/internal/mobilebridge"
 )
 
 const (
@@ -390,7 +391,7 @@ func (s *logSink) getLogsSince(afterSeq uint64, maxLines int) string {
 	}
 	s.mu.Unlock()
 
-	return mustMarshalJSON(resp)
+	return mobilebridge.MarshalJSON(resp)
 }
 
 func (s *logSink) reset() {

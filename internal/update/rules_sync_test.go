@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -127,5 +128,39 @@ func TestRuleSyncClient_EnforcesMaxPayloadSize(t *testing.T) {
 
 	if _, _, _, err := c.Fetch(context.Background(), []string{"https://big.test/rules.json"}); err == nil {
 		t.Fatal("expected payload size limit error")
+	}
+}
+
+func TestRuleSyncClient_EmitsProgressOnFallback(t *testing.T) {
+	var progress bytes.Buffer
+	c := NewRuleSyncClient(nil, nil)
+	c.Progress = &progress
+	c.Do = func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == "https://primary.test/rules.json" {
+			return nil, errors.New("dial timeout")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`[[["ok.example"], "", "1.2.3.4"]]`)),
+		}, nil
+	}
+
+	urls := []string{"https://primary.test/rules.json", "https://mirror.test/rules.json"}
+	_, _, src, err := c.Fetch(context.Background(), urls)
+	if err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+	if src != "https://mirror.test/rules.json" {
+		t.Fatalf("src = %q, want mirror", src)
+	}
+	got := progress.String()
+	for _, want := range []string{
+		"trying https://primary.test/rules.json (1/2)...",
+		"failed https://primary.test/rules.json: dial timeout",
+		"trying https://mirror.test/rules.json (2/2)...",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("progress output missing %q:\n%s", want, got)
+		}
 	}
 }

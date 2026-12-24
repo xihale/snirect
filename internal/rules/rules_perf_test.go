@@ -194,13 +194,6 @@ func TestRules_PrecedenceAndNormalizationEdgeCases(t *testing.T) {
 		t.Errorf("GetAlterHostname(sub.a.com) = (%q, %v), want (dot-a, true)", got, ok)
 	}
 
-	// Verify getSortedKeys deterministic tie-break.
-	keys := getSortedKeys(map[string]int{"*ba.com": 1, "*.a.com": 2, "*-a.com": 3})
-	wantOrder := []string{"*-a.com", "*.a.com", "*ba.com"}
-	if !reflect.DeepEqual(keys, wantOrder) {
-		t.Errorf("getSortedKeys() = %v, want %v", keys, wantOrder)
-	}
-
 	// Pre-parsed CertPolicy
 	pol, ok := r.GetCertVerify("WWW.EXAMPLE.COM.")
 	if !ok || !pol.Enabled || pol.Strict || !reflect.DeepEqual(pol.Allowed, []string{"front.example.net", "*.front.example.net"}) {

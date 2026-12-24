@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -20,6 +21,9 @@ import (
 
 // Package-level seams for deterministic unit tests.
 var (
+	serviceStatusFn   = service.Status
+	getAppDataDirFn   = config.GetAppDataDir
+	loadConfigFn      = config.LoadConfig
 	fetchProxyStatsFn = fetchProxyStats
 	statusHTTPTimeout = 1 * time.Second
 )
@@ -46,21 +50,23 @@ func init() {
 // statusView is the normalized shape gatherStatus produces and
 // renderStatus consumes. There is exactly one renderer for one data source.
 type statusView struct {
-	appDir       string
-	configPath   string
-	cfg          *config.Config
-	configPort   int    // 0 = unknown
-	configErr    string // non-empty = config failed to load
-	portOccupied bool   // a process is listening on configPort
-	portOwner    string // process name owning configPort (best-effort)
-	portErr      string // non-empty when the port probe itself failed
-	stats        *proxy.Stats
-	trustReport  sysproxy.TrustReport
-	systemProxy  bool
-	svcRunning   bool
-	svcInstalled bool
-	svcDetail    string
-	logFile      string
+	appDir          string
+	configPath      string
+	cfg             *config.Config
+	configPort      int    // 0 = unknown
+	configErr       string // non-empty = config failed to load
+	portOccupied    bool   // a process is listening on configPort
+	portOwner       string // process name owning configPort (best-effort)
+	portErr         string // non-empty when the port probe itself failed
+	stats           *proxy.Stats
+	trustReport     sysproxy.TrustReport
+	systemProxy     bool
+	systemProxyMode sysproxy.ProxyMode
+	upstreamProxy   string
+	svcRunning      bool
+	svcInstalled    bool
+	svcDetail       string
+	logFile         string
 }
 
 // printStatus shows the snirect status. There is no longer a live daemon HTTP
@@ -77,46 +83,106 @@ func printStatus() {
 // gatherStatus reads config/cert/proxy/service from disk and platform tools,
 // then probes the configured proxy port to infer runtime proxy health.
 func gatherStatus() statusView {
-	appDir, err := config.GetAppDataDir()
+	appDir, err := getAppDataDirFn()
 	if err != nil {
 		appDir = "unknown"
 	}
 	cfgPath := resolveConfigPath(appDir)
-	cfg, cfgErr := config.LoadConfig(cfgPath)
+	cfg, cfgErr := loadConfigFn(cfgPath)
+	return gatherStatusWithConfig(appDir, cfgPath, cfg, cfgErr)
+}
 
+// gatherStatusWithConfig runs trust, system-proxy, service, and port probes
+// concurrently using an already-loaded config so callers such as runDoctorCmd
+// do not parse config.toml twice.
+func gatherStatusWithConfig(appDir, cfgPath string, cfg *config.Config, cfgErr error) statusView {
 	v := statusView{
 		appDir:     appDir,
 		configPath: cfgPath,
 	}
 	if cfgErr != nil {
 		v.configErr = cfgErr.Error()
-	} else {
+	} else if cfg != nil {
 		v.cfg = cfg
 		v.configPort = cfg.Server.Port
 		v.logFile = cfg.Log.File
-	}
-
-	cp := filepath.Join(appDir, "certs", "root.crt")
-	v.trustReport = inspectTrustFn(cp)
-
-	v.systemProxy = sysproxy.IsSystemProxySet()
-	v.svcInstalled, v.svcRunning, v.svcDetail = service.Status()
-
-	// Query the loopback runtime stats endpoint first; fall back to the OS port
-	// probe when the daemon is not running or returns a non-200 response.
-	if v.configPort > 0 {
-		if stats, err := fetchProxyStatsFn(v.configPort); err == nil && stats != nil {
-			v.stats = stats
-			v.portOccupied = true
-			v.portOwner = "snirect"
-			return v
+		if cfg.Server.Upstream.Enabled() {
+			v.upstreamProxy = cfg.Server.Upstream.RedactedURL()
 		}
 	}
 
-	p := probeProxyPortFn(v.configPort)
-	v.portOccupied = p.occupied
-	v.portOwner = p.owner
-	v.portErr = p.err
+	cp := filepath.Join(appDir, "certs", "root.crt")
+
+	var (
+		trustReport     sysproxy.TrustReport
+		systemProxy     bool
+		systemProxyMode sysproxy.ProxyMode
+		svcInstalled    bool
+		svcRunning      bool
+		svcDetail       string
+		portRes         portProbe
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(4)
+
+	go func() {
+		defer wg.Done()
+		trustReport = inspectTrustFn(cp)
+	}()
+
+	go func() {
+		defer wg.Done()
+		st := systemProxyStatusFn()
+		systemProxy = st.Enabled
+		systemProxyMode = st.Mode
+	}()
+
+	go func() {
+		defer wg.Done()
+		svcInstalled, svcRunning, svcDetail = serviceStatusFn()
+	}()
+
+	// Query the loopback runtime stats endpoint concurrently with the OS
+	// probes; fall back to the OS port probe when the daemon is not running or
+	// returns a non-200 response.
+	var stats *proxy.Stats
+	var probeWg sync.WaitGroup
+	go func() {
+		defer wg.Done()
+		if v.configPort > 0 {
+			if s, err := fetchProxyStatsFn(v.configPort); err == nil && s != nil {
+				stats = s
+			}
+		}
+		if stats != nil {
+			return
+		}
+		probeWg.Add(1)
+		go func() {
+			defer probeWg.Done()
+			portRes = probeProxyPortFn(v.configPort)
+		}()
+	}()
+
+	wg.Wait()
+	probeWg.Wait()
+
+	v.trustReport = trustReport
+	v.systemProxy = systemProxy
+	v.systemProxyMode = systemProxyMode
+	v.svcInstalled = svcInstalled
+	v.svcRunning = svcRunning
+	v.svcDetail = svcDetail
+	if stats != nil {
+		v.stats = stats
+		v.portOccupied = true
+		v.portOwner = "snirect"
+	} else {
+		v.portOccupied = portRes.occupied
+		v.portOwner = portRes.owner
+		v.portErr = portRes.err
+	}
 	return v
 }
 
@@ -244,9 +310,16 @@ func renderStatusTo(w io.Writer, v statusView) {
 
 	header("Proxy")
 	if v.systemProxy {
-		fmt.Fprintf(w, "  System:    %senabled%s\n", c(color.Green), c(color.Reset))
+		if v.systemProxyMode != "" && v.systemProxyMode != sysproxy.ProxyModeNone {
+			fmt.Fprintf(w, "  System:    %senabled%s (%s)\n", c(color.Green), c(color.Reset), v.systemProxyMode)
+		} else {
+			fmt.Fprintf(w, "  System:    %senabled%s\n", c(color.Green), c(color.Reset))
+		}
 	} else {
 		fmt.Fprintf(w, "  System:    %snot set%s  → snirect proxy on\n", c(color.Red), c(color.Reset))
+	}
+	if v.upstreamProxy != "" {
+		fmt.Fprintf(w, "  Upstream:  %s\n", v.upstreamProxy)
 	}
 
 	header("Service")

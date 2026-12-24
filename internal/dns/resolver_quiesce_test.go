@@ -83,7 +83,7 @@ func TestResolver_FlushCache_ClearsPositiveNegativeAutoECSAndForgetsSingleflight
 
 	// Seed positive, negative, system, and auto-ECS entries.
 	r.setCache("pos.example.com", "203.0.113.10", miekgdns.TypeA, 300)
-	r.setNegativeCache("neg.example.com", miekgdns.TypeA, time.Minute)
+	r.setNegativeCacheWithRcode("neg.example.com", miekgdns.TypeA, time.Minute, miekgdns.RcodeSuccess)
 	r.setCache("sys.example.com", "203.0.113.20", 0, 300)
 	_, net4, _ := net.ParseCIDR("198.51.100.0/24")
 	_, net6, _ := net.ParseCIDR("2001:db8::/48")

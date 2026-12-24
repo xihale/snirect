@@ -30,6 +30,16 @@ enum Theme {
     static let cardRadius: CGFloat = 14
 }
 
+extension CATrustStatus {
+    var statusColor: Color {
+        switch self {
+        case .trusted: return Theme.success
+        case .untrusted, .notGenerated: return Theme.warning
+        case .unknown: return Theme.secondary
+        }
+    }
+}
+
 extension UIColor {
     convenience init(hex: UInt32) {
         self.init(
