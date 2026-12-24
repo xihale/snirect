@@ -1,15 +1,20 @@
 package cli
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/service"
 	"github.com/xihale/snirect/internal/sysproxy"
 )
@@ -20,6 +25,8 @@ var (
 	serviceStatusFn    = service.Status
 	getAppDataDirFn    = config.GetAppDataDir
 	loadConfigFn       = config.LoadConfig
+	fetchProxyStatsFn  = fetchProxyStats
+	statusHTTPTimeout  = 1 * time.Second
 )
 
 var statusCmd = &cobra.Command{
@@ -52,6 +59,7 @@ type statusView struct {
 	portOccupied bool   // a process is listening on configPort
 	portOwner    string // process name owning configPort (best-effort)
 	portErr      string // non-empty when the port probe itself failed
+	stats        *proxy.Stats
 	trustReport  sysproxy.TrustReport
 	systemProxy  bool
 	svcRunning   bool
@@ -128,25 +136,76 @@ func gatherStatusWithConfig(appDir, cfgPath string, cfg *config.Config, cfgErr e
 		svcInstalled, svcRunning, svcDetail = serviceStatusFn()
 	}()
 
-	// Port probe — the replacement for the deleted daemon control API. We only
-	// have a real answer for the HTTP-proxy listener; TUN mode (no TCP port)
-	// leaves this inconclusive.
+	// Query the loopback runtime stats endpoint concurrently with the OS
+	// probes; fall back to the OS port probe when the daemon is not running or
+	// returns a non-200 response.
+	var stats *proxy.Stats
+	var probeWg sync.WaitGroup
 	go func() {
 		defer wg.Done()
-		portRes = probeProxyPortFn(v.configPort)
+		if v.configPort > 0 {
+			if s, err := fetchProxyStatsFn(v.configPort); err == nil && s != nil {
+				stats = s
+			}
+		}
+		if stats != nil {
+			return
+		}
+		probeWg.Add(1)
+		go func() {
+			defer probeWg.Done()
+			portRes = probeProxyPortFn(v.configPort)
+		}()
 	}()
 
 	wg.Wait()
+	probeWg.Wait()
 
 	v.trustReport = trustReport
 	v.systemProxy = systemProxy
 	v.svcInstalled = svcInstalled
 	v.svcRunning = svcRunning
 	v.svcDetail = svcDetail
-	v.portOccupied = portRes.occupied
-	v.portOwner = portRes.owner
-	v.portErr = portRes.err
+	if stats != nil {
+		v.stats = stats
+		v.portOccupied = true
+		v.portOwner = "snirect"
+	} else {
+		v.portOccupied = portRes.occupied
+		v.portOwner = portRes.owner
+		v.portErr = portRes.err
+	}
 	return v
+}
+
+// fetchProxyStats queries the local proxy's loopback status endpoint with a
+// short timeout and Proxy explicitly disabled so system proxy env vars cannot
+// cause a redirect loop.
+func fetchProxyStats(port int) (*proxy.Stats, error) {
+	if port <= 0 {
+		return nil, errors.New("no proxy port configured")
+	}
+	tr := &http.Transport{Proxy: nil}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout:   statusHTTPTimeout,
+		Transport: tr,
+	}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/_snirect/status", port))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status endpoint returned HTTP %d", resp.StatusCode)
+	}
+	var stats proxy.Stats
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&stats); err != nil {
+		return nil, err
+	}
+	return &stats, nil
 }
 
 // renderStatus is the single printer for a statusView.
@@ -175,6 +234,12 @@ func renderStatusTo(w io.Writer, v statusView) {
 
 	header("Daemon")
 	switch {
+	case v.stats != nil:
+		fmt.Fprintf(w, "  Port:      %s%d in use by snirect%s  (proxy running)\n", c(color.Green), v.configPort, c(color.Reset))
+		fmt.Fprintf(w, "  Uptime:    %s\n", formatUptime(v.stats.UptimeSeconds))
+		fmt.Fprintf(w, "  Conns:     %d active\n", v.stats.ActiveConns)
+		fmt.Fprintf(w, "  Hits:      %d MITM, %d passthrough\n", v.stats.MITMHits, v.stats.PassthroughHits)
+		fmt.Fprintf(w, "  Traffic:   %s sent, %s received\n", formatBytes(v.stats.BytesSent), formatBytes(v.stats.BytesReceived))
 	case v.portErr != "":
 		// Probe failed (no port configured, or lsof/netstat unavailable).
 		fmt.Fprintf(w, "  Port:      %s%s%s\n", c(color.Gray), v.portErr, c(color.Reset))
@@ -261,6 +326,40 @@ func renderStatusTo(w io.Writer, v statusView) {
 	fmt.Fprintln(w, "  Enable proxy:    snirect proxy on")
 	fmt.Fprintf(w, "  Logs:            %s\n", logHint(v.logFile, v.appDir))
 	fmt.Fprintln(w, "────────────────────────────────────────────")
+}
+
+func formatUptime(seconds int64) string {
+	if seconds < 0 {
+		seconds = 0
+	}
+	d := seconds / 86400
+	h := (seconds % 86400) / 3600
+	m := (seconds % 3600) / 60
+	s := seconds % 60
+	switch {
+	case d > 0:
+		return fmt.Sprintf("%dd %dh %dm", d, h, m)
+	case h > 0:
+		return fmt.Sprintf("%dh %dm %ds", h, m, s)
+	case m > 0:
+		return fmt.Sprintf("%dm %ds", m, s)
+	default:
+		return fmt.Sprintf("%ds", s)
+	}
+}
+
+func formatBytes(b uint64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := uint64(unit), 0
+	for n := b / unit; n >= unit && exp < 3; n /= unit {
+		div *= unit
+		exp++
+	}
+	units := [...]string{"KiB", "MiB", "GiB", "TiB"}
+	return fmt.Sprintf("%.1f %s", float64(b)/float64(div), units[exp])
 }
 
 func logHint(logFile, appDir string) string {

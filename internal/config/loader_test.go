@@ -252,6 +252,57 @@ auto_update = true
 	}
 }
 
+func TestLoadConfig_RejectsNonHTTPSUpstreamURLs(t *testing.T) {
+	cases := []struct {
+		name    string
+		toml    string
+		wantSub string
+	}{
+		{
+			name:    "cleartext http",
+			toml:    "[rules]\nupstream_urls = [\"http://example.com/Cealing-Host.json\"]\n",
+			wantSub: "must use https scheme",
+		},
+		{
+			name:    "mixed https and http",
+			toml:    "[rules]\nupstream_urls = [\"https://ok.example/rules.json\", \"http://bad.example/rules.json\"]\n",
+			wantSub: "rules.upstream_urls[1]",
+		},
+		{
+			name:    "ftp scheme",
+			toml:    "[rules]\nupstream_urls = [\"ftp://example.com/rules.json\"]\n",
+			wantSub: "must use https scheme",
+		},
+		{
+			name:    "missing scheme",
+			toml:    "[rules]\nupstream_urls = [\"example.com/rules.json\"]\n",
+			wantSub: "must use https scheme",
+		},
+		{
+			name:    "missing host",
+			toml:    "[rules]\nupstream_urls = [\"https:///rules.json\"]\n",
+			wantSub: "must include a host",
+		},
+		{
+			name:    "port without host",
+			toml:    "[rules]\nupstream_urls = [\"https://:443/rules.json\"]\n",
+			wantSub: "must include a host",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadConfig(writeTempConfig(t, tc.toml))
+			if err == nil {
+				t.Fatalf("LoadConfig() succeeded, want error containing %q", tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("LoadConfig() error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
 func TestDefaultServiceLogPathFor(t *testing.T) {
 	homeFn := func() (string, error) { return "/Users/tester", nil }
 

@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.util.AppLogger
@@ -52,9 +53,7 @@ class BootReceiver : BroadcastReceiver() {
                     val vpnIntent = Intent(context, SnirectVpnService::class.java).apply {
                         action = SnirectVpnService.ACTION_START
                     }
-                    // A running broadcast receiver keeps the app active, so a
-                    // plain startService is permitted here.
-                    context.startService(vpnIntent)
+                    ContextCompat.startForegroundService(context, vpnIntent)
                 } else {
                     AppLogger.i("BootReceiver: Auto-start on boot is disabled")
                 }
