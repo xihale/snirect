@@ -16,6 +16,7 @@ import (
 	"github.com/xihale/snirect/internal/dns"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/proxy"
+	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/sysproxy"
 
 	"github.com/spf13/cobra"
@@ -24,9 +25,10 @@ import (
 // ProxyEnv holds a bootstrapped proxy ready to run, shared by the bare
 // `snirect` entrypoint via RunProxy. The owner calls Cleanup when done.
 type ProxyEnv struct {
-	Cfg     *config.Config
-	AppDir  string
-	certMgr *cert.CertificateManager
+	Cfg        *config.Config
+	AppDir     string
+	ConfigPath string
+	certMgr    *cert.CertificateManager
 	// resolver is the shared resolver behind both the proxy and the upstream
 	// client; closed in Cleanup.
 	resolver *dns.Resolver
@@ -94,6 +96,57 @@ type proxyServer interface {
 	Shutdown(ctx context.Context) error
 	OnWake()
 	OnNetworkChange()
+	OnReload()
+	SwapRules(*rules.Rules)
+}
+
+func (env *ProxyEnv) watchedRulePaths(cfg *config.Config) []string {
+	if cfg == nil {
+		cfg = env.Cfg
+	}
+	opts := resolveRulesOptions(cfg, env.AppDir)
+	paths := make([]string, 0, 3)
+	if env.ConfigPath != "" {
+		paths = append(paths, env.ConfigPath)
+	}
+	if opts.UpstreamCachePath != "" {
+		paths = append(paths, opts.UpstreamCachePath)
+	}
+	if opts.CustomFilePath != "" {
+		paths = append(paths, opts.CustomFilePath)
+	}
+	return paths
+}
+
+// ReloadRules re-reads config.toml (when present) and layered rules, then
+// atomically swaps them into the running proxy and resolver. On any parse or
+// validation error, the previous active ruleset is preserved and the error is
+// logged and returned.
+func (env *ProxyEnv) ReloadRules() ([]string, error) {
+	cfg := env.Cfg
+	if env.ConfigPath != "" {
+		loadedCfg, err := config.LoadConfig(env.ConfigPath)
+		if err != nil {
+			logger.Control().Warn("failed to reload config; keeping previous active ruleset", "path", env.ConfigPath, "error", err)
+			return nil, err
+		}
+		cfg = loadedCfg
+	}
+
+	newRules, err := loadActiveRules(cfg, env.AppDir)
+	if err != nil {
+		logger.Control().Warn("failed to reload rules; keeping previous active ruleset", "error", err)
+		return nil, err
+	}
+
+	env.Server.SwapRules(newRules)
+	snap := newRules.Snapshot()
+	logger.Control().Info("reloaded active rules",
+		"hosts", len(snap.Hosts),
+		"alter_hostname", len(snap.AlterHostname),
+		"exclude", len(snap.Exclude),
+	)
+	return env.watchedRulePaths(cfg), nil
 }
 
 const (
@@ -165,7 +218,14 @@ func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
 	resolver := dns.NewResolver(cfg, r)
 	srv := proxy.NewProxyServer(cfg, r, cm, resolver)
 
-	return &ProxyEnv{Cfg: cfg, AppDir: appDir, certMgr: cm, resolver: resolver, Server: srv}, nil
+	return &ProxyEnv{
+		Cfg:        cfg,
+		AppDir:     appDir,
+		ConfigPath: resolveConfigPath(appDir),
+		certMgr:    cm,
+		resolver:   resolver,
+		Server:     srv,
+	}, nil
 }
 
 // RunProxy is the entrypoint for the bare `snirect` command. It bootstraps
@@ -208,7 +268,20 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 	wakeTicker := time.NewTicker(wakeCheckInterval)
 	defer wakeTicker.Stop()
 
-	runErr := runProxyLoop(env.Server, proxyErr, sig, reloadSig, wakeTicker.C, wakeCheckInterval, wakeJumpThreshold, time.Now)
+	watcher, watchErr := newRuleFileWatcher(env.watchedRulePaths(env.Cfg), defaultRuleWatchDebounce)
+	if watchErr != nil {
+		logger.Control().Warn("failed to start rule file watcher; automatic hot-reload disabled", "error", watchErr)
+	} else {
+		defer func() { _ = watcher.Close() }()
+	}
+
+	onReload := func() {
+		if updatedPaths, err := env.ReloadRules(); err == nil && watcher != nil {
+			watcher.UpdatePaths(updatedPaths)
+		}
+	}
+
+	runErr := runProxyLoop(env.Server, proxyErr, sig, reloadSig, watcher.Events(), onReload, wakeTicker.C, wakeCheckInterval, wakeJumpThreshold, time.Now)
 
 	// Centralized teardown. Shutdown is a safe no-op on an already-stopped server.
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -222,6 +295,8 @@ func runProxyLoop(
 	proxyErr <-chan error,
 	stopSig <-chan os.Signal,
 	reloadSig <-chan os.Signal,
+	fileReload <-chan struct{},
+	onReload func(),
 	wakeTick <-chan time.Time,
 	expectedInterval time.Duration,
 	jumpThreshold time.Duration,
@@ -236,9 +311,17 @@ func runProxyLoop(
 			logger.Control().Info("shutting down")
 			return nil
 		case <-reloadSig:
-			logger.Control().Info("received SIGHUP, resetting DNS pools and in-flight dials")
-			srv.OnNetworkChange()
+			logger.Control().Info("received SIGHUP, reloading rules and resetting DNS pools")
+			if onReload != nil {
+				onReload()
+			}
+			srv.OnReload()
 			lastTick = nowFn()
+		case <-fileReload:
+			logger.Control().Info("detected rule or config file change, reloading rules")
+			if onReload != nil {
+				onReload()
+			}
 		case now := <-wakeTick:
 			if detectWakeJump(lastTick, now, expectedInterval, jumpThreshold) {
 				logger.Control().Info("detected system wake clock jump, resetting DNS pools and in-flight dials")

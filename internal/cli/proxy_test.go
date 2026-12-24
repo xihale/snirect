@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/sysproxy"
 )
 
 func TestProxyOnCmd_PropagatesErrorAndPrintsOnlyOnSuccess(t *testing.T) {
@@ -20,11 +21,19 @@ func TestProxyOnCmd_PropagatesErrorAndPrintsOnlyOnSuccess(t *testing.T) {
 
 	origConfigFile := configFile
 	origSetPAC := setSystemPAC
+	origProbe := probeProxyPortFn
+	origForce := proxyOnForceFlag
 	t.Cleanup(func() {
 		configFile = origConfigFile
 		setSystemPAC = origSetPAC
+		probeProxyPortFn = origProbe
+		proxyOnForceFlag = origForce
 	})
 	configFile = cfgPath
+	proxyOnForceFlag = false
+	probeProxyPortFn = func(int) portProbe {
+		return portProbe{occupied: true, owner: "snirect"}
+	}
 
 	t.Run("failure returns error without printing success", func(t *testing.T) {
 		setSystemPAC = func(string) error {
@@ -186,16 +195,24 @@ func TestProxyOnCmd_GlobalModeAndPortOverride(t *testing.T) {
 	origConfigFile := configFile
 	origPortFlag := portFlag
 	origModeFlag := proxyOnModeFlag
+	origForceFlag := proxyOnForceFlag
 	origSetGlobal := setSystemGlobal
+	origProbe := probeProxyPortFn
 	t.Cleanup(func() {
 		configFile = origConfigFile
 		portFlag = origPortFlag
 		proxyOnModeFlag = origModeFlag
+		proxyOnForceFlag = origForceFlag
 		setSystemGlobal = origSetGlobal
+		probeProxyPortFn = origProbe
 	})
 	configFile = cfgPath
 	portFlag = 19090
 	proxyOnModeFlag = "global"
+	proxyOnForceFlag = false
+	probeProxyPortFn = func(int) portProbe {
+		return portProbe{occupied: true, owner: "snirect"}
+	}
 
 	var gotHost string
 	var gotPort int
@@ -444,6 +461,192 @@ func TestProxyEnvCmd_AllShellsAndPortProbe(t *testing.T) {
 		cmd := &cobra.Command{}
 		if err := proxyEnvCmd.RunE(cmd, nil); err == nil {
 			t.Fatal("expected error for unsupported shell")
+		}
+	})
+}
+
+func TestProxyOnCmd_PortProbeGuardAndForce(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[server]\nport = 18081\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	origConfigFile := configFile
+	origPortFlag := portFlag
+	origModeFlag := proxyOnModeFlag
+	origForceFlag := proxyOnForceFlag
+	origSetPAC := setSystemPAC
+	origSetGlobal := setSystemGlobal
+	origProbe := probeProxyPortFn
+	t.Cleanup(func() {
+		configFile = origConfigFile
+		portFlag = origPortFlag
+		proxyOnModeFlag = origModeFlag
+		proxyOnForceFlag = origForceFlag
+		setSystemPAC = origSetPAC
+		setSystemGlobal = origSetGlobal
+		probeProxyPortFn = origProbe
+	})
+
+	configFile = cfgPath
+	portFlag = 0
+
+	t.Run("blocks PAC when port is not listening", func(t *testing.T) {
+		proxyOnModeFlag = "pac"
+		proxyOnForceFlag = false
+		called := false
+		setSystemPAC = func(string) error { called = true; return nil }
+		probeProxyPortFn = func(int) portProbe { return portProbe{occupied: false} }
+
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+
+		err := proxyOnCmd.RunE(cmd, nil)
+		if err == nil {
+			t.Fatal("expected error when port is not listening")
+		}
+		if called {
+			t.Fatal("SetPAC must not be called when port is closed")
+		}
+		for _, want := range []string{"18081", "snirect run", "--force"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("blocks global when port is owned by another process", func(t *testing.T) {
+		proxyOnModeFlag = "global"
+		proxyOnForceFlag = false
+		called := false
+		setSystemGlobal = func(string, int) error { called = true; return nil }
+		probeProxyPortFn = func(int) portProbe { return portProbe{occupied: true, owner: "nginx"} }
+
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+
+		err := proxyOnCmd.RunE(cmd, nil)
+		if err == nil {
+			t.Fatal("expected error when port is owned by nginx")
+		}
+		if called {
+			t.Fatal("SetGlobalProxy must not be called when foreign process owns port")
+		}
+		for _, want := range []string{"nginx", "--force"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("allows enabling with --force even when port is closed", func(t *testing.T) {
+		proxyOnModeFlag = "pac"
+		proxyOnForceFlag = true
+		called := false
+		setSystemPAC = func(string) error { called = true; return nil }
+		probeProxyPortFn = func(int) portProbe { return portProbe{occupied: false} }
+
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+
+		if err := proxyOnCmd.RunE(cmd, nil); err != nil {
+			t.Fatalf("unexpected error with --force: %v", err)
+		}
+		if !called {
+			t.Fatal("expected SetPAC to be called when --force is set")
+		}
+	})
+}
+
+func TestProxyStatusAndRenderStatus_ShowsModeAndRedactedUpstream(t *testing.T) {
+	origStatusFn := systemProxyStatusFn
+	origLoadCfg := loadAppConfigFn
+	t.Cleanup(func() {
+		systemProxyStatusFn = origStatusFn
+		loadAppConfigFn = origLoadCfg
+	})
+
+	cfgWithUpstream := &config.Config{
+		Server: config.ServerConfig{
+			Port: 7654,
+			Upstream: config.UpstreamConfig{
+				URL: "http://alice:supersecret@127.0.0.1:8080",
+			},
+		},
+	}
+
+	tests := []struct {
+		name         string
+		status       sysproxy.ProxyStatus
+		cfg          *config.Config
+		wantSubstr   []string
+		forbidSubstr []string
+	}{
+		{
+			name:         "pac mode with redacted upstream",
+			status:       sysproxy.ProxyStatus{Enabled: true, Mode: sysproxy.ProxyModePAC},
+			cfg:          cfgWithUpstream,
+			wantSubstr:   []string{"System proxy: enabled (pac)", "Upstream proxy: http://***@127.0.0.1:8080"},
+			forbidSubstr: []string{"alice", "supersecret"},
+		},
+		{
+			name:       "global mode without upstream",
+			status:     sysproxy.ProxyStatus{Enabled: true, Mode: sysproxy.ProxyModeGlobal},
+			cfg:        &config.Config{},
+			wantSubstr: []string{"System proxy: enabled (global)"},
+		},
+		{
+			name:       "disabled mode",
+			status:     sysproxy.ProxyStatus{Enabled: false, Mode: sysproxy.ProxyModeNone},
+			cfg:        &config.Config{},
+			wantSubstr: []string{"System proxy: disabled"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			systemProxyStatusFn = func() sysproxy.ProxyStatus { return tc.status }
+			loadAppConfigFn = func() (*config.Config, string, error) { return tc.cfg, "", nil }
+
+			var out bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&out)
+			proxyStatusCmd.Run(cmd, nil)
+
+			got := out.String()
+			for _, w := range tc.wantSubstr {
+				if !strings.Contains(got, w) {
+					t.Fatalf("proxy status output missing %q:\n%s", w, got)
+				}
+			}
+			for _, f := range tc.forbidSubstr {
+				if strings.Contains(got, f) {
+					t.Fatalf("proxy status output leaked %q:\n%s", f, got)
+				}
+			}
+		})
+	}
+
+	t.Run("renderStatusTo displays proxy mode and redacted upstream", func(t *testing.T) {
+		var out bytes.Buffer
+		renderStatusTo(&out, statusView{
+			appDir:          "/tmp/snirect",
+			configPort:      7654,
+			systemProxy:     true,
+			systemProxyMode: sysproxy.ProxyModeGlobal,
+			upstreamProxy:   cfgWithUpstream.Server.Upstream.RedactedURL(),
+		})
+		got := out.String()
+		for _, want := range []string{"enabled", "(global)", "Upstream:", "http://***@127.0.0.1:8080"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("renderStatusTo missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "supersecret") || strings.Contains(got, "alice") {
+			t.Fatalf("renderStatusTo leaked credentials:\n%s", got)
 		}
 	})
 }

@@ -59,7 +59,7 @@ func isCertInstalled(certPath string) bool {
 	return err == nil
 }
 
-func uninstallCertPlatform(certPath string) error {
+func uninstallCertPlatform() error {
 	logger.System().Info("trying to uninstall certificate")
 
 	cmd := exec.Command("certutil", "-user", "-delstore", "Root", "Snirect Root CA")

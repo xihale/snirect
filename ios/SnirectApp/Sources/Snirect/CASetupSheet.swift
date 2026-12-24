@@ -15,14 +15,34 @@ struct CASetupSheet: View {
                     header
 
                     if vpn.caTrustStatus == .trusted {
-                        trustedBanner
+                        noticeBanner(
+                            systemImage: "checkmark.seal.fill",
+                            tint: Theme.success,
+                            titleKey: "caSetup.trusted.title",
+                            subtitleKey: isBlockedConnect ? "caSetup.trusted.subtitleBlocked" : "caSetup.trusted.subtitle"
+                        )
                     } else if isBlockedConnect {
-                        blockedConnectNotice
+                        noticeBanner(
+                            systemImage: "exclamationmark.triangle.fill",
+                            tint: Theme.warning,
+                            titleKey: "caSetup.blocked.title",
+                            subtitleKey: "caSetup.blocked.subtitle"
+                        )
                     }
 
                     step1Card
-                    step2Card
-                    step3Card
+                    guidedStepCard(
+                        titleKey: "caSetup.step2.title",
+                        prefixKey: "caSetup.step2.prefix",
+                        pathKey: "caSetup.step2.path",
+                        suffixKey: "caSetup.step2.suffix"
+                    )
+                    guidedStepCard(
+                        titleKey: "caSetup.step3.title",
+                        prefixKey: "caSetup.step3.prefix",
+                        pathKey: "caSetup.step3.path",
+                        suffixKey: "caSetup.step3.suffix"
+                    )
                     CATroubleshootingFAQSection()
                 }
                 .padding(.horizontal, 16)
@@ -84,18 +104,10 @@ struct CASetupSheet: View {
                     .font(.caption.weight(.semibold))
             }
         }
-        .foregroundStyle(statusPillForeground)
+        .foregroundStyle(vpn.caTrustStatus.statusColor)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .background(statusPillBackground, in: Capsule())
-    }
-
-    private var statusPillForeground: Color {
-        switch vpn.caTrustStatus {
-        case .trusted: return Theme.success
-        case .untrusted, .notGenerated: return Theme.warning
-        case .unknown: return Theme.secondary
-        }
     }
 
     private var statusPillBackground: Color {
@@ -106,23 +118,25 @@ struct CASetupSheet: View {
         }
     }
 
-    // MARK: - Trusted Confirmation
+    // MARK: - Notice Banners
 
-    private var trustedBanner: some View {
+    private func noticeBanner(
+        systemImage: String,
+        tint: Color,
+        titleKey: String,
+        subtitleKey: String
+    ) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "checkmark.seal.fill")
+            Image(systemName: systemImage)
                 .font(.title3)
-                .foregroundStyle(Theme.success)
+                .foregroundStyle(tint)
                 .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(L10n.string("caSetup.trusted.title", locale: locale))
+                Text(L10n.string(titleKey, locale: locale))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.primary)
-                Text(L10n.string(
-                    isBlockedConnect ? "caSetup.trusted.subtitleBlocked" : "caSetup.trusted.subtitle",
-                    locale: locale
-                ))
+                Text(L10n.string(subtitleKey, locale: locale))
                     .font(.footnote)
                     .foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -133,33 +147,7 @@ struct CASetupSheet: View {
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(Theme.success.opacity(0.4), lineWidth: 1)
-        )
-    }
-
-    private var blockedConnectNotice: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.title3)
-                .foregroundStyle(Theme.warning)
-                .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L10n.string("caSetup.blocked.title", locale: locale))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.primary)
-                Text(L10n.string("caSetup.blocked.subtitle", locale: locale))
-                    .font(.footnote)
-                    .foregroundStyle(Theme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(14)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .strokeBorder(Theme.warning.opacity(0.4), lineWidth: 1)
+                .strokeBorder(tint.opacity(0.4), lineWidth: 1)
         )
     }
 
@@ -243,52 +231,30 @@ struct CASetupSheet: View {
         }
     }
 
-    private var step2Card: some View {
-        stepCard {
+    private func guidedStepCard(
+        titleKey: String,
+        prefixKey: String,
+        pathKey: String,
+        suffixKey: String
+    ) -> some View {
+        let prefix = Text(L10n.string(prefixKey, locale: locale))
+        let path: Text = Text(L10n.string(pathKey, locale: locale))
+            .fontWeight(.semibold)
+            .foregroundStyle(Color.primary)
+        let suffix = Text(L10n.string(suffixKey, locale: locale))
+
+        return stepCard {
             VStack(alignment: .leading, spacing: 8) {
-                Text(L10n.string("caSetup.step2.title", locale: locale))
+                Text(L10n.string(titleKey, locale: locale))
                     .font(.headline)
                     .foregroundStyle(Color.primary)
 
-                step2Description
+                (prefix + path + suffix)
                     .font(.subheadline)
                     .foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-    }
-
-    private var step2Description: Text {
-        let prefix = Text(L10n.string("caSetup.step2.prefix", locale: locale))
-        let path: Text = Text(L10n.string("caSetup.step2.path", locale: locale))
-            .fontWeight(.semibold)
-            .foregroundStyle(Color.primary)
-        let suffix = Text(L10n.string("caSetup.step2.suffix", locale: locale))
-        return prefix + path + suffix
-    }
-
-    private var step3Card: some View {
-        stepCard {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(L10n.string("caSetup.step3.title", locale: locale))
-                    .font(.headline)
-                    .foregroundStyle(Color.primary)
-
-                step3Description
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var step3Description: Text {
-        let prefix = Text(L10n.string("caSetup.step3.prefix", locale: locale))
-        let path: Text = Text(L10n.string("caSetup.step3.path", locale: locale))
-            .fontWeight(.semibold)
-            .foregroundStyle(Color.primary)
-        let suffix = Text(L10n.string("caSetup.step3.suffix", locale: locale))
-        return prefix + path + suffix
     }
 
     private func stepCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {

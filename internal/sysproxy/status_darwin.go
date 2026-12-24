@@ -2,29 +2,38 @@ package sysproxy
 
 import (
 	"os/exec"
+	"strings"
 )
 
-func isSystemProxySet() bool {
+func systemProxyStatus() ProxyStatus {
 	if !HasTool("networksetup") {
-		return false
+		return ProxyStatus{Mode: ProxyModeNone}
 	}
-	interfaces, err := getNetworkInterfaces()
+	services, err := exec.Command("networksetup", "-listallnetworkservices").Output()
 	if err != nil {
-		return false
+		return ProxyStatus{Mode: ProxyModeNone}
 	}
-	for _, iface := range interfaces {
-		out, err := exec.Command("networksetup", "-getautoproxyurl", iface).Output()
-		if err == nil && IsMacOSAutoProxyEnabled(string(out)) {
-			return true
+	for _, line := range strings.Split(string(services), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "*") || strings.Contains(line, "An asterisk") {
+			continue
 		}
-		out, err = exec.Command("networksetup", "-getwebproxy", iface).Output()
-		if err == nil && IsMacOSGlobalProxyEnabled(string(out)) {
-			return true
+		var autoOut, webOut, secureOut string
+		if out, err := exec.Command("networksetup", "-getautoproxyurl", line).Output(); err == nil {
+			autoOut = string(out)
 		}
-		out, err = exec.Command("networksetup", "-getsecurewebproxy", iface).Output()
-		if err == nil && IsMacOSGlobalProxyEnabled(string(out)) {
-			return true
+		if mode := ParseMacOSProxyMode(autoOut, "", ""); mode != ProxyModeNone {
+			return ProxyStatus{Enabled: true, Mode: mode}
+		}
+		if out, err := exec.Command("networksetup", "-getwebproxy", line).Output(); err == nil {
+			webOut = string(out)
+		}
+		if out, err := exec.Command("networksetup", "-getsecurewebproxy", line).Output(); err == nil {
+			secureOut = string(out)
+		}
+		if mode := ParseMacOSProxyMode("", webOut, secureOut); mode != ProxyModeNone {
+			return ProxyStatus{Enabled: true, Mode: mode}
 		}
 	}
-	return false
+	return ProxyStatus{Mode: ProxyModeNone}
 }

@@ -105,6 +105,69 @@ func TestStatusParsers_GlobalAndPAC(t *testing.T) {
 	})
 }
 
+func TestParseProxyModes_AllPlatforms(t *testing.T) {
+	t.Run("GNOME", func(t *testing.T) {
+		if got := ParseGnomeProxyMode("'auto'\n"); got != ProxyModePAC {
+			t.Fatalf("ParseGnomeProxyMode(auto) = %q, want %q", got, ProxyModePAC)
+		}
+		if got := ParseGnomeProxyMode("'manual'\n"); got != ProxyModeGlobal {
+			t.Fatalf("ParseGnomeProxyMode(manual) = %q, want %q", got, ProxyModeGlobal)
+		}
+		if got := ParseGnomeProxyMode("'none'\n"); got != ProxyModeNone {
+			t.Fatalf("ParseGnomeProxyMode(none) = %q, want %q", got, ProxyModeNone)
+		}
+	})
+
+	t.Run("KDE", func(t *testing.T) {
+		if got := ParseKDEProxyMode("2\n"); got != ProxyModePAC {
+			t.Fatalf("ParseKDEProxyMode(2) = %q, want %q", got, ProxyModePAC)
+		}
+		if got := ParseKDEProxyMode("1\n"); got != ProxyModeGlobal {
+			t.Fatalf("ParseKDEProxyMode(1) = %q, want %q", got, ProxyModeGlobal)
+		}
+		if got := ParseKDEProxyMode("0\n"); got != ProxyModeNone {
+			t.Fatalf("ParseKDEProxyMode(0) = %q, want %q", got, ProxyModeNone)
+		}
+	})
+
+	t.Run("macOS", func(t *testing.T) {
+		pacOn := "URL: http://127.0.0.1:7654/pac/?t=1\nEnabled: Yes\n"
+		pacOff := "URL: http://127.0.0.1:7654/pac/?t=1\nEnabled: No\n"
+		webOn := "Enabled: Yes\nServer: 127.0.0.1\nPort: 7654\n"
+		webOff := "Enabled: No\nServer: 127.0.0.1\nPort: 7654\n"
+
+		if got := ParseMacOSProxyMode(pacOn, webOff, webOff); got != ProxyModePAC {
+			t.Fatalf("ParseMacOSProxyMode(pac) = %q, want %q", got, ProxyModePAC)
+		}
+		if got := ParseMacOSProxyMode(pacOff, webOn, webOff); got != ProxyModeGlobal {
+			t.Fatalf("ParseMacOSProxyMode(global http) = %q, want %q", got, ProxyModeGlobal)
+		}
+		if got := ParseMacOSProxyMode(pacOff, webOff, webOn); got != ProxyModeGlobal {
+			t.Fatalf("ParseMacOSProxyMode(global https) = %q, want %q", got, ProxyModeGlobal)
+		}
+		if got := ParseMacOSProxyMode(pacOff, webOff, webOff); got != ProxyModeNone {
+			t.Fatalf("ParseMacOSProxyMode(none) = %q, want %q", got, ProxyModeNone)
+		}
+	})
+
+	t.Run("Windows", func(t *testing.T) {
+		autoOn := "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    AutoConfigURL    REG_SZ    http://127.0.0.1:7654/pac/?t=1\r\n"
+		enableOn := "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x1\r\n"
+		enableOff := "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x0\r\n"
+		serverSet := "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyServer    REG_SZ    127.0.0.1:7654\r\n"
+
+		if got := ParseWindowsProxyMode(autoOn, enableOff, ""); got != ProxyModePAC {
+			t.Fatalf("ParseWindowsProxyMode(pac) = %q, want %q", got, ProxyModePAC)
+		}
+		if got := ParseWindowsProxyMode("", enableOn, serverSet); got != ProxyModeGlobal {
+			t.Fatalf("ParseWindowsProxyMode(global) = %q, want %q", got, ProxyModeGlobal)
+		}
+		if got := ParseWindowsProxyMode("", enableOff, serverSet); got != ProxyModeNone {
+			t.Fatalf("ParseWindowsProxyMode(none) = %q, want %q", got, ProxyModeNone)
+		}
+	})
+}
+
 func TestGlobalProxyCommandGeneration(t *testing.T) {
 	t.Run("GNOME set and clear", func(t *testing.T) {
 		wantSet := [][]string{
