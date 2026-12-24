@@ -45,6 +45,8 @@ func init() {
 // renderStatus consumes. There is exactly one renderer for one data source.
 type statusView struct {
 	appDir       string
+	configPath   string
+	cfg          *config.Config
 	configPort   int    // 0 = unknown
 	configErr    string // non-empty = config failed to load
 	portOccupied bool   // a process is listening on configPort
@@ -76,18 +78,23 @@ func gatherStatus() statusView {
 	if err != nil {
 		appDir = "unknown"
 	}
-	cfg, cfgErr := loadConfigFn(filepath.Join(appDir, "config.toml"))
-	return gatherStatusWithConfig(appDir, cfg, cfgErr)
+	cfgPath := resolveConfigPath(appDir)
+	cfg, cfgErr := loadConfigFn(cfgPath)
+	return gatherStatusWithConfig(appDir, cfgPath, cfg, cfgErr)
 }
 
 // gatherStatusWithConfig runs trust, system-proxy, service, and port probes
 // concurrently using an already-loaded config so callers such as runDoctorCmd
 // do not parse config.toml twice.
-func gatherStatusWithConfig(appDir string, cfg *config.Config, cfgErr error) statusView {
-	v := statusView{appDir: appDir}
+func gatherStatusWithConfig(appDir, cfgPath string, cfg *config.Config, cfgErr error) statusView {
+	v := statusView{
+		appDir:     appDir,
+		configPath: cfgPath,
+	}
 	if cfgErr != nil {
 		v.configErr = cfgErr.Error()
 	} else if cfg != nil {
+		v.cfg = cfg
 		v.configPort = cfg.Server.Port
 		v.logFile = cfg.Log.File
 	}
@@ -153,6 +160,9 @@ func renderStatusTo(w io.Writer, v statusView) {
 
 	header("Config")
 	fmt.Fprintf(w, "  Directory: %s\n", v.appDir)
+	if v.configPath != "" && v.configPath != filepath.Join(v.appDir, "config.toml") {
+		fmt.Fprintf(w, "  File:      %s\n", v.configPath)
+	}
 	switch {
 	case v.configErr != "":
 		fmt.Fprintf(w, "  Status:    %sload error%s (%s)\n", c(color.Yellow), c(color.Reset), v.configErr)

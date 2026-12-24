@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -65,7 +64,7 @@ diagnostic report safe for sharing in bug reports.`,
 func init() {
 	testCmd.Flags().BoolVar(&testJSONFlag, "json", false, "Output result as JSON")
 	testCmd.Flags().IntVar(&testTimeoutSec, "timeout", 5, "Per-stage timeout in seconds")
-	testCmd.Flags().IntVar(&testPortFlag, "port", 0, "Override target TCP port (default 443)")
+	testCmd.Flags().IntVarP(&testPortFlag, "port", "p", 0, "Override target TCP port (default 443)")
 
 	doctorCmd.Flags().BoolVar(&doctorJSONFlag, "json", false, "Output diagnostic report as JSON")
 	doctorCmd.Flags().BoolVar(&doctorExport, "export", false, "Write sanitized diagnostic report to a file")
@@ -180,19 +179,12 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		appDir = "unknown"
 	}
-	defaultCfgPath := filepath.Join(appDir, "config.toml")
-	statusCfg, statusCfgErr := loadConfigFn(defaultCfgPath)
+	cfgPath := resolveConfigPath(appDir)
+	statusCfg, statusCfgErr := loadConfigFn(cfgPath)
 
 	var cfg *config.Config
 	if statusCfgErr == nil {
-		if configFile != "" && filepath.Clean(configFile) != filepath.Clean(defaultCfgPath) {
-			loaded, loadErr := loadConfigFn(configFile)
-			if loadErr == nil {
-				cfg = loaded
-			}
-		} else {
-			cfg = statusCfg
-		}
+		cfg = statusCfg
 	}
 	if cfg == nil {
 		cfgCopy := config.PreparsedDefaultConfig
@@ -228,7 +220,7 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 
 	go func() {
 		defer wg.Done()
-		status = gatherStatusWithConfig(appDir, statusCfg, statusCfgErr)
+		status = gatherStatusWithConfig(appDir, cfgPath, statusCfg, statusCfgErr)
 	}()
 
 	go func() {

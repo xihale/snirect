@@ -600,3 +600,61 @@ func TestEnsureConfig_MigratesUserModifiedLegacyPAC(t *testing.T) {
 		t.Fatalf("EnsureConfig(true) should preserve pac.custom, got %q (err=%v)", string(afterReset), err)
 	}
 }
+
+func TestResetConfig_CustomPathPreservesDefaultAndCustomPAC(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	defaultDir := filepath.Join(tmp, "snirect")
+	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+		t.Fatalf("mkdir defaultDir: %v", err)
+	}
+	defaultCfgPath := filepath.Join(defaultDir, "config.toml")
+	defaultContent := "[server]\nport = 11111\n"
+	if err := os.WriteFile(defaultCfgPath, []byte(defaultContent), 0o600); err != nil {
+		t.Fatalf("write default config: %v", err)
+	}
+
+	customDir := filepath.Join(tmp, "nested", "custom")
+	customCfgPath := filepath.Join(customDir, "custom.toml")
+	if err := os.MkdirAll(customDir, 0o700); err != nil {
+		t.Fatalf("mkdir customDir: %v", err)
+	}
+	customPACPath := CustomPACPath(customDir)
+	pacContent := `function FindProxyForURL(url, host) { return "DIRECT"; }`
+	if err := os.WriteFile(customPACPath, []byte(pacContent), 0o600); err != nil {
+		t.Fatalf("write custom pac: %v", err)
+	}
+	if err := os.WriteFile(customCfgPath, []byte("[server]\nport = 22222\n"), 0o600); err != nil {
+		t.Fatalf("write custom config: %v", err)
+	}
+
+	gotPath, err := ResetConfig(customCfgPath)
+	if err != nil {
+		t.Fatalf("ResetConfig(custom): %v", err)
+	}
+	if gotPath != customCfgPath {
+		t.Fatalf("ResetConfig path = %q, want %q", gotPath, customCfgPath)
+	}
+
+	resetData, err := os.ReadFile(customCfgPath)
+	if err != nil {
+		t.Fatalf("read reset custom config: %v", err)
+	}
+	if string(resetData) != SampleConfigTOML {
+		t.Fatalf("custom config was not reset to SampleConfigTOML")
+	}
+
+	defaultAfter, err := os.ReadFile(defaultCfgPath)
+	if err != nil {
+		t.Fatalf("read default config: %v", err)
+	}
+	if string(defaultAfter) != defaultContent {
+		t.Fatalf("default config.toml was modified: got %q, want %q", string(defaultAfter), defaultContent)
+	}
+
+	pacAfter, err := os.ReadFile(customPACPath)
+	if err != nil || string(pacAfter) != pacContent {
+		t.Fatalf("pac.custom was not preserved: got %q (err=%v)", string(pacAfter), err)
+	}
+}
