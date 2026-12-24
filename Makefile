@@ -35,7 +35,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test test-android test-ios lint lint-android lint-ios check-ios-deps core app debug release install run clean help
+        test test-android test-ios test-ios-go lint lint-android lint-ios check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -64,6 +64,7 @@ help:
 	@echo "  make run             - 安装并启动 Android 应用"
 	@echo ""
 	@echo "iOS 指令:"
+	@echo "  make test-ios-go     - 动态解析并运行 $(IOS_CORE_PKG) 依赖的全部仓库 Go 单元测试 (-race)"
 	@echo "  make lint-ios        - 运行 iOS SwiftLint 严格模式静态检查 (swiftlint lint --strict，需安装 swiftlint)"
 	@echo "  make test-ios        - 构建 Simulator XCFramework 并运行 iOS Swift 单元测试 (仅 macOS/Xcode)"
 	@echo ""
@@ -145,6 +146,16 @@ lint-ios:
 	fi
 	@echo ">>> 运行 iOS SwiftLint (strict)..."
 	swiftlint lint --strict --config .swiftlint.yml
+
+test-ios-go:
+	@echo ">>> 解析并运行 $(IOS_CORE_PKG) 依赖的全部仓库 Go 单元测试 (-race)..."
+	@deps=$$(go list -deps $(IOS_CORE_PKG)) || exit 1; \
+	pkgs=$$(printf '%s\n' "$$deps" | awk -v mod="$(MODULE)" '$$0 == mod || index($$0, mod "/") == 1') || exit 1; \
+	if [ -z "$$pkgs" ]; then \
+		echo "ERROR: failed to resolve Go packages for $(IOS_CORE_PKG) under $(MODULE)." >&2; \
+		exit 1; \
+	fi; \
+	go test -v -race $$pkgs
 
 test-ios:
 	@if [ "$$(uname -s)" != "Darwin" ]; then \
