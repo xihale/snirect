@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/keepalive"
 	xproxy "golang.org/x/net/proxy"
 )
 
@@ -23,6 +25,31 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
+}
+
+// DialOutbound dials targetAddr directly using baseDialer, or tunnels through
+// upstream when upstream.Enabled() is true. Any Control/KeepAlive hooks on
+// baseDialer (such as mobile VpnService.protect) are preserved.
+func DialOutbound(ctx context.Context, baseDialer *net.Dialer, upstream config.UpstreamConfig, targetAddr string, timeout time.Duration) (net.Conn, error) {
+	if baseDialer == nil {
+		if timeout <= 0 {
+			timeout = 30 * time.Second
+		}
+		baseDialer = keepalive.NewOutboundDialer(timeout)
+	} else if timeout > 0 {
+		d := *baseDialer
+		d.Timeout = timeout
+		baseDialer = &d
+	}
+
+	if upstream.Enabled() {
+		scheme, proxyAddr, username, password, err := upstream.Parsed()
+		if err != nil {
+			return nil, fmt.Errorf("invalid upstream proxy config: %w", err)
+		}
+		return dialUpstream(ctx, baseDialer, scheme, proxyAddr, targetAddr, username, password, timeout)
+	}
+	return baseDialer.DialContext(ctx, "tcp", targetAddr)
 }
 
 func dialUpstream(ctx context.Context, baseDialer *net.Dialer, scheme, proxyAddr, targetAddr, username, password string, timeout time.Duration) (net.Conn, error) {

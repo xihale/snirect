@@ -281,6 +281,40 @@ class SplitTunnelAndHomeLogicTest {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun collectSessionUptimeTicks_clampsNegativeElapsedToZero() = runTest {
+        val mainDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val owner = object : LifecycleOwner {
+                lateinit var registry: LifecycleRegistry
+                override val lifecycle: Lifecycle get() = registry
+            }
+            val registry = LifecycleRegistry.createUnsafe(owner)
+            owner.registry = registry
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val ticks = mutableListOf<Long>()
+            val job = launch {
+                collectSessionUptimeTicks(
+                    lifecycle = registry,
+                    sessionStartElapsedMs = 10_000L,
+                    elapsedRealtimeProvider = { 9_000L },
+                    tickIntervalMs = 1_000L,
+                    onTick = { ticks += it }
+                )
+            }
+
+            runCurrent()
+            assertEquals(listOf(0L), ticks)
+            job.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
     @Test
     fun effectiveWhitelistCount_handlesEmptyDisjointAndOverlappingSetsWithoutMutation() {
         assertEquals(0, effectiveWhitelistCount(emptySet(), emptySet()))

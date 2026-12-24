@@ -38,7 +38,7 @@ runs:
         fi
         if [ -z "$bin" ] || [ ! -x "$bin" ]; then echo "sdkmanager not found under $sdk" >&2; exit 1; fi
         echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
-        echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+        dirname "$bin" >> "$GITHUB_PATH"
         (yes 2>/dev/null || true) | "$bin" --licenses >/dev/null
 
     - name: Run Android Unit Tests

@@ -303,6 +303,39 @@ func TestLoadConfig_RejectsNonHTTPSUpstreamURLs(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_DoesNotMutatePreparsedDefaults(t *testing.T) {
+	origURLs := append([]string(nil), PreparsedDefaultConfig.Rules.UpstreamURLs...)
+	origNS := append([]string(nil), PreparsedDefaultConfig.DNS.Nameserver...)
+	origBootstrap := append([]string(nil), PreparsedDefaultConfig.DNS.BootstrapDNS...)
+
+	// Loading an invalid upstream_urls or custom DNS slices must not overwrite
+	// PreparsedDefaultConfig's backing arrays.
+	_, err := LoadConfig(writeTempConfig(t, `
+[DNS]
+nameserver = ["tls://1.1.1.1"]
+bootstrap_dns = ["tls://8.8.8.8"]
+[rules]
+upstream_urls = ["https://:443/rules.json"]
+`))
+	if err == nil {
+		t.Fatal("expected error for invalid upstream_urls")
+	}
+
+	cfg, err := LoadConfig(writeTempConfig(t, "[server]\nport = 7654\n"))
+	if err != nil {
+		t.Fatalf("subsequent LoadConfig() failed after invalid load: %v", err)
+	}
+	if len(cfg.Rules.UpstreamURLs) != len(origURLs) || cfg.Rules.UpstreamURLs[0] != origURLs[0] {
+		t.Fatalf("Rules.UpstreamURLs = %v, want %v", cfg.Rules.UpstreamURLs, origURLs)
+	}
+	if len(cfg.DNS.Nameserver) != len(origNS) || cfg.DNS.Nameserver[0] != origNS[0] {
+		t.Fatalf("DNS.Nameserver = %v, want %v", cfg.DNS.Nameserver, origNS)
+	}
+	if len(cfg.DNS.BootstrapDNS) != len(origBootstrap) || cfg.DNS.BootstrapDNS[0] != origBootstrap[0] {
+		t.Fatalf("DNS.BootstrapDNS = %v, want %v", cfg.DNS.BootstrapDNS, origBootstrap)
+	}
+}
+
 func TestDefaultServiceLogPathFor(t *testing.T) {
 	homeFn := func() (string, error) { return "/Users/tester", nil }
 

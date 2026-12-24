@@ -51,6 +51,9 @@ internal fun buildDiagnosticsEngineConfig(
     ipv6Mode: Int,
     mtu: Int,
     logLevel: String,
+    customRulesJson: String = "",
+    excludeDomains: List<String> = emptyList(),
+    ruleUpdateUrls: List<String> = emptyList(),
 ): SnirectEngineConfig = SnirectEngineConfig(
     nameservers = nameservers,
     bootstrapDns = bootstrapDns,
@@ -58,6 +61,9 @@ internal fun buildDiagnosticsEngineConfig(
     mtu = mtu,
     enableIpv6 = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6,
     logLevel = logLevel,
+    customRulesJson = customRulesJson,
+    excludeDomains = excludeDomains,
+    ruleUpdateUrls = ruleUpdateUrls,
 )
 
 @StringRes
@@ -207,6 +213,9 @@ fun DiagnosticsScreen(
     var ipv6Mode by remember { mutableIntStateOf(ConfigRepository.IPV6_MODE_EXCLUDE_V6) }
     var mtu by remember { mutableIntStateOf(1500) }
     var logLevel by remember { mutableStateOf("info") }
+    var customRulesJson by remember { mutableStateOf("") }
+    var excludeDomains by remember { mutableStateOf<List<String>>(emptyList()) }
+    var ruleUpdateUrls by remember { mutableStateOf<List<String>>(emptyList()) }
 
     var hostInput by remember { mutableStateOf("github.com") }
     var testingHost by remember { mutableStateOf(false) }
@@ -226,6 +235,9 @@ fun DiagnosticsScreen(
     LaunchedEffect(Unit) { repository.ipv6Mode.collect { ipv6Mode = it } }
     LaunchedEffect(Unit) { repository.mtu.collect { mtu = it } }
     LaunchedEffect(Unit) { repository.logLevel.collect { logLevel = it } }
+    LaunchedEffect(Unit) { repository.customRulesJson.collect { customRulesJson = it } }
+    LaunchedEffect(Unit) { repository.excludeDomains.collect { excludeDomains = it } }
+    LaunchedEffect(Unit) { repository.ruleUpdateUrls.collect { ruleUpdateUrls = it } }
 
     fun currentConfig(): SnirectEngineConfig = buildDiagnosticsEngineConfig(
         nameservers = nameservers,
@@ -234,6 +246,9 @@ fun DiagnosticsScreen(
         ipv6Mode = ipv6Mode,
         mtu = mtu,
         logLevel = logLevel,
+        customRulesJson = customRulesJson,
+        excludeDomains = excludeDomains,
+        ruleUpdateUrls = ruleUpdateUrls,
     )
 
     fun runHostTest(target: String) {

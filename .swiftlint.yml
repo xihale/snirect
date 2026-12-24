@@ -1,0 +1,34 @@
+# SwiftLint configuration for ios/SnirectApp (enforced with --strict in CI and `make lint-ios`).
+
+included:
+  - ios/SnirectApp/Sources
+  - ios/SnirectApp/Tests
+  - ios/SnirectApp/Package.swift
+
+excluded:
+  - ios/SnirectApp/.build
+  - ios/SnirectApp/Frameworks
+  - ios/SnirectApp/.swiftpm
+  - ios/SnirectApp/.xtool
+  - ios/SnirectApp/xtool
+
+# Conservative initial baseline: enforce SwiftLint's default Swift safety and
+# style rules (force_cast, force_try, unused_closure_parameter,
+# unused_optional_binding, duplicate_imports, duplicate_enum_cases,
+# unowned_variable_capture, weak_delegate, trailing_whitespace, colon, comma,
+# closing_brace, blanket_disable_command, etc.) in --strict mode while
+# disabling noisy metric/formatting rules that pre-date linting.
+disabled_rules:
+  - control_statement
+  - cyclomatic_complexity
+  - file_length
+  - function_body_length
+  - identifier_name
+  - implicit_optional_initialization
+  - large_tuple
+  - line_length
+  - nesting
+  - opening_brace
+  - statement_position
+  - trailing_comma
+  - type_body_length
