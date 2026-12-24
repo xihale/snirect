@@ -272,13 +272,6 @@ func loadLinuxSystemRootsFrom(files, dirs []string, explicitDir bool) *x509.Cert
 	return pool
 }
 
-func forceInstallCertPlatform(certPath string) (bool, error) {
-	logger.System().Info("force installing certificate", "path", certPath)
-
-	_ = uninstallCertPlatform(certPath)
-	return installCertPlatform(certPath)
-}
-
 func uninstallCertPlatform(certPath string) error {
 	logger.System().Info("trying to uninstall certificate")
 
@@ -354,113 +347,98 @@ func uninstallCertPlatform(certPath string) error {
 	return nil
 }
 
-func checkCertStatusPlatform(certPath string) (bool, error) {
-	installed := isCertInstalled(certPath)
-	return installed, nil
+type linuxProxyAction struct {
+	isSet           bool
+	actionDesc      string
+	settingDesc     string
+	unsupportedDesc string
+	gnome           func() error
+	kde             func(tool string) error
+}
+
+func dispatchDesktopProxy(action linuxProxyAction) error {
+	de := getDesktopEnvironment()
+	switch de {
+	case "gnome":
+		if !HasTool("gsettings") {
+			logger.System().Warn("detected GNOME-like environment but gsettings not found, cannot " + action.actionDesc)
+			if action.isSet {
+				return fmt.Errorf("detected GNOME desktop but gsettings was not found; configure proxy environment variables with `snirect proxy env`")
+			}
+			return fmt.Errorf("detected GNOME desktop but gsettings was not found; clear proxy environment variables manually if set")
+		}
+		if action.isSet {
+			logger.System().Info("detected GNOME-like environment, " + action.settingDesc + " via gsettings")
+		}
+		return action.gnome()
+	case "kde":
+		tool, ok := FindKWriteConfig(exec.LookPath)
+		if !ok {
+			logger.System().Warn("detected KDE but neither kwriteconfig6 nor kwriteconfig5 found, cannot " + action.actionDesc)
+			if action.isSet {
+				return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; configure proxy environment variables with `snirect proxy env`")
+			}
+			return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; clear proxy environment variables manually if set")
+		}
+		if action.isSet {
+			logger.System().Info("detected KDE, "+action.settingDesc, "tool", tool)
+		}
+		return action.kde(tool)
+	default:
+		logger.System().Warn(action.unsupportedDesc+" not supported for desktop environment", "desktop_environment", de)
+		var baseErr error
+		if de == "" {
+			baseErr = fmt.Errorf("%w: automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset)", ErrUnsupportedDesktop)
+		} else {
+			baseErr = fmt.Errorf("%w: automatic system proxy is not supported for desktop environment %q", ErrUnsupportedDesktop, de)
+		}
+		if action.isSet {
+			return fmt.Errorf("%w; configure proxy environment variables with `snirect proxy env`", baseErr)
+		}
+		return baseErr
+	}
 }
 
 func setPACPlatform(pacURL string) error {
-	de := getDesktopEnvironment()
-	switch de {
-	case "gnome":
-		if !HasTool("gsettings") {
-			logger.System().Warn("detected GNOME-like environment but gsettings not found, cannot set proxy")
-			return fmt.Errorf("detected GNOME desktop but gsettings was not found; configure proxy environment variables with `snirect proxy env`")
-		}
-		logger.System().Info("detected GNOME-like environment, setting proxy via gsettings")
-		return setGnomeProxy(pacURL)
-	case "kde":
-		tool, ok := FindKWriteConfig(exec.LookPath)
-		if !ok {
-			logger.System().Warn("detected KDE but neither kwriteconfig6 nor kwriteconfig5 found, cannot set proxy")
-			return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; configure proxy environment variables with `snirect proxy env`")
-		}
-		logger.System().Info("detected KDE, setting proxy", "tool", tool)
-		return setKDEProxy(tool, pacURL)
-	default:
-		logger.System().Warn("auto-proxy setting not supported for desktop environment", "desktop_environment", de)
-		if de == "" {
-			return fmt.Errorf("%w: automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset); configure proxy environment variables with `snirect proxy env`", ErrUnsupportedDesktop)
-		}
-		return fmt.Errorf("%w: automatic system proxy is not supported for desktop environment %q; configure proxy environment variables with `snirect proxy env`", ErrUnsupportedDesktop, de)
-	}
+	return dispatchDesktopProxy(linuxProxyAction{
+		isSet:           true,
+		actionDesc:      "set proxy",
+		settingDesc:     "setting proxy",
+		unsupportedDesc: "auto-proxy setting",
+		gnome:           func() error { return setGnomeProxy(pacURL) },
+		kde:             func(tool string) error { return setKDEProxy(tool, pacURL) },
+	})
 }
 
 func clearPACPlatform() error {
-	de := getDesktopEnvironment()
-	switch de {
-	case "gnome":
-		if !HasTool("gsettings") {
-			logger.System().Warn("detected GNOME-like environment but gsettings not found, cannot clear proxy")
-			return fmt.Errorf("detected GNOME desktop but gsettings was not found; clear proxy environment variables manually if set")
-		}
-		return clearGnomeProxy()
-	case "kde":
-		tool, ok := FindKWriteConfig(exec.LookPath)
-		if !ok {
-			logger.System().Warn("detected KDE but neither kwriteconfig6 nor kwriteconfig5 found, cannot clear proxy")
-			return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; clear proxy environment variables manually if set")
-		}
-		return clearKDEProxy(tool)
-	default:
-		logger.System().Warn("auto-proxy clearing not supported for desktop environment", "desktop_environment", de)
-		if de == "" {
-			return fmt.Errorf("%w: automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset)", ErrUnsupportedDesktop)
-		}
-		return fmt.Errorf("%w: automatic system proxy is not supported for desktop environment %q", ErrUnsupportedDesktop, de)
-	}
+	return dispatchDesktopProxy(linuxProxyAction{
+		isSet:           false,
+		actionDesc:      "clear proxy",
+		unsupportedDesc: "auto-proxy clearing",
+		gnome:           clearGnomeProxy,
+		kde:             clearKDEProxy,
+	})
 }
 
 func setGlobalProxyPlatform(host string, port int) error {
-	de := getDesktopEnvironment()
-	switch de {
-	case "gnome":
-		if !HasTool("gsettings") {
-			logger.System().Warn("detected GNOME-like environment but gsettings not found, cannot set global proxy")
-			return fmt.Errorf("detected GNOME desktop but gsettings was not found; configure proxy environment variables with `snirect proxy env`")
-		}
-		logger.System().Info("detected GNOME-like environment, setting global proxy via gsettings")
-		return setGnomeGlobalProxy(host, port)
-	case "kde":
-		tool, ok := FindKWriteConfig(exec.LookPath)
-		if !ok {
-			logger.System().Warn("detected KDE but neither kwriteconfig6 nor kwriteconfig5 found, cannot set global proxy")
-			return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; configure proxy environment variables with `snirect proxy env`")
-		}
-		logger.System().Info("detected KDE, setting global proxy", "tool", tool)
-		return setKDEGlobalProxy(tool, host, port)
-	default:
-		logger.System().Warn("global proxy setting not supported for desktop environment", "desktop_environment", de)
-		if de == "" {
-			return fmt.Errorf("%w: automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset); configure proxy environment variables with `snirect proxy env`", ErrUnsupportedDesktop)
-		}
-		return fmt.Errorf("%w: automatic system proxy is not supported for desktop environment %q; configure proxy environment variables with `snirect proxy env`", ErrUnsupportedDesktop, de)
-	}
+	return dispatchDesktopProxy(linuxProxyAction{
+		isSet:           true,
+		actionDesc:      "set global proxy",
+		settingDesc:     "setting global proxy",
+		unsupportedDesc: "global proxy setting",
+		gnome:           func() error { return setGnomeGlobalProxy(host, port) },
+		kde:             func(tool string) error { return setKDEGlobalProxy(tool, host, port) },
+	})
 }
 
 func clearGlobalProxyPlatform() error {
-	de := getDesktopEnvironment()
-	switch de {
-	case "gnome":
-		if !HasTool("gsettings") {
-			logger.System().Warn("detected GNOME-like environment but gsettings not found, cannot clear global proxy")
-			return fmt.Errorf("detected GNOME desktop but gsettings was not found; clear proxy environment variables manually if set")
-		}
-		return clearGnomeGlobalProxy()
-	case "kde":
-		tool, ok := FindKWriteConfig(exec.LookPath)
-		if !ok {
-			logger.System().Warn("detected KDE but neither kwriteconfig6 nor kwriteconfig5 found, cannot clear global proxy")
-			return fmt.Errorf("detected KDE desktop but neither kwriteconfig6 nor kwriteconfig5 was found; clear proxy environment variables manually if set")
-		}
-		return clearKDEGlobalProxy(tool)
-	default:
-		logger.System().Warn("global proxy clearing not supported for desktop environment", "desktop_environment", de)
-		if de == "" {
-			return fmt.Errorf("%w: automatic system proxy is not supported in this desktop environment (XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset)", ErrUnsupportedDesktop)
-		}
-		return fmt.Errorf("%w: automatic system proxy is not supported for desktop environment %q", ErrUnsupportedDesktop, de)
-	}
+	return dispatchDesktopProxy(linuxProxyAction{
+		isSet:           false,
+		actionDesc:      "clear global proxy",
+		unsupportedDesc: "global proxy clearing",
+		gnome:           clearGnomeGlobalProxy,
+		kde:             clearKDEGlobalProxy,
+	})
 }
 
 func getDesktopEnvironment() string {
@@ -493,6 +471,12 @@ func clearGnomeProxy() error {
 	return runCommand("gsettings", "set", "org.gnome.system.proxy", "autoconfig-url", "")
 }
 
+func reloadKDEProxyConfig() {
+	if HasTool("dbus-send") {
+		_ = runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
+	}
+}
+
 func setKDEProxy(tool, pacURL string) error {
 	if err := runCommand(tool, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "2"); err != nil {
 		return err
@@ -501,9 +485,7 @@ func setKDEProxy(tool, pacURL string) error {
 		return err
 	}
 
-	if HasTool("dbus-send") {
-		_ = runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
-	}
+	reloadKDEProxyConfig()
 	return nil
 }
 
@@ -515,9 +497,7 @@ func clearKDEProxy(tool string) error {
 		return err
 	}
 
-	if HasTool("dbus-send") {
-		_ = runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
-	}
+	reloadKDEProxyConfig()
 	return nil
 }
 
@@ -561,9 +541,7 @@ func setKDEGlobalProxy(tool, host string, port int) error {
 		}
 	}
 
-	if HasTool("dbus-send") {
-		_ = runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
-	}
+	reloadKDEProxyConfig()
 	return nil
 }
 
@@ -591,9 +569,7 @@ func clearKDEGlobalProxy(tool string) error {
 		}
 	}
 
-	if HasTool("dbus-send") {
-		_ = runCommand("dbus-send", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:''")
-	}
+	reloadKDEProxyConfig()
 	return nil
 }
 

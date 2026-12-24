@@ -25,7 +25,7 @@ const defaultHedgeDelay = 200 * time.Millisecond
 
 type stdBackend struct {
 	upstreams  []stdUpstream
-	bootstrap  io.Closer
+	bootstrap  *bootstrapResolver
 	timeout    time.Duration
 	hedgeDelay time.Duration // Optional override for testing; defaults to defaultHedgeDelay
 	primary    atomic.Uint32 // Preferred primary upstream index
@@ -266,8 +266,17 @@ func (b *stdBackend) CloseIdleConnections() {
 			c.CloseIdleConnections()
 		}
 	}
-	if c, ok := b.bootstrap.(idleConnCloser); ok {
-		c.CloseIdleConnections()
+	if b.bootstrap != nil {
+		b.bootstrap.CloseIdleConnections()
+	}
+}
+
+func (b *stdBackend) FlushCache() {
+	if b == nil {
+		return
+	}
+	if b.bootstrap != nil {
+		b.bootstrap.FlushCache()
 	}
 }
 
@@ -281,7 +290,7 @@ func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsB
 		timeout = 5 * time.Second
 	}
 
-	resolve, bootstrapCloser := newBootstrapResolver(cfg.DNS.BootstrapDNS, timeout, dialer)
+	resolve, bootstrap := newBootstrapResolver(cfg.DNS.BootstrapDNS, timeout, dialer)
 
 	var upstreams []stdUpstream
 	for _, ns := range cfg.DNS.Nameserver {
@@ -294,25 +303,162 @@ func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsB
 	}
 
 	if len(upstreams) == 0 {
-		if bootstrapCloser != nil {
-			_ = bootstrapCloser.Close()
+		if bootstrap != nil {
+			_ = bootstrap.Close()
 		}
 		return nil
 	}
 
 	return &stdBackend{
 		upstreams: upstreams,
-		bootstrap: bootstrapCloser,
+		bootstrap: bootstrap,
 		timeout:   timeout,
 	}
+}
+
+type bootstrapCacheEntry struct {
+	ip      string
+	expires time.Time
+}
+
+type bootstrapResolver struct {
+	backend    *stdBackend
+	mu         sync.Mutex
+	cache      map[string]bootstrapCacheEntry
+	cacheEpoch atomic.Uint64
+	sf         singleflight.Group
+	sfMu       sync.Mutex
+	activeSF   map[string]int
+}
+
+func (b *bootstrapResolver) trackSF(key string) {
+	b.sfMu.Lock()
+	if b.activeSF == nil {
+		b.activeSF = make(map[string]int)
+	}
+	b.activeSF[key]++
+	b.sfMu.Unlock()
+}
+
+func (b *bootstrapResolver) untrackSF(key string) {
+	b.sfMu.Lock()
+	if n := b.activeSF[key]; n <= 1 {
+		delete(b.activeSF, key)
+	} else {
+		b.activeSF[key] = n - 1
+	}
+	b.sfMu.Unlock()
+}
+
+func (b *bootstrapResolver) Resolve(host string) (string, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return host, nil
+	}
+	now := time.Now()
+	b.mu.Lock()
+	if e, ok := b.cache[host]; ok && now.Before(e.expires) {
+		ip := e.ip
+		b.mu.Unlock()
+		return ip, nil
+	}
+	b.mu.Unlock()
+
+	v, err, _ := b.sf.Do(host, func() (any, error) {
+		b.trackSF(host)
+		defer b.untrackSF(host)
+
+		epoch := b.cacheEpoch.Load()
+		now := time.Now()
+		b.mu.Lock()
+		if e, ok := b.cache[host]; ok && now.Before(e.expires) {
+			ip := e.ip
+			b.mu.Unlock()
+			return ip, nil
+		}
+		b.mu.Unlock()
+
+		m := new(dns.Msg)
+		m.SetQuestion(dns.Fqdn(host), dns.TypeA)
+		reply, addr, err := b.backend.Exchange(m)
+		if err != nil {
+			return nil, fmt.Errorf("bootstrap resolve %s: %w", host, err)
+		}
+		var ip string
+		ttl := uint32(300)
+		for _, ans := range reply.Answer {
+			if a, ok := ans.(*dns.A); ok {
+				ip = a.A.String()
+				ttl = a.Hdr.Ttl
+				break
+			}
+		}
+		if ip == "" {
+			return nil, fmt.Errorf("bootstrap resolve %s: no A record from %s", host, addr)
+		}
+		if ttl == 0 {
+			ttl = 60
+		}
+		b.mu.Lock()
+		if b.cacheEpoch.Load() == epoch {
+			if b.cache == nil {
+				b.cache = make(map[string]bootstrapCacheEntry)
+			}
+			b.cache[host] = bootstrapCacheEntry{
+				ip:      ip,
+				expires: time.Now().Add(time.Duration(ttl) * time.Second),
+			}
+		}
+		b.mu.Unlock()
+		logger.DNS().Debug("dns bootstrap resolved", "host", host, "ip", ip, "via", addr)
+		return ip, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return v.(string), nil
+}
+
+func (b *bootstrapResolver) FlushCache() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.cacheEpoch.Add(1)
+	clear(b.cache)
+	b.mu.Unlock()
+
+	b.sfMu.Lock()
+	keys := make([]string, 0, len(b.activeSF))
+	for k := range b.activeSF {
+		keys = append(keys, k)
+	}
+	b.sfMu.Unlock()
+
+	for _, k := range keys {
+		b.sf.Forget(k)
+	}
+}
+
+func (b *bootstrapResolver) CloseIdleConnections() {
+	if b == nil || b.backend == nil {
+		return
+	}
+	b.backend.CloseIdleConnections()
+}
+
+func (b *bootstrapResolver) Close() error {
+	if b == nil || b.backend == nil {
+		return nil
+	}
+	return b.backend.Close()
 }
 
 // newBootstrapResolver builds a hostname→IP helper from IP-literal bootstrap
 // servers. Hostname-based bootstrap entries are skipped: they would need a
 // resolver of their own (the chicken-and-egg the setting exists to break).
-// The returned io.Closer closes the underlying bootstrap backend and is nil
-// when no usable bootstrap servers are configured.
-func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.Dialer) (nameResolver, io.Closer) {
+// The returned *bootstrapResolver is nil when no usable bootstrap servers are
+// configured.
+func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.Dialer) (nameResolver, *bootstrapResolver) {
 	var upstreams []stdUpstream
 	for _, ns := range servers {
 		if IsHostnameEndpoint(ns) {
@@ -330,70 +476,11 @@ func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.D
 		return nil, nil
 	}
 
-	backend := &stdBackend{upstreams: upstreams, timeout: timeout}
-	var mu sync.Mutex
-	var sf singleflight.Group
-	type cached struct {
-		ip      string
-		expires time.Time
+	br := &bootstrapResolver{
+		backend: &stdBackend{upstreams: upstreams, timeout: timeout},
+		cache:   make(map[string]bootstrapCacheEntry),
 	}
-	cache := map[string]cached{}
-
-	return func(host string) (string, error) {
-		if ip := net.ParseIP(host); ip != nil {
-			return host, nil
-		}
-		now := time.Now()
-		mu.Lock()
-		if e, ok := cache[host]; ok && now.Before(e.expires) {
-			ip := e.ip
-			mu.Unlock()
-			return ip, nil
-		}
-		mu.Unlock()
-
-		v, err, _ := sf.Do(host, func() (any, error) {
-			now := time.Now()
-			mu.Lock()
-			if e, ok := cache[host]; ok && now.Before(e.expires) {
-				ip := e.ip
-				mu.Unlock()
-				return ip, nil
-			}
-			mu.Unlock()
-
-			m := new(dns.Msg)
-			m.SetQuestion(dns.Fqdn(host), dns.TypeA)
-			reply, addr, err := backend.Exchange(m)
-			if err != nil {
-				return nil, fmt.Errorf("bootstrap resolve %s: %w", host, err)
-			}
-			var ip string
-			ttl := uint32(300)
-			for _, ans := range reply.Answer {
-				if a, ok := ans.(*dns.A); ok {
-					ip = a.A.String()
-					ttl = a.Hdr.Ttl
-					break
-				}
-			}
-			if ip == "" {
-				return nil, fmt.Errorf("bootstrap resolve %s: no A record from %s", host, addr)
-			}
-			if ttl == 0 {
-				ttl = 60
-			}
-			mu.Lock()
-			cache[host] = cached{ip: ip, expires: time.Now().Add(time.Duration(ttl) * time.Second)}
-			mu.Unlock()
-			logger.DNS().Debug("dns bootstrap resolved", "host", host, "ip", ip, "via", addr)
-			return ip, nil
-		})
-		if err != nil {
-			return "", err
-		}
-		return v.(string), nil
-	}, backend
+	return br.Resolve, br
 }
 
 func parseUpstream(addr string, timeout time.Duration, dialer *net.Dialer, resolve nameResolver) (stdUpstream, error) {
@@ -765,8 +852,25 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 		client.TLSConfig = u.ensureTLSConfig(serverName)
 	}
 
+	exchangeConn := func(c *dns.Conn) (*dns.Msg, bool, error) {
+		stop := context.AfterFunc(ctx, func() {
+			_ = c.SetDeadline(time.Now())
+		})
+		reply, _, err := client.ExchangeWithConnContext(ctx, m, c)
+		stopped := stop()
+		if err != nil && ctx.Err() != nil {
+			return nil, stopped, ctx.Err()
+		}
+		return reply, stopped, err
+	}
+
 	if u.network != "tcp" && u.network != "tcp-tls" {
-		reply, _, err := client.ExchangeContext(ctx, m, addr)
+		conn, err := client.DialContext(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		reply, _, err := exchangeConn(conn)
 		return reply, err
 	}
 
@@ -779,9 +883,13 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 		}
 	}
 
-	reply, _, err := client.ExchangeWithConnContext(ctx, m, conn)
+	reply, stopped, err := exchangeConn(conn)
 	if err == nil {
-		u.putPooledConn(addr, conn)
+		if stopped {
+			u.putPooledConn(addr, conn)
+		} else {
+			_ = conn.Close()
+		}
 		return reply, nil
 	}
 
@@ -794,9 +902,13 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		reply, _, err = client.ExchangeWithConnContext(ctx, m, freshConn)
+		reply, stopped, err = exchangeConn(freshConn)
 		if err == nil {
-			u.putPooledConn(addr, freshConn)
+			if stopped {
+				u.putPooledConn(addr, freshConn)
+			} else {
+				_ = freshConn.Close()
+			}
 			return reply, nil
 		}
 		_ = freshConn.Close()
