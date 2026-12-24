@@ -1,17 +1,17 @@
 package sysproxy
 
-import (
-	"os/exec"
-	"strings"
-)
+import "os/exec"
 
-func isSystemProxySet() bool {
-	out, err := exec.Command("reg", "query",
+func systemProxyStatus() ProxyStatus {
+	var autoOut string
+	if out, err := exec.Command("reg", "query",
 		WindowsInternetSettingsRegPath,
 		"/v", "AutoConfigURL",
-	).Output()
-	if err == nil && strings.Contains(string(out), "http://") {
-		return true
+	).Output(); err == nil {
+		autoOut = string(out)
+	}
+	if mode := ParseWindowsProxyMode(autoOut, "", ""); mode != ProxyModeNone {
+		return ProxyStatus{Enabled: true, Mode: mode}
 	}
 
 	enableOut, err := exec.Command("reg", "query",
@@ -19,14 +19,18 @@ func isSystemProxySet() bool {
 		"/v", "ProxyEnable",
 	).Output()
 	if err != nil {
-		return false
+		return ProxyStatus{Mode: ProxyModeNone}
 	}
 	serverOut, err := exec.Command("reg", "query",
 		WindowsInternetSettingsRegPath,
 		"/v", "ProxyServer",
 	).Output()
 	if err != nil {
-		return false
+		return ProxyStatus{Mode: ProxyModeNone}
 	}
-	return IsWindowsGlobalProxyEnabled(string(enableOut), string(serverOut))
+	mode := ParseWindowsProxyMode("", string(enableOut), string(serverOut))
+	return ProxyStatus{
+		Enabled: mode != ProxyModeNone,
+		Mode:    mode,
+	}
 }

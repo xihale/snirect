@@ -10,6 +10,13 @@
     <string name="action_view_logs">View Logs</string>
     <string name="action_dismiss_error">Dismiss error</string>
 
+    <!-- VPN Notification -->
+    <string name="notification_channel_vpn">VPN Service</string>
+    <string name="notification_vpn_active">VPN is active</string>
+    <string name="notification_vpn_paused">VPN is paused</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+
     <!-- Main Screen -->
     <string name="action_connect">Connect</string>
     <string name="action_disconnect">Disconnect</string>
@@ -262,6 +269,34 @@
     <string name="diag_export_desc">Export a sanitized troubleshooting report with versions, config summary, CA trust status, DNS latency, and redacted logs.</string>
     <string name="diag_export_share">Export &amp; Share Report</string>
     <string name="diag_exporting">Generating Report…</string>
+    <string name="diag_export_subject">Snirect Diagnostic Report</string>
+    <string name="diag_export_failed">Failed to export diagnostic report</string>
+    <string name="diag_host_test_failed">Domain connectivity test failed</string>
+    <string name="diag_dns_probe_failed">DNS upstream probe failed</string>
+    <string name="diag_result_pass">Passed (%1$d ms)</string>
+    <string name="diag_result_fail">Failed (%1$d ms)</string>
+    <string name="diag_stage_skipped">Skipped</string>
+    <string name="diag_duration_ms">%1$d ms</string>
+    <string name="diag_stage_rules">Rules</string>
+    <string name="diag_stage_dns">DNS Resolution</string>
+    <string name="diag_stage_tls">TLS Handshake</string>
+    <string name="diag_stage_cert">Certificate</string>
+    <string name="diag_category_dns_timeout">DNS Timeout</string>
+    <string name="diag_category_dns_error">DNS Error</string>
+    <string name="diag_category_sinkhole_ip">Sinkhole IP</string>
+    <string name="diag_category_tcp_timeout">TCP Timeout</string>
+    <string name="diag_category_tcp_refused">TCP Refused</string>
+    <string name="diag_category_tcp_reset">TCP Reset</string>
+    <string name="diag_category_tcp_error">TCP Error</string>
+    <string name="diag_category_tls_timeout">TLS Timeout</string>
+    <string name="diag_category_tls_handshake_abort">TLS Handshake Aborted</string>
+    <string name="diag_category_tls_error">TLS Error</string>
+    <string name="diag_category_cert_expired">Certificate Expired</string>
+    <string name="diag_category_cert_untrusted">Untrusted Certificate</string>
+    <string name="diag_category_cert_mismatch">Certificate Hostname Mismatch</string>
+    <string name="diag_category_cert_missing">Missing Certificate</string>
+    <string name="diag_category_cert_error">Certificate Error</string>
+    <string name="diag_category_invalid_input">Invalid Input</string>
 
     <!-- Split-Tunnel Batch Actions, Conflict Badge & Manual Exclude Picker -->
     <string name="action_select_all">Select all</string>

@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/logger"
 )
 
 var (
@@ -87,6 +88,8 @@ func init() {
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		_ = logger.Close()
 		os.Exit(1)
 	}
+	_ = logger.Close()
 }

@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/logger"
+	"github.com/xihale/snirect/internal/rules"
 )
 
 func TestSkipPrivilegedCAInstall(t *testing.T) {
@@ -55,7 +59,10 @@ func TestDetectWakeJump(t *testing.T) {
 type fakeLifecycleProxy struct {
 	wakeCalls    atomic.Int32
 	networkCalls atomic.Int32
+	reloadCalls  atomic.Int32
 	shutdowns    atomic.Int32
+	swapCalls    atomic.Int32
+	lastRules    atomic.Pointer[rules.Rules]
 }
 
 func (f *fakeLifecycleProxy) Listen() error                  { return nil }
@@ -63,6 +70,8 @@ func (f *fakeLifecycleProxy) Serve() error                   { return nil }
 func (f *fakeLifecycleProxy) Shutdown(context.Context) error { f.shutdowns.Add(1); return nil }
 func (f *fakeLifecycleProxy) OnWake()                        { f.wakeCalls.Add(1) }
 func (f *fakeLifecycleProxy) OnNetworkChange()               { f.networkCalls.Add(1) }
+func (f *fakeLifecycleProxy) OnReload()                      { f.reloadCalls.Add(1) }
+func (f *fakeLifecycleProxy) SwapRules(r *rules.Rules)       { f.lastRules.Store(r); f.swapCalls.Add(1) }
 
 func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
 	srv := &fakeLifecycleProxy{}
@@ -76,19 +85,23 @@ func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, wakeTick, 5*time.Second, 15*time.Second, func() time.Time {
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, wakeTick, 5*time.Second, 15*time.Second, func() time.Time {
 			return now
 		})
 	}()
 
-	// SIGHUP must call OnNetworkChange without stopping the loop.
+	// SIGHUP must call OnReload (not OnNetworkChange, which closes active
+	// tunnels) without stopping the loop.
 	reloadSig <- syscall.SIGHUP
 	deadline := time.Now().Add(time.Second)
-	for srv.networkCalls.Load() == 0 && time.Now().Before(deadline) {
+	for srv.reloadCalls.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if srv.networkCalls.Load() != 1 {
-		t.Fatalf("expected 1 OnNetworkChange call on SIGHUP, got %d", srv.networkCalls.Load())
+	if srv.reloadCalls.Load() != 1 {
+		t.Fatalf("expected 1 OnReload call on SIGHUP, got %d", srv.reloadCalls.Load())
+	}
+	if got := srv.networkCalls.Load(); got != 0 {
+		t.Fatalf("SIGHUP must not call OnNetworkChange, got %d calls", got)
 	}
 
 	// Normal tick must not trigger OnWake.
@@ -123,8 +136,42 @@ func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
 
 	// Verify proxyErr propagation.
 	proxyErr <- errors.New("listener closed")
-	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, wakeTick, 5*time.Second, 15*time.Second, time.Now)
+	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, wakeTick, 5*time.Second, 15*time.Second, time.Now)
 	if err == nil {
 		t.Fatal("expected error when proxyErr fires")
+	}
+}
+
+func TestProxyEnvCleanup_FlushesShutdownLogs(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "shutdown.log")
+	logger.SetConsoleEnabled(false)
+	t.Cleanup(func() {
+		_ = logger.Close()
+		logger.SetConsoleEnabled(true)
+	})
+	if err := logger.SetOutput(logPath); err != nil {
+		t.Fatalf("logger.SetOutput() error = %v", err)
+	}
+
+	srv := &fakeLifecycleProxy{}
+	proxyErr := make(chan error, 1)
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	wakeTick := make(chan time.Time, 1)
+
+	stopSig <- syscall.SIGTERM
+	if err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, wakeTick, 5*time.Second, 15*time.Second, time.Now); err != nil {
+		t.Fatalf("runProxyLoop() error = %v", err)
+	}
+
+	env := &ProxyEnv{}
+	env.Cleanup()
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", logPath, err)
+	}
+	if !strings.Contains(string(data), "shutting down") {
+		t.Fatalf("expected shutdown log line to be flushed to %s, got %q", logPath, string(data))
 	}
 }
