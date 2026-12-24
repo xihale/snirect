@@ -3,6 +3,7 @@
 package sysproxy
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,11 +97,14 @@ func TestLinuxKDE_Plasma6AndPlasma5_SetStatusClear(t *testing.T) {
 			if !IsSystemProxySet() {
 				t.Fatal("expected proxy enabled after SetPAC")
 			}
+			if st := SystemProxyStatus(); !st.Enabled || st.Mode != ProxyModePAC {
+				t.Fatalf("SystemProxyStatus() = %+v, want {Enabled:true Mode:pac}", st)
+			}
 			if err := ClearPAC(); err != nil {
 				t.Fatalf("ClearPAC failed: %v", err)
 			}
-			if IsSystemProxySet() {
-				t.Fatal("expected proxy disabled after ClearPAC")
+			if st := SystemProxyStatus(); st.Enabled || st.Mode != ProxyModeNone {
+				t.Fatalf("SystemProxyStatus() after clear = %+v, want {Enabled:false Mode:none}", st)
 			}
 		})
 	}
@@ -165,6 +169,9 @@ func TestLinuxGlobalProxy_GNOME_SetStatusClearAndGuardrail(t *testing.T) {
 	}
 	if !IsSystemProxySet() {
 		t.Fatal("expected proxy enabled after SetGlobalProxy")
+	}
+	if st := SystemProxyStatus(); !st.Enabled || st.Mode != ProxyModeGlobal {
+		t.Fatalf("SystemProxyStatus() = %+v, want {Enabled:true Mode:global}", st)
 	}
 	if err := ClearGlobalProxy(); err != nil {
 		t.Fatalf("ClearGlobalProxy failed: %v", err)
@@ -232,6 +239,9 @@ func TestLinuxGlobalProxy_KDE_SetStatusClearAndGuardrail(t *testing.T) {
 	if !IsSystemProxySet() {
 		t.Fatal("expected proxy enabled after SetGlobalProxy")
 	}
+	if st := SystemProxyStatus(); !st.Enabled || st.Mode != ProxyModeGlobal {
+		t.Fatalf("SystemProxyStatus() = %+v, want {Enabled:true Mode:global}", st)
+	}
 	if err := ClearGlobalProxy(); err != nil {
 		t.Fatalf("ClearGlobalProxy failed: %v", err)
 	}
@@ -248,4 +258,133 @@ func TestLinuxGlobalProxy_KDE_SetStatusClearAndGuardrail(t *testing.T) {
 	if !IsSystemProxySet() {
 		t.Fatal("ClearGlobalProxy must not clear non-loopback KDE corporate proxy")
 	}
+}
+
+func TestLinuxDesktopDispatch_ErrorFormatting(t *testing.T) {
+	t.Run("unset desktop wraps ErrUnsupportedDesktop with mode-specific hint", func(t *testing.T) {
+		t.Setenv("XDG_CURRENT_DESKTOP", "")
+		t.Setenv("DESKTOP_SESSION", "")
+
+		for name, fn := range map[string]func() error{
+			"SetPAC":         func() error { return SetPAC("http://127.0.0.1:7654/pac/") },
+			"SetGlobalProxy": func() error { return SetGlobalProxy("127.0.0.1", 7654) },
+		} {
+			err := fn()
+			if !errors.Is(err, ErrUnsupportedDesktop) {
+				t.Fatalf("%s error %v must wrap ErrUnsupportedDesktop", name, err)
+			}
+			if !strings.Contains(err.Error(), "XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset") {
+				t.Fatalf("%s error %q should explain unset desktop env", name, err.Error())
+			}
+			if !strings.Contains(err.Error(), "snirect proxy env") {
+				t.Fatalf("%s error %q should include `snirect proxy env` hint", name, err.Error())
+			}
+		}
+
+		for name, fn := range map[string]func() error{
+			"ClearPAC":         ClearPAC,
+			"ClearGlobalProxy": ClearGlobalProxy,
+		} {
+			err := fn()
+			if !errors.Is(err, ErrUnsupportedDesktop) {
+				t.Fatalf("%s error %v must wrap ErrUnsupportedDesktop", name, err)
+			}
+			if !strings.Contains(err.Error(), "XDG_CURRENT_DESKTOP/DESKTOP_SESSION is unset") {
+				t.Fatalf("%s error %q should explain unset desktop env", name, err.Error())
+			}
+			if strings.Contains(err.Error(), "snirect proxy env") {
+				t.Fatalf("%s error %q must not include set hint", name, err.Error())
+			}
+		}
+	})
+
+	t.Run("named unsupported desktop includes desktop name", func(t *testing.T) {
+		t.Setenv("XDG_CURRENT_DESKTOP", "Sway")
+		t.Setenv("DESKTOP_SESSION", "")
+
+		err := SetGlobalProxy("127.0.0.1", 7654)
+		if !errors.Is(err, ErrUnsupportedDesktop) {
+			t.Fatalf("SetGlobalProxy error %v must wrap ErrUnsupportedDesktop", err)
+		}
+		if !strings.Contains(err.Error(), `"sway"`) || !strings.Contains(err.Error(), "snirect proxy env") {
+			t.Fatalf("SetGlobalProxy error %q missing desktop name or hint", err.Error())
+		}
+
+		err = ClearGlobalProxy()
+		if !errors.Is(err, ErrUnsupportedDesktop) {
+			t.Fatalf("ClearGlobalProxy error %v must wrap ErrUnsupportedDesktop", err)
+		}
+		if !strings.Contains(err.Error(), `"sway"`) || strings.Contains(err.Error(), "snirect proxy env") {
+			t.Fatalf("ClearGlobalProxy error %q unexpected wording", err.Error())
+		}
+	})
+
+	t.Run("missing tools on global proxy use exact set vs clear hints", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		for _, de := range []string{"GNOME", "KDE"} {
+			t.Setenv("XDG_CURRENT_DESKTOP", de)
+			t.Setenv("DESKTOP_SESSION", "")
+
+			setErr := SetGlobalProxy("127.0.0.1", 7654)
+			if setErr == nil || !strings.Contains(setErr.Error(), "snirect proxy env") {
+				t.Fatalf("SetGlobalProxy(%s) err = %v, want `snirect proxy env` hint", de, setErr)
+			}
+			clearErr := ClearGlobalProxy()
+			if clearErr == nil || !strings.Contains(clearErr.Error(), "clear proxy environment variables manually if set") {
+				t.Fatalf("ClearGlobalProxy(%s) err = %v, want manual clear hint", de, clearErr)
+			}
+		}
+	})
+}
+
+func TestLinuxKDE_ReloadProxyConfig(t *testing.T) {
+	t.Run("invokes dbus-send when present", func(t *testing.T) {
+		binDir := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "dbus.log")
+
+		dbusScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\n"
+		if err := os.WriteFile(filepath.Join(binDir, "dbus-send"), []byte(dbusScript), 0o755); err != nil {
+			t.Fatalf("write fake dbus-send: %v", err)
+		}
+		writeScript := "#!/bin/sh\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(binDir, "kwriteconfig6"), []byte(writeScript), 0o755); err != nil {
+			t.Fatalf("write fake kwriteconfig6: %v", err)
+		}
+
+		t.Setenv("XDG_CURRENT_DESKTOP", "KDE")
+		t.Setenv("PATH", binDir)
+
+		if err := SetPAC("http://127.0.0.1:7654/pac/"); err != nil {
+			t.Fatalf("SetPAC failed: %v", err)
+		}
+		if err := ClearPAC(); err != nil {
+			t.Fatalf("ClearPAC failed: %v", err)
+		}
+		if err := SetGlobalProxy("127.0.0.1", 7654); err != nil {
+			t.Fatalf("SetGlobalProxy failed: %v", err)
+		}
+		if err := ClearGlobalProxy(); err != nil {
+			t.Fatalf("ClearGlobalProxy failed: %v", err)
+		}
+
+		data, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("read dbus log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+		if len(lines) != 4 {
+			t.Fatalf("expected 4 dbus-send calls, got %d: %q", len(lines), string(data))
+		}
+		wantLine := "--type=signal /KIO/Scheduler org.kde.KIO.Scheduler.reparseSlaveConfiguration string:''"
+		for i, line := range lines {
+			if line != wantLine {
+				t.Fatalf("dbus-send call %d = %q, want %q", i, line, wantLine)
+			}
+		}
+	})
+
+	t.Run("no-op when dbus-send is absent", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		reloadKDEProxyConfig()
+	})
 }

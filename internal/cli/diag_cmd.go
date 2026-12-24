@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -16,6 +17,12 @@ import (
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
 	"github.com/xihale/snirect/internal/sysproxy"
+)
+
+// Package-level seams for deterministic unit tests.
+var (
+	probeDNSFn      = diag.ProbeDNS
+	readTailLinesFn = readTailLines
 )
 
 var (
@@ -160,20 +167,52 @@ func renderHostTestResult(w io.Writer, res diag.HostTestResult) {
 
 func runDoctorCmd(cmd *cobra.Command, args []string) error {
 	prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{
-		loadRules:   true,
-		resolveLogs: true,
+		loadRules:      true,
+		resolveLogs:    true,
+		readOnlyConfig: true,
 	})
-	status := gatherStatusFor(prof.cfg, prof.appDir, prof.configErr)
 
 	timeout := time.Duration(doctorTimeout) * time.Second
 	if timeout <= 0 {
 		timeout = diag.DefaultDNSTimeout
 	}
 
-	recentLogs := collectRecentLogs(cmd.Context(), prof.logSource, 100)
-	report := buildDoctorReportWithRules(cmd.Context(), status, prof.cfg, prof.ruleMeta, recentLogs, diag.Options{
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	opts := diag.Options{
 		DNSTimeout: timeout,
-	})
+	}
+
+	var (
+		status     statusView
+		recentLogs []string
+		dnsProbes  diag.DNSProbeSummary
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	go func() {
+		defer wg.Done()
+		status = gatherStatusWithConfig(prof.appDir, prof.configPath, prof.rawCfg, prof.configErr)
+	}()
+
+	go func() {
+		defer wg.Done()
+		recentLogs = collectRecentLogs(ctx, prof.logSource, 100)
+	}()
+
+	go func() {
+		defer wg.Done()
+		dnsProbes = probeDNSFn(ctx, prof.cfg, opts)
+	}()
+
+	wg.Wait()
+
+	report := buildDoctorReportWithDNS(ctx, status, prof.cfg, prof.ruleMeta, recentLogs, &dnsProbes, opts)
 
 	var formatted string
 	if doctorJSONFlag {
@@ -207,10 +246,10 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 }
 
 func buildDoctorReport(ctx context.Context, v statusView, cfg *config.Config, recentLogs []string, opts diag.Options) diag.DiagnosticReport {
-	return buildDoctorReportWithRules(ctx, v, cfg, nil, recentLogs, opts)
+	return buildDoctorReportWithDNS(ctx, v, cfg, nil, recentLogs, nil, opts)
 }
 
-func buildDoctorReportWithRules(ctx context.Context, v statusView, cfg *config.Config, ruleMeta *diag.RuleLayerSummary, recentLogs []string, opts diag.Options) diag.DiagnosticReport {
+func buildDoctorReportWithDNS(ctx context.Context, v statusView, cfg *config.Config, ruleMeta *diag.RuleLayerSummary, recentLogs []string, dnsProbes *diag.DNSProbeSummary, opts diag.Options) diag.DiagnosticReport {
 	trust := diag.TrustSummary{
 		CertExists: v.trustReport.CertExists,
 	}
@@ -264,6 +303,7 @@ func buildDoctorReportWithRules(ctx context.Context, v statusView, cfg *config.C
 		ServiceStatus:  svcStatus,
 		RuleLayers:     ruleMeta,
 		RecentLogs:     recentLogs,
+		DNSProbes:      dnsProbes,
 	}, opts)
 }
 
@@ -277,8 +317,25 @@ func readTailLines(path string, maxLines int) []string {
 	}
 	defer func() { _ = f.Close() }()
 
+	info, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	size := info.Size()
+	if size <= 0 {
+		return []string{}
+	}
+
+	start, err := findTailStartOffset(f, size, maxLines)
+	if err != nil {
+		return nil
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil
+	}
+
 	lines := make([]string, 0, maxLines)
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(io.LimitReader(f, size-start))
 	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 	for scanner.Scan() {
 		if len(lines) >= maxLines {

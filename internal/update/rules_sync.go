@@ -52,6 +52,9 @@ type RuleSyncClient struct {
 	HTTP     *http.Client
 	Do       func(*http.Request) (*http.Response, error)
 	MaxBytes int64
+	// Progress, when set, receives plain-text status lines for each mirror
+	// attempt and fallback error. nil keeps fetches silent.
+	Progress io.Writer
 }
 
 // NewRuleSyncClient creates a RuleSyncClient backed by r (falling back to
@@ -75,8 +78,9 @@ func NewRuleSyncClient(r *rules.Rules, dialer *net.Dialer) *RuleSyncClient {
 	return &RuleSyncClient{
 		Rules: r,
 		HTTP: &http.Client{
-			Timeout:   0, // callers bound operations with context
-			Transport: transport,
+			Timeout:       0, // callers bound operations with context
+			Transport:     transport,
+			CheckRedirect: checkHTTPSRedirect,
 		},
 		MaxBytes: MaxRulesPayloadBytes,
 	}
@@ -86,6 +90,7 @@ func newTransportWithDialer(r *rules.Rules, dialer *net.Dialer) *http.Transport 
 	return &http.Transport{
 		Proxy:             nil, // never inherit HTTP_PROXY (loop / chicken-egg)
 		ForceAttemptHTTP2: false,
+		DialContext:       rejectPlaintextDial,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialTLSWithDialer(ctx, r, dialer, addr)
 		},
@@ -159,10 +164,16 @@ func (c *RuleSyncClient) Fetch(ctx context.Context, urls []string) ([]byte, *rul
 	}
 
 	var errs []string
-	for _, rawURL := range candidates {
+	for i, rawURL := range candidates {
+		if c.Progress != nil {
+			fmt.Fprintf(c.Progress, "trying %s (%d/%d)...\n", rawURL, i+1, len(candidates))
+		}
 		payload, ov, err := c.fetchOne(ctx, rawURL)
 		if err == nil {
 			return payload, ov, rawURL, nil
+		}
+		if c.Progress != nil {
+			fmt.Fprintf(c.Progress, "failed %s: %v\n", rawURL, err)
 		}
 		errs = append(errs, fmt.Sprintf("%s: %v", rawURL, err))
 		if ctx.Err() != nil {
@@ -175,6 +186,9 @@ func (c *RuleSyncClient) Fetch(ctx context.Context, urls []string) ([]byte, *rul
 func (c *RuleSyncClient) fetchOne(ctx context.Context, rawURL string) ([]byte, *rules.Overlay, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := requireHTTPSURL(req.URL); err != nil {
 		return nil, nil, err
 	}
 	req.Header.Set("User-Agent", "snirect")

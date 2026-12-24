@@ -8,6 +8,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+
+	"github.com/xihale/snirect/internal/logger"
 )
 
 // HasTool checks if a system tool is available in PATH
@@ -57,17 +59,20 @@ func InstallCert(certPath string) (bool, error) {
 
 // ForceInstallCert forces re-installation of the CA certificate.
 func ForceInstallCert(certPath string) (bool, error) {
-	return forceInstallCertPlatform(certPath)
+	logger.System().Info("force installing certificate", "path", certPath)
+
+	_ = uninstallCertPlatform()
+	return installCertPlatform(certPath)
 }
 
 // UninstallCert removes the CA certificate from the system trust store.
-func UninstallCert(certPath string) error {
-	return uninstallCertPlatform(certPath)
+func UninstallCert() error {
+	return uninstallCertPlatform()
 }
 
 // CheckCertStatus checks if the CA certificate is installed in the system trust store.
 func CheckCertStatus(certPath string) (bool, error) {
-	return checkCertStatusPlatform(certPath)
+	return isCertInstalled(certPath), nil
 }
 
 // ErrUnsupportedDesktop is returned when the current desktop environment does

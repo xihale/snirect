@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -127,6 +128,29 @@ func normalizeLegacyTOML(data []byte) ([]byte, error) {
 // rely on the zero-tolerant default branches in CheckHostnamePolicy and
 // the resolver.
 func validate(cfg *Config) error {
+	if cfg.Server.Port < 1 || cfg.Server.Port > 65535 {
+		return fmt.Errorf("server.port: %d is out of range (must be between 1 and 65535)", cfg.Server.Port)
+	}
+
+	switch cfg.CAInstall {
+	case "", "auto", "always", "never":
+	default:
+		return fmt.Errorf("ca_install: %q is not one of \"auto\", \"always\", \"never\"", cfg.CAInstall)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.Log.Level)) {
+	case "", "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("log.loglevel: %q is not one of \"debug\", \"info\", \"warn\", \"error\"", cfg.Log.Level)
+	}
+
+	if cfg.Timeout.Dial < 0 {
+		return fmt.Errorf("timeout.dial: %d must not be negative", cfg.Timeout.Dial)
+	}
+	if cfg.Timeout.DNS < 0 {
+		return fmt.Errorf("timeout.dns: %d must not be negative", cfg.Timeout.DNS)
+	}
+
 	switch cfg.Preference.Mode {
 	case "", IPPreferenceStandard, IPPreferenceIPv6, IPPreferenceIPv4:
 	default:
@@ -151,6 +175,23 @@ func validate(cfg *Config) error {
 		case "http", "socks5":
 		default:
 			return fmt.Errorf("server.upstream.scheme: %q is not one of \"http\", \"socks5\"", cfg.Server.Upstream.Scheme)
+		}
+	}
+
+	for i, raw := range cfg.Rules.UpstreamURLs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return fmt.Errorf("rules.upstream_urls[%d]: invalid URL %q: %w", i, trimmed, err)
+		}
+		if !strings.EqualFold(u.Scheme, "https") {
+			return fmt.Errorf("rules.upstream_urls[%d]: %q must use https scheme", i, trimmed)
+		}
+		if u.Hostname() == "" {
+			return fmt.Errorf("rules.upstream_urls[%d]: %q must include a host", i, trimmed)
 		}
 	}
 

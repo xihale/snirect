@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -305,10 +306,11 @@ func TestShouldIntercept(t *testing.T) {
 		if hasVerifyOff {
 			rls.CertVerify["example.com"] = false
 		}
-		return &ProxyServer{
+		ps := &ProxyServer{
 			Config: &config.Config{CheckHostname: checkHostname},
-			Rules:  rls,
 		}
+		ps.SwapRules(rls)
+		return ps
 	}
 
 	tests := []struct {
@@ -351,8 +353,8 @@ func TestDetermineSNI(t *testing.T) {
 	baseRules := rules.NewRules()
 	ps := &ProxyServer{
 		Config: &config.Config{},
-		Rules:  baseRules,
 	}
+	ps.SwapRules(baseRules)
 
 	// No rule -> returns original host
 	if sn := ps.determineSNI("example.com", "example.com"); sn != "example.com" {
@@ -1674,9 +1676,9 @@ func TestHandleHTTP_PAC_DynamicFromRules(t *testing.T) {
 				Port:    7654,
 			},
 		},
-		Rules: r,
-		CA:    &mockCertificateManager{},
+		CA: &mockCertificateManager{},
 	}
+	ps.SwapRules(r)
 
 	req := httptest.NewRequest("GET", "/pac/?t=1", nil)
 	rr := httptest.NewRecorder()
@@ -1914,9 +1916,9 @@ function FindProxyForURL(url, host) {
 		Config: &config.Config{
 			Server: config.ServerConfig{PACHost: "127.0.0.1", Port: 7654},
 		},
-		Rules: r,
-		CA:    &mockCertificateManager{},
+		CA: &mockCertificateManager{},
 	}
+	ps.SwapRules(r)
 
 	rr := httptest.NewRecorder()
 	ps.ServeHTTP(rr, httptest.NewRequest("GET", "/pac/", nil))
@@ -1955,9 +1957,9 @@ func TestHandleHTTP_PAC_CustomOverridePrecedenceAndPlaceholders(t *testing.T) {
 		Config: &config.Config{
 			Server: config.ServerConfig{PACHost: "192.168.1.50", Port: 8888},
 		},
-		Rules: r,
-		CA:    &mockCertificateManager{},
+		CA: &mockCertificateManager{},
 	}
+	ps.SwapRules(r)
 
 	rr := httptest.NewRecorder()
 	ps.ServeHTTP(rr, httptest.NewRequest("GET", "/pac/", nil))
@@ -1983,7 +1985,6 @@ func TestDialUpstream_RejectsSinkholeIP(t *testing.T) {
 			}
 			ps := &ProxyServer{
 				Config:   &config.Config{},
-				Rules:    rules.NewRules(),
 				Resolver: mock,
 				outboundDialer: &net.Dialer{
 					Timeout: 2 * time.Second,
@@ -1993,6 +1994,7 @@ func TestDialUpstream_RejectsSinkholeIP(t *testing.T) {
 					},
 				},
 			}
+			ps.SwapRules(rules.NewRules())
 
 			conn, remoteAddr, timeout, err := ps.dialUpstream(context.Background(), "ads.example.com", "443", "127.0.0.1:54321")
 			if conn != nil {
@@ -2175,5 +2177,187 @@ func TestProxyServer_DefaultHTTPIdleTimeout(t *testing.T) {
 
 	if srv2.server.IdleTimeout != 15*time.Second {
 		t.Fatalf("override http.Server.IdleTimeout = %v, want 15s", srv2.server.IdleTimeout)
+	}
+}
+
+func TestStatusEndpoint_LoopbackAndHeaders(t *testing.T) {
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0},
+		Timeout: config.TimeoutConfig{Dial: 5},
+	}
+	srv := NewProxyServer(cfg, rules.NewRules(), &mockCertificateManager{}, &mockResolver{})
+	srv.mitmHits.Store(7)
+	srv.passthroughHits.Store(3)
+	srv.bytesSent.Store(1024)
+	srv.bytesReceived.Store(2048)
+
+	t.Run("rejects non-loopback client with 403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/_snirect/status", nil)
+		req.RemoteAddr = "192.0.2.10:54321"
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+	})
+
+	t.Run("rejects non-GET method with 405", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/_snirect/status", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want 405", rec.Code)
+		}
+	})
+
+	for _, remoteAddr := range []string{"127.0.0.1:54321", "[::1]:54321"} {
+		t.Run("allows loopback "+remoteAddr, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/_snirect/status", nil)
+			req.RemoteAddr = remoteAddr
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("Cache-Control = %q, want no-store", got)
+			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+			}
+			if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+				t.Fatalf("Content-Type = %q, want application/json", got)
+			}
+
+			var stats Stats
+			if err := json.NewDecoder(rec.Body).Decode(&stats); err != nil {
+				t.Fatalf("decode stats JSON: %v", err)
+			}
+			if stats.MITMHits != 7 || stats.PassthroughHits != 3 || stats.BytesSent != 1024 || stats.BytesReceived != 2048 {
+				t.Fatalf("unexpected stats: %+v", stats)
+			}
+		})
+	}
+
+	t.Run("absolute proxy request for external host is not treated as local status", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/_snirect/status", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusMovedPermanently {
+			t.Fatalf("status = %d, want 301 redirect", rec.Code)
+		}
+	})
+}
+
+func TestProxyServer_RuntimeCounters(t *testing.T) {
+	cfg := &config.Config{
+		Server:  config.ServerConfig{Address: "127.0.0.1", Port: 0, BufferSize: 65536},
+		Timeout: config.TimeoutConfig{Dial: 5},
+	}
+	r := rules.NewRules()
+	r.AlterHostname["mitm.example.com"] = ""
+	r.Init()
+
+	resolver := &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return "127.0.0.1", nil
+		},
+	}
+	srv := NewProxyServer(cfg, r, &mockCertificateManager{}, resolver)
+
+	// 1. Passthrough connection increments activeConns, passthroughHits, and byte counters.
+	clientSide, proxyClient := net.Pipe()
+	proxyUpstream, upstreamSide := net.Pipe()
+	defer clientSide.Close()
+	defer upstreamSide.Close()
+
+	srv.dialOutboundOverride = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		return proxyUpstream, nil
+	}
+
+	passDone := make(chan struct{})
+	go func() {
+		srv.handleConn(context.Background(), proxyClient, "pass.example.com", "443", "127.0.0.1:10000", 0, "")
+		close(passDone)
+	}()
+
+	sentPayload := []byte("client-to-upstream-payload")
+	recvPayload := []byte("upstream-to-client-response-bytes")
+
+	writeErrCh := make(chan error, 2)
+	go func() {
+		_, err := clientSide.Write(sentPayload)
+		writeErrCh <- err
+	}()
+	go func() {
+		_, err := upstreamSide.Write(recvPayload)
+		writeErrCh <- err
+	}()
+
+	gotUpstream := make([]byte, len(sentPayload))
+	if _, err := io.ReadFull(upstreamSide, gotUpstream); err != nil {
+		t.Fatalf("upstream read: %v", err)
+	}
+	gotClient := make([]byte, len(recvPayload))
+	if _, err := io.ReadFull(clientSide, gotClient); err != nil {
+		t.Fatalf("client read: %v", err)
+	}
+	for range 2 {
+		if err := <-writeErrCh; err != nil {
+			t.Fatalf("pipe write: %v", err)
+		}
+	}
+
+	// While connection is open, active_conns must be 1.
+	mid := srv.Stats()
+	if mid.ActiveConns != 1 {
+		t.Fatalf("active_conns during open tunnel = %d, want 1", mid.ActiveConns)
+	}
+
+	_ = clientSide.Close()
+	_ = upstreamSide.Close()
+	select {
+	case <-passDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("passthrough handleConn did not finish")
+	}
+
+	afterPass := srv.Stats()
+	if afterPass.ActiveConns != 0 {
+		t.Fatalf("active_conns after close = %d, want 0", afterPass.ActiveConns)
+	}
+	if afterPass.PassthroughHits != 1 {
+		t.Fatalf("passthrough_hits = %d, want 1", afterPass.PassthroughHits)
+	}
+	if afterPass.MITMHits != 0 {
+		t.Fatalf("mitm_hits = %d, want 0", afterPass.MITMHits)
+	}
+	if afterPass.BytesSent != uint64(len(sentPayload)) {
+		t.Fatalf("bytes_sent = %d, want %d", afterPass.BytesSent, len(sentPayload))
+	}
+	if afterPass.BytesReceived != uint64(len(recvPayload)) {
+		t.Fatalf("bytes_received = %d, want %d", afterPass.BytesReceived, len(recvPayload))
+	}
+
+	// 2. MITM-matched host increments mitmHits and decrements activeConns on exit.
+	mitmClient, mitmProxy := net.Pipe()
+	_ = mitmClient.Close() // immediately abort handshake after MITM route is chosen
+	srv.handleConn(context.Background(), mitmProxy, "mitm.example.com", "443", "127.0.0.1:10001", 0, "")
+
+	afterMITM := srv.Stats()
+	if afterMITM.ActiveConns != 0 {
+		t.Fatalf("active_conns after MITM = %d, want 0", afterMITM.ActiveConns)
+	}
+	if afterMITM.MITMHits != 1 {
+		t.Fatalf("mitm_hits = %d, want 1", afterMITM.MITMHits)
+	}
+	if afterMITM.PassthroughHits != 1 {
+		t.Fatalf("passthrough_hits = %d, want 1", afterMITM.PassthroughHits)
 	}
 }

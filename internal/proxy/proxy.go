@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -45,7 +46,7 @@ type Resolver interface {
 // ProxyServer handles HTTP and HTTPS proxying.
 type ProxyServer struct {
 	Config    *config.Config
-	Rules     *rules.Rules
+	rules     atomic.Pointer[rules.Rules]
 	CA        CertificateManager
 	Resolver  Resolver
 	semaphore chan struct{} //Limits concurrent connections
@@ -111,14 +112,53 @@ type ProxyServer struct {
 	hijackedConns map[net.Conn]struct{}
 	hijackedWG    sync.WaitGroup
 
-	pacDomainsOnce sync.Once
-	pacSuffixes    []string
-	pacExacts      []string
-	pacMu          sync.Mutex
-	pacCached      bool
-	pacCachedHost  string
-	pacCachedPort  int
-	pacCachedBody  string
+	pacMu            sync.Mutex
+	pacVersion       uint64
+	pacDomainsLoaded bool
+	pacDomainsVer    uint64
+	pacSuffixes      []string
+	pacExacts        []string
+	pacCached        bool
+	pacCachedVer     uint64
+	pacCachedHost    string
+	pacCachedPort    int
+	pacCachedBody    string
+
+	startTime       atomic.Int64 // UnixNano when the server was created/started
+	activeConns     atomic.Int64
+	mitmHits        atomic.Uint64
+	passthroughHits atomic.Uint64
+	bytesSent       atomic.Uint64
+	bytesReceived   atomic.Uint64
+}
+
+// Stats is a point-in-time snapshot of runtime proxy metrics served by
+// GET /_snirect/status.
+type Stats struct {
+	UptimeSeconds   int64  `json:"uptime_seconds"`
+	ActiveConns     int64  `json:"active_conns"`
+	MITMHits        uint64 `json:"mitm_hits"`
+	PassthroughHits uint64 `json:"passthrough_hits"`
+	BytesSent       uint64 `json:"bytes_sent"`
+	BytesReceived   uint64 `json:"bytes_received"`
+}
+
+// Stats returns a point-in-time snapshot of the proxy's runtime counters.
+func (s *ProxyServer) Stats() Stats {
+	var uptime int64
+	if started := s.startTime.Load(); started > 0 {
+		if d := time.Since(time.Unix(0, started)); d > 0 {
+			uptime = int64(d.Seconds())
+		}
+	}
+	return Stats{
+		UptimeSeconds:   uptime,
+		ActiveConns:     s.activeConns.Load(),
+		MITMHits:        s.mitmHits.Load(),
+		PassthroughHits: s.passthroughHits.Load(),
+		BytesSent:       s.bytesSent.Load(),
+		BytesReceived:   s.bytesReceived.Load(),
+	}
 }
 
 const defaultSessionCacheSize = 1024
@@ -248,13 +288,14 @@ func (s *ProxyServer) withDialEpoch(ctx context.Context) (context.Context, conte
 	}
 }
 
-// OnSleep quiesces idle DNS pools and cancels in-flight outbound dials without
-// closing the local proxy listener.
+// OnSleep cancels in-flight outbound dials, closes active hijacked connections,
+// and quiesces idle DNS pools without closing the local proxy listener.
 func (s *ProxyServer) OnSleep() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.closeHijackedConns()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -262,13 +303,15 @@ func (s *ProxyServer) OnSleep() {
 	}
 }
 
-// OnWake resets in-flight outbound dials, drains idle DNS pools, and flushes
-// stale DNS cache entries without closing the local proxy listener.
+// OnWake resets in-flight outbound dials, closes active hijacked connections,
+// drains idle DNS pools, and flushes stale DNS cache entries without closing
+// the local proxy listener.
 func (s *ProxyServer) OnWake() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.closeHijackedConns()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -279,9 +322,28 @@ func (s *ProxyServer) OnWake() {
 	}
 }
 
-// OnNetworkChange resets in-flight outbound dials, drains idle DNS pools, and
-// flushes stale DNS cache entries without closing the local proxy listener.
+// OnNetworkChange resets in-flight outbound dials, closes active hijacked
+// connections, drains idle DNS pools, and flushes stale DNS cache entries
+// without closing the local proxy listener.
 func (s *ProxyServer) OnNetworkChange() {
+	if s == nil {
+		return
+	}
+	s.resetDialEpoch()
+	s.closeHijackedConns()
+	if s.Resolver != nil {
+		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+		if f, ok := s.Resolver.(interface{ FlushCache() }); ok {
+			f.FlushCache()
+		}
+	}
+}
+
+// OnReload resets in-flight outbound dials and flushes resolver caches after a
+// rules hot-reload without closing active hijacked connections.
+func (s *ProxyServer) OnReload() {
 	if s == nil {
 		return
 	}
@@ -326,22 +388,73 @@ func (s *ProxyServer) untrackHijackedConn(c net.Conn) {
 	s.mu.Unlock()
 }
 
+func (s *ProxyServer) closeHijackedConns() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.hijackedConns))
+	for c := range s.hijackedConns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
 // NewProxyServer creates a new ProxyServer instance.
-func NewProxyServer(cfg *config.Config, rules *rules.Rules, ca CertificateManager, resolver Resolver) *ProxyServer {
+func NewProxyServer(cfg *config.Config, r *rules.Rules, ca CertificateManager, resolver Resolver) *ProxyServer {
 	var sem chan struct{}
 	if cfg.Limit.MaxConns > 0 {
 		sem = make(chan struct{}, cfg.Limit.MaxConns)
 	}
 	ps := &ProxyServer{
 		Config:    cfg,
-		Rules:     rules,
 		CA:        ca,
 		Resolver:  resolver,
 		semaphore: sem,
 	}
+	if r != nil {
+		ps.rules.Store(r)
+	}
+	ps.startTime.Store(time.Now().UnixNano())
 	ps.sessionTicketKeys()
 	ps.serverContext()
 	return ps
+}
+
+// Rules returns the currently active ruleset.
+func (s *ProxyServer) Rules() *rules.Rules {
+	if s == nil {
+		return nil
+	}
+	return s.rules.Load()
+}
+
+// SwapRules atomically replaces the active ruleset, invalidates the dynamic PAC
+// cache, and updates the resolver's rules and DNS cache without closing active
+// connections.
+func (s *ProxyServer) SwapRules(newRules *rules.Rules) {
+	if s == nil || newRules == nil {
+		return
+	}
+	s.rules.Store(newRules)
+
+	s.pacMu.Lock()
+	s.pacVersion++
+	s.pacDomainsLoaded = false
+	s.pacSuffixes = nil
+	s.pacExacts = nil
+	s.pacCached = false
+	s.pacCachedBody = ""
+	s.pacMu.Unlock()
+
+	if s.Resolver != nil {
+		if sr, ok := s.Resolver.(interface{ SwapRules(*rules.Rules) }); ok {
+			sr.SwapRules(newRules)
+		} else if f, ok := s.Resolver.(interface{ FlushCache() }); ok {
+			f.FlushCache()
+		}
+	}
 }
 
 // SetOutboundDialer injects the dialer used for upstream TCP connections. It is
@@ -349,6 +462,10 @@ func NewProxyServer(cfg *config.Config, rules *rules.Rules, ca CertificateManage
 // callers pass a protect()-wrapped dialer so upstreams bypass the VPN TUN.
 // Must be called before Listen/Serve.
 func (s *ProxyServer) SetOutboundDialer(d *net.Dialer) { s.outboundDialer = d }
+
+// OutboundDialer returns the injected outbound dialer, or nil when the default
+// desktop dialer profile is used.
+func (s *ProxyServer) OutboundDialer() *net.Dialer { return s.outboundDialer }
 
 // SetInternalAuthToken configures a per-session secret required on the
 // X-Snirect-Token header of incoming CONNECT requests. When non-empty,
@@ -415,6 +532,7 @@ func (s *ProxyServer) Listen() error {
 		return err
 	}
 	s.listener = ln
+	s.startTime.CompareAndSwap(0, time.Now().UnixNano())
 	if s.Config.Server.Port == 0 {
 		s.Config.Server.Port = ln.Addr().(*net.TCPAddr).Port
 	}
@@ -496,6 +614,8 @@ func (s *ProxyServer) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handlePAC(w, r)
 	case !r.URL.IsAbs() && r.URL.Host == "" && strings.HasPrefix(r.URL.Path, "/CERT/root."):
 		s.handleCertDownload(w, r)
+	case !r.URL.IsAbs() && r.URL.Host == "" && r.URL.Path == "/_snirect/status":
+		s.handleStatus(w, r)
 	default:
 		if !r.URL.IsAbs() || r.URL.Scheme != "http" || r.URL.Host == "" {
 			http.NotFound(w, r)
@@ -551,23 +671,38 @@ func readCustomPACOverride() ([]byte, bool) {
 
 func (s *ProxyServer) dynamicPAC(host string, port int) string {
 	s.pacMu.Lock()
-	if s.pacCached && s.pacCachedHost == host && s.pacCachedPort == port {
+	ver := s.pacVersion
+	if s.pacCached && s.pacCachedVer == ver && s.pacCachedHost == host && s.pacCachedPort == port {
 		out := s.pacCachedBody
 		s.pacMu.Unlock()
 		return out
 	}
+	haveDomains := s.pacDomainsLoaded && s.pacDomainsVer == ver
+	var suffixes, exacts []string
+	if haveDomains {
+		suffixes, exacts = s.pacSuffixes, s.pacExacts
+	}
 	s.pacMu.Unlock()
 
-	s.pacDomainsOnce.Do(func() {
-		s.pacSuffixes, s.pacExacts = s.Rules.ExportDomains()
-	})
-	body := rules.FormatPAC(s.pacSuffixes, s.pacExacts, host, port)
+	if !haveDomains {
+		if r := s.Rules(); r != nil {
+			suffixes, exacts = r.ExportDomains()
+		}
+	}
+	body := rules.FormatPAC(suffixes, exacts, host, port)
 
 	s.pacMu.Lock()
-	s.pacCached = true
-	s.pacCachedHost = host
-	s.pacCachedPort = port
-	s.pacCachedBody = body
+	if s.pacVersion == ver {
+		s.pacDomainsLoaded = true
+		s.pacDomainsVer = ver
+		s.pacSuffixes = suffixes
+		s.pacExacts = exacts
+		s.pacCached = true
+		s.pacCachedVer = ver
+		s.pacCachedHost = host
+		s.pacCachedPort = port
+		s.pacCachedBody = body
+	}
 	s.pacMu.Unlock()
 	return body
 }
@@ -580,6 +715,21 @@ func (s *ProxyServer) handleCertDownload(w http.ResponseWriter, r *http.Request)
 	setLocalEndpointHeaders(w)
 	w.Header().Set("Content-Type", "application/x-x509-ca-cert")
 	_, _ = w.Write(s.CA.GetRootCACertPEM())
+}
+
+func (s *ProxyServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r.RemoteAddr) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	setLocalEndpointHeaders(w)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.Stats())
 }
 
 func setLocalEndpointHeaders(w http.ResponseWriter) {
@@ -695,6 +845,9 @@ func (s *ProxyServer) HandleTransparentConn(clientConn net.Conn, dstHost, dstPor
 // and direct-tunnel pipeline for both HTTP CONNECT and in-process transparent
 // connections. It always closes clientConn before returning.
 func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host, port, clientAddr string, uid int, src string) {
+	s.activeConns.Add(1)
+	defer s.activeConns.Add(-1)
+
 	// 3. Determine if we should intercept (MITM). Transparent flows carry a
 	//    bare address, so the hostname rules are keyed on the ClientHello SNI:
 	//    peek it first and route by it. The replay conn keeps the stream
@@ -712,17 +865,22 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 			}
 			// Not a TLS ClientHello — splice through untouched (desktop
 			// direct-tunnel semantics for rule-less hosts).
+			s.passthroughHits.Add(1)
 			s.directTunnel(ctx, replay, host, port)
 			return
 		}
 		if !s.shouldIntercept(sni, port) {
+			s.passthroughHits.Add(1)
 			s.directTunnel(ctx, replay, host, port)
 			return
 		}
 	} else if !s.shouldIntercept(host, port) {
+		s.passthroughHits.Add(1)
 		s.directTunnel(ctx, clientConn, host, port)
 		return
 	}
+
+	s.mitmHits.Add(1)
 
 	// 4. MITM with ALPN coordination. The client- and upstream-side TLS
 	// handshakes run back-to-back inside GetConfigForClient so that the ALPN
@@ -885,11 +1043,13 @@ func (s *ProxyServer) shouldIntercept(host, port string) bool {
 		return false
 	}
 
-	if _, hasAlter := s.Rules.GetAlterHostname(host); hasAlter {
-		return true
-	}
-	if policy, hasCert := s.Rules.GetCertVerify(host); hasCert && !policy.Enabled {
-		return true
+	if r := s.Rules(); r != nil {
+		if _, hasAlter := r.GetAlterHostname(host); hasAlter {
+			return true
+		}
+		if policy, hasCert := r.GetCertVerify(host); hasCert && !policy.Enabled {
+			return true
+		}
 	}
 	// Transparent flows pass the ClientHello SNI as host, so the hook's
 	// host-or-SNI match collapses to this single check.
@@ -919,7 +1079,11 @@ func pickALPN(negotiated string) string {
 }
 
 func (s *ProxyServer) determineSNI(host, clientHelloHost string) string {
-	targetSNI, ok := s.Rules.GetAlterHostname(clientHelloHost)
+	r := s.Rules()
+	if r == nil {
+		return clientHelloHost
+	}
+	targetSNI, ok := r.GetAlterHostname(clientHelloHost)
 	if !ok {
 		return clientHelloHost
 	}
@@ -1022,11 +1186,18 @@ func (s *ProxyServer) connectToRemote(ctx context.Context, host, port, clientAdd
 // the CONNECT host for browser traffic), never the bare address of a
 // transparent flow, which would miss every hostname rule.
 func (s *ProxyServer) verifyServerCert(conn TLSConnection, hostname, targetSNI string) bool {
-	policy, ok := s.Rules.GetCertVerify(hostname)
+	var (
+		policy       rules.CertPolicy
+		ok           bool
+		ignoreExpiry bool
+	)
+	if r := s.Rules(); r != nil {
+		policy, ok = r.GetCertVerify(hostname)
+		ignoreExpiry = r.GetIgnoreExpiry(hostname)
+	}
 	if !ok {
 		policy = s.Config.CheckHostnamePolicy()
 	}
-	ignoreExpiry := s.Rules.GetIgnoreExpiry(hostname)
 	return verifyConnCertWithCache(conn, hostname, targetSNI, policy, ignoreExpiry, nil, s.certVerifyCache())
 }
 
@@ -1125,7 +1296,7 @@ func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
 
-	pipe := func(dst, src net.Conn) {
+	pipe := func(dst, src net.Conn, counter *atomic.Uint64) {
 		defer wg.Done()
 		defer func() {
 			c1.Close()
@@ -1157,7 +1328,11 @@ func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
 					_ = dst.SetWriteDeadline(writeNow.Add(idle))
 					lastWriteDeadlineSet = writeNow
 				}
-				if _, werr := dst.Write(buf[:n]); werr != nil {
+				wn, werr := dst.Write(buf[:n])
+				if wn > 0 && counter != nil {
+					counter.Add(uint64(wn))
+				}
+				if werr != nil {
 					if !errors.Is(werr, net.ErrClosed) && !isTimeout(werr) {
 						logger.Upstream().Debug("tunnel copy error", "error", werr)
 					}
@@ -1185,8 +1360,8 @@ func (s *ProxyServer) tunnelWithIdle(c1, c2 net.Conn, idle time.Duration) {
 		}
 	}
 
-	go pipe(c1, c2)
-	go pipe(c2, c1)
+	go pipe(c1, c2, &s.bytesReceived)
+	go pipe(c2, c1, &s.bytesSent)
 	wg.Wait()
 }
 

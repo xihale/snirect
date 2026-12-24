@@ -11,13 +11,16 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
@@ -30,6 +33,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -37,6 +41,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavController
 import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.MainViewModel
@@ -48,7 +55,9 @@ import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ui.components.UpdateCheckDialogs
 import com.xihale.snirect.ui.components.checkForUpdate
 import com.xihale.snirect.ui.theme.SnirectMotion
+import com.xihale.snirect.ui.theme.SnirectOnWarning
 import com.xihale.snirect.ui.theme.SnirectSpacing
+import com.xihale.snirect.ui.theme.SnirectWarningSoft
 import com.xihale.snirect.ui.theme.pressScale
 import com.xihale.snirect.util.AppLogger
 import kotlinx.coroutines.delay
@@ -213,19 +222,6 @@ fun HomeScreen(
             val filterMode by repository.filterMode.collectAsState(initial = ConfigRepository.FILTER_MODE_NONE)
             val whitelistPackages by repository.whitelistPackages.collectAsState(initial = emptySet())
             val autoExcludedPackages by repository.autoExcludedPackages.collectAsState(initial = emptySet())
-            var uptimeElapsedMs by remember { mutableStateOf<Long?>(null) }
-
-            LaunchedEffect(vpnUiState, sessionStartElapsedMs) {
-                val startMs = sessionStartElapsedMs
-                if (vpnUiState is VpnUiState.Running && startMs != null) {
-                    while (true) {
-                        uptimeElapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
-                        delay(1_000L)
-                    }
-                } else {
-                    uptimeElapsedMs = null
-                }
-            }
 
             val failedReason = (vpnUiState as? VpnUiState.Failed)?.reason
             var lastFailedReason by remember { mutableStateOf("") }
@@ -255,6 +251,7 @@ fun HomeScreen(
             ) {
                 VpnErrorBannerCard(
                     reason = lastFailedReason,
+                    onDiagnostics = { navController.navigate("diagnostics") },
                     onRetry = { viewModel.toggleVpn(context) },
                     onViewLogs = { navController.navigate("logs") },
                     onDismiss = { viewModel.dismissVpnError() }
@@ -263,10 +260,12 @@ fun HomeScreen(
 
             // 1c. Compact status summary card: live uptime & active filter mode
             HomeStatusSummaryCard(
-                uptimeElapsedMs = uptimeElapsedMs,
+                isVpnRunning = vpnUiState is VpnUiState.Running,
+                sessionStartElapsedMs = sessionStartElapsedMs,
                 filterMode = filterMode,
                 whitelistPackages = whitelistPackages,
-                autoExcludedPackages = autoExcludedPackages
+                autoExcludedPackages = autoExcludedPackages,
+                onOpenAppFilter = { navController.navigate("app_whitelist") }
             )
 
             // 2. Secondary Card: CA Certificate Status
@@ -398,9 +397,11 @@ private fun DashboardHeroCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun VpnErrorBannerCard(
     reason: String,
+    onDiagnostics: () -> Unit,
     onRetry: () -> Unit,
     onViewLogs: () -> Unit,
     onDismiss: () -> Unit
@@ -450,7 +451,7 @@ private fun VpnErrorBannerCard(
                 }
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(32.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Close,
@@ -461,11 +462,23 @@ private fun VpnErrorBannerCard(
                 }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
             ) {
+                TextButton(
+                    onClick = onDiagnostics,
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                ) {
+                    Text(
+                        text = stringResource(R.string.diagnostics_title),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
                 TextButton(
                     onClick = onViewLogs,
                     colors = ButtonDefaults.textButtonColors(
@@ -598,18 +611,24 @@ private fun CaCertificateCard(
 
 @Composable
 private fun HomeStatusSummaryCard(
-    uptimeElapsedMs: Long?,
+    isVpnRunning: Boolean,
+    sessionStartElapsedMs: Long?,
     filterMode: Int,
     whitelistPackages: Set<String>,
-    autoExcludedPackages: Set<String>
+    autoExcludedPackages: Set<String>,
+    onOpenAppFilter: () -> Unit
 ) {
-    val uptimeText = uptimeElapsedMs?.let(::formatSessionUptime) ?: "—"
-    val baseFilterSummary = when (filterMode) {
-        ConfigRepository.FILTER_MODE_WHITELIST -> stringResource(
+    val effectiveCount = remember(whitelistPackages, autoExcludedPackages) {
+        effectiveWhitelistCount(whitelistPackages, autoExcludedPackages)
+    }
+    val whitelistFallback = filterMode == ConfigRepository.FILTER_MODE_WHITELIST && effectiveCount == 0
+    val baseFilterSummary = when {
+        whitelistFallback -> stringResource(R.string.home_filter_summary_whitelist_fallback)
+        filterMode == ConfigRepository.FILTER_MODE_WHITELIST -> stringResource(
             R.string.home_filter_summary_whitelist,
-            effectiveWhitelistCount(whitelistPackages, autoExcludedPackages)
+            effectiveCount
         )
-        ConfigRepository.FILTER_MODE_BLACKLIST -> stringResource(
+        filterMode == ConfigRepository.FILTER_MODE_BLACKLIST -> stringResource(
             R.string.home_filter_summary_blacklist,
             whitelistPackages.size
         )
@@ -620,6 +639,7 @@ private fun HomeStatusSummaryCard(
     } else {
         baseFilterSummary
     }
+    val warningTextColor = if (isSystemInDarkTheme()) SnirectWarningSoft else SnirectOnWarning
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -629,11 +649,12 @@ private fun HomeStatusSummaryCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .clip(RoundedCornerShape(16.dp))
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -642,24 +663,22 @@ private fun HomeStatusSummaryCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Text(
-                    text = uptimeText,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    fontWeight = FontWeight.Medium,
-                    color = if (uptimeElapsedMs != null) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                SessionUptimeText(
+                    isVpnRunning = isVpnRunning,
+                    sessionStartElapsedMs = sessionStartElapsedMs
                 )
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenAppFilter)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     text = stringResource(R.string.home_status_filter_mode),
@@ -669,14 +688,75 @@ private fun HomeStatusSummaryCard(
                 Text(
                     text = filterSummary,
                     style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = if (whitelistFallback) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (whitelistFallback) warningTextColor else MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.End,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun SessionUptimeText(
+    isVpnRunning: Boolean,
+    sessionStartElapsedMs: Long?
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var uptimeElapsedMs by remember(isVpnRunning, sessionStartElapsedMs) {
+        mutableStateOf(
+            if (isVpnRunning && sessionStartElapsedMs != null) {
+                (SystemClock.elapsedRealtime() - sessionStartElapsedMs).coerceAtLeast(0L)
+            } else {
+                null
+            }
+        )
+    }
+
+    LaunchedEffect(lifecycleOwner, isVpnRunning, sessionStartElapsedMs) {
+        if (!isVpnRunning || sessionStartElapsedMs == null) {
+            uptimeElapsedMs = null
+            return@LaunchedEffect
+        }
+        collectSessionUptimeTicks(
+            lifecycle = lifecycleOwner.lifecycle,
+            sessionStartElapsedMs = sessionStartElapsedMs,
+            onTick = { uptimeElapsedMs = it }
+        )
+    }
+
+    Text(
+        text = uptimeElapsedMs?.let(::formatSessionUptime) ?: "—",
+        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+        fontWeight = FontWeight.Medium,
+        color = if (uptimeElapsedMs != null) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    )
+}
+
+internal suspend fun collectSessionUptimeTicks(
+    lifecycle: Lifecycle,
+    sessionStartElapsedMs: Long,
+    elapsedRealtimeProvider: () -> Long = SystemClock::elapsedRealtime,
+    tickIntervalMs: Long = 1_000L,
+    onTick: (Long) -> Unit
+) {
+    lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+        while (true) {
+            onTick((elapsedRealtimeProvider() - sessionStartElapsedMs).coerceAtLeast(0L))
+            delay(tickIntervalMs)
         }
     }
 }
@@ -696,7 +776,14 @@ internal fun formatSessionUptime(elapsedMs: Long): String {
 internal fun effectiveWhitelistCount(
     whitelistPackages: Set<String>,
     autoExcludedPackages: Set<String>
-): Int = (whitelistPackages - autoExcludedPackages).size
+): Int = whitelistPackages.count { it !in autoExcludedPackages }
+
+internal fun isWhitelistGlobalFallback(
+    filterMode: Int,
+    whitelistPackages: Set<String>,
+    autoExcludedPackages: Set<String>
+): Boolean = filterMode == ConfigRepository.FILTER_MODE_WHITELIST &&
+    effectiveWhitelistCount(whitelistPackages, autoExcludedPackages) == 0
 
 internal fun shouldAutoStartVpn(
     activateOnStartup: Boolean,

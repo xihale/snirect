@@ -33,37 +33,62 @@ type cliLogSource struct {
 }
 
 type runtimeLoadOptions struct {
-	loadRules   bool
-	resolveLogs bool
+	loadRules      bool
+	resolveLogs    bool
+	readOnlyConfig bool
 }
 
 type cliRuntimeProfile struct {
-	cfg       *config.Config
-	appDir    string
-	configErr error
-	rules     *rules.Rules
-	rulesErr  error
-	ruleMeta  *diag.RuleLayerSummary
-	logSource cliLogSource
-	logSrcErr error
+	cfg        *config.Config
+	rawCfg     *config.Config
+	appDir     string
+	configPath string
+	configErr  error
+	rules      *rules.Rules
+	rulesErr   error
+	ruleMeta   *diag.RuleLayerSummary
+	logSource  cliLogSource
+	logSrcErr  error
 }
 
-// loadCLIRuntime loads config.toml (via loadAppConfigFn), optionally composes
-// active layered rules (via loadActiveRules), and optionally resolves the
-// effective log source (config.ResolveLogFile + platform service defaults).
+// loadCLIRuntime loads config.toml (via loadAppConfigFn, or read-only via
+// getAppDataDirFn + loadConfigFn when readOnlyConfig is true), optionally
+// composes active layered rules (via loadActiveRules), and optionally resolves
+// the effective log source (config.ResolveLogFile + platform service defaults).
 func loadCLIRuntime(errOut io.Writer, opts runtimeLoadOptions) *cliRuntimeProfile {
 	prof := &cliRuntimeProfile{}
 
-	cfg, appDir, err := loadAppConfigFn()
-	prof.appDir = appDir
-	if err != nil {
-		prof.configErr = err
+	if opts.readOnlyConfig {
+		appDir, err := getAppDataDirFn()
+		if err != nil {
+			appDir = "unknown"
+		}
+		cfgPath := resolveConfigPath(appDir)
+		cfg, cfgErr := loadConfigFn(cfgPath)
+		prof.appDir = appDir
+		prof.configPath = cfgPath
+		prof.rawCfg = cfg
+		prof.configErr = cfgErr
+		if cfgErr == nil && cfg != nil {
+			prof.cfg = cfg
+		} else {
+			cfgCopy := config.PreparsedDefaultConfig
+			prof.cfg = &cfgCopy
+		}
+	} else {
+		cfg, appDir, err := loadAppConfigFn()
+		prof.appDir = appDir
+		prof.configPath = resolveConfigPath(appDir)
+		prof.rawCfg = cfg
+		if err != nil {
+			prof.configErr = err
+		}
+		if cfg == nil {
+			cfgCopy := config.PreparsedDefaultConfig
+			cfg = &cfgCopy
+		}
+		prof.cfg = cfg
 	}
-	if cfg == nil {
-		cfgCopy := config.PreparsedDefaultConfig
-		cfg = &cfgCopy
-	}
-	prof.cfg = cfg
 
 	if opts.loadRules {
 		if prof.configErr != nil {
@@ -182,7 +207,7 @@ func collectRecentLogs(ctx context.Context, src cliLogSource, maxLines int) []st
 	}
 	switch src.kind {
 	case logSourceFile, logSourceServiceLog:
-		return readTailLines(src.path, maxLines)
+		return readTailLinesFn(src.path, maxLines)
 	case logSourceJournalctl:
 		if ctx == nil {
 			ctx = context.Background()
