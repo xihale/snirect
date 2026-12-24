@@ -1313,7 +1313,7 @@ func BenchmarkUDP53Burst(b *testing.B) {
 			b.StopTimer()
 			close(gate)
 			waitDeadline := time.Now().Add(2 * time.Second)
-			for (inFlight.Load() > 0 || (bridge.dnsSem != nil && len(bridge.dnsSem) > 0)) && time.Now().Before(waitDeadline) {
+			for (inFlight.Load() > 0 || len(bridge.dnsSem) > 0) && time.Now().Before(waitDeadline) {
 				time.Sleep(time.Millisecond)
 			}
 			b.StartTimer()
