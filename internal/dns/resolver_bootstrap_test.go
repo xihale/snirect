@@ -1,7 +1,14 @@
 package dns
 
 import (
+	"context"
+	"crypto/tls"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,9 +148,9 @@ func TestStdBackend_CloseClosesBootstrap(t *testing.T) {
 	if std.bootstrap == nil {
 		t.Fatal("expected stdBackend.bootstrap to be set")
 	}
-	bootBackend, ok := std.bootstrap.(*stdBackend)
-	if !ok || len(bootBackend.upstreams) != 1 {
-		t.Fatalf("expected bootstrap *stdBackend with 1 upstream, got %T", std.bootstrap)
+	bootBackend := std.bootstrap.backend
+	if bootBackend == nil || len(bootBackend.upstreams) != 1 {
+		t.Fatalf("expected bootstrap backend with 1 upstream, got %#v", bootBackend)
 	}
 	bootUpstream, ok := bootBackend.upstreams[0].(*dnsUpstream)
 	if !ok {
@@ -182,4 +189,205 @@ func TestStdBackend_CloseClosesBootstrap(t *testing.T) {
 	if nb := newBackend(emptyCfg, ruleslib.NewRules(), nil); nb != nil {
 		t.Fatalf("expected nil backend when no nameservers are configured, got %T", nb)
 	}
+}
+
+func TestResolver_FlushCache_EvictsBootstrapCache(t *testing.T) {
+	// 1. Local UDP bootstrap DNS server returning 127.0.0.1 for doh.bootstrap.test.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp bootstrap: %v", err)
+	}
+	var bootQueries atomic.Int32
+	bootStarted := make(chan struct{})
+	bootSrv := &miekgdns.Server{
+		PacketConn:        pc,
+		NotifyStartedFunc: func() { close(bootStarted) },
+		Handler: miekgdns.HandlerFunc(func(w miekgdns.ResponseWriter, req *miekgdns.Msg) {
+			bootQueries.Add(1)
+			resp := new(miekgdns.Msg)
+			resp.SetReply(req)
+			resp.Answer = append(resp.Answer, &miekgdns.A{
+				Hdr: miekgdns.RR_Header{
+					Name:   req.Question[0].Name,
+					Rrtype: miekgdns.TypeA,
+					Class:  miekgdns.ClassINET,
+					Ttl:    300,
+				},
+				A: net.ParseIP("127.0.0.1").To4(),
+			})
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	go func() { _ = bootSrv.ActivateAndServe() }()
+	<-bootStarted
+	defer bootSrv.Shutdown()
+
+	// 2. Local HTTPS DoH server answering target queries.
+	dohSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var q miekgdns.Msg
+		if err := q.Unpack(body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp := new(miekgdns.Msg)
+		resp.SetReply(&q)
+		resp.Answer = append(resp.Answer, &miekgdns.A{
+			Hdr: miekgdns.RR_Header{
+				Name:   q.Question[0].Name,
+				Rrtype: miekgdns.TypeA,
+				Class:  miekgdns.ClassINET,
+				Ttl:    300,
+			},
+			A: net.ParseIP("198.51.100.42").To4(),
+		})
+		packed, _ := resp.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(packed)
+	}))
+	defer dohSrv.Close()
+
+	_, dohPort, err := net.SplitHostPort(dohSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split doh addr: %v", err)
+	}
+
+	cfg := &config.Config{
+		IPv6: false,
+		DNS: config.DNSConfig{
+			Nameserver:   []string{"https://doh.bootstrap.test:" + dohPort + "/dns-query"},
+			BootstrapDNS: []string{"udp://" + pc.LocalAddr().String()},
+		},
+		Timeout: config.TimeoutConfig{DNS: 3},
+	}
+	r := NewResolver(cfg, nil)
+	defer r.Close()
+
+	// Allow the test TLS server's self-signed certificate on the DoH transport.
+	std := r.backend.(*stdBackend)
+	dohUp := std.upstreams[0].(*dohUpstream)
+	dohUp.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+
+	// First lookup populates both the bootstrap cache and main DNS cache.
+	ip, err := r.Resolve(context.Background(), "one.example.test", nil)
+	if err != nil || ip != "198.51.100.42" {
+		t.Fatalf("first Resolve failed: ip=%q err=%v", ip, err)
+	}
+	if got := bootQueries.Load(); got != 1 {
+		t.Fatalf("expected 1 bootstrap query after initial resolve, got %d", got)
+	}
+
+	// Draining idle connections without flushing cache should reuse the cached
+	// bootstrap IP when dialing a new DoH connection for another host.
+	r.CloseIdleConnections()
+	ip, err = r.Resolve(context.Background(), "two.example.test", nil)
+	if err != nil || ip != "198.51.100.42" {
+		t.Fatalf("second Resolve failed: ip=%q err=%v", ip, err)
+	}
+	if got := bootQueries.Load(); got != 1 {
+		t.Fatalf("expected bootstrap cache hit (1 query) before FlushCache, got %d", got)
+	}
+
+	// Closing idle connections and flushing cache must evict the bootstrap cache
+	// so the next DoH dial queries the bootstrap server again.
+	r.CloseIdleConnections()
+	r.FlushCache()
+
+	ip, err = r.Resolve(context.Background(), "three.example.test", nil)
+	if err != nil || ip != "198.51.100.42" {
+		t.Fatalf("third Resolve after FlushCache failed: ip=%q err=%v", ip, err)
+	}
+	if got := bootQueries.Load(); got != 2 {
+		t.Fatalf("expected 2 bootstrap queries after FlushCache, got %d", got)
+	}
+}
+
+func TestBootstrapResolver_FlushCache_ForgetsActiveSingleflight(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	up := &blockingBootstrapUpstream{
+		started: started,
+		release: release,
+		calls:   &calls,
+	}
+	br := &bootstrapResolver{
+		backend: &stdBackend{upstreams: []stdUpstream{up}, timeout: 2 * time.Second},
+		cache:   make(map[string]bootstrapCacheEntry),
+	}
+
+	firstDone := make(chan string, 1)
+	go func() {
+		ip, err := br.Resolve("sf.bootstrap.test")
+		if err != nil {
+			firstDone <- ""
+			return
+		}
+		firstDone <- ip
+	}()
+
+	<-started
+	br.FlushCache()
+
+	// Second lookup must not block on the forgotten first singleflight call.
+	ip2, err := br.Resolve("sf.bootstrap.test")
+	if err != nil {
+		t.Fatalf("second Resolve after FlushCache failed: %v", err)
+	}
+	if ip2 != "198.51.100.2" {
+		t.Fatalf("expected fresh bootstrap IP 198.51.100.2, got %q", ip2)
+	}
+
+	close(release)
+	if ip1 := <-firstDone; ip1 != "198.51.100.1" {
+		t.Fatalf("unexpected first bootstrap result: %q", ip1)
+	}
+
+	// Stale first lookup must not overwrite the fresh cached IP.
+	ip3, err := br.Resolve("sf.bootstrap.test")
+	if err != nil || ip3 != "198.51.100.2" {
+		t.Fatalf("stale in-flight bootstrap lookup overwrote cache: ip=%q err=%v", ip3, err)
+	}
+}
+
+type blockingBootstrapUpstream struct {
+	mu      sync.Mutex
+	started chan struct{}
+	release chan struct{}
+	calls   *atomic.Int32
+}
+
+func (u *blockingBootstrapUpstream) Address() string { return "mock-bootstrap:53" }
+
+func (u *blockingBootstrapUpstream) Exchange(m *miekgdns.Msg) (*miekgdns.Msg, error) {
+	call := u.calls.Add(1)
+	ip := "198.51.100.2"
+	if call == 1 {
+		ip = "198.51.100.1"
+		u.mu.Lock()
+		select {
+		case <-u.started:
+		default:
+			close(u.started)
+		}
+		u.mu.Unlock()
+		<-u.release
+	}
+	resp := new(miekgdns.Msg)
+	resp.SetReply(m)
+	resp.Answer = append(resp.Answer, &miekgdns.A{
+		Hdr: miekgdns.RR_Header{
+			Name:   m.Question[0].Name,
+			Rrtype: miekgdns.TypeA,
+			Class:  miekgdns.ClassINET,
+			Ttl:    300,
+		},
+		A: net.ParseIP(ip).To4(),
+	})
+	return resp, nil
 }
