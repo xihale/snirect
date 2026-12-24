@@ -29,6 +29,7 @@ gomobile init
 
 ```bash
 make test-android  # 运行 Android Kotlin 单元测试（./gradlew testDebugUnitTest，无需先编译 core.aar）
+make lint-android  # 运行 Android Lint 静态检查（./gradlew lintDebug，无需先编译 core.aar）
 make core          # 编译 Go runtime AAR → android/app/libs/core.aar（默认全 ABI；可用 ARCH=android/arm64 指定单 ABI）
 make app           # 编译 APK（BUILD_TYPE=Debug 默认双 ABI arm64-v8a + x86_64；BUILD_TYPE=Release 默认 arm64-v8a，可用 ABI=x86_64 覆盖）
 make debug         # 一键 Debug：全 ABI core.aar + Debug APK
@@ -37,7 +38,7 @@ make install       # 安装 APK 到连接的设备
 make run           # 安装并启动
 ```
 
-Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 签名配置读取 `android/keystore.properties`（gitignored）；该文件缺失时生成未签名的 Release APK。运行 `make test-android` 时，若本地尚未生成 `android/app/libs/core.aar`，Gradle 会自动使用仅编译期的 `:core-stub` 模块完成编译（不会打入任何 APK）。
+Debug 包 `applicationId` 带 `.debug` 后缀，可与 Release 共存。Release 签名配置读取 `android/keystore.properties`（gitignored）；该文件缺失时生成未签名的 Release APK。运行 `make test-android` 或 `make lint-android` 时，若本地尚未生成 `android/app/libs/core.aar`，Gradle 会自动使用仅编译期的 `:core-stub` 模块完成编译（不会打入任何 APK）。
 
 ## iOS
 
@@ -63,9 +64,9 @@ make check-ios-deps
 发版只走 **git tag + GitHub Actions**，桌面端 CLI、Android 与 iOS 各自独立：
 
 - **CLI**：推送 `v*`（如 `v0.5.0`）→ [release-cli.yml](../.github/workflows/release-cli.yml)：运行测试、交叉编译 6 平台二进制、生成 `checksums.txt`、签发 GitHub Artifact Attestations 构建溯源证明并发布到 GitHub Releases，随后同步更新 AUR（`snirect` / `snirect-bin`）。默认关闭 UPX，手动触发 workflow 时可勾选启用。
-- **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：先在构建最开始校验签名 Secrets——`android-v*` tag 发布强制要求完整配置全部 4 个 Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`）且 `ANDROID_KEYSTORE_BASE64` 为有效 Base64，任意缺失、畸形或仅部分配置都会在安装 NDK 与 Gradle 构建前立即失败；手动 `workflow_dispatch` 触发且 4 个 Secrets 全部留空时允许执行未签名 dry-run（产物保留 `-unsigned.apk` 后缀，跳过 `apksigner verify` 与 `publish`）。随后运行 Go 单元测试（`make test`）和 Android 单元测试（`./gradlew testDebugUnitTest`，启用 Gradle 缓存），分别构建 `arm64` 与 `x86_64` Release APK（严格校验每个 ABI 仅产出 1 个 APK；签名构建时拒绝 `*-unsigned.apk`），在启用签名时调用 Android SDK build-tools 中的 `apksigner verify` 逐一验签并确认双 ABI 产物齐全后，再生成校验和、签发 GitHub Artifact Attestations 并发布到 Releases。
+- **Android**：推送 `android-v*`（如 `android-v0.4.1`）→ [release-android.yml](../.github/workflows/release-android.yml)：先在构建最开始校验签名 Secrets——`android-v*` tag 发布强制要求完整配置全部 4 个 Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`）且 `ANDROID_KEYSTORE_BASE64` 为有效 Base64，任意缺失、畸形或仅部分配置都会在安装 NDK 与 Gradle 构建前立即失败；手动 `workflow_dispatch` 触发且 4 个 Secrets 全部留空时允许执行未签名 dry-run（产物保留 `-unsigned.apk` 后缀，跳过 `apksigner verify` 与 `publish`）。随后运行 Go 单元测试（`make test`）、Android 单元测试（`./gradlew testDebugUnitTest`）与 Android Lint（`./gradlew lintDebug`，启用 Gradle 缓存），通过后再安装 NDK 并分别构建 `arm64` 与 `x86_64` Release APK（严格校验每个 ABI 仅产出 1 个 APK；签名构建时拒绝 `*-unsigned.apk`），在启用签名时调用 Android SDK build-tools 中的 `apksigner verify` 逐一验签并确认双 ABI 产物齐全后，再生成校验和、签发 GitHub Artifact Attestations 并发布到 Releases。
 - **iOS**：推送 `ios-v*`（如 `ios-v0.1.0-beta.1`）→ [release-ios.yml](../.github/workflows/release-ios.yml)：在 `macos-15` 上运行 Go 核心测试与 zero-gVisor 检查，安装 `xtool` 并执行 `./scripts/package_ios_ipa.sh` 构建未签名 `arm64` IPA（`snirect-ios-arm64-*.ipa`）与 `.sha256`，签发 GitHub Artifact Attestations 后发布到 Releases（含 `-alpha`/`-beta`/`-rc` 时标记为 prerelease）。
-- **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`）、`test`（单元测试）、`build`（`make check-ios-deps`（iOS zero-gVisor 依赖检查）、6 平台交叉编译及 `android/bindings` 编译检查）与 `android-unit-tests`（`./gradlew testDebugUnitTest`，启用 Gradle 缓存）四个 job。
+- **CI**：[ci.yml](../.github/workflows/ci.yml) 在推送到 `main`（忽略 `v*`、`android-v*`、`ios-v*` tag）、指向 `main` 的 PR 以及手动触发（`workflow_dispatch`）时，并行运行 `lint`（`golangci-lint`）、`test`（单元测试）、`build`（`make check-ios-deps`（iOS zero-gVisor 依赖检查）、6 平台交叉编译及 `android/bindings` 编译检查）与 `android-unit-tests`（`./gradlew testDebugUnitTest` 与 `./gradlew lintDebug`，启用 Gradle 缓存并在 Lint 失败时上传报告）四个 job。
 
 三端分别通过 `scripts/git_version.sh 'v*'`、`scripts/git_version.sh 'android-v*'` 与 `ios-v*` tag（由 `scripts/package_ios_ipa.sh` 解析）推导版本号，互不干扰。
 

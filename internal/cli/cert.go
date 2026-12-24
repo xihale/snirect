@@ -25,6 +25,8 @@ var (
 	hasFirefoxProfilesFn = sysproxy.HasFirefoxProfiles
 	inspectTrustFn       = sysproxy.InspectTrust
 	hasToolFn            = sysproxy.HasTool
+	hasNSSCertutilFn     = sysproxy.HasNSSCertutil
+	winFirefoxForkWarnFn = sysproxy.WindowsFirefoxForkWarning
 	serviceInstallFn     = service.Install
 	cliGOOS              = func() string { return runtime.GOOS }
 )
@@ -55,9 +57,13 @@ var certInstallCmd = &cobra.Command{
 Platform details:
   Linux:   trust (p11-kit) preferred; falls back to distro anchor dirs via
            update-ca-trust / update-ca-certificates (requires sudo);
-           also updates Chrome NSS (~/.pki/nssdb) and Firefox profiles when certutil is available
-  macOS:   security add-trusted-cert into user login keychain (prompts for keychain authorization)
-  Windows: certutil -addstore -user Root (current-user store; no admin privileges required)`,
+           also discovers and updates Chrome/Chromium/Steam NSS stores
+           (~/.pki/nssdb, $XDG_DATA_HOME/pki/nssdb, Snap, Flatpak) and Firefox
+           profiles (native, Snap, Flatpak) when certutil is available
+  macOS:   security add-trusted-cert into user login keychain (prompts for
+           keychain authorization); auto-detects Homebrew nss certutil for Firefox
+  Windows: certutil -addstore -user Root (current-user store; no admin privileges
+           required) and HKCU Firefox ImportEnterpriseRoots policy`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		out := cmd.OutOrStdout()
 
@@ -107,6 +113,9 @@ Platform details:
 			}
 		} else {
 			fmt.Fprintln(out, "Firefox:    installed")
+			if warn := winFirefoxForkWarnFn(); warn != "" {
+				fmt.Fprintf(out, "Warning:    %s\n", warn)
+			}
 		}
 
 		return nil
@@ -161,14 +170,16 @@ var certStatusCmd = &cobra.Command{
 			suffix := ""
 			if store.Name == "System" {
 				suffix = fmt.Sprintf(" (%s)", p)
+			} else if store.Detail != "" {
+				suffix = fmt.Sprintf(" (%s)", store.Detail)
 			}
 			switch store.State {
 			case sysproxy.TrustInstalled:
 				fmt.Fprintf(out, "%-12s %s%s\n", label, store.State, suffix)
 			case sysproxy.TrustUnknown:
-				detail := store.Detail
-				if detail != "" {
-					detail = fmt.Sprintf(" (%s)", detail)
+				detail := ""
+				if store.Detail != "" {
+					detail = fmt.Sprintf(" (%s)", store.Detail)
 				}
 				if store.FixHint != "" {
 					fmt.Fprintf(out, "%-12s %s%s  → %s\n", label, store.State, detail, store.FixHint)
@@ -186,9 +197,28 @@ var certStatusCmd = &cobra.Command{
 					fmt.Fprintf(out, "%-12s %s%s\n", label, store.State, detail)
 				}
 			}
+			if shouldShowSubStores(store) {
+				for _, sub := range store.SubStores {
+					subDetail := ""
+					if sub.Detail != "" {
+						subDetail = fmt.Sprintf(" (%s)", sub.Detail)
+					}
+					fmt.Fprintf(out, "  - %s: %s%s\n", sub.Name, sub.State, subDetail)
+				}
+			}
 		}
 		return nil
 	},
+}
+
+func shouldShowSubStores(store sysproxy.StoreTrust) bool {
+	if len(store.SubStores) == 0 {
+		return false
+	}
+	if len(store.SubStores) > 1 {
+		return true
+	}
+	return store.SubStores[0].Name != "~/.pki/nssdb"
 }
 
 func init() {

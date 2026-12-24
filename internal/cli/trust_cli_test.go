@@ -26,6 +26,8 @@ func resetCLISeams(t *testing.T) {
 	origHasFirefox := hasFirefoxProfilesFn
 	origInspect := inspectTrustFn
 	origHasTool := hasToolFn
+	origHasNSSCertutil := hasNSSCertutilFn
+	origWinForkWarn := winFirefoxForkWarnFn
 	origSvcInstall := serviceInstallFn
 	origGOOS := cliGOOS
 	origCertFirefox := certFirefox
@@ -44,6 +46,8 @@ func resetCLISeams(t *testing.T) {
 		hasFirefoxProfilesFn = origHasFirefox
 		inspectTrustFn = origInspect
 		hasToolFn = origHasTool
+		hasNSSCertutilFn = origHasNSSCertutil
+		winFirefoxForkWarnFn = origWinForkWarn
 		serviceInstallFn = origSvcInstall
 		cliGOOS = origGOOS
 		certFirefox = origCertFirefox
@@ -371,4 +375,74 @@ func TestInstallCAAttemptsBrowserNSSUpdates(t *testing.T) {
 	if !firefoxCalled {
 		t.Fatal("expected installCA to attempt Firefox NSS install")
 	}
+}
+
+func TestCertStatusRendersPerStoreNSSSubStoresAndWindowsForkWarning(t *testing.T) {
+	resetCLISeams(t)
+
+	appDir := t.TempDir()
+	loadAppConfigFn = func() (*config.Config, string, error) { return &config.Config{}, appDir, nil }
+
+	t.Run("cert status renders Chrome/Steam NSS per-store breakdown", func(t *testing.T) {
+		inspectTrustFn = func(p string) sysproxy.TrustReport {
+			return sysproxy.TrustReport{
+				CertPath:   p,
+				CertExists: true,
+				System:     sysproxy.StoreTrust{Name: "System", Present: true, State: sysproxy.TrustInstalled},
+				Chrome: sysproxy.StoreTrust{
+					Name:    "Chrome NSS",
+					Present: true,
+					State:   sysproxy.TrustNotInstalled,
+					Detail:  "1/2 stores trusted",
+					FixHint: "snirect cert install",
+					SubStores: []sysproxy.StoreTrust{
+						{Name: "~/.pki/nssdb", Present: true, State: sysproxy.TrustInstalled},
+						{Name: "Flatpak Steam", Present: true, State: sysproxy.TrustNotInstalled, Detail: "uninitialized"},
+					},
+				},
+			}
+		}
+
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		if err := certStatusCmd.RunE(cmd, nil); err != nil {
+			t.Fatalf("certStatusCmd error: %v", err)
+		}
+		got := out.String()
+		for _, want := range []string{
+			"Chrome NSS:",
+			"1/2 stores trusted",
+			"~/.pki/nssdb: installed",
+			"Flatpak Steam: not installed (uninitialized)",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("cert status missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("cert install prints Windows Firefox fork about:config warning", func(t *testing.T) {
+		setupCAFn = func() error { return nil }
+		installSystemCertFn = func(string) (bool, error) { return true, nil }
+		cliGOOS = func() string { return "windows" }
+		hasFirefoxProfilesFn = func() bool { return true }
+		installFirefoxCertFn = func(string) error { return nil }
+		winFirefoxForkWarnFn = func() string {
+			return "Detected Firefox fork(s) (Zen) that may ignore Mozilla's HKCU policy; if HTTPS fails, open about:config and set security.enterprise_roots.enabled = true"
+		}
+
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+		if err := certInstallCmd.RunE(cmd, nil); err != nil {
+			t.Fatalf("certInstallCmd error: %v", err)
+		}
+		got := out.String()
+		for _, want := range []string{"Firefox:    installed", "about:config", "security.enterprise_roots.enabled"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("cert install missing %q:\n%s", want, got)
+			}
+		}
+	})
 }

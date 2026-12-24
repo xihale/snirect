@@ -15,13 +15,14 @@ const (
 	TrustNotApplicable TrustState = "not applicable"
 )
 
-// StoreTrust captures trust status for one certificate store (OS, Chrome NSS, or Firefox).
+// StoreTrust captures trust status for one certificate store (OS, Chrome/Steam NSS, or Firefox).
 type StoreTrust struct {
-	Name    string
-	Present bool
-	State   TrustState
-	Detail  string
-	FixHint string
+	Name      string
+	Present   bool
+	State     TrustState
+	Detail    string
+	FixHint   string
+	SubStores []StoreTrust
 }
 
 // TrustReport aggregates CA file existence and per-store trust inspection results.
@@ -61,7 +62,7 @@ func (r TrustReport) UntrustedBrowserStores() []StoreTrust {
 var checkCertStatusFn = CheckCertStatus
 
 // InspectTrust inspects CA file existence and trust across the OS trust store,
-// Linux Chrome NSS database (~/.pki/nssdb), and Firefox-family profiles.
+// Linux Chrome/Steam NSS databases, and Firefox-family browsers.
 func InspectTrust(certPath string) TrustReport {
 	report := TrustReport{
 		CertPath: certPath,
@@ -107,20 +108,36 @@ func inspectChromeTrust() StoreTrust {
 		Name:  "Chrome NSS",
 		State: TrustNotApplicable,
 	}
-	if !HasChromeNSSDB() {
+	if currentGOOS() != "linux" {
+		return st
+	}
+	trusted, total, subStores, err := inspectLinuxNSSStores()
+	if total == 0 {
 		return st
 	}
 	st.Present = true
-	installed, err := CheckChromeCert()
-	switch {
-	case err != nil:
+	st.SubStores = subStores
+	if err != nil {
 		st.State = TrustUnknown
 		st.Detail = err.Error()
 		st.FixHint = "snirect cert install"
-	case installed:
+		return st
+	}
+	switch trusted {
+	case total:
 		st.State = TrustInstalled
+		if total > 1 {
+			st.Detail = fmt.Sprintf("%d/%d stores trusted", trusted, total)
+		}
+	case 0:
+		st.State = TrustNotInstalled
+		if total > 1 {
+			st.Detail = fmt.Sprintf("0/%d stores trusted", total)
+		}
+		st.FixHint = "snirect cert install"
 	default:
 		st.State = TrustNotInstalled
+		st.Detail = fmt.Sprintf("%d/%d stores trusted", trusted, total)
 		st.FixHint = "snirect cert install"
 	}
 	return st
@@ -131,6 +148,31 @@ func inspectFirefoxTrust() StoreTrust {
 		Name:  "Firefox",
 		State: TrustNotApplicable,
 	}
+	if currentGOOS() == "windows" {
+		profiles, err := findFirefoxProfiles()
+		if err != nil || len(profiles) == 0 {
+			return st
+		}
+		st.Present = true
+		enabled, err := checkWindowsFirefoxPolicy()
+		switch {
+		case err != nil:
+			st.State = TrustUnknown
+			st.Detail = err.Error()
+			st.FixHint = "snirect cert install --firefox"
+		case enabled:
+			st.State = TrustInstalled
+			if warn := WindowsFirefoxForkWarning(); warn != "" {
+				st.Detail = warn
+			}
+		default:
+			st.State = TrustNotInstalled
+			st.Detail = "HKCU ImportEnterpriseRoots policy not enabled"
+			st.FixHint = "snirect cert install --firefox"
+		}
+		return st
+	}
+
 	trusted, total, err := countTrustedFirefoxProfiles()
 	if err != nil {
 		if total > 0 {
