@@ -19,6 +19,7 @@ import (
 )
 
 var (
+	ansiPattern       = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 	htmlTagPattern    = regexp.MustCompile(`<[^>]+>`)
 	termCardPattern   = regexp.MustCompile(`(?s)<p class="term-bar">([^<]+)</p>\s*<pre>(.*?)</pre>`)
 	fencedCodePattern = regexp.MustCompile("(?s)```.*?```")
@@ -122,6 +123,10 @@ func extractTerminalCards(htmlDoc string) map[string]string {
 		cards[title] = body
 	}
 	return cards
+}
+
+func stripANSI(s string) string {
+	return ansiPattern.ReplaceAllString(s, "")
 }
 
 func TestSiteTerminalCardsMatchCLIOutput(t *testing.T) {

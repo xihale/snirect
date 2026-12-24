@@ -293,10 +293,10 @@ func TestResolver_Resolve_WithHostRule(t *testing.T) {
 	baseRules.Hosts["example.com"] = "target.com"
 	r := &Resolver{
 		Config:  &config.Config{},
-		Rules:   baseRules,
 		backend: backend,
 		cache:   make(map[dnsCacheKey]*cacheEntry),
 	}
+	r.rules.Store(baseRules)
 
 	ip, err := r.Resolve(context.Background(), "example.com", nil)
 	if err != nil {
@@ -314,7 +314,6 @@ func TestResolver_Resolve_WithHostRule(t *testing.T) {
 func TestResolver_Resolve_IPDirect(t *testing.T) {
 	r := &Resolver{
 		Config: &config.Config{},
-		Rules:  (*ruleslib.Rules)(nil),
 		cache:  make(map[dnsCacheKey]*cacheEntry),
 	}
 
@@ -337,9 +336,9 @@ func TestResolver_Resolve_BracketedIPv6HostRule(t *testing.T) {
 	baseRules.Init()
 	r := &Resolver{
 		Config: &config.Config{},
-		Rules:  baseRules,
 		cache:  make(map[dnsCacheKey]*cacheEntry),
 	}
+	r.rules.Store(baseRules)
 
 	ip, err := r.Resolve(context.Background(), "behance.net", nil)
 	if err != nil {
