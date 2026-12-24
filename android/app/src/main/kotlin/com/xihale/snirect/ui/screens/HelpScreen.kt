@@ -1,11 +1,14 @@
 package com.xihale.snirect.ui.screens
 
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
+import android.security.KeyChain
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
@@ -30,6 +33,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -63,6 +67,10 @@ import com.xihale.snirect.util.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 
 @Composable
 fun HelpScreen(
@@ -80,6 +88,7 @@ fun HelpScreen(
     var verifyChecked by remember { mutableStateOf(false) }
     var awaitingSettingsReturn by remember { mutableStateOf(false) }
     var settingsLaunchFailed by remember { mutableStateOf(false) }
+    val useKeyChainInstall = remember { shouldUseKeyChainInstall() }
 
     val runVerification: () -> Unit = {
         if (!isVerifying) {
@@ -116,7 +125,7 @@ fun HelpScreen(
                 if (installed) {
                     verifyChecked = true
                     isExported = true
-                    if (isInitial || currentStep == 2) currentStep = 3
+                    if (isInitial || currentStep == 2 || fromSettings) currentStep = 3
                 } else if (fromSettings) {
                     verifyChecked = true
                     currentStep = 3
@@ -225,14 +234,20 @@ fun HelpScreen(
                             when (step) {
                             1 -> {
                                 Text(
-                                    text = stringResource(R.string.setup_step_1_title),
+                                    text = stringResource(
+                                        if (useKeyChainInstall) R.string.setup_step_1_title_legacy
+                                        else R.string.setup_step_1_title
+                                    ),
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     textAlign = TextAlign.Center
                                 )
                                 Text(
-                                    text = stringResource(R.string.setup_step_1_desc),
+                                    text = stringResource(
+                                        if (useKeyChainInstall) R.string.setup_step_1_desc_legacy
+                                        else R.string.setup_step_1_desc
+                                    ),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     textAlign = TextAlign.Center
@@ -244,11 +259,48 @@ fun HelpScreen(
                                         if (!isExporting) {
                                             isExporting = true
                                             coroutineScope.launch {
-                                                exportCertificate(context) { success ->
-                                                    isExporting = false
-                                                    if (success) {
-                                                        isExported = true
-                                                        currentStep = 2
+                                                if (useKeyChainInstall) {
+                                                    var launchedKeyChain = false
+                                                    try {
+                                                        val certBytes = SnirectClient.from(context).caCertificate()
+                                                            ?: throw Exception("Null cert")
+                                                        if (certBytes.isEmpty()) throw Exception("Empty cert")
+                                                        val derBytes = withContext(Dispatchers.IO) {
+                                                            decodeCertificateToDer(certBytes)
+                                                        }
+                                                        val result = launchCaCertificateInstall(
+                                                            launchKeyChain = {
+                                                                val installIntent = KeyChain.createInstallIntent().apply {
+                                                                    putExtra(KeyChain.EXTRA_NAME, SNIRECT_CA_CERT_NAME)
+                                                                    putExtra(KeyChain.EXTRA_CERTIFICATE, derBytes)
+                                                                }
+                                                                awaitingSettingsReturn = true
+                                                                context.startActivity(installIntent)
+                                                            }
+                                                        )
+                                                        launchedKeyChain = result == CaInstallResult.KEYCHAIN_LAUNCHED
+                                                    } catch (e: Exception) {
+                                                        AppLogger.e("Failed to prepare KeyChain CA install, falling back to manual export", e)
+                                                    }
+                                                    if (launchedKeyChain) {
+                                                        isExporting = false
+                                                    } else {
+                                                        awaitingSettingsReturn = false
+                                                        exportCertificate(context) { success ->
+                                                            isExporting = false
+                                                            if (success) {
+                                                                isExported = true
+                                                                currentStep = 2
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    exportCertificate(context) { success ->
+                                                        isExporting = false
+                                                        if (success) {
+                                                            isExported = true
+                                                            currentStep = 2
+                                                        }
                                                     }
                                                 }
                                             }
@@ -279,7 +331,12 @@ fun HelpScreen(
                                             strokeWidth = 2.dp
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text(stringResource(R.string.exporting))
+                                        Text(
+                                            stringResource(
+                                                if (useKeyChainInstall) R.string.installing_cert
+                                                else R.string.exporting
+                                            )
+                                        )
                                     } else if (isExported) {
                                         Icon(Icons.Default.Check, contentDescription = null)
                                         Spacer(modifier = Modifier.width(8.dp))
@@ -287,7 +344,12 @@ fun HelpScreen(
                                     } else {
                                         Icon(Icons.Outlined.Download, contentDescription = null)
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Text(stringResource(R.string.action_export_downloads))
+                                        Text(
+                                            stringResource(
+                                                if (useKeyChainInstall) R.string.action_install_ca_direct
+                                                else R.string.action_export_downloads
+                                            )
+                                        )
                                     }
                                 }
                             }
@@ -400,6 +462,31 @@ fun HelpScreen(
                                 }
 
                                 if (isVerified) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Info,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.secondary
+                                            )
+                                            Text(
+                                                text = stringResource(R.string.cert_trust_scope_notice),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (isVerified) {
                                     val isVpnActive = viewModel?.vpnUiState == VpnUiState.Running ||
                                         viewModel?.vpnUiState == VpnUiState.Starting
                                     val primaryInteraction = remember { MutableInteractionSource() }
@@ -502,6 +589,11 @@ fun HelpScreen(
                 AccordionItem(
                     title = stringResource(R.string.help_section_4_title),
                     content = stringResource(R.string.help_section_4_content)
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+                AccordionItem(
+                    title = stringResource(R.string.help_section_5_title),
+                    content = stringResource(R.string.help_section_5_content)
                 )
             }
         }
@@ -681,31 +773,90 @@ private fun AccordionItem(
     }
 }
 
+internal const val SNIRECT_CA_CERT_NAME = "Snirect CA"
+
+internal enum class CaInstallResult {
+    KEYCHAIN_LAUNCHED,
+    FALLBACK_TO_MANUAL,
+    MANUAL_REQUIRED,
+}
+
+internal fun shouldUseKeyChainInstall(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+    sdkInt < Build.VERSION_CODES.R
+
+internal fun decodeCertificateToDer(certBytes: ByteArray): ByteArray {
+    val certFactory = CertificateFactory.getInstance("X.509")
+    val cert = certFactory.generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
+    return cert.encoded
+}
+
+internal fun launchCaCertificateInstall(
+    sdkInt: Int = Build.VERSION.SDK_INT,
+    launchKeyChain: () -> Unit,
+    onManualFallback: () -> Unit = {},
+    onError: (String, Exception) -> Unit = { message, e -> AppLogger.e(message, e) },
+): CaInstallResult {
+    if (!shouldUseKeyChainInstall(sdkInt)) {
+        onManualFallback()
+        return CaInstallResult.MANUAL_REQUIRED
+    }
+    return try {
+        launchKeyChain()
+        CaInstallResult.KEYCHAIN_LAUNCHED
+    } catch (e: ActivityNotFoundException) {
+        onError("KeyChain install activity not found, falling back to manual export", e)
+        onManualFallback()
+        CaInstallResult.FALLBACK_TO_MANUAL
+    } catch (e: SecurityException) {
+        onError("KeyChain install blocked by SecurityException, falling back to manual export", e)
+        onManualFallback()
+        CaInstallResult.FALLBACK_TO_MANUAL
+    } catch (e: Exception) {
+        onError("KeyChain install failed, falling back to manual export", e)
+        onManualFallback()
+        CaInstallResult.FALLBACK_TO_MANUAL
+    }
+}
+
 private suspend fun exportCertificate(context: Context, onComplete: (Boolean) -> Unit) {
     withContext(Dispatchers.IO) {
         try {
-            AppLogger.i("Exporting CA cert via MediaStore...")
+            AppLogger.i("Exporting CA cert...")
             val certBytes = SnirectClient.from(context).caCertificate() ?: throw Exception("Null cert")
             if (certBytes.isEmpty()) throw Exception("Empty cert")
 
-            val resolver = context.contentResolver
-            val contentValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, "snirect_ca.crt")
-                put(MediaStore.MediaColumns.MIME_TYPE, "application/x-x509-ca-cert")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-            }
-
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-            if (uri != null) {
-                resolver.openOutputStream(uri)?.use { outputStream ->
-                    outputStream.write(certBytes)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val contentValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, "snirect_ca.crt")
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/x-x509-ca-cert")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                 }
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, context.getString(R.string.toast_saved_to_downloads), Toast.LENGTH_LONG).show()
-                    onComplete(true)
+
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                if (uri != null) {
+                    resolver.openOutputStream(uri)?.use { outputStream ->
+                        outputStream.write(certBytes)
+                    }
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, context.getString(R.string.toast_saved_to_downloads), Toast.LENGTH_LONG).show()
+                        onComplete(true)
+                    }
+                } else {
+                    throw Exception("Could not insert MediaStore entry")
                 }
             } else {
-                throw Exception("Could not insert MediaStore entry")
+                val downloadsDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: throw Exception("External Downloads directory unavailable")
+                if (!downloadsDir.exists()) {
+                    downloadsDir.mkdirs()
+                }
+                val outFile = File(downloadsDir, "snirect_ca.crt")
+                outFile.writeBytes(certBytes)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, context.getString(R.string.toast_saved_to_path, outFile.absolutePath), Toast.LENGTH_LONG).show()
+                    onComplete(true)
+                }
             }
         } catch (e: Exception) {
             AppLogger.e("Export error", e)

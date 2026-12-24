@@ -81,9 +81,15 @@ type Resolver struct {
 	staticECSOnce sync.Once
 	staticECSNet  *net.IPNet
 
-	autoECSNet4  *net.IPNet
-	autoECSNet6  *net.IPNet
-	autoECSNetMu sync.RWMutex
+	autoECSNet4      *net.IPNet
+	autoECSNet6      *net.IPNet
+	autoECSNetMu     sync.RWMutex
+	disableAutoECS   bool
+	autoECSWg        sync.WaitGroup
+	autoECSTransport http.RoundTripper
+
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	negativeCacheTTL time.Duration // Optional override for testing; defaults to 60s
 	systemLookup     func(ctx context.Context, host string) ([]string, error)
@@ -102,11 +108,29 @@ func WithDialer(d *net.Dialer) ResolverOption {
 	}
 }
 
+// WithDisableAutoECS disables background Auto-ECS public IP detection even when
+// cfg.ECS is set to "auto". This is intended for short-lived diagnostic resolvers.
+func WithDisableAutoECS() ResolverOption {
+	return func(r *Resolver) {
+		r.disableAutoECS = true
+	}
+}
+
+// withAutoECSTransport overrides the HTTP RoundTripper used by detectPublicIP in tests.
+func withAutoECSTransport(rt http.RoundTripper) ResolverOption {
+	return func(r *Resolver) {
+		r.autoECSTransport = rt
+	}
+}
+
 // NewResolver creates a new Resolver instance based on the provided configuration.
 func NewResolver(cfg *config.Config, ruleSet *rules.Rules, opts ...ResolverOption) *Resolver {
+	ctx, cancel := context.WithCancel(context.Background())
 	r := &Resolver{
 		Config: cfg,
 		cache:  make(map[dnsCacheKey]*cacheEntry),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 	r.rules.Store(ruleSet)
 
@@ -117,7 +141,8 @@ func NewResolver(cfg *config.Config, ruleSet *rules.Rules, opts ...ResolverOptio
 	r.initStaticECS()
 	r.backend = newBackend(cfg, ruleSet, r.dialer)
 
-	if cfg.ECS == "auto" {
+	if cfg != nil && cfg.ECS == "auto" && !r.disableAutoECS {
+		r.autoECSWg.Add(1)
 		go r.initAutoECS()
 	}
 
@@ -143,6 +168,11 @@ func (r *Resolver) SwapRules(newRules *rules.Rules) {
 }
 
 func (r *Resolver) initAutoECS() {
+	defer r.autoECSWg.Done()
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -165,17 +195,37 @@ func (r *Resolver) initAutoECS() {
 
 func (r *Resolver) detectPublicIP(family int, services []string, wg *sync.WaitGroup) {
 	defer wg.Done()
-	client := &http.Client{Timeout: 5 * time.Second}
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client := &http.Client{
+		Transport: r.autoECSTransport,
+		Timeout:   5 * time.Second,
+	}
 
 	var detectedIP net.IP
 	for _, svc := range services {
-		resp, err := client.Get(svc)
+		if ctx.Err() != nil {
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, svc, nil)
 		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			continue
 		}
 		data, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			continue
 		}
 
@@ -186,6 +236,10 @@ func (r *Resolver) detectPublicIP(family int, services []string, wg *sync.WaitGr
 				break
 			}
 		}
+	}
+
+	if ctx.Err() != nil {
+		return
 	}
 
 	if detectedIP == nil {
@@ -930,8 +984,15 @@ func (r *Resolver) CloseIdleConnections() {
 	}
 }
 
-// Close gracefully shuts down the resolver and closes its underlying backend if applicable.
+// Close gracefully shuts down the resolver, cancels background Auto-ECS tasks,
+// and closes its underlying backend if applicable.
 func (r *Resolver) Close() error {
+	if r == nil {
+		return nil
+	}
+	if r.cancel != nil {
+		r.cancel()
+	}
 	if c, ok := r.backend.(io.Closer); ok {
 		return c.Close()
 	}

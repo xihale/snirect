@@ -98,13 +98,6 @@ type proxyServer interface {
 	SwapRules(*rules.Rules)
 }
 
-func resolveConfigPath(appDir string) string {
-	if configFile != "" {
-		return configFile
-	}
-	return filepath.Join(appDir, "config.toml")
-}
-
 func (env *ProxyEnv) watchedRulePaths(cfg *config.Config) []string {
 	if cfg == nil {
 		cfg = env.Cfg
