@@ -92,19 +92,22 @@ func gatherStatus() statusView {
 	return gatherStatusWithConfig(appDir, cfgPath, cfg, cfgErr)
 }
 
+// gatherStatusFor gathers status from an already-loaded config/appDir pair so
+// callers using loadCLIRuntime do not parse config.toml twice.
+func gatherStatusFor(cfg *config.Config, appDir string, cfgErr error) statusView {
+	if appDir == "" {
+		appDir = "unknown"
+	}
+	return gatherStatusWithConfig(appDir, resolveConfigPath(appDir), cfg, cfgErr)
+}
+
 // gatherStatusWithConfig runs trust, system-proxy, service, and port probes
 // concurrently using an already-loaded config so callers such as runDoctorCmd
 // do not parse config.toml twice.
 func gatherStatusWithConfig(appDir, cfgPath string, cfg *config.Config, cfgErr error) statusView {
-	if appDir == "" {
-		appDir = "unknown"
-	}
-	if cfgPath == "" {
-		cfgPath = resolveConfigPath(appDir)
-	}
 	v := statusView{
 		appDir:     appDir,
-		configPath: cfgPath,
+		configPath: resolveConfigPath(appDir),
 	}
 	if cfgErr != nil {
 		v.configErr = cfgErr.Error()

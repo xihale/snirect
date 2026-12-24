@@ -383,7 +383,16 @@ exclude = ["excluded.test"]
 
 func TestDoctorCmd_ResolvedLogsServiceFallbackAndReportFields(t *testing.T) {
 	resetLogSeams(t)
-	resetDoctorSeams(t)
+	origJSON := doctorJSONFlag
+	origExport := doctorExport
+	origOutput := doctorOutput
+	origTimeout := doctorTimeout
+	t.Cleanup(func() {
+		doctorJSONFlag = origJSON
+		doctorExport = origExport
+		doctorOutput = origOutput
+		doctorTimeout = origTimeout
+	})
 
 	dnsAddr := startCLIMockDNS(t, "93.184.216.34")
 	user := strings.Join([]string{"doc", "user"}, "_")
@@ -413,8 +422,9 @@ func TestDoctorCmd_ResolvedLogsServiceFallbackAndReportFields(t *testing.T) {
 
 	runDoctor := func(cfg *config.Config, asJSON bool) string {
 		t.Helper()
-		getAppDataDirFn = func() (string, error) { return appDir, nil }
-		loadConfigFn = func(string) (*config.Config, error) { return cfg, nil }
+		loadAppConfigFn = func() (*config.Config, string, error) {
+			return cfg, appDir, nil
+		}
 		doctorJSONFlag = asJSON
 		doctorExport = false
 		doctorOutput = ""
@@ -852,8 +862,7 @@ func BenchmarkRunDoctorCmd(b *testing.B) {
 		return diag.DNSProbeSummary{ProbeHost: "github.com", OK: true, Results: []diag.DNSProbeResult{}}
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		var out bytes.Buffer
 		cmd := &cobra.Command{}
 		cmd.SetOut(&out)
@@ -866,8 +875,7 @@ func BenchmarkRunDoctorCmd(b *testing.B) {
 
 func BenchmarkReadTailLines_10MiB(b *testing.B) {
 	p, _ := writeLargeLogFile(b, b.TempDir(), 10*1024*1024)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		lines := readTailLines(p, 100)
 		if len(lines) != 100 {
 			b.Fatalf("got %d lines, want 100", len(lines))

@@ -167,9 +167,8 @@ func renderHostTestResult(w io.Writer, res diag.HostTestResult) {
 
 func runDoctorCmd(cmd *cobra.Command, args []string) error {
 	prof := loadCLIRuntime(cmd.ErrOrStderr(), runtimeLoadOptions{
-		loadRules:      true,
-		resolveLogs:    true,
-		readOnlyConfig: true,
+		loadRules:   true,
+		resolveLogs: true,
 	})
 
 	timeout := time.Duration(doctorTimeout) * time.Second
@@ -181,7 +180,6 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
 	opts := diag.Options{
 		DNSTimeout: timeout,
 	}
@@ -197,7 +195,7 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 
 	go func() {
 		defer wg.Done()
-		status = gatherStatusWithConfig(prof.appDir, prof.configPath, prof.rawCfg, prof.configErr)
+		status = gatherStatusFor(prof.cfg, prof.appDir, prof.configErr)
 	}()
 
 	go func() {
@@ -212,7 +210,7 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 
 	wg.Wait()
 
-	report := buildDoctorReportWithDNS(ctx, status, prof.cfg, prof.ruleMeta, recentLogs, &dnsProbes, opts)
+	report := buildDoctorReportWithRulesAndDNS(ctx, status, prof.cfg, prof.ruleMeta, recentLogs, &dnsProbes, opts)
 
 	var formatted string
 	if doctorJSONFlag {
@@ -246,10 +244,10 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 }
 
 func buildDoctorReport(ctx context.Context, v statusView, cfg *config.Config, recentLogs []string, opts diag.Options) diag.DiagnosticReport {
-	return buildDoctorReportWithDNS(ctx, v, cfg, nil, recentLogs, nil, opts)
+	return buildDoctorReportWithRulesAndDNS(ctx, v, cfg, nil, recentLogs, nil, opts)
 }
 
-func buildDoctorReportWithDNS(ctx context.Context, v statusView, cfg *config.Config, ruleMeta *diag.RuleLayerSummary, recentLogs []string, dnsProbes *diag.DNSProbeSummary, opts diag.Options) diag.DiagnosticReport {
+func buildDoctorReportWithRulesAndDNS(ctx context.Context, v statusView, cfg *config.Config, ruleMeta *diag.RuleLayerSummary, recentLogs []string, dnsProbes *diag.DNSProbeSummary, opts diag.Options) diag.DiagnosticReport {
 	trust := diag.TrustSummary{
 		CertExists: v.trustReport.CertExists,
 	}
