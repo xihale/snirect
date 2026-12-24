@@ -38,10 +38,10 @@ func TestSinkholeIP_FailsFastWithoutDial(t *testing.T) {
 			}
 			s := &ProxyServer{
 				Config:         &config.Config{},
-				Rules:          rules.NewRules(),
 				Resolver:       staticIPResolver{ip: sinkhole},
 				outboundDialer: dialer,
 			}
+			s.SwapRules(rules.NewRules())
 
 			// 1. connectToRemote must reject unspecified IP with errSinkholeIP and never dial.
 			conn, err := s.connectToRemote(

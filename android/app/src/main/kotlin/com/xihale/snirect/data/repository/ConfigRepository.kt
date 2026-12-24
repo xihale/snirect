@@ -17,6 +17,15 @@ import kotlinx.coroutines.flow.map
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
+data class RuleSyncMetadata(
+    val syncedAtMs: Long = 0L,
+    val sourceUrl: String = "",
+    val hostsCount: Int = 0,
+    val alterCount: Int = 0,
+) {
+    val hasSynced: Boolean get() = syncedAtMs > 0L
+}
+
 class ConfigRepository(
     private val context: Context,
 ) {
@@ -39,6 +48,13 @@ class ConfigRepository(
         val KEY_AUTO_UPDATE_CHECK = booleanPreferencesKey("auto_update_check")
         val KEY_UPDATE_CHECK_INTERVAL = intPreferencesKey("update_check_interval")
         val KEY_LAST_UPDATE_CHECK = longPreferencesKey("last_update_check")
+        val KEY_CUSTOM_RULES_JSON = stringPreferencesKey("custom_rules_json")
+        val KEY_EXCLUDE_DOMAINS = stringPreferencesKey("exclude_domains")
+        val KEY_RULE_UPDATE_URLS = stringPreferencesKey("rule_update_urls")
+        val KEY_LAST_RULES_SYNC_TIME = longPreferencesKey("last_rules_sync_time")
+        val KEY_LAST_RULES_SYNC_SOURCE = stringPreferencesKey("last_rules_sync_source")
+        val KEY_LAST_RULES_SYNC_HOSTS_COUNT = intPreferencesKey("last_rules_sync_hosts_count")
+        val KEY_LAST_RULES_SYNC_ALTER_COUNT = intPreferencesKey("last_rules_sync_alter_count")
         // Legacy keys, read once to migrate into KEY_IPV6_MODE.
         val KEY_ENABLE_IPV6 = booleanPreferencesKey("enable_ipv6")
         val KEY_BLOCK_IPV6 = booleanPreferencesKey("block_ipv6")
@@ -104,6 +120,30 @@ class ConfigRepository(
     val updateCheckInterval: Flow<Int> =
         context.dataStore.data.map { it[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY }
     val lastUpdateCheck: Flow<Long> = context.dataStore.data.map { it[KEY_LAST_UPDATE_CHECK] ?: 0L }
+
+    val customRulesJson: Flow<String> = context.dataStore.data.map { it[KEY_CUSTOM_RULES_JSON].orEmpty() }
+    val excludeDomains: Flow<List<String>> = context.dataStore.data.map { prefs ->
+        prefs[KEY_EXCLUDE_DOMAINS]
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
+    }
+    val ruleUpdateUrls: Flow<List<String>> = context.dataStore.data.map { prefs ->
+        prefs[KEY_RULE_UPDATE_URLS]
+            ?.split("\n")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
+    }
+    val lastRuleSyncMetadata: Flow<RuleSyncMetadata> = context.dataStore.data.map { prefs ->
+        RuleSyncMetadata(
+            syncedAtMs = prefs[KEY_LAST_RULES_SYNC_TIME] ?: 0L,
+            sourceUrl = prefs[KEY_LAST_RULES_SYNC_SOURCE].orEmpty(),
+            hostsCount = prefs[KEY_LAST_RULES_SYNC_HOSTS_COUNT] ?: 0,
+            alterCount = prefs[KEY_LAST_RULES_SYNC_ALTER_COUNT] ?: 0,
+        )
+    }
 
     val ipv6Mode: Flow<Int> = context.dataStore.data.map { prefs ->
         prefs[KEY_IPV6_MODE] ?: when {
@@ -191,6 +231,49 @@ class ConfigRepository(
     suspend fun setAutoUpdateCheck(enable: Boolean) = context.dataStore.edit { it[KEY_AUTO_UPDATE_CHECK] = enable }
     suspend fun setUpdateCheckInterval(mode: Int) = context.dataStore.edit { it[KEY_UPDATE_CHECK_INTERVAL] = mode }
     suspend fun setLastUpdateCheck(epochMs: Long) = context.dataStore.edit { it[KEY_LAST_UPDATE_CHECK] = epochMs }
+
+    // Rule edits are hot-reloaded in-place via ReloadRules, so they intentionally
+    // do not call VpnStatusManager.markPendingChanges().
+    suspend fun setCustomRulesJson(json: String) = context.dataStore.edit { prefs ->
+        val trimmed = json.trim()
+        if (trimmed.isEmpty()) {
+            prefs -= KEY_CUSTOM_RULES_JSON
+        } else {
+            prefs[KEY_CUSTOM_RULES_JSON] = trimmed
+        }
+    }
+
+    suspend fun setExcludeDomains(domains: List<String>) = context.dataStore.edit { prefs ->
+        val normalized = domains.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (normalized.isEmpty()) {
+            prefs -= KEY_EXCLUDE_DOMAINS
+        } else {
+            prefs[KEY_EXCLUDE_DOMAINS] = normalized.joinToString(",")
+        }
+    }
+
+    suspend fun setRuleUpdateUrls(urls: List<String>) = context.dataStore.edit { prefs ->
+        val normalized = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (normalized.isEmpty()) {
+            prefs -= KEY_RULE_UPDATE_URLS
+        } else {
+            prefs[KEY_RULE_UPDATE_URLS] = normalized.joinToString("\n")
+        }
+    }
+
+    suspend fun setLastRuleSyncMetadata(metadata: RuleSyncMetadata) = context.dataStore.edit { prefs ->
+        prefs[KEY_LAST_RULES_SYNC_TIME] = metadata.syncedAtMs
+        prefs[KEY_LAST_RULES_SYNC_SOURCE] = metadata.sourceUrl
+        prefs[KEY_LAST_RULES_SYNC_HOSTS_COUNT] = metadata.hostsCount
+        prefs[KEY_LAST_RULES_SYNC_ALTER_COUNT] = metadata.alterCount
+    }
+
+    suspend fun clearLastRuleSyncMetadata() = context.dataStore.edit { prefs ->
+        prefs -= KEY_LAST_RULES_SYNC_TIME
+        prefs -= KEY_LAST_RULES_SYNC_SOURCE
+        prefs -= KEY_LAST_RULES_SYNC_HOSTS_COUNT
+        prefs -= KEY_LAST_RULES_SYNC_ALTER_COUNT
+    }
 
     suspend fun setIpv6Mode(mode: Int) {
         editAndTrack { prefs ->
@@ -291,6 +374,27 @@ class ConfigRepository(
                 g.language?.let { prefs[KEY_LANGUAGE] = it }
                 g.autoUpdateCheck?.let { prefs[KEY_AUTO_UPDATE_CHECK] = it }
                 g.updateCheckInterval?.let { prefs[KEY_UPDATE_CHECK_INTERVAL] = it }
+                g.customRulesJson?.let { next ->
+                    if (next.isBlank()) {
+                        prefs -= KEY_CUSTOM_RULES_JSON
+                    } else {
+                        prefs[KEY_CUSTOM_RULES_JSON] = next
+                    }
+                }
+                g.excludeDomains?.let { next ->
+                    if (next.isEmpty()) {
+                        prefs -= KEY_EXCLUDE_DOMAINS
+                    } else {
+                        prefs[KEY_EXCLUDE_DOMAINS] = next.joinToString(",")
+                    }
+                }
+                g.ruleUpdateUrls?.let { next ->
+                    if (next.isEmpty()) {
+                        prefs -= KEY_RULE_UPDATE_URLS
+                    } else {
+                        prefs[KEY_RULE_UPDATE_URLS] = next.joinToString("\n")
+                    }
+                }
             }
 
             if (applyAppFilters) {
@@ -361,6 +465,13 @@ class ConfigRepository(
             prefs -= KEY_UPDATE_CHECK_INTERVAL
             prefs -= KEY_ENABLE_IPV6
             prefs -= KEY_BLOCK_IPV6
+            prefs -= KEY_CUSTOM_RULES_JSON
+            prefs -= KEY_EXCLUDE_DOMAINS
+            prefs -= KEY_RULE_UPDATE_URLS
+            prefs -= KEY_LAST_RULES_SYNC_TIME
+            prefs -= KEY_LAST_RULES_SYNC_SOURCE
+            prefs -= KEY_LAST_RULES_SYNC_HOSTS_COUNT
+            prefs -= KEY_LAST_RULES_SYNC_ALTER_COUNT
         }
 
         if (vpnChanged) VpnStatusManager.markPendingChanges()
@@ -391,6 +502,17 @@ class ConfigRepository(
             ipv6Mode = effectiveIpv6Mode,
             autoUpdateCheck = prefs[KEY_AUTO_UPDATE_CHECK] ?: true,
             updateCheckInterval = prefs[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY,
+            customRulesJson = prefs[KEY_CUSTOM_RULES_JSON].orEmpty(),
+            excludeDomains = prefs[KEY_EXCLUDE_DOMAINS]
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?: emptyList(),
+            ruleUpdateUrls = prefs[KEY_RULE_UPDATE_URLS]
+                ?.split("\n")
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?: emptyList(),
         )
     }
 }

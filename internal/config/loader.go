@@ -39,9 +39,21 @@ func IsLegacyDefaultPAC(data []byte) bool {
 	return hex.EncodeToString(sum[:]) == legacyDefaultPACSHA256
 }
 
+// cloneDefaultConfig returns a deep copy of PreparsedDefaultConfig so that
+// TOML decoding cannot overwrite elements of the shared default slices.
+func cloneDefaultConfig() Config {
+	cfg := PreparsedDefaultConfig
+	cfg.CheckHostnameAllow = append([]string(nil), cfg.CheckHostnameAllow...)
+	cfg.DNS.Nameserver = append([]string(nil), cfg.DNS.Nameserver...)
+	cfg.DNS.BootstrapDNS = append([]string(nil), cfg.DNS.BootstrapDNS...)
+	cfg.Rules.Exclude = append([]string(nil), cfg.Rules.Exclude...)
+	cfg.Rules.UpstreamURLs = append([]string(nil), cfg.Rules.UpstreamURLs...)
+	return cfg
+}
+
 // LoadConfig loads configuration from a file.
 func LoadConfig(path string) (*Config, error) {
-	cfg := PreparsedDefaultConfig
+	cfg := cloneDefaultConfig()
 
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -128,6 +140,29 @@ func normalizeLegacyTOML(data []byte) ([]byte, error) {
 // rely on the zero-tolerant default branches in CheckHostnamePolicy and
 // the resolver.
 func validate(cfg *Config) error {
+	if cfg.Server.Port < 1 || cfg.Server.Port > 65535 {
+		return fmt.Errorf("server.port: %d is out of range (must be between 1 and 65535)", cfg.Server.Port)
+	}
+
+	switch cfg.CAInstall {
+	case "", "auto", "always", "never":
+	default:
+		return fmt.Errorf("ca_install: %q is not one of \"auto\", \"always\", \"never\"", cfg.CAInstall)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(cfg.Log.Level)) {
+	case "", "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("log.loglevel: %q is not one of \"debug\", \"info\", \"warn\", \"error\"", cfg.Log.Level)
+	}
+
+	if cfg.Timeout.Dial < 0 {
+		return fmt.Errorf("timeout.dial: %d must not be negative", cfg.Timeout.Dial)
+	}
+	if cfg.Timeout.DNS < 0 {
+		return fmt.Errorf("timeout.dns: %d must not be negative", cfg.Timeout.DNS)
+	}
+
 	switch cfg.Preference.Mode {
 	case "", IPPreferenceStandard, IPPreferenceIPv6, IPPreferenceIPv4:
 	default:

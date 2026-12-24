@@ -3,6 +3,7 @@ package sysproxy
 import (
 	"fmt"
 	"os"
+	"sync"
 )
 
 // TrustState describes the CA trust status of a single certificate store.
@@ -82,23 +83,50 @@ func InspectTrust(certPath string) TrustReport {
 		},
 	}
 
-	if _, err := os.Stat(certPath); err == nil {
-		report.CertExists = true
-		installed, err := checkCertStatusFn(certPath)
-		switch {
-		case err != nil:
-			report.System.State = TrustUnknown
-			report.System.Detail = err.Error()
-		case installed:
-			report.System.State = TrustInstalled
-			report.System.FixHint = ""
-		default:
-			report.System.State = TrustNotInstalled
-		}
+	_, statErr := os.Stat(certPath)
+	certExists := statErr == nil
+	report.CertExists = certExists
+
+	var (
+		sysTrust     = report.System
+		chromeTrust  StoreTrust
+		firefoxTrust StoreTrust
+	)
+
+	var wg sync.WaitGroup
+	if certExists {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			installed, err := checkCertStatusFn(certPath)
+			switch {
+			case err != nil:
+				sysTrust.State = TrustUnknown
+				sysTrust.Detail = err.Error()
+			case installed:
+				sysTrust.State = TrustInstalled
+				sysTrust.FixHint = ""
+			default:
+				sysTrust.State = TrustNotInstalled
+			}
+		}()
 	}
 
-	report.Chrome = inspectChromeTrust()
-	report.Firefox = inspectFirefoxTrust()
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		chromeTrust = inspectChromeTrust()
+	}()
+	go func() {
+		defer wg.Done()
+		firefoxTrust = inspectFirefoxTrust()
+	}()
+
+	wg.Wait()
+
+	report.System = sysTrust
+	report.Chrome = chromeTrust
+	report.Firefox = firefoxTrust
 
 	return report
 }

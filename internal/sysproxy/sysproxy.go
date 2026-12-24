@@ -61,13 +61,13 @@ func InstallCert(certPath string) (bool, error) {
 func ForceInstallCert(certPath string) (bool, error) {
 	logger.System().Info("force installing certificate", "path", certPath)
 
-	_ = uninstallCertPlatform(certPath)
+	_ = uninstallCertPlatform()
 	return installCertPlatform(certPath)
 }
 
 // UninstallCert removes the CA certificate from the system trust store.
-func UninstallCert(certPath string) error {
-	return uninstallCertPlatform(certPath)
+func UninstallCert() error {
+	return uninstallCertPlatform()
 }
 
 // CheckCertStatus checks if the CA certificate is installed in the system trust store.
