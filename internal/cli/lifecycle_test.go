@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/logger"
 )
 
 func TestSkipPrivilegedCAInstall(t *testing.T) {
@@ -126,5 +129,39 @@ func TestRunProxyLoop_SIGHUPAndWakeJumpDoNotShutdown(t *testing.T) {
 	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, wakeTick, 5*time.Second, 15*time.Second, time.Now)
 	if err == nil {
 		t.Fatal("expected error when proxyErr fires")
+	}
+}
+
+func TestProxyEnvCleanup_FlushesShutdownLogs(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "shutdown.log")
+	logger.SetConsoleEnabled(false)
+	t.Cleanup(func() {
+		_ = logger.Close()
+		logger.SetConsoleEnabled(true)
+	})
+	if err := logger.SetOutput(logPath); err != nil {
+		t.Fatalf("logger.SetOutput() error = %v", err)
+	}
+
+	srv := &fakeLifecycleProxy{}
+	proxyErr := make(chan error, 1)
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	wakeTick := make(chan time.Time, 1)
+
+	stopSig <- syscall.SIGTERM
+	if err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, wakeTick, 5*time.Second, 15*time.Second, time.Now); err != nil {
+		t.Fatalf("runProxyLoop() error = %v", err)
+	}
+
+	env := &ProxyEnv{}
+	env.Cleanup()
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s) error = %v", logPath, err)
+	}
+	if !strings.Contains(string(data), "shutting down") {
+		t.Fatalf("expected shutdown log line to be flushed to %s, got %q", logPath, string(data))
 	}
 }

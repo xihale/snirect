@@ -274,9 +274,10 @@ public struct HostTestResult: Codable, Sendable {
     public let alpn: String
     public let totalDurationMs: Int64
     public let stages: [DiagnosticStageResult]
+    public let error: String
 
     enum CodingKeys: String, CodingKey {
-        case host, port, ok, alpn, stages
+        case host, port, ok, alpn, stages, error
         case sniAction = "sni_action"
         case effectiveSNI = "effective_sni"
         case certPolicy = "cert_policy"
@@ -286,7 +287,13 @@ public struct HostTestResult: Codable, Sendable {
         case totalDurationMs = "total_duration_ms"
     }
 
-    public init(host: String = "", port: String = "443", ok: Bool = false, stages: [DiagnosticStageResult] = []) {
+    public init(
+        host: String = "",
+        port: String = "443",
+        ok: Bool = false,
+        stages: [DiagnosticStageResult] = [],
+        error: String = ""
+    ) {
         self.host = host
         self.port = port
         self.ok = ok
@@ -299,6 +306,7 @@ public struct HostTestResult: Codable, Sendable {
         self.alpn = ""
         self.totalDurationMs = 0
         self.stages = stages
+        self.error = error
     }
 
     public init(from decoder: Decoder) throws {
@@ -315,6 +323,22 @@ public struct HostTestResult: Codable, Sendable {
         alpn = try c.decodeIfPresent(String.self, forKey: .alpn) ?? ""
         totalDurationMs = try c.decodeIfPresent(Int64.self, forKey: .totalDurationMs) ?? 0
         stages = try c.decodeIfPresent([DiagnosticStageResult].self, forKey: .stages) ?? []
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
+}
+
+public struct DiagnosticExportOptions: Codable, Equatable, Sendable {
+    public let serviceStatus: String?
+    public let recentLogs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case serviceStatus = "service_status"
+        case recentLogs = "recent_logs"
+    }
+
+    public init(serviceStatus: String? = nil, recentLogs: [String]? = nil) {
+        self.serviceStatus = serviceStatus
+        self.recentLogs = recentLogs
     }
 }
 
@@ -590,19 +614,50 @@ public enum SnirectCoreBridge {
                 takeCString(SnirectTestHost(cHost, cJSON))
             }
         }
-        return decode(HostTestResult.self, from: raw)
-            ?? HostTestResult(host: host, ok: false)
+        return decodeHostTestResult(from: raw, host: host)
+    }
+
+    public static func decodeHostTestResult(from raw: String, host: String) -> HostTestResult {
+        if let decoded = decode(HostTestResult.self, from: raw) {
+            return decoded
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = trimmed.isEmpty
+            ? CoreL10n.string("diagnostics.host.decodeFailed")
+            : "Invalid core response: \(trimmed)"
+        return HostTestResult(host: host, ok: false, error: message)
     }
 
     public static func exportDiagnostics(
         configJSON: String,
         caTrustStatus: String,
-        appVersion: String
+        appVersion: String,
+        serviceStatus: String? = nil,
+        recentLogs: [String]? = nil
     ) -> DiagnosticExportResult {
+        let optionsJSON: String
+        if serviceStatus == nil && recentLogs == nil {
+            optionsJSON = ""
+        } else {
+            let options = DiagnosticExportOptions(
+                serviceStatus: serviceStatus,
+                recentLogs: recentLogs
+            )
+            if let data = try? JSONEncoder().encode(options),
+               let encoded = String(data: data, encoding: .utf8)
+            {
+                optionsJSON = encoded
+            } else {
+                optionsJSON = ""
+            }
+        }
+
         let raw = withMutableCString(configJSON) { cJSON in
             withMutableCString(caTrustStatus) { cTrust in
                 withMutableCString(appVersion) { cVersion in
-                    takeCString(SnirectExportDiagnostics(cJSON, cTrust, cVersion))
+                    withMutableCString(optionsJSON) { cOptions in
+                        takeCString(SnirectExportDiagnostics(cJSON, cTrust, cVersion, cOptions))
+                    }
                 }
             }
         }

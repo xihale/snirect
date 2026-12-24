@@ -19,6 +19,7 @@ import (
 	"github.com/xihale/snirect/internal/cert"
 	"github.com/xihale/snirect/internal/config"
 	coredns "github.com/xihale/snirect/internal/dns"
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
@@ -151,6 +152,7 @@ type coreEngine struct {
 	newRuleSyncClient func(*rules.Rules) *update.RuleSyncClient // optional override for tests
 	loadRules         func() (*rules.Rules, error)              // optional override for tests
 	hookDomains       func() []string                           // optional override for tests
+	freeOSMemory      func()                                    // optional override for tests; defaults to debug.FreeOSMemory
 }
 
 var defaultEngine = &coreEngine{}
@@ -288,14 +290,7 @@ func buildMatchDomains(loadedRules *rules.Rules, hookDomains []string) []string 
 		if d == "" {
 			continue
 		}
-		covered := false
-		for s := range suffixSet {
-			if d == s || strings.HasSuffix(d, "."+s) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
+		if !rules.IsCoveredBySuffix(d, suffixSet) {
 			domainSet[d] = struct{}{}
 		}
 	}
@@ -394,6 +389,7 @@ func (e *coreEngine) startProxy(configJSON string) string {
 	ca.SetMaxCacheSize(iosCertCacheSize)
 
 	ps := proxy.NewProxyServer(coreCfg, loadedRules, ca, resolver)
+	ps.SetOutboundDialer(keepalive.NewNoKeepAliveDialer(iosDialTimeoutSec * time.Second))
 	ps.SetSessionCacheSize(iosSessionCacheSize)
 	ps.SetIdleTimeout(iosIdleTimeout)
 	if err := ps.Listen(); err != nil {
@@ -531,12 +527,17 @@ func (e *coreEngine) stopProxy() string {
 func (e *coreEngine) onSleep() {
 	e.mu.Lock()
 	ps := e.proxyServer
+	freeOSMemory := e.freeOSMemory
 	e.mu.Unlock()
 	if ps == nil {
 		return
 	}
 	logger.Control().Debug("iOS proxy sleep quiesce")
 	ps.OnSleep()
+	if freeOSMemory == nil {
+		freeOSMemory = debug.FreeOSMemory
+	}
+	freeOSMemory()
 }
 
 func (e *coreEngine) onWake() {

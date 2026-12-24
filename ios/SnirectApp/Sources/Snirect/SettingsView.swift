@@ -96,12 +96,12 @@ struct SettingsView: View {
             switch result {
             case .success:
                 presentBackupNotice(
-                    title: L10n.string("settings.backup.exportSuccess.title", locale: locale),
-                    message: L10n.string("settings.backup.exportSuccess.message", locale: locale)
+                    title: L10n.string("settings.backup.export.success.title", locale: locale),
+                    message: L10n.string("settings.backup.export.success.message", locale: locale)
                 )
             case let .failure(error):
                 presentBackupNotice(
-                    title: L10n.string("settings.backup.exportFailed.title", locale: locale),
+                    title: L10n.string("settings.backup.export.failed.title", locale: locale),
                     message: backupErrorMessage(error)
                 )
             }
@@ -113,16 +113,16 @@ struct SettingsView: View {
             handleImportSelection(result)
         }
         .alert(
-            L10n.string("settings.backup.importConfirm.title", locale: locale),
+            L10n.string("settings.backup.import.confirm.title", locale: locale),
             isPresented: $showImportConfirm,
             presenting: pendingImport
         ) { preview in
-            Button(L10n.string("settings.backup.importConfirm.action", locale: locale)) {
+            Button(L10n.string("settings.backup.import.confirm.action", locale: locale)) {
                 vpn.applyImportedSettings(preview.settings)
                 pendingImport = nil
                 let needsReconnect = vpn.hasPendingConfigChanges && vpn.isConnected
                 presentBackupNotice(
-                    title: L10n.string("settings.backup.importSuccess.title", locale: locale),
+                    title: L10n.string("settings.backup.import.success.title", locale: locale),
                     message: importSuccessMessage(preview, needsReconnect: needsReconnect),
                     offersReconnect: needsReconnect
                 )
@@ -134,19 +134,19 @@ struct SettingsView: View {
             Text(importPreviewMessage(preview))
         }
         .confirmationDialog(
-            L10n.string("settings.backup.resetConfirm.title", locale: locale),
+            L10n.string("settings.reset.confirm.title", locale: locale),
             isPresented: $showResetConfirm,
             titleVisibility: .visible
         ) {
-            Button(L10n.string("settings.backup.resetConfirm.action", locale: locale), role: .destructive) {
+            Button(L10n.string("settings.reset.confirm.action", locale: locale), role: .destructive) {
                 vpn.resetSettingsToDefaults()
                 let needsReconnect = vpn.hasPendingConfigChanges && vpn.isConnected
                 presentBackupNotice(
-                    title: L10n.string("settings.backup.resetSuccess.title", locale: locale),
+                    title: L10n.string("settings.reset.success.title", locale: locale),
                     message: L10n.string(
                         needsReconnect
-                            ? "settings.backup.resetSuccess.messageReconnect"
-                            : "settings.backup.resetSuccess.message",
+                            ? "settings.reset.success.messageReconnect"
+                            : "settings.reset.success.message",
                         locale: locale
                     ),
                     offersReconnect: needsReconnect
@@ -317,7 +317,7 @@ struct SettingsView: View {
                 showExporter = true
             } catch {
                 presentBackupNotice(
-                    title: L10n.string("settings.backup.exportFailed.title", locale: locale),
+                    title: L10n.string("settings.backup.export.failed.title", locale: locale),
                     message: backupErrorMessage(error)
                 )
             }
@@ -334,7 +334,7 @@ struct SettingsView: View {
         Button(role: .destructive) {
             showResetConfirm = true
         } label: {
-            Label(L10n.string("settings.backup.reset", locale: locale), systemImage: "arrow.counterclockwise")
+            Label(L10n.string("settings.backup.resetDefaults", locale: locale), systemImage: "arrow.counterclockwise")
         }
     }
 
@@ -363,7 +363,7 @@ struct SettingsView: View {
             showImportConfirm = true
         } catch {
             presentBackupNotice(
-                title: L10n.string("settings.backup.importFailed.title", locale: locale),
+                title: L10n.string("settings.backup.import.failed.title", locale: locale),
                 message: backupErrorMessage(error)
             )
         }
@@ -372,11 +372,11 @@ struct SettingsView: View {
     private var resetConfirmationMessage: String {
         let count = vpn.settings.bypassDomains.count
         guard count > 0 else {
-            return L10n.string("settings.backup.resetConfirm.message", locale: locale)
+            return L10n.string("settings.reset.confirm.message", locale: locale)
         }
         let key = count == 1
-            ? "settings.backup.resetConfirm.messageWithCount.one"
-            : "settings.backup.resetConfirm.messageWithCount.other"
+            ? "settings.reset.confirm.messageWithCount.one"
+            : "settings.reset.confirm.messageWithCount.other"
         return L10n.format(key, locale: locale, Int64(count))
     }
 
@@ -384,20 +384,12 @@ struct SettingsView: View {
         var lines: [String] = []
         if let platform = preview.sourcePlatform {
             lines.append(
-                L10n.format("settings.backup.importPreview.platform", locale: locale, platform.uppercased())
+                L10n.format("settings.backup.import.preview.platform", locale: locale, platform.uppercased())
             )
         }
-        lines.append(L10n.string("settings.backup.importPreview.fieldsHeader", locale: locale))
+        lines.append(L10n.string("settings.backup.import.preview.fieldsHeader", locale: locale))
         lines.append(formatRestoredFields(preview.restoredFields))
         return lines.joined(separator: "\n")
-    }
-
-    private func importSuccessMessage(_ preview: SettingsBackupImportPreview, needsReconnect: Bool) -> String {
-        let fields = formatRestoredFields(preview.restoredFields)
-        let key = needsReconnect
-            ? "settings.backup.importSuccess.messageReconnect"
-            : "settings.backup.importSuccess.message"
-        return L10n.format(key, locale: locale, fields)
     }
 
     private func formatRestoredFields(_ fields: [String]) -> String {
@@ -414,6 +406,13 @@ struct SettingsView: View {
             return backupError.localizedDescription(locale: locale)
         }
         return error.localizedDescription
+    }
+
+    private func importSuccessMessage(_ preview: SettingsBackupImportPreview, needsReconnect: Bool) -> String {
+        let key = needsReconnect
+            ? "settings.backup.import.success.messageReconnect"
+            : "settings.backup.import.success.message"
+        return L10n.format(key, locale: locale, formatRestoredFields(preview.restoredFields))
     }
 
     private func presentBackupNotice(title: String, message: String, offersReconnect: Bool = false) {

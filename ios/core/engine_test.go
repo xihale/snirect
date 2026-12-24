@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/x509"
 	"encoding/json"
@@ -16,9 +17,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
@@ -1008,4 +1011,221 @@ func TestEngineQuiesceHooks(t *testing.T) {
 		t.Fatalf("proxy listener should stay bound after quiesce hooks: %v", err)
 	}
 	_ = conn.Close()
+}
+
+func TestStartProxyInjectsNoKeepAliveOutboundDialer(t *testing.T) {
+	eng := &coreEngine{}
+	setTestDataDir(t, eng)
+
+	rawStart := eng.startProxy("{}")
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil || !startResp.OK {
+		t.Fatalf("startProxy failed: raw=%s err=%v", rawStart, err)
+	}
+	defer eng.stopProxy()
+
+	eng.mu.Lock()
+	ps := eng.proxyServer
+	eng.mu.Unlock()
+	if ps == nil {
+		t.Fatal("expected proxyServer to be initialized")
+	}
+
+	d := ps.OutboundDialer()
+	if d == nil {
+		t.Fatal("expected startProxy to inject an outbound dialer")
+	}
+	if d.KeepAlive != keepalive.Disabled {
+		t.Fatalf("expected KeepAlive == keepalive.Disabled (%v), got %v", keepalive.Disabled, d.KeepAlive)
+	}
+	if d.KeepAliveConfig.Enable {
+		t.Fatalf("expected KeepAliveConfig.Enable == false, got true")
+	}
+	wantTimeout := iosDialTimeoutSec * time.Second
+	if d.Timeout != wantTimeout {
+		t.Fatalf("expected Timeout == %v, got %v", wantTimeout, d.Timeout)
+	}
+}
+
+func TestEngineOnSleepClosesTunnelsThenFreesOSMemory(t *testing.T) {
+	var freeCalls atomic.Int32
+	eng := &coreEngine{
+		freeOSMemory: func() {
+			freeCalls.Add(1)
+		},
+	}
+	setTestDataDir(t, eng)
+
+	// No-op when not running: must not call freeOSMemory.
+	eng.onSleep()
+	if got := freeCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 freeOSMemory calls when stopped, got %d", got)
+	}
+
+	rawStart := eng.startProxy("{}")
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil || !startResp.OK {
+		t.Fatalf("startProxy failed: raw=%s err=%v", rawStart, err)
+	}
+	defer eng.stopProxy()
+
+	// Start a local echo upstream to establish an active CONNECT tunnel.
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	clientConn, err := net.DialTimeout("tcp", startResp.Addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer clientConn.Close()
+
+	if _, err := fmt.Fprintf(clientConn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", upLn.Addr().String(), upLn.Addr().String()); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(clientConn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "200") {
+		t.Fatalf("unexpected CONNECT response %q (err=%v)", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read CONNECT headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+
+	// Verify tunnel is live before sleep.
+	if _, err := clientConn.Write([]byte("ping")); err != nil {
+		t.Fatalf("write tunnel ping: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("read tunnel echo: got %q err=%v", string(buf), err)
+	}
+
+	// Confirm freeOSMemory runs AFTER ps.OnSleep() has closed the active tunnel.
+	var tunnelClosedBeforeFree atomic.Bool
+	eng.mu.Lock()
+	eng.freeOSMemory = func() {
+		freeCalls.Add(1)
+		_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
+		one := make([]byte, 1)
+		if _, err := br.Read(one); err != nil {
+			tunnelClosedBeforeFree.Store(true)
+		}
+	}
+	eng.mu.Unlock()
+
+	eng.onSleep()
+
+	if got := freeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 freeOSMemory call on onSleep, got %d", got)
+	}
+	if !tunnelClosedBeforeFree.Load() {
+		t.Fatal("expected ps.OnSleep() to close active tunnel before debug.FreeOSMemory() runs")
+	}
+}
+
+func TestBuildMatchDomains_MultiLevelHooksAndExcludedParent(t *testing.T) {
+	r := rules.NewRules()
+	r.AlterHostname = map[string]string{
+		"*.example.com":     "",
+		"*.sub.example.com": "",
+		"*github.com":       "",
+	}
+	r.Exclude = []string{
+		"example.com", // exact exclude drops parent suffix example.com, keeping sub.example.com
+	}
+	r.Init()
+
+	got := buildMatchDomains(r, []string{
+		"deep.a.b.github.com",      // covered by github.com
+		"notgithub.com",            // NOT covered by github.com
+		"api.sub.example.com",      // covered by sub.example.com
+		"other.example.com",        // NOT covered because example.com suffix was excluded
+		"UPPER.SUB.EXAMPLE.COM.",   // covered after normalization
+		"*.HookWildcard.Test.Org.", // normalized hook domain
+	})
+
+	want := []string{
+		"github.com",
+		"hookwildcard.test.org",
+		"notgithub.com",
+		"other.example.com",
+		"sub.example.com",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("buildMatchDomains() = %v, want %v", got, want)
+	}
+}
+
+func makeSyntheticRulesForMatchBench(n int) *rules.Rules {
+	r := rules.NewRules()
+	for i := 0; i < n; i++ {
+		base := fmt.Sprintf("domain-%04d.example.net", i)
+		switch i % 4 {
+		case 0:
+			r.AlterHostname["*."+base] = ""
+		case 1:
+			r.AlterHostname["*sub."+base] = ""
+			r.Hosts["api."+base] = "1.2.3.4"
+		case 2:
+			r.CertVerify["*"+base] = false
+		default:
+			r.IgnoreExpiry["exact-"+base] = true
+		}
+	}
+	r.Init()
+	return r
+}
+
+func BenchmarkBuildMatchDomains(b *testing.B) {
+	builtin, err := rules.LoadRules()
+	if err != nil {
+		b.Fatalf("LoadRules() error = %v", err)
+	}
+	hooks := proxy.HookDomains()
+
+	b.Run("builtin", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = buildMatchDomains(builtin, hooks)
+		}
+	})
+
+	for _, count := range []int{500, 2000, 4000} {
+		r := makeSyntheticRulesForMatchBench(count)
+		synthHooks := make([]string, 0, len(hooks)+200)
+		synthHooks = append(synthHooks, hooks...)
+		for i := 0; i < 200; i++ {
+			synthHooks = append(synthHooks, fmt.Sprintf("app.domain-%04d.example.net", i))
+		}
+		b.Run(fmt.Sprintf("%d_rules", count), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_ = buildMatchDomains(r, synthHooks)
+			}
+		})
+	}
 }

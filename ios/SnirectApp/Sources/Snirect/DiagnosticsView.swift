@@ -48,6 +48,7 @@ struct DiagnosticsView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(isTestingHost)
                         }
                     }
                     .padding(.vertical, 2)
@@ -83,6 +84,21 @@ struct DiagnosticsView: View {
                         ))
                             .font(.caption.weight(.semibold).monospacedDigit())
                             .foregroundStyle(res.ok ? Theme.success : Theme.danger)
+                    }
+
+                    if res.stages.isEmpty && !res.ok {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Theme.danger)
+                            Text(
+                                res.error.isEmpty
+                                    ? L10n.string("diagnostics.host.failed", locale: locale)
+                                    : res.error
+                            )
+                            .font(.caption)
+                            .foregroundStyle(Theme.danger)
+                        }
+                        .padding(.vertical, 2)
                     }
 
                     ForEach(res.stages) { stage in
@@ -203,22 +219,26 @@ struct DiagnosticsView: View {
         isExporting = true
         exportError = nil
         let configJSON = vpn.settings.toConfigJSON()
-        let trustStatus = vpn.caTrustStatus.displayName(locale: locale)
+        let trustStatus = vpn.caTrustStatus.canonicalValue
         let version = VPNManager.displayVersion
-        Task.detached(priority: .userInitiated) {
-            let result = SnirectCoreBridge.exportDiagnostics(
-                configJSON: configJSON,
-                caTrustStatus: trustStatus,
-                appVersion: version
-            )
-            await MainActor.run {
-                if result.ok && !result.text.isEmpty {
-                    exportedReportText = result.text
-                } else {
-                    exportError = result.error.isEmpty ? .failed : .raw(result.error)
-                }
-                isExporting = false
+        Task {
+            let snapshot = await vpn.collectDiagnosticSnapshot()
+            let result = await Task.detached(priority: .userInitiated) {
+                SnirectCoreBridge.configureSharedDataDir()
+                return SnirectCoreBridge.exportDiagnostics(
+                    configJSON: configJSON,
+                    caTrustStatus: trustStatus,
+                    appVersion: version,
+                    serviceStatus: snapshot.serviceStatus,
+                    recentLogs: snapshot.recentLogs
+                )
+            }.value
+            if result.ok && !result.text.isEmpty {
+                exportedReportText = result.text
+            } else {
+                exportError = result.error.isEmpty ? .failed : .raw(result.error)
             }
+            isExporting = false
         }
     }
 

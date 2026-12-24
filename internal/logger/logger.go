@@ -1,7 +1,9 @@
 package logger
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +18,205 @@ import (
 	"github.com/xihale/snirect/internal/color"
 )
 
+const (
+	asyncLogBufSize       = 64 * 1024  // 64 KiB bufio.Writer
+	asyncLogMaxPending    = 512 * 1024 // bounded backpressure threshold
+	defaultAsyncFlushIdle = 250 * time.Millisecond
+)
+
+// asyncBufferedWriter offloads io.Writer calls to a single background goroutine
+// backed by a 64 KiB bufio.Writer and an idle flush timer. Callers append into
+// an in-memory front buffer and the worker swaps front/back in O(1), applying
+// backpressure only when pending bytes reach asyncLogMaxPending. This preserves
+// a zero-drop guarantee while keeping disk write(2) syscalls off calling
+// goroutines and out of handler mutexes.
+type asyncBufferedWriter struct {
+	bufWriter  *bufio.Writer
+	flushDelay time.Duration
+
+	mu         sync.Mutex
+	notFull    *sync.Cond
+	front      []byte
+	closed     bool
+	notifyCh   chan struct{}
+	flushReqCh chan chan error
+	done       chan struct{}
+	closeErr   error
+
+	// Owned exclusively by writerLoop.
+	back []byte
+}
+
+func newAsyncBufferedWriter(w io.Writer, bufSize int, flushDelay time.Duration) *asyncBufferedWriter {
+	if bufSize <= 0 {
+		bufSize = asyncLogBufSize
+	}
+	if flushDelay <= 0 {
+		flushDelay = defaultAsyncFlushIdle
+	}
+	aw := &asyncBufferedWriter{
+		bufWriter:  bufio.NewWriterSize(w, bufSize),
+		flushDelay: flushDelay,
+		front:      make([]byte, 0, bufSize),
+		back:       make([]byte, 0, bufSize),
+		notifyCh:   make(chan struct{}, 1),
+		flushReqCh: make(chan chan error),
+		done:       make(chan struct{}),
+	}
+	aw.notFull = sync.NewCond(&aw.mu)
+	go aw.writerLoop()
+	return aw
+}
+
+func (w *asyncBufferedWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	w.mu.Lock()
+	for !w.closed && len(w.front) >= asyncLogMaxPending {
+		w.notFull.Wait()
+	}
+	if w.closed {
+		w.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	wasEmpty := len(w.front) == 0
+	w.front = append(w.front, p...)
+	shouldWake := wasEmpty || len(w.front) >= asyncLogBufSize
+	w.mu.Unlock()
+
+	if shouldWake {
+		select {
+		case w.notifyCh <- struct{}{}:
+		default:
+		}
+	}
+	return len(p), nil
+}
+
+func (w *asyncBufferedWriter) Flush() error {
+	errCh := make(chan error, 1)
+	select {
+	case w.flushReqCh <- errCh:
+		return <-errCh
+	case <-w.done:
+		return nil
+	}
+}
+
+func (w *asyncBufferedWriter) Close() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		<-w.done
+		return nil
+	}
+	w.closed = true
+	w.notFull.Broadcast()
+	w.mu.Unlock()
+
+	select {
+	case w.notifyCh <- struct{}{}:
+	default:
+	}
+	<-w.done
+	return w.closeErr
+}
+
+func (w *asyncBufferedWriter) writerLoop() {
+	defer close(w.done)
+
+	var (
+		flushTimer *time.Timer
+		flushCh    <-chan time.Time
+	)
+	stopTimer := func() {
+		if flushTimer == nil {
+			return
+		}
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
+			}
+		}
+		flushTimer = nil
+		flushCh = nil
+	}
+	armTimerIfDirty := func() {
+		if w.bufWriter.Buffered() > 0 {
+			if flushTimer == nil {
+				flushTimer = time.NewTimer(w.flushDelay)
+				flushCh = flushTimer.C
+			}
+		} else {
+			stopTimer()
+		}
+	}
+	drainFront := func() bool {
+		w.mu.Lock()
+		closed := w.closed
+		if len(w.front) > 0 {
+			w.back, w.front = w.front, w.back[:0]
+			w.notFull.Broadcast()
+		} else {
+			w.back = w.back[:0]
+		}
+		w.mu.Unlock()
+
+		if len(w.back) > 0 {
+			_, _ = w.bufWriter.Write(w.back)
+			if cap(w.back) > asyncLogMaxPending {
+				w.back = make([]byte, 0, asyncLogBufSize)
+			} else {
+				w.back = w.back[:0]
+			}
+		}
+		return closed
+	}
+
+	for {
+		select {
+		case <-w.notifyCh:
+			if drainFront() {
+				stopTimer()
+				w.closeErr = w.bufWriter.Flush()
+				return
+			}
+			armTimerIfDirty()
+		case errCh := <-w.flushReqCh:
+			stopTimer()
+			closed := drainFront()
+			err := w.bufWriter.Flush()
+			errCh <- err
+			if closed {
+				w.closeErr = err
+				return
+			}
+		case <-flushCh:
+			flushTimer = nil
+			flushCh = nil
+			if drainFront() {
+				w.closeErr = w.bufWriter.Flush()
+				return
+			}
+			_ = w.bufWriter.Flush()
+		}
+	}
+}
+
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
 type loggerSnapshot struct {
 	base     *slog.Logger
 	client   *slog.Logger
@@ -27,11 +228,15 @@ type loggerSnapshot struct {
 }
 
 var (
-	currentSnapshot atomic.Pointer[loggerSnapshot]
-	logLevel        *slog.LevelVar
-	mu              sync.Mutex
-	logFile         *os.File
-	consoleEnabled  atomic.Bool
+	currentSnapshot    atomic.Pointer[loggerSnapshot]
+	logLevel           *slog.LevelVar
+	mu                 sync.Mutex
+	logFile            *os.File
+	fileWriter         *asyncBufferedWriter
+	consoleAsync       *asyncBufferedWriter
+	consoleEnabled     atomic.Bool
+	isTerminalFn       = isTerminalFile
+	asyncFlushInterval = defaultAsyncFlushIdle
 )
 
 // Side names the part of the system a log line concerns. It is rendered as
@@ -71,34 +276,58 @@ func buildSnapshot(mh *MultiHandler) *loggerSnapshot {
 	}
 }
 
-func updateLogger(path string) error {
-	var consoleWriter *consoleHandler
-	if consoleEnabled.Load() {
-		consoleWriter = &consoleHandler{
+func newConsoleHandler() (*consoleHandler, *asyncBufferedWriter) {
+	if isTerminalFn(os.Stdout) {
+		return &consoleHandler{
 			w:   os.Stdout,
 			wMu: &sync.Mutex{},
-		}
+		}, nil
+	}
+	aw := newAsyncBufferedWriter(os.Stdout, asyncLogBufSize, asyncFlushInterval)
+	return &consoleHandler{
+		w:   aw,
+		wMu: &sync.Mutex{},
+	}, aw
+}
+
+func updateLogger(path string) error {
+	var (
+		consoleWriter   *consoleHandler
+		newConsoleAsync *asyncBufferedWriter
+	)
+	if consoleEnabled.Load() {
+		consoleWriter, newConsoleAsync = newConsoleHandler()
 	}
 
-	var newFile *os.File
+	var (
+		newFile      *os.File
+		newFileAsync *asyncBufferedWriter
+	)
 	if path != "" {
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			if newConsoleAsync != nil {
+				_ = newConsoleAsync.Close()
+			}
 			return fmt.Errorf("create log directory: %w", err)
 		}
 
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 		if err != nil {
+			if newConsoleAsync != nil {
+				_ = newConsoleAsync.Close()
+			}
 			return fmt.Errorf("open log file: %w", err)
 		}
 		newFile = f
+		newFileAsync = newAsyncBufferedWriter(newFile, asyncLogBufSize, asyncFlushInterval)
 	}
 
 	handler := &MultiHandler{
 		console: consoleWriter,
 		level:   logLevel,
 	}
-	if newFile != nil {
-		handler.file = slog.NewTextHandler(newFile, &slog.HandlerOptions{
+	if newFileAsync != nil {
+		handler.file = slog.NewTextHandler(newFileAsync, &slog.HandlerOptions{
 			Level: logLevel,
 			ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
 				if a.Key == slog.TimeKey {
@@ -112,11 +341,21 @@ func updateLogger(path string) error {
 	snap := buildSnapshot(handler)
 
 	mu.Lock()
+	oldFileAsync := fileWriter
 	oldFile := logFile
+	oldConsoleAsync := consoleAsync
+	fileWriter = newFileAsync
 	logFile = newFile
+	consoleAsync = newConsoleAsync
 	currentSnapshot.Store(snap)
 	mu.Unlock()
 
+	if oldConsoleAsync != nil {
+		_ = oldConsoleAsync.Close()
+	}
+	if oldFileAsync != nil {
+		_ = oldFileAsync.Close()
+	}
 	if oldFile != nil && oldFile != newFile {
 		_ = oldFile.Close()
 	}
@@ -231,19 +470,24 @@ func (h *MultiHandler) WithGroup(name string) slog.Handler {
 // their platform sink to avoid duplicate formatting and stdout writes.
 func SetConsoleEnabled(enabled bool) {
 	mu.Lock()
-	defer mu.Unlock()
 	consoleEnabled.Store(enabled)
 	snap := currentSnapshot.Load()
 	if snap == nil || snap.handler == nil {
+		oldConsoleAsync := consoleAsync
+		consoleAsync = nil
+		mu.Unlock()
+		if oldConsoleAsync != nil {
+			_ = oldConsoleAsync.Close()
+		}
 		return
 	}
 	mh := snap.handler
-	var nextConsole *consoleHandler
+	var (
+		nextConsole      *consoleHandler
+		nextConsoleAsync *asyncBufferedWriter
+	)
 	if enabled {
-		nextConsole = &consoleHandler{
-			w:   os.Stdout,
-			wMu: &sync.Mutex{},
-		}
+		nextConsole, nextConsoleAsync = newConsoleHandler()
 	}
 	mh.sinksMu.RLock()
 	sinksCopy := append([]slog.Handler(nil), mh.sinks...)
@@ -255,7 +499,14 @@ func SetConsoleEnabled(enabled bool) {
 		level:   mh.level,
 		sinks:   sinksCopy,
 	}
+	oldConsoleAsync := consoleAsync
+	consoleAsync = nextConsoleAsync
 	currentSnapshot.Store(buildSnapshot(nextMH))
+	mu.Unlock()
+
+	if oldConsoleAsync != nil {
+		_ = oldConsoleAsync.Close()
+	}
 }
 
 // InstallSink attaches an extra handler to the live logger's MultiHandler. It
@@ -730,4 +981,79 @@ func SetLevel(l string) {
 
 func SetOutput(path string) error {
 	return updateLogger(path)
+}
+
+// Flush drains all queued records from active async file and console writers
+// to their underlying destinations without closing them.
+func Flush() error {
+	mu.Lock()
+	fw := fileWriter
+	cw := consoleAsync
+	mu.Unlock()
+
+	var errs []error
+	if fw != nil {
+		if err := fw.Flush(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if cw != nil {
+		if err := cw.Flush(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Close drains and stops active async file and console writers and closes the
+// active log file descriptor (if any). os.Stdout is flushed but never closed.
+func Close() error {
+	mu.Lock()
+	fw := fileWriter
+	f := logFile
+	cw := consoleAsync
+	fileWriter = nil
+	logFile = nil
+	consoleAsync = nil
+
+	if snap := currentSnapshot.Load(); snap != nil && snap.handler != nil {
+		mh := snap.handler
+		var nextConsole *consoleHandler
+		if consoleEnabled.Load() {
+			nextConsole = &consoleHandler{
+				w:   os.Stdout,
+				wMu: &sync.Mutex{},
+			}
+		}
+		mh.sinksMu.RLock()
+		sinksCopy := append([]slog.Handler(nil), mh.sinks...)
+		mh.sinksMu.RUnlock()
+
+		nextMH := &MultiHandler{
+			console: nextConsole,
+			file:    nil,
+			level:   mh.level,
+			sinks:   sinksCopy,
+		}
+		currentSnapshot.Store(buildSnapshot(nextMH))
+	}
+	mu.Unlock()
+
+	var errs []error
+	if cw != nil {
+		if err := cw.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if fw != nil {
+		if err := fw.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if f != nil {
+		if err := f.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

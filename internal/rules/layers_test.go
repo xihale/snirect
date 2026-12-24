@@ -1,8 +1,10 @@
 package rules
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -307,5 +309,180 @@ func TestReload_ConcurrentRaceFreeAndPreservesOnError(t *testing.T) {
 
 	if ip, ok := r.GetHost("live.example"); !ok || ip != "10.0.0.3" {
 		t.Fatalf("post-reload GetHost = (%q, %v), want (10.0.0.3, true)", ip, ok)
+	}
+}
+
+func TestReload_PreinitializedAndUninitialized(t *testing.T) {
+	// 1. Guard checks: nil receiver, nil argument, and self-reload must not panic or corrupt state.
+	var nilRules *Rules
+	nilRules.Reload(NewRules())
+
+	active, err := Compose(nil, &Overlay{
+		AlterHostname: map[string]string{"*.first.test": "sni-first.test"},
+		Hosts:         map[string]string{"*.first.test": "10.1.0.1"},
+		CertVerify:    map[string]interface{}{"*.first.test": false},
+		IgnoreExpiry:  map[string]bool{"*.first.test": true},
+		Exclude:       []string{"*.skip-first.test"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Compose(first) error = %v", err)
+	}
+	active.Reload(nil)
+	active.Reload(active)
+	if ip, ok := active.GetHost("a.first.test"); !ok || ip != "10.1.0.1" {
+		t.Fatalf("guards corrupted active rules: GetHost = (%q, %v)", ip, ok)
+	}
+
+	// 2. Reload from a pre-initialized Compose output (also clearing previous excludes).
+	nextComposed, err := Compose(nil, &Overlay{
+		AlterHostname: map[string]string{"*.second.test": "sni-second.test"},
+		Hosts:         map[string]string{"*.second.test": "10.2.0.2"},
+		CertVerify:    map[string]interface{}{"*.second.test": "strict"},
+		IgnoreExpiry:  map[string]bool{"*.second.test": true},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Compose(second) error = %v", err)
+	}
+	active.Reload(nextComposed)
+
+	if sni, ok := active.GetAlterHostname("sub.second.test"); !ok || sni != "sni-second.test" {
+		t.Fatalf("GetAlterHostname(sub.second.test) = (%q, %v), want (sni-second.test, true)", sni, ok)
+	}
+	if ip, ok := active.GetHost("sub.second.test"); !ok || ip != "10.2.0.2" {
+		t.Fatalf("GetHost(sub.second.test) = (%q, %v), want (10.2.0.2, true)", ip, ok)
+	}
+	if pol, ok := active.GetCertVerify("sub.second.test"); !ok || !pol.Enabled || !pol.Strict {
+		t.Fatalf("GetCertVerify(sub.second.test) = (%+v, %v), want strict policy", pol, ok)
+	}
+	if !active.GetIgnoreExpiry("sub.second.test") {
+		t.Fatal("GetIgnoreExpiry(sub.second.test) = false, want true")
+	}
+	if _, ok := active.GetHost("a.first.test"); ok {
+		t.Fatal("stale rule a.first.test still matched after reload")
+	}
+	if res := active.Inspect("a.skip-first.test"); res.Excluded {
+		t.Fatalf("stale exclude still active after reload: %+v", res)
+	}
+	if res := active.Inspect("sub.second.test"); res.WinningLayer != LayerCustom || res.IP.Value != "10.2.0.2" || res.SNI.Value != "sni-second.test" {
+		t.Fatalf("Inspect(sub.second.test) = %+v, want LayerCustom match", res)
+	}
+	gotSnap := active.Snapshot()
+	wantSnap := nextComposed.Snapshot()
+	if !reflect.DeepEqual(gotSnap, wantSnap) {
+		t.Fatalf("Snapshot mismatch after pre-initialized reload")
+	}
+	gotSuf, gotEx := active.ExportDomains()
+	wantSuf, wantEx := nextComposed.ExportDomains()
+	if !reflect.DeepEqual(gotSuf, wantSuf) || !reflect.DeepEqual(gotEx, wantEx) {
+		t.Fatalf("ExportDomains mismatch after pre-initialized reload")
+	}
+
+	// 3. Reload from an uninitialized Rules struct with populated maps and excludes.
+	uninitPopulated := &Rules{
+		AlterHostname: map[string]string{"*.manual.test": "sni-manual.test"},
+		Hosts:         map[string]string{"*.manual.test": "10.3.0.3", "exact.manual.org": "10.3.0.4"},
+		CertVerify:    map[string]interface{}{"*.manual.test": false},
+		IgnoreExpiry:  map[string]bool{"*.manual.test": true},
+		Exclude:       []string{"blocked.manual.test"},
+	}
+	active.Reload(uninitPopulated)
+
+	if sni, ok := active.GetAlterHostname("api.manual.test"); !ok || sni != "sni-manual.test" {
+		t.Fatalf("uninit GetAlterHostname(api.manual.test) = (%q, %v)", sni, ok)
+	}
+	if ip, ok := active.GetHost("api.manual.test"); !ok || ip != "10.3.0.3" {
+		t.Fatalf("uninit GetHost(api.manual.test) = (%q, %v)", ip, ok)
+	}
+	if ip, ok := active.GetHost("exact.manual.org"); !ok || ip != "10.3.0.4" {
+		t.Fatalf("uninit GetHost(exact.manual.org) = (%q, %v)", ip, ok)
+	}
+	if pol, ok := active.GetCertVerify("api.manual.test"); !ok || pol.Enabled {
+		t.Fatalf("uninit GetCertVerify(api.manual.test) = (%+v, %v), want disabled", pol, ok)
+	}
+	if !active.GetIgnoreExpiry("api.manual.test") {
+		t.Fatal("uninit GetIgnoreExpiry(api.manual.test) = false, want true")
+	}
+	if _, ok := active.GetHost("blocked.manual.test"); ok {
+		t.Fatal("uninit exclude blocked.manual.test should not match")
+	}
+	if res := active.Inspect("blocked.manual.test"); !res.Excluded || res.WinningLayer != LayerExcluded {
+		t.Fatalf("uninit Inspect(blocked.manual.test) = %+v, want excluded", res)
+	}
+	if suf, ex := active.ExportDomains(); !reflect.DeepEqual(suf, []string{"manual.test"}) || !reflect.DeepEqual(ex, []string{"exact.manual.org"}) {
+		t.Fatalf("uninit ExportDomains() = (%v, %v)", suf, ex)
+	}
+
+	// 4. Reload from an uninitialized Rules struct with nil maps.
+	uninitNilMaps := &Rules{}
+	active.Reload(uninitNilMaps)
+
+	if active.AlterHostname == nil || active.Hosts == nil || active.CertVerify == nil || active.IgnoreExpiry == nil {
+		t.Fatal("expected nil maps to be normalized to non-nil after Reload")
+	}
+	if _, ok := active.GetHost("api.manual.test"); ok {
+		t.Fatal("stale rule matched after reload with empty uninitialized Rules")
+	}
+	if res := active.Inspect("api.manual.test"); res.IP.Matched || res.SNI.Matched || res.Excluded {
+		t.Fatalf("expected empty Inspect after nil-map reload, got %+v", res)
+	}
+	if suf, ex := active.ExportDomains(); len(suf) != 0 || len(ex) != 0 {
+		t.Fatalf("expected empty ExportDomains after nil-map reload, got (%v, %v)", suf, ex)
+	}
+}
+
+func TestReload_ReusesPrebuiltTriesWithoutRebuild(t *testing.T) {
+	custom := &Overlay{
+		AlterHostname: make(map[string]string, 2000),
+		Hosts:         make(map[string]string, 2000),
+		CertVerify:    make(map[string]interface{}, 2000),
+		IgnoreExpiry:  make(map[string]bool, 2000),
+		Exclude:       make([]string, 0, 100),
+	}
+	for i := 0; i < 2000; i++ {
+		pat := fmt.Sprintf("*.svc-%04d.example.test", i)
+		custom.AlterHostname[pat] = fmt.Sprintf("sni-%04d.example.test", i)
+		custom.Hosts[pat] = "198.51.100.10"
+		custom.CertVerify[pat] = false
+		custom.IgnoreExpiry[pat] = true
+		if i < 100 {
+			custom.Exclude = append(custom.Exclude, fmt.Sprintf("*.skip-%04d.example.test", i))
+		}
+	}
+
+	active, err := Compose(nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Compose(active) error = %v", err)
+	}
+	next, err := Compose(nil, custom, nil)
+	if err != nil {
+		t.Fatalf("Compose(next) error = %v", err)
+	}
+
+	active.Reload(next)
+
+	// Verify all five pre-built trie roots are reused directly without rebuilding.
+	if active.alterIdx.root == nil || active.alterIdx.root != next.alterIdx.root {
+		t.Fatal("alterIdx trie was rebuilt instead of reused")
+	}
+	if active.certIdx.root == nil || active.certIdx.root != next.certIdx.root {
+		t.Fatal("certIdx trie was rebuilt instead of reused")
+	}
+	if active.hostsIdx.root == nil || active.hostsIdx.root != next.hostsIdx.root {
+		t.Fatal("hostsIdx trie was rebuilt instead of reused")
+	}
+	if active.ignoreIdx.root == nil || active.ignoreIdx.root != next.ignoreIdx.root {
+		t.Fatal("ignoreIdx trie was rebuilt instead of reused")
+	}
+	if active.excludeIdx.root == nil || active.excludeIdx.root != next.excludeIdx.root {
+		t.Fatal("excludeIdx trie was rebuilt instead of reused")
+	}
+
+	// Regression guard: reloading a 2,000-rule pre-initialized Rules must not
+	// allocate trie nodes or copy slices (rebuilding allocates >50,000 objects).
+	allocs := testing.AllocsPerRun(50, func() {
+		active.Reload(next)
+	})
+	if allocs > 0 {
+		t.Fatalf("Rules.Reload allocated %.1f objects/op on pre-initialized 2000-rule set, want 0 (tries may have been rebuilt)", allocs)
 	}
 }
