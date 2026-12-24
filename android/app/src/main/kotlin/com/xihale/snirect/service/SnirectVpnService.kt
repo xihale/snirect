@@ -898,8 +898,14 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         AppLogger.i("VPN Service: restarting to apply updated configuration")
         VpnStatusManager.clearPendingChanges()
         certRejectStrikes.clear()
-        stopVpn()
-        synchronized(lifecycleLock) { deferredStart = true }
+        // Set the deferred START in the same lifecycleLock critical section that
+        // launches teardown; otherwise the teardown tail (on Dispatchers.IO) can
+        // read deferredStart=false before this assignment lands, demote foreground,
+        // and drop the restart.
+        synchronized(lifecycleLock) {
+            stopVpn()
+            deferredStart = true
+        }
         try {
             ContextCompat.startForegroundService(
                 this,
