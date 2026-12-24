@@ -1,0 +1,276 @@
+import Foundation
+import NetworkExtension
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
+
+/// Normalized connection state for the Snirect Packet Tunnel, shared across the app,
+/// AppIntents, and the iOS 18 Control Center widget extension.
+public enum TunnelConnectionState: String, Equatable, Hashable, Sendable {
+    case connected
+    case connecting
+    case reasserting
+    case disconnecting
+    case disconnected
+
+    public init(vpnStatus: NEVPNStatus) {
+        switch vpnStatus {
+        case .connected:
+            self = .connected
+        case .connecting:
+            self = .connecting
+        case .reasserting:
+            self = .reasserting
+        case .disconnecting:
+            self = .disconnecting
+        case .disconnected, .invalid:
+            self = .disconnected
+        @unknown default:
+            self = .disconnected
+        }
+    }
+
+    /// True when the tunnel is connected or actively establishing a connection.
+    public var isActive: Bool {
+        switch self {
+        case .connected, .connecting, .reasserting:
+            return true
+        case .disconnecting, .disconnected:
+            return false
+        }
+    }
+
+    public var isTransitioning: Bool {
+        switch self {
+        case .connecting, .reasserting, .disconnecting:
+            return true
+        case .connected, .disconnected:
+            return false
+        }
+    }
+
+    public var displayName: String {
+        displayName(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public func displayName(locale: Locale) -> String {
+        switch self {
+        case .connected:
+            return CoreL10n.string("tunnel.state.connected", locale: locale)
+        case .connecting, .reasserting:
+            return CoreL10n.string("tunnel.state.connecting", locale: locale)
+        case .disconnecting:
+            return CoreL10n.string("tunnel.state.disconnecting", locale: locale)
+        case .disconnected:
+            return CoreL10n.string("tunnel.state.disconnected", locale: locale)
+        }
+    }
+}
+
+public enum TunnelControlError: Error, LocalizedError, CustomLocalizedStringResourceConvertible, Equatable, Sendable {
+    case caNotGenerated
+    case caUntrusted
+    case vpnNotConfigured
+    case loadFailed(String)
+    case startFailed(String)
+
+    public var errorDescription: String? {
+        localizedMessage(locale: AppLanguagePreference.resolvedLocale)
+    }
+
+    public var localizedStringResource: LocalizedStringResource {
+        LocalizedStringResource(stringLiteral: localizedMessage(locale: AppLanguagePreference.resolvedLocale))
+    }
+
+    public func localizedMessage(locale: Locale) -> String {
+        switch self {
+        case .caNotGenerated:
+            return CoreL10n.string("tunnel.error.caNotGenerated", locale: locale)
+        case .caUntrusted:
+            return CoreL10n.string("tunnel.error.caUntrusted", locale: locale)
+        case .vpnNotConfigured:
+            return CoreL10n.string("tunnel.error.vpnNotConfigured", locale: locale)
+        case .loadFailed(let detail):
+            return CoreL10n.format("tunnel.error.loadFailed", locale: locale, detail)
+        case .startFailed(let detail):
+            return CoreL10n.format("tunnel.error.startFailed", locale: locale, detail)
+        }
+    }
+}
+
+/// Reloads the iOS 18 Control Center toggle control when tunnel state changes.
+public enum TunnelControlReloader {
+    public static func reloadTunnelControl() {
+        #if canImport(WidgetKit)
+        if #available(iOS 18.0, *) {
+            ControlCenter.shared.reloadControls(ofKind: SnirectConstants.tunnelControlWidgetKind)
+        }
+        #endif
+    }
+}
+
+/// Abstraction over `NETunnelProviderManager` for querying, starting, and stopping
+/// the Snirect tunnel outside `VPNManager` UI state.
+public protocol TunnelManagerClient: Sendable {
+    func currentStatus() async throws -> TunnelConnectionState?
+    func startTunnel(settings: SnirectSettings) async throws -> TunnelConnectionState
+    func stopTunnel() async throws -> TunnelConnectionState
+}
+
+public struct NETunnelProviderManagerClient: TunnelManagerClient {
+    public init() {}
+
+    public func currentStatus() async throws -> TunnelConnectionState? {
+        guard let manager = try await loadSnirectManager() else {
+            return nil
+        }
+        return TunnelConnectionState(vpnStatus: manager.connection.status)
+    }
+
+    public func startTunnel(settings: SnirectSettings) async throws -> TunnelConnectionState {
+        guard let manager = try await loadSnirectManager() else {
+            throw TunnelControlError.vpnNotConfigured
+        }
+
+        let existingState = TunnelConnectionState(vpnStatus: manager.connection.status)
+        if existingState.isActive {
+            return existingState
+        }
+
+        if !manager.isEnabled {
+            manager.isEnabled = true
+            do {
+                try await manager.saveToPreferences()
+                try await manager.loadFromPreferences()
+            } catch {
+                throw TunnelControlError.loadFailed(error.localizedDescription)
+            }
+        }
+
+        let options: [String: NSObject] = [
+            "configJSON": settings.toConfigJSON() as NSString,
+        ]
+        do {
+            try manager.connection.startVPNTunnel(options: options)
+        } catch {
+            throw TunnelControlError.startFailed(error.localizedDescription)
+        }
+
+        let updated = TunnelConnectionState(vpnStatus: manager.connection.status)
+        return updated == .disconnected ? .connecting : updated
+    }
+
+    public func stopTunnel() async throws -> TunnelConnectionState {
+        guard let manager = try await loadSnirectManager() else {
+            return .disconnected
+        }
+
+        let existingState = TunnelConnectionState(vpnStatus: manager.connection.status)
+        guard existingState.isActive else {
+            return existingState
+        }
+
+        manager.connection.stopVPNTunnel()
+        let updated = TunnelConnectionState(vpnStatus: manager.connection.status)
+        return updated == .connected ? .disconnecting : updated
+    }
+
+    private func loadSnirectManager() async throws -> NETunnelProviderManager? {
+        let managers: [NETunnelProviderManager]
+        do {
+            managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        } catch {
+            throw TunnelControlError.loadFailed(error.localizedDescription)
+        }
+
+        return managers.first {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == SnirectConstants.tunnelBundleID
+        }
+    }
+}
+
+/// Shared tunnel controller used by AppIntents and the iOS 18 Control Center widget.
+/// Enforces Root CA trust verification before starting the tunnel and reloads Control Center
+/// controls on state transitions.
+public final class TunnelController: Sendable {
+    public typealias CATrustEvaluator = @Sendable () -> CATrustStatus
+    public typealias SettingsLoader = @Sendable () -> SnirectSettings
+    public typealias ControlReloader = @Sendable () -> Void
+
+    public static let shared = TunnelController()
+
+    private let client: TunnelManagerClient
+    private let caTrustEvaluator: CATrustEvaluator
+    private let settingsLoader: SettingsLoader
+    private let controlReloader: ControlReloader
+
+    public init(
+        client: TunnelManagerClient = NETunnelProviderManagerClient(),
+        caTrustEvaluator: @escaping CATrustEvaluator = { CATrustChecker.checkCurrentRootCA() },
+        settingsLoader: @escaping SettingsLoader = { SnirectSettings.load() },
+        controlReloader: @escaping ControlReloader = { TunnelControlReloader.reloadTunnelControl() }
+    ) {
+        self.client = client
+        self.caTrustEvaluator = caTrustEvaluator
+        self.settingsLoader = settingsLoader
+        self.controlReloader = controlReloader
+    }
+
+    public func currentState() async -> TunnelConnectionState {
+        do {
+            return try await client.currentStatus() ?? .disconnected
+        } catch {
+            return .disconnected
+        }
+    }
+
+    @discardableResult
+    public func start() async throws -> TunnelConnectionState {
+        defer { controlReloader() }
+
+        if let existing = try await client.currentStatus(), existing.isActive {
+            return existing
+        }
+
+        try verifyCATrustBeforeStart()
+        let settings = settingsLoader()
+        return try await client.startTunnel(settings: settings)
+    }
+
+    @discardableResult
+    public func stop() async throws -> TunnelConnectionState {
+        defer { controlReloader() }
+        return try await client.stopTunnel()
+    }
+
+    @discardableResult
+    public func toggle() async throws -> TunnelConnectionState {
+        let state = try await client.currentStatus() ?? .disconnected
+        if state.isActive {
+            return try await stop()
+        } else {
+            return try await start()
+        }
+    }
+
+    @discardableResult
+    public func setEnabled(_ enabled: Bool) async throws -> TunnelConnectionState {
+        if enabled {
+            return try await start()
+        } else {
+            return try await stop()
+        }
+    }
+
+    private func verifyCATrustBeforeStart() throws {
+        let trustStatus = caTrustEvaluator()
+        switch trustStatus {
+        case .trusted:
+            return
+        case .notGenerated:
+            throw TunnelControlError.caNotGenerated
+        case .untrusted, .unknown:
+            throw TunnelControlError.caUntrusted
+        }
+    }
+}

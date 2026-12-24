@@ -80,6 +80,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             self?.startObservingDefaultPath()
             self?.logger.info("Snirect tunnel started on 127.0.0.1:\(port) with \(matchDomains.count) match domains")
+            TunnelControlReloader.reloadTunnelControl()
             completionHandler(nil)
         }
     }
@@ -96,6 +97,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             activeMatchDomains = []
         }
         _ = SnirectCoreBridge.stopProxy()
+        TunnelControlReloader.reloadTunnelControl()
         completionHandler()
     }
 
