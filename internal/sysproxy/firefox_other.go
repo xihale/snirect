@@ -4,7 +4,7 @@ package sysproxy
 
 import "errors"
 
-var errWindowsPolicyUnsupported = errors.New("Windows Firefox registry policy is only supported on Windows")
+var errWindowsPolicyUnsupported = errors.New("windows Firefox registry policy is only supported on Windows")
 
 func readWindowsFirefoxEnterpriseRootsPlatform() (uint32, bool, error) {
 	return 0, false, errWindowsPolicyUnsupported
