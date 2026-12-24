@@ -23,6 +23,14 @@ address = "127.0.0.1"          # 绑定地址，"0.0.0.0" 可供局域网使用
 port = 7654                    # 监听端口（0 为自动分配）
 pac_host = "127.0.0.1"         # 生成 PAC 脚本时填入的代理主机名（局域网共享时改为本机 IP）
 buffer_size = 65536            # 隧道拷贝缓冲区字节数（范围 4096 ~ 1048576）
+proxy_mode = "pac"             # 系统代理模式："pac"（默认）/ "global" / "none"
+
+# 可选上游代理（HTTP CONNECT 或 SOCKS5 代理链）
+# [server.upstream]
+# url = "http://127.0.0.1:8080" # 或 "socks5://127.0.0.1:1080"
+# scheme = "http"               # 可选："http" 或 "socks5"（当 url 未带协议头时使用）
+# username = ""                 # 可选认证用户名（优先于 url 中内嵌凭据）
+# password = ""                 # 可选认证密码
 
 [DNS]
 # 支持 DoH (https://)、DoT (tls://)、UDP/TCP (ip:port)
@@ -47,11 +55,25 @@ dns_cache_size = 10000         # DNS 缓存最大条目数
 [log]
 loglevel = "INFO"              # "DEBUG" / "INFO" / "WARN" / "ERROR"
 logfile = ""                   # 留空输出到控制台；相对路径相对于配置目录解析
+
+[rules]
+custom_file = ""               # 本地自定义规则文件（TOML 或 JSON，如 "custom_rules.toml"）；相对路径基于配置目录解析
+cache_file = ""                # 上游 Cealing-Host 规则缓存路径；留空默认 <配置目录>/rules_upstream.json
+upstream_urls = [              # 上游规则源列表（按顺序尝试主源与镜像源）
+    "https://raw.githubusercontent.com/SpaceTimee/Cealing-Host/main/Cealing-Host.json",
+    "https://gitlab.com/SpaceTimee/Cealing-Host/-/raw/main/Cealing-Host.json",
+    "https://cdn.jsdelivr.net/gh/SpaceTimee/Cealing-Host@main/Cealing-Host.json"
+]
+exclude = []                   # 跳过所有规则、原样直连的域名或通配符模式列表
+auto_update = false            # 是否在启动时自动检查并更新上游规则（默认关闭，需手动启用）
 ```
 
 ### 字段说明
 
 - **证书校验（`check_hostname` / `check_hostname_allow`）**：仅作用于被规则或站点钩子拦截（MITM）的域名；无规则站点直接原样透传 TLS，不受此配置影响。`check_hostname_allow` 非空时整体替代 `check_hostname`（域名模式语法见 [内置规则与分流导出](rules.md)）。
+- **系统代理模式（`server.proxy_mode`）**：控制 `set_proxy = true`、`snirect run -s` 与 `snirect proxy on` 的默认行为——`"pac"`（默认，自动配置 PAC）、`"global"`（设置系统全局 HTTP/HTTPS 代理）或 `"none"`（不自动修改系统代理）。
+- **上游代理（`[server.upstream]`）**：可选配置，将 Snirect 出站流量串联转发至上游 HTTP CONNECT 或 SOCKS5 代理；留空 `url` 时直连目标。`snirect config show` 会自动隐藏其中的认证凭据。
+- **规则分层与同步（`[rules]`）**：默认使用编译期内置规则离线运行；执行 `snirect rules update`（或显式设置 `auto_update = true`）后，会按 `upstream_urls` 顺序拉取并校验规则写入 `cache_file`。还可通过 `custom_file` 叠加本地 TOML/JSON 规则，或用 `exclude` 排除指定域名（使其原样透传）。
 - **引导 DNS（`bootstrap_dns`）**：当 `DNS.nameserver` 包含域名形式的 DoH/DoT 地址时，使用 `bootstrap_dns` 解析上游域名，因此 `bootstrap_dns` 必须填写 IP 字面量（如 `tls://223.5.5.5`、`1.1.1.1:53`）。
 
 ## PAC 脚本（动态生成与 `pac.custom` 覆盖）
