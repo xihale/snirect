@@ -1,6 +1,19 @@
 package com.xihale.snirect.ui.screens
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.service.VpnUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -24,6 +37,139 @@ class SplitTunnelAndHomeLogicTest {
         assertEquals("59:59", formatSessionUptime(3_599_000L))
         assertEquals("1:00:00", formatSessionUptime(3_600_000L))
         assertEquals("12:34:56", formatSessionUptime(((12L * 3600L) + (34L * 60L) + 56L) * 1_000L))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun collectSessionUptime_stopsOnStoppedAndResumesAccuratelyOnStarted() = runTest {
+        val mainDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val owner = TestLifecycleOwner()
+            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val startMs = 10_000L
+            var clockMs = 10_000L
+            val emissions = mutableListOf<Long?>()
+
+            val job = launch {
+                collectSessionUptime(
+                    lifecycle = owner.lifecycle,
+                    vpnUiState = VpnUiState.Running,
+                    sessionStartElapsedMs = startMs,
+                    elapsedRealtimeMs = { clockMs },
+                    onUpdate = { emissions.add(it) }
+                )
+            }
+
+            runCurrent()
+            assertEquals(listOf<Long?>(0L), emissions)
+
+            clockMs += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals(listOf<Long?>(0L, 1_000L), emissions)
+
+            // Transition to STOPPED (CREATED state): timer loop must cancel with zero wakeups.
+            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+            runCurrent()
+            val countWhenStopped = emissions.size
+
+            clockMs += 60_000L
+            advanceTimeBy(60_000L)
+            runCurrent()
+            assertEquals(countWhenStopped, emissions.size)
+
+            // Return to STARTED: immediately recomputes accurate elapsed time without drift.
+            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            runCurrent()
+            assertEquals(listOf<Long?>(0L, 1_000L, 61_000L), emissions)
+
+            clockMs += 1_000L
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals(listOf<Long?>(0L, 1_000L, 61_000L, 62_000L), emissions)
+
+            job.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun collectSessionUptime_emitsNullImmediatelyWhenNotRunningOrStartMissing() = runTest {
+        val mainDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val owner = TestLifecycleOwner()
+            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+
+            val nonRunningStates = listOf(
+                VpnUiState.Disconnected,
+                VpnUiState.Starting,
+                VpnUiState.Stopping,
+                VpnUiState.Failed("error")
+            )
+            for (state in nonRunningStates) {
+                val emissions = mutableListOf<Long?>()
+                collectSessionUptime(
+                    lifecycle = owner.lifecycle,
+                    vpnUiState = state,
+                    sessionStartElapsedMs = 1_000L,
+                    elapsedRealtimeMs = { 5_000L },
+                    onUpdate = { emissions.add(it) }
+                )
+                assertEquals("Expected immediate null for $state", listOf<Long?>(null), emissions)
+            }
+
+            val nullStartEmissions = mutableListOf<Long?>()
+            collectSessionUptime(
+                lifecycle = owner.lifecycle,
+                vpnUiState = VpnUiState.Running,
+                sessionStartElapsedMs = null,
+                elapsedRealtimeMs = { 5_000L },
+                onUpdate = { nullStartEmissions.add(it) }
+            )
+            assertEquals(listOf<Long?>(null), nullStartEmissions)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun collectSessionUptime_clampsNegativeElapsedToZero() = runTest {
+        val mainDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(mainDispatcher)
+        try {
+            val owner = TestLifecycleOwner()
+            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+            owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val emissions = mutableListOf<Long?>()
+            val job = launch {
+                collectSessionUptime(
+                    lifecycle = owner.lifecycle,
+                    vpnUiState = VpnUiState.Running,
+                    sessionStartElapsedMs = 10_000L,
+                    elapsedRealtimeMs = { 9_000L },
+                    onUpdate = { emissions.add(it) }
+                )
+            }
+
+            runCurrent()
+            assertEquals(listOf<Long?>(0L), emissions)
+            job.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    private class TestLifecycleOwner : LifecycleOwner {
+        val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
+        override val lifecycle: Lifecycle get() = registry
     }
 
     @Test

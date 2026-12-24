@@ -37,6 +37,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavController
 import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.MainViewModel
@@ -213,19 +216,6 @@ fun HomeScreen(
             val filterMode by repository.filterMode.collectAsState(initial = ConfigRepository.FILTER_MODE_NONE)
             val whitelistPackages by repository.whitelistPackages.collectAsState(initial = emptySet())
             val autoExcludedPackages by repository.autoExcludedPackages.collectAsState(initial = emptySet())
-            var uptimeElapsedMs by remember { mutableStateOf<Long?>(null) }
-
-            LaunchedEffect(vpnUiState, sessionStartElapsedMs) {
-                val startMs = sessionStartElapsedMs
-                if (vpnUiState is VpnUiState.Running && startMs != null) {
-                    while (true) {
-                        uptimeElapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
-                        delay(1_000L)
-                    }
-                } else {
-                    uptimeElapsedMs = null
-                }
-            }
 
             val failedReason = (vpnUiState as? VpnUiState.Failed)?.reason
             var lastFailedReason by remember { mutableStateOf("") }
@@ -263,7 +253,8 @@ fun HomeScreen(
 
             // 1c. Compact status summary card: live uptime & active filter mode
             HomeStatusSummaryCard(
-                uptimeElapsedMs = uptimeElapsedMs,
+                vpnUiState = vpnUiState,
+                sessionStartElapsedMs = sessionStartElapsedMs,
                 filterMode = filterMode,
                 whitelistPackages = whitelistPackages,
                 autoExcludedPackages = autoExcludedPackages
@@ -591,12 +582,12 @@ private fun CaCertificateCard(
 
 @Composable
 private fun HomeStatusSummaryCard(
-    uptimeElapsedMs: Long?,
+    vpnUiState: VpnUiState,
+    sessionStartElapsedMs: Long?,
     filterMode: Int,
     whitelistPackages: Set<String>,
     autoExcludedPackages: Set<String>
 ) {
-    val uptimeText = uptimeElapsedMs?.let(::formatSessionUptime) ?: "—"
     val baseFilterSummary = when (filterMode) {
         ConfigRepository.FILTER_MODE_WHITELIST -> stringResource(
             R.string.home_filter_summary_whitelist,
@@ -635,15 +626,9 @@ private fun HomeStatusSummaryCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Text(
-                    text = uptimeText,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    fontWeight = FontWeight.Medium,
-                    color = if (uptimeElapsedMs != null) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                SessionUptimeText(
+                    vpnUiState = vpnUiState,
+                    sessionStartElapsedMs = sessionStartElapsedMs
                 )
             }
 
@@ -671,6 +656,57 @@ private fun HomeStatusSummaryCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SessionUptimeText(
+    vpnUiState: VpnUiState,
+    sessionStartElapsedMs: Long?
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var uptimeElapsedMs by remember { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(lifecycleOwner, vpnUiState, sessionStartElapsedMs) {
+        collectSessionUptime(
+            lifecycle = lifecycleOwner.lifecycle,
+            vpnUiState = vpnUiState,
+            sessionStartElapsedMs = sessionStartElapsedMs,
+            onUpdate = { uptimeElapsedMs = it }
+        )
+    }
+
+    val uptimeText = uptimeElapsedMs?.let(::formatSessionUptime) ?: "—"
+    Text(
+        text = uptimeText,
+        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+        fontWeight = FontWeight.Medium,
+        color = if (uptimeElapsedMs != null) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        }
+    )
+}
+
+internal suspend fun collectSessionUptime(
+    lifecycle: Lifecycle,
+    vpnUiState: VpnUiState,
+    sessionStartElapsedMs: Long?,
+    elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
+    tickIntervalMs: Long = 1_000L,
+    onUpdate: (Long?) -> Unit
+) {
+    val startMs = sessionStartElapsedMs
+    if (vpnUiState is VpnUiState.Running && startMs != null) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                onUpdate((elapsedRealtimeMs() - startMs).coerceAtLeast(0L))
+                delay(tickIntervalMs)
+            }
+        }
+    } else {
+        onUpdate(null)
     }
 }
 
