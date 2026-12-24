@@ -289,14 +289,7 @@ func buildMatchDomains(loadedRules *rules.Rules, hookDomains []string) []string 
 		if d == "" {
 			continue
 		}
-		covered := false
-		for s := range suffixSet {
-			if d == s || strings.HasSuffix(d, "."+s) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
+		if !rules.IsCoveredBySuffix(d, suffixSet) {
 			domainSet[d] = struct{}{}
 		}
 	}
