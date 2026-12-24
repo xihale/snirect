@@ -48,6 +48,7 @@ func cloneDefaultConfig() Config {
 	cfg.DNS.BootstrapDNS = append([]string(nil), cfg.DNS.BootstrapDNS...)
 	cfg.Rules.Exclude = append([]string(nil), cfg.Rules.Exclude...)
 	cfg.Rules.UpstreamURLs = append([]string(nil), cfg.Rules.UpstreamURLs...)
+
 	return cfg
 }
 
