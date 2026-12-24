@@ -15,8 +15,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.xihale.snirect.R
 import com.xihale.snirect.ui.theme.SnirectSpacing
 
 enum class AppTopBarStyle {
@@ -140,7 +142,7 @@ fun AppSearchField(
                 IconButton(onClick = { onQueryChange("") }) {
                     Icon(
                         Icons.Outlined.Close,
-                        contentDescription = null,
+                        contentDescription = stringResource(R.string.action_clear_search),
                         tint = MaterialTheme.colorScheme.outline
                     )
                 }

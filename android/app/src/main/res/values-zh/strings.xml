@@ -42,6 +42,7 @@
     <string name="toast_export_failed">导出失败: %1$s</string>
     <string name="toast_boot_auto_start_blocked">开机自启已拦截：请先安装 CA 证书</string>
     <string name="toast_vpn_permission_denied">需要 VPN 权限才能激活</string>
+    <string name="toast_no_browser_found">未找到可打开此链接的浏览器应用</string>
     <string name="toast_error">错误: %1$s</string>
 
     <!-- Settings -->
@@ -51,6 +52,7 @@
     <string name="group_security_startup">安全与启动</string>
     <string name="group_high_risk">高危设置</string>
     <string name="group_dns_configuration">DNS 配置</string>
+    <string name="group_troubleshooting">故障排查</string>
     <string name="setting_mtu">MTU 大小</string>
     <string name="setting_check_hostname">检查主机名</string>
     <string name="setting_check_hostname_desc">验证 SSL 证书合法性</string>
@@ -167,6 +169,7 @@
     <string name="action_clear_logs">清空日志</string>
     <string name="search_logs_placeholder">搜索日志...</string>
     <string name="search_apps_placeholder">搜索应用...</string>
+    <string name="action_clear_search">清除搜索</string>
     <string name="share_logs_chooser">分享日志</string>
     <string name="tab_all">全部</string>
     <string name="tab_info">信息</string>
@@ -272,6 +275,7 @@
     <string name="home_status_uptime">运行时长</string>
     <string name="home_status_filter_mode">应用过滤</string>
     <string name="home_filter_summary_whitelist">白名单（%1$d 个应用）</string>
+    <string name="home_filter_summary_whitelist_fallback">白名单（0 个应用 → 全局）</string>
     <string name="home_filter_summary_blacklist">黑名单（%1$d 个应用）</string>
     <string name="home_filter_auto_excluded_suffix"> · %1$d 个已自动排除</string>
 
