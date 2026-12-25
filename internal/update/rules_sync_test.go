@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRuleSyncClient_NeverInheritsHTTPProxy(t *testing.T) {
@@ -162,5 +164,125 @@ func TestRuleSyncClient_EmitsProgressOnFallback(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("progress output missing %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestTransportsDisableKeepAlives(t *testing.T) {
+	tests := []struct {
+		name string
+		tr   http.RoundTripper
+	}{
+		{"update_client", New().HTTP.Transport},
+		{"rule_sync_default", NewRuleSyncClient(nil, nil).HTTP.Transport},
+		{"rule_sync_custom_dialer", NewRuleSyncClient(nil, &net.Dialer{Timeout: 5 * time.Second}).HTTP.Transport},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, ok := tc.tr.(*http.Transport)
+			if !ok {
+				t.Fatalf("expected *http.Transport, got %T", tc.tr)
+			}
+			if !tr.DisableKeepAlives {
+				t.Fatal("expected DisableKeepAlives=true on short-lived client transport")
+			}
+		})
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type spyIdleCloserTransport struct {
+	closed int
+}
+
+func (s *spyIdleCloserTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (s *spyIdleCloserTransport) CloseIdleConnections() {
+	s.closed++
+}
+
+func TestCloseIdleConnections(t *testing.T) {
+	// Safe no-ops for nil receivers, nil HTTP client, nil Transport, and mock RoundTripper.
+	var nilClient *Client
+	nilClient.CloseIdleConnections()
+	(&Client{}).CloseIdleConnections()
+	(&Client{HTTP: &http.Client{}}).CloseIdleConnections()
+	(&Client{HTTP: &http.Client{Transport: roundTripperFunc(nil)}}).CloseIdleConnections()
+
+	var nilRuleClient *RuleSyncClient
+	nilRuleClient.CloseIdleConnections()
+	(&RuleSyncClient{}).CloseIdleConnections()
+	(&RuleSyncClient{HTTP: &http.Client{}}).CloseIdleConnections()
+	(&RuleSyncClient{HTTP: &http.Client{Transport: roundTripperFunc(nil)}}).CloseIdleConnections()
+
+	clientSpy := &spyIdleCloserTransport{}
+	(&Client{HTTP: &http.Client{Transport: clientSpy}}).CloseIdleConnections()
+	if clientSpy.closed != 1 {
+		t.Fatalf("Client.CloseIdleConnections() called transport %d times, want 1", clientSpy.closed)
+	}
+
+	ruleSpy := &spyIdleCloserTransport{}
+	(&RuleSyncClient{HTTP: &http.Client{Transport: ruleSpy}}).CloseIdleConnections()
+	if ruleSpy.closed != 1 {
+		t.Fatalf("RuleSyncClient.CloseIdleConnections() called transport %d times, want 1", ruleSpy.closed)
+	}
+}
+
+func TestRuleSyncClient_SyncToFileSkipsWriteWhenUnchanged(t *testing.T) {
+	validBody := `[[["$example.com", "*.example.com"], "sni.example", "1.2.3.4"]]`
+	cachePath := filepath.Join(t.TempDir(), "rules_upstream.json")
+	if err := os.WriteFile(cachePath, []byte(validBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(cachePath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	infoBefore, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewRuleSyncClient(nil, nil)
+	c.Do = func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("\n" + validBody + "\n")),
+		}, nil
+	}
+
+	res, err := c.SyncToFile(context.Background(), []string{"https://mirror.test/rules.json"}, cachePath, false)
+	if err != nil {
+		t.Fatalf("SyncToFile() error = %v", err)
+	}
+	if res.Changed {
+		t.Fatal("expected Changed=false for unchanged trimmed payload")
+	}
+	if res.CachePath != cachePath || res.SourceURL != "https://mirror.test/rules.json" {
+		t.Fatalf("unexpected result metadata: %+v", res)
+	}
+
+	infoAfter, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(infoBefore, infoAfter) {
+		t.Fatal("cache file was replaced despite Changed=false")
+	}
+	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatalf("cache file mtime changed from %v to %v despite Changed=false", infoBefore.ModTime(), infoAfter.ModTime())
+	}
+	gotBytes, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBytes) != validBody {
+		t.Fatalf("cache file content mutated: got %q, want %q", string(gotBytes), validBody)
 	}
 }
