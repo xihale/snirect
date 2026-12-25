@@ -47,6 +47,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+TAG_REGEX='^(ios-)?v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+if [[ ! "$TAG" =~ $TAG_REGEX ]]; then
+  echo "error: invalid release tag '${TAG}' (expected format like ios-v0.1.0-beta.1 or v1.2.3)" >&2
+  exit 1
+fi
+
 if [[ "$HOST_OS" == "Darwin" ]]; then
   for cmd in xtool xcrun zip; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -122,8 +128,9 @@ PY
 VERSION_TAG="${TAG#ios-}"
 SHORT_VERSION="${VERSION_TAG#v}"
 SHORT_VERSION="${SHORT_VERSION%%-*}"
-if [[ ! "$SHORT_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-  SHORT_VERSION="0.1.0"
+if [[ ! "$SHORT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "error: derived CFBundleShortVersionString '${SHORT_VERSION}' from tag '${TAG}' is invalid (expected X.Y.Z)" >&2
+  exit 1
 fi
 
 if [[ "$SKIP_CORE" != "1" ]]; then
