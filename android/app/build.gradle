@@ -120,6 +120,12 @@ android {
     }
     lint {
         abortOnError = true
+        warningsAsErrors = true
+        disable += [
+            'GradleDependency',
+            'NewerVersionAvailable',
+            'AndroidGradlePluginVersion',
+        ]
         xmlReport = true
         htmlReport = true
         baseline = file("lint-baseline.xml")
