@@ -4,15 +4,15 @@ import android.content.ActivityNotFoundException
 import android.os.Build
 import android.provider.Settings
 import com.xihale.snirect.service.VpnUiState
+import java.io.ByteArrayInputStream
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayInputStream
-import java.security.cert.CertificateException
-import java.security.cert.CertificateFactory
-import java.security.cert.X509Certificate
 
 class OnboardingFlowLogicTest {
 

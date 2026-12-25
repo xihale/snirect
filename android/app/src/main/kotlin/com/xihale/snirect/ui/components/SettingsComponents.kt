@@ -11,7 +11,17 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,8 +31,26 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,21 +68,17 @@ import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.service.SnirectServiceController
 import com.xihale.snirect.service.VpnStatusManager
 import com.xihale.snirect.service.VpnUiState
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectOnWarning
 import com.xihale.snirect.ui.theme.SnirectWarning
 import com.xihale.snirect.ui.theme.SnirectWarningContainer
 import com.xihale.snirect.ui.theme.SnirectWarningSoft
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
-fun SettingsGroup(
-    title: String,
-    modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit
-) {
+fun SettingsGroup(title: String, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -62,7 +86,7 @@ fun SettingsGroup(
             // smoothly instead of jumping. Static groups are unaffected.
             .animateContentSize(
                 animationSpec = tween(
-                    SnirectMotion.ContentDurationMillis,
+                    SnirectMotion.CONTENT_DURATION_MILLIS,
                     easing = SnirectMotion.EnterEasing
                 )
             ),
@@ -153,11 +177,13 @@ fun SettingsTile(
 
         when {
             trailing != null -> trailing()
+
             showDropdownArrow -> Icon(
                 Icons.Default.ArrowDropDown,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
             showChevron -> Icon(
                 Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = null,
@@ -168,11 +194,7 @@ fun SettingsTile(
 }
 
 @Composable
-fun SettingsRiskGroup(
-    title: String,
-    modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit
-) {
+fun SettingsRiskGroup(title: String, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
@@ -227,11 +249,13 @@ fun SettingsRiskTile(
             uncheckedThumbColor = MaterialTheme.colorScheme.outline,
             uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant
         )
+
         isRisky && !checked -> SwitchDefaults.colors(
             uncheckedThumbColor = MaterialTheme.colorScheme.error,
             uncheckedTrackColor = MaterialTheme.colorScheme.errorContainer,
             uncheckedBorderColor = MaterialTheme.colorScheme.error
         )
+
         else -> SwitchDefaults.colors()
     }
 
@@ -278,9 +302,7 @@ fun SettingsRiskTile(
  * with a single restart.
  */
 @Composable
-fun PendingVpnRestartBanner(
-    modifier: Modifier = Modifier
-) {
+fun PendingVpnRestartBanner(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by VpnStatusManager.uiState.collectAsState()
@@ -294,8 +316,12 @@ fun PendingVpnRestartBanner(
 
     AnimatedVisibility(
         visible = isRunning && hasPendingChanges,
-        enter = expandVertically(tween(SnirectMotion.MediumDurationMillis)) + fadeIn(tween(SnirectMotion.MediumDurationMillis)),
-        exit = shrinkVertically(tween(SnirectMotion.ExitDurationMillis)) + fadeOut(tween(SnirectMotion.ExitDurationMillis)),
+        enter =
+            expandVertically(tween(SnirectMotion.MEDIUM_DURATION_MILLIS)) +
+                fadeIn(tween(SnirectMotion.MEDIUM_DURATION_MILLIS)),
+        exit =
+            shrinkVertically(tween(SnirectMotion.EXIT_DURATION_MILLIS)) +
+                fadeOut(tween(SnirectMotion.EXIT_DURATION_MILLIS)),
         modifier = modifier
     ) {
         Surface(
@@ -381,10 +407,7 @@ fun PendingVpnRestartBanner(
  * (e.g., when Allow mode has zero effective apps and falls back to Global mode).
  */
 @Composable
-fun InlineWarningBanner(
-    message: String,
-    modifier: Modifier = Modifier
-) {
+fun InlineWarningBanner(message: String, modifier: Modifier = Modifier) {
     val isDark = isSystemInDarkTheme()
     val containerColor = if (isDark) SnirectWarning.copy(alpha = 0.22f) else SnirectWarningContainer
     val contentColor = if (isDark) SnirectWarningSoft else SnirectOnWarning

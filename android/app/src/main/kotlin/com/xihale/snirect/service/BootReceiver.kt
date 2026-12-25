@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.util.AppLogger
@@ -12,8 +13,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-
-import com.xihale.snirect.R
 
 class BootReceiver : BroadcastReceiver() {
 
@@ -44,7 +43,11 @@ class BootReceiver : BroadcastReceiver() {
                     val skipCheck = repository.skipCertCheck.first()
                     if (!skipCheck && !snirectClient.isCaCertificateInstalled()) {
                         AppLogger.w("BootReceiver: Auto-start blocked - CA certificate not installed")
-                        Toast.makeText(context, context.getString(R.string.toast_boot_auto_start_blocked), Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.toast_boot_auto_start_blocked),
+                            Toast.LENGTH_LONG
+                        ).show()
                         return@launch
                     }
 

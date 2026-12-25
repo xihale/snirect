@@ -19,28 +19,29 @@ import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
-import com.xihale.snirect.ktlib.SnirectEngineConfig
 import com.xihale.snirect.ktlib.SnirectEngineCallbacks
+import com.xihale.snirect.ktlib.SnirectEngineConfig
+import com.xihale.snirect.util.AppLogger
+import java.lang.reflect.Method
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-import java.lang.reflect.Method
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import com.xihale.snirect.util.AppLogger
-import java.util.Collections
-import java.util.concurrent.ConcurrentHashMap
-
-class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
+class SnirectVpnService :
+    VpnService(),
+    SnirectEngineCallbacks {
 
     companion object {
         const val ACTION_START = "com.xihale.snirect.START"
@@ -110,6 +111,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
     private val lifecycleLock = Any()
     private var deferredStart = false
     private var showPausedNotificationAfterTeardown = false
+
     @Volatile private var isForeground = false
 
     // Latest delivered startId. stopSelf(id) only stops the service when id
@@ -145,7 +147,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                     }
                 }
             },
-            logWarning = { msg -> AppLogger.w(msg) },
+            logWarning = { msg -> AppLogger.w(msg) }
         )
     }
 
@@ -156,7 +158,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                     this,
                     receiver,
                     IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
-                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
                 )
             },
             unregisterReceiver = { receiver ->
@@ -187,7 +189,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                     }
                 }
             },
-            logWarning = { msg -> AppLogger.w(msg) },
+            logWarning = { msg -> AppLogger.w(msg) }
         )
     }
 
@@ -278,6 +280,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                 VpnStatusManager.onStopping()
                 stopVpn()
             }
+
             ACTION_PAUSE -> {
                 AppLogger.i("VPN Service: Received PAUSE action")
                 ensureForegroundBeforeTeardown()
@@ -285,6 +288,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                 VpnStatusManager.onStopping()
                 stopVpn()
             }
+
             ACTION_RESTART -> {
                 AppLogger.i("VPN Service: Received RESTART action")
                 synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = false }
@@ -292,6 +296,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                 VpnStatusManager.clearPendingChanges()
                 restartVpn()
             }
+
             ACTION_START -> {
                 AppLogger.i("VPN Service: Received START action, isRunning=$isRunning")
                 synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = false }
@@ -311,6 +316,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                     AppLogger.i("VPN Service: Teardown in progress, restart deferred")
                 }
             }
+
             else -> AppLogger.w("VPN Service: Unknown action: ${intent?.action}")
         }
         return START_STICKY
@@ -373,6 +379,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                         // the service, but do NOT call stopEngine again.
                         beginTeardown(callStopEngine = false)
                     }
+
                     is EngineState.Stopped -> {
                         // Only tear down a session this instance actually
                         // started. A late Stopped from the previous generation
@@ -381,6 +388,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                             beginTeardown(callStopEngine = false)
                         }
                     }
+
                     else -> Unit
                 }
             }
@@ -501,7 +509,12 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         // If a START interleaved between the decision above and stopSelf(),
         // its newer startId voided the stop, so this scope is alive: a direct
         // startVpn is safe here.
-        if (synchronized(lifecycleLock) { val r = deferredStart && !isDestroyed; deferredStart = false; r }) {
+        if (synchronized(lifecycleLock) {
+                val r = deferredStart && !isDestroyed
+                deferredStart = false
+                r
+            }
+        ) {
             AppLogger.i("VPN Service: START raced teardown tail, restarting")
             promoteToForeground()
             startVpn()
@@ -538,7 +551,9 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         val blockIpv6 = ipv6Mode == ConfigRepository.IPV6_MODE_ONLY_V4
         val ipv6Enabled = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6
 
-        AppLogger.i("VPN Setup: Config loaded - MTU=$mtuValue, IPv6Mode=$ipv6Mode, LogLevel=$logLvl, FilterMode=$filterMode, BypassLAN=$bypassLan, Bootstrap=$bootstrapDns, Nameservers=$nameservers")
+        AppLogger.i(
+            "VPN Setup: Config loaded - MTU=$mtuValue, IPv6Mode=$ipv6Mode, LogLevel=$logLvl, FilterMode=$filterMode, BypassLAN=$bypassLan, Bootstrap=$bootstrapDns, Nameservers=$nameservers"
+        )
 
         val builder = Builder()
             .setSession("Snirect")
@@ -601,7 +616,7 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
         builder: Builder,
         filterMode: Int,
         whitelistPackages: Set<String>,
-        autoExcluded: Set<String>,
+        autoExcluded: Set<String>
     ) {
         val effectiveWhitelist = whitelistPackages - autoExcluded
         val useWhitelist = filterMode == ConfigRepository.FILTER_MODE_WHITELIST &&
@@ -617,7 +632,9 @@ class SnirectVpnService : VpnService(), SnirectEngineCallbacks {
                 }
             }
             if (autoExcluded.isNotEmpty()) {
-                AppLogger.i("VPN Setup: Whitelist mode with ${effectiveWhitelist.size} apps (${autoExcluded.size} auto-excluded)")
+                AppLogger.i(
+                    "VPN Setup: Whitelist mode with ${effectiveWhitelist.size} apps (${autoExcluded.size} auto-excluded)"
+                )
             } else {
                 AppLogger.i("VPN Setup: Whitelist mode with ${effectiveWhitelist.size} apps")
             }
@@ -929,7 +946,7 @@ internal class DefaultNetworkMonitor(
     private val unregisterCallback: (ConnectivityManager.NetworkCallback) -> Unit,
     private val updateUnderlyingNetworks: (Array<Network>?) -> Unit,
     private val notifyNetworkChange: () -> Unit,
-    private val logWarning: (String) -> Unit = {},
+    private val logWarning: (String) -> Unit = {}
 ) {
     private val lock = Any()
     private var callback: ConnectivityManager.NetworkCallback? = null
@@ -1022,7 +1039,7 @@ internal class DeviceIdleMonitor(
     private val isDeviceIdleMode: () -> Boolean,
     private val onSleep: () -> Unit,
     private val onWake: () -> Unit,
-    private val logWarning: (String) -> Unit = {},
+    private val logWarning: (String) -> Unit = {}
 ) {
     private val lock = Any()
     private var receiver: BroadcastReceiver? = null

@@ -194,7 +194,9 @@ class ConfigRepositoryBackupTest {
         VpnStatusManager.onRunning()
         VpnStatusManager.clearPendingChanges()
 
-        val rulesJson = """{"alter_hostname":{"*.example.com":"front.example.com"},"hosts":{"*.example.com":"104.18.0.1"}}"""
+        val rulesJson =
+            """{"alter_hostname":{"*.example.com":"front.example.com"},""" +
+                """"hosts":{"*.example.com":"104.18.0.1"}}"""
         repository.setCustomRulesJson(rulesJson)
         repository.setExcludeDomains(listOf("excluded.example.com", "*.pinned.test"))
         repository.setRuleUpdateUrls(listOf("https://mirror.example.com/rules.json"))
@@ -203,7 +205,7 @@ class ConfigRepositoryBackupTest {
                 syncedAtMs = 1700000000000L,
                 sourceUrl = "https://mirror.example.com/rules.json",
                 hostsCount = 120,
-                alterCount = 340,
+                alterCount = 340
             )
         )
 

@@ -35,7 +35,9 @@ import kotlinx.coroutines.withContext
  * another Android VPN (WireGuard, Tailscale, AdGuard, etc.) without occupying
  * the system's single [android.net.VpnService] slot.
  */
-class SnirectProxyService : Service(), SnirectEngineCallbacks {
+class SnirectProxyService :
+    Service(),
+    SnirectEngineCallbacks {
 
     companion object {
         const val ACTION_START = "com.xihale.snirect.PROXY_START"
@@ -106,12 +108,14 @@ class SnirectProxyService : Service(), SnirectEngineCallbacks {
                 AppLogger.i("Proxy Service: Received STOP action")
                 stopProxy()
             }
+
             ACTION_RESTART -> {
                 AppLogger.i("Proxy Service: Received RESTART action")
                 promoteToForeground(getString(R.string.proxy_notification_starting))
                 VpnStatusManager.clearPendingChanges()
                 restartProxy()
             }
+
             ACTION_START -> {
                 AppLogger.i("Proxy Service: Received START action, isRunning=$isRunning")
                 promoteToForeground(getString(R.string.proxy_notification_starting))
@@ -126,6 +130,7 @@ class SnirectProxyService : Service(), SnirectEngineCallbacks {
                     AppLogger.i("Proxy Service: Teardown in progress, restart deferred")
                 }
             }
+
             else -> AppLogger.w("Proxy Service: Unknown action: $action")
         }
         return START_STICKY
@@ -147,11 +152,13 @@ class SnirectProxyService : Service(), SnirectEngineCallbacks {
                     is EngineState.Failed -> {
                         beginTeardown(callStopEngine = false)
                     }
+
                     is EngineState.Stopped -> {
                         if (isRunning || startJob?.isActive == true) {
                             beginTeardown(callStopEngine = false)
                         }
                     }
+
                     else -> Unit
                 }
             }
@@ -210,7 +217,9 @@ class SnirectProxyService : Service(), SnirectEngineCallbacks {
         val endpoint = SettingsValidator.formatProxyEndpoint(proxyHost, proxyPort)
         updateNotification(getString(R.string.proxy_notification_starting))
 
-        AppLogger.i("Proxy Setup: Config loaded - Endpoint=$endpoint, IPv6=$ipv6Enabled, LogLevel=$logLvl, Nameservers=$nameservers")
+        AppLogger.i(
+            "Proxy Setup: Config loaded - Endpoint=$endpoint, IPv6=$ipv6Enabled, LogLevel=$logLvl, Nameservers=$nameservers"
+        )
 
         val config = SnirectEngineConfig.Builder()
             .nameservers(nameservers)
@@ -241,10 +250,7 @@ class SnirectProxyService : Service(), SnirectEngineCallbacks {
         beginTeardown(callStopEngine = true, preserveDeferredStart = true)
     }
 
-    private fun beginTeardown(
-        callStopEngine: Boolean,
-        preserveDeferredStart: Boolean = false,
-    ) {
+    private fun beginTeardown(callStopEngine: Boolean, preserveDeferredStart: Boolean = false) {
         synchronized(lifecycleLock) {
             if (teardownJob?.isActive == true) {
                 if (!preserveDeferredStart) deferredStart = false
@@ -286,7 +292,12 @@ class SnirectProxyService : Service(), SnirectEngineCallbacks {
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(stopId)
 
-        if (synchronized(lifecycleLock) { val r = deferredStart && !isDestroyed; deferredStart = false; r }) {
+        if (synchronized(lifecycleLock) {
+                val r = deferredStart && !isDestroyed
+                deferredStart = false
+                r
+            }
+        ) {
             AppLogger.i("Proxy Service: START raced teardown tail, restarting")
             promoteToForeground(getString(R.string.proxy_notification_starting))
             startProxy()
