@@ -74,6 +74,44 @@ type negativeDNSError struct {
 func (e *negativeDNSError) Error() string { return e.err.Error() }
 func (e *negativeDNSError) Unwrap() error { return e.err }
 
+func isAuthoritativeNegativeDNSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errNegativeCacheHit) {
+		return true
+	}
+	var negErr *negativeDNSError
+	return errors.As(err, &negErr)
+}
+
+func selectDualStackError(aaaaErr, aErr error) error {
+	if !isAuthoritativeNegativeDNSError(aErr) {
+		return aErr
+	}
+	if !isAuthoritativeNegativeDNSError(aaaaErr) {
+		return aaaaErr
+	}
+	return aErr
+}
+
+func isCacheableSystemDNSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if !errors.As(err, &dnsErr) {
+		return false
+	}
+	if dnsErr.IsTimeout || dnsErr.IsTemporary {
+		return false
+	}
+	return dnsErr.IsNotFound
+}
+
 type Resolver struct {
 	Config  *config.Config
 	rules   atomic.Pointer[rules.Rules]
@@ -294,6 +332,10 @@ func (r *Resolver) Resolve(ctx context.Context, host string, clientIP net.IP) (s
 	if err == nil {
 		return ip, nil
 	}
+	if isAuthoritativeNegativeDNSError(err) {
+		logger.DNS().Debug("dns upstream returned authoritative negative answer, skipping system fallback", "target", target, "error", err)
+		return "", err
+	}
 
 	logger.DNS().Debug("dns upstreams failed, falling back to system DNS", "target", target, "error", err)
 	return r.resolveSystem(ctx, host, target)
@@ -312,7 +354,10 @@ func parseHostIP(s string) net.IP {
 
 func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (string, error) {
 	// Check cache for system results as well (use type 0 for system)
-	if ip, ok := r.getCache(target, 0); ok {
+	if ip, neg, ok := r.getCacheEntry(target, 0); ok {
+		if neg {
+			return "", fmt.Errorf("dns: could not resolve %s: %w", host, errNegativeCacheHit)
+		}
 		return ip, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -324,7 +369,10 @@ func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (stri
 		defer r.untrackSystemSF(target)
 
 		epoch := r.cacheEpoch.Load()
-		if ip, ok := r.getCache(target, 0); ok {
+		if ip, neg, ok := r.getCacheEntry(target, 0); ok {
+			if neg {
+				return nil, fmt.Errorf("dns: could not resolve %s: %w", host, errNegativeCacheHit)
+			}
 			return ip, nil
 		}
 		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.queryTimeout())
@@ -336,12 +384,18 @@ func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (stri
 		}
 		ips, err := lookup(flightCtx, target)
 		if err != nil {
+			if isCacheableSystemDNSError(err) && r.cacheEpoch.Load() == epoch {
+				r.setNegativeCacheWithRcode(target, 0, r.negCacheTTL(), dns.RcodeNameError)
+			}
 			return nil, fmt.Errorf("dns: could not resolve %s: %w", host, err)
 		}
 
 		ipv6 := r.Config != nil && r.Config.IPv6
 		selectedIP, err := selectSystemIP(ips, ipv6)
 		if err != nil {
+			if r.cacheEpoch.Load() == epoch {
+				r.setNegativeCacheWithRcode(target, 0, r.negCacheTTL(), dns.RcodeSuccess)
+			}
 			return nil, fmt.Errorf("dns: could not resolve %s: %w", host, err)
 		}
 		logger.DNS().Debug("dns system resolved", "host", host, "ip", selectedIP)
@@ -454,7 +508,10 @@ func (r *Resolver) resolveStandard(ctx context.Context, target string, clientIP 
 		case <-ctx.Done():
 			return "", 0, ctx.Err()
 		case aRes := <-aCh:
-			return aRes.ip, aRes.ttl, aRes.err
+			if aRes.err == nil {
+				return aRes.ip, aRes.ttl, nil
+			}
+			return "", 0, selectDualStackError(aaaaRes.err, aRes.err)
 		}
 
 	case aRes := <-aCh:
@@ -466,7 +523,7 @@ func (r *Resolver) resolveStandard(ctx context.Context, target string, clientIP 
 				if aaaaRes.err == nil {
 					return aaaaRes.ip, aaaaRes.ttl, nil
 				}
-				return "", 0, aRes.err
+				return "", 0, selectDualStackError(aaaaRes.err, aRes.err)
 			}
 		}
 
