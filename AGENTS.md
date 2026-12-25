@@ -27,6 +27,9 @@ make test-android
 # Run Android Lint (./gradlew lintDebug)
 make lint-android
 
+# Run iOS Go unit tests with the race detector (./ios/core and its repo dependencies)
+make test-ios-go
+
 # Run iOS SwiftLint in strict mode (macOS + swiftlint)
 make lint-ios
 
@@ -55,7 +58,7 @@ GOOS=android GOARCH=arm64 go build ./android/bindings/...
 - `make crossAll` cross-compiles all 6 desktop CLI targets (`linux`/`darwin`/`windows` × `amd64`/`arm64`) into `dist/`. Run `make clean-dist` afterwards if you do not want to leave build artifacts in `dist/`.
 - The `build` job also runs `make check-ios-deps` (iOS zero-gVisor dependency check) and the Android bindings compile check above.
 
-For iOS-focused changes, also run the iOS Go race tests (`make test-ios-go`), SwiftLint check, and Swift unit tests from `.github/workflows/release-ios.yml`:
+For iOS-focused changes, run the iOS Go race tests (`make test-ios-go`), zero-gVisor check (`make check-ios-deps`), SwiftLint check, and Swift unit tests executed by `.github/workflows/ci.yml` and `.github/workflows/release-ios.yml`:
 
 ```bash
 make test-ios-go
@@ -73,8 +76,9 @@ make test-ios # macOS + Xcode only
 - `make test-android` resolves Robolectric `org.robolectric:android-all-instrumented` SDK jars through per-API Gradle configurations (`robolectricSdkCoordinates` + `syncRobolectricSdks` task) and runs Robolectric in offline mode (`-Drobolectric.offline=true`, `-Drobolectric.dependency.dir=...`) so jars are cached in `~/.gradle/caches` instead of downloaded at test runtime into `~/.m2/repository`. When adding tests with a new `@Config(sdk = [...])` API level (or upgrading `org.robolectric:robolectric`), add or update the matching `android-all-instrumented` coordinate in `android/app/build.gradle`.
 - Keep `android/gradle.properties` build cache (`org.gradle.caching=true`) and configuration cache (`org.gradle.configuration-cache=true`) settings intact.
 
-### iOS Unit Tests & Lint (`make test-ios`, `make lint-ios`)
+### iOS Unit Tests & Lint (`make test-ios-go`, `make lint-ios`, `make test-ios`)
 
+- `make test-ios-go` resolves `go list -deps ./ios/core`, filters to packages under `github.com/xihale/snirect`, and runs `go test -v -race` across `./ios/core` and its internal repository dependencies (runs on `macos-15` in both `.github/workflows/ci.yml` and `.github/workflows/release-ios.yml`).
 - `make lint-ios` runs `swiftlint lint --strict --config .swiftlint.yml` across `ios/SnirectApp/Sources`, `ios/SnirectApp/Tests`, and `ios/SnirectApp/Package.swift`. Requires `swiftlint` on `PATH` (on macOS, install with `brew install swiftlint` or download `portable_swiftlint.zip`; CI pins SwiftLint `0.65.1`).
 - `make test-ios` runs `./scripts/build_ios_core.sh --simulator` to build the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework`, then executes `xcodebuild test -scheme SnirectApp-Package` against an available iOS 17+ iPhone Simulator (running both `SnirectCoreTests` and `SnirectTests`).
 - `make test-ios` requires macOS with Xcode, the `iphonesimulator` SDK, an available iOS 17+ iPhone Simulator runtime, Go (matching `go.mod`), and `python3`. Override the auto-selected simulator with `IOS_SIMULATOR_DESTINATION='platform=iOS Simulator,name=...'`.
@@ -119,7 +123,7 @@ pre-commit run --all-files
   - `test` (`ubuntu-latest`): `make test`.
   - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
   - `android-unit-tests` (`ubuntu-latest`): uses `.github/actions/setup-android-sdk` (Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest`), followed by `./gradlew lintDebug` in `android/` (uploading lint reports on failure).
-  - `ios-unit-tests` (`macos-15`): Go setup with module caching, SHA-256-verified SwiftLint (`0.65.1`) running `make lint-ios` in strict mode, and `make test-ios` (builds the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework` and runs `xcodebuild test -scheme SnirectApp-Package` for `SnirectCoreTests` and `SnirectTests`).
+  - `ios-unit-tests` (`macos-15`): Go setup with module caching, `make test-ios-go` (Go race tests across `./ios/core` and its repository dependencies), SHA-256-verified SwiftLint (`0.65.1`) running `make lint-ios` in strict mode, and `make test-ios` (builds the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework` and runs `xcodebuild test -scheme SnirectApp-Package` for `SnirectCoreTests` and `SnirectTests`).
 - **`.github/workflows/release-android.yml`** runs on `android-v*` tags and `workflow_dispatch`:
   - Validates Android signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) at the start of the `build` job before SDK/NDK/Gradle setup: `android-v*` tag releases require all four secrets (with valid base64 keystore), partial secret configurations fail on all triggers, and `workflow_dispatch` runs with all four secrets omitted run as unsigned dry-runs (`-unsigned.apk` filenames, skipping `apksigner verify` and `publish`).
   - Runs Go unit tests (`make test`), invokes `.github/actions/setup-android-sdk` (JDK 17, Gradle caching, SDK licenses, and `./gradlew testDebugUnitTest`), and runs `./gradlew lintDebug` before installing the NDK and assembling `arm64` and `x86_64` release APKs (requiring exactly one APK per ABI and rejecting `*-unsigned.apk` when signing is enabled), verifying signed APKs with `apksigner verify` and confirming both ABIs exist in `dist/` before checksums, artifact upload, and publishing via `.github/workflows/reusable-publish-release.yml`.

@@ -158,6 +158,9 @@ jobs:
       - name: Install dependencies
         run: go mod download
 
+      - name: Run iOS Go Unit Tests
+        run: make test-ios-go
+
       - name: Install SwiftLint
         env:
           SWIFTLINT_VERSION: "0.65.1"
