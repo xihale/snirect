@@ -70,7 +70,7 @@ make test-ios # macOS + Xcode only
 ### Android Unit Tests & Lint (`make test-android`, `make lint-android`)
 
 - `make test-android` runs `./gradlew testDebugUnitTest` inside `android/` (JUnit + Robolectric tests under `android/app/src/test/kotlin/com/xihale/snirect/`).
-- `make lint-android` runs `./gradlew lintDebug` inside `android/`, writes XML/HTML reports under `android/app/build/reports/`, and checks against `android/app/lint-baseline.xml` so new lint errors fail the build.
+- `make lint-android` runs `./gradlew lintDebug` inside `android/`, writes XML/HTML reports under `android/app/build/reports/`, and checks against `android/app/lint-baseline.xml` with `warningsAsErrors = true` so new lint errors and warnings fail the build.
 - Both require JDK 17+ and the Android SDK (`compileSdk 36`).
 - Neither requires building `android/app/libs/core.aar` with `gomobile` first: when `core.aar` is absent, `android/app/build.gradle` adds a compile-only dependency on `:core-stub` (`android/core-stub/`), which provides the `core.Core`, `core.EngineCallbacks`, and `core.UpdateInfo` signatures and is never packaged into APKs. When `core.aar` is present (e.g. after `make core`), `:core-stub` is omitted automatically.
 - `make test-android` resolves Robolectric `org.robolectric:android-all-instrumented` SDK jars through per-API Gradle configurations (`robolectricSdkCoordinates` + `syncRobolectricSdks` task) and runs Robolectric in offline mode (`-Drobolectric.offline=true`, `-Drobolectric.dependency.dir=...`) so jars are cached in `~/.gradle/caches` instead of downloaded at test runtime into `~/.m2/repository`. When adding tests with a new `@Config(sdk = [...])` API level (or upgrading `org.robolectric:robolectric`), add or update the matching `android-all-instrumented` coordinate in `android/app/build.gradle`.
@@ -135,7 +135,7 @@ pre-commit run --all-files
 
 ## Guardrails
 
-- Do not weaken linter rules in `.golangci.yml` or `.swiftlint.yml`, drop `--strict` from `make lint-ios`, or remove `-race` from `make test` in `Makefile`.
+- Do not weaken linter rules in `.golangci.yml` or `.swiftlint.yml`, disable `warningsAsErrors = true` in `android/app/build.gradle`, drop `--strict` from `make lint-ios`, or remove `-race` from `make test` in `Makefile`.
 - Keep `.github/workflows/ci.yml` free of `paths-ignore` so required branch-protection checks (`Lint`, `Test`, `Build`, `Android Unit Tests`, and `iOS Unit Tests`) always report on pull requests.
 - Keep `AGENTS.md`, `docs/build.md`, and `.github/workflows/ci.yml` aligned whenever CI triggers or checks change.
 
