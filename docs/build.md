@@ -31,7 +31,7 @@ gomobile init
 
 ```bash
 make test-android  # 运行 Android Kotlin 单元测试（./gradlew testDebugUnitTest，无需先编译 core.aar）
-make lint-android  # 运行 Android Lint 静态检查（./gradlew lintDebug，无需先编译 core.aar）
+make lint-android  # 运行 Android Lint 静态检查（./gradlew lintDebug，启用 warningsAsErrors 对照 android/app/lint-baseline.xml，新增告警即失败，无需先编译 core.aar）
 make core          # 编译 Go runtime AAR → android/app/libs/core.aar（默认全 ABI；可用 ARCH=android/arm64 指定单 ABI）
 make app           # 编译 APK（BUILD_TYPE=Debug 默认双 ABI arm64-v8a + x86_64；BUILD_TYPE=Release 默认 arm64-v8a，可用 ABI=x86_64 覆盖）
 make debug         # 一键 Debug：全 ABI core.aar + Debug APK
