@@ -22,7 +22,20 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,8 +50,25 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -64,19 +94,16 @@ import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.ui.theme.pressScale
 import com.xihale.snirect.util.AppLogger
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
-fun HelpScreen(
-    navController: NavController,
-    viewModel: MainViewModel? = null,
-) {
+fun HelpScreen(navController: NavController, viewModel: MainViewModel? = null) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
@@ -186,7 +213,7 @@ fun HelpScreen(
                             Box(contentAlignment = Alignment.Center) {
                                 Crossfade(
                                     targetState = currentStep,
-                                    animationSpec = tween(SnirectMotion.MediumDurationMillis),
+                                    animationSpec = tween(SnirectMotion.MEDIUM_DURATION_MILLIS),
                                     label = "stepIcon"
                                 ) { step ->
                                     Icon(
@@ -211,14 +238,14 @@ fun HelpScreen(
                         transitionSpec = {
                             val direction = if (targetState > initialState) 1 else -1
                             val enter = slideInHorizontally(
-                                tween(SnirectMotion.ContentDurationMillis, easing = SnirectMotion.MoveEasing)
+                                tween(SnirectMotion.CONTENT_DURATION_MILLIS, easing = SnirectMotion.MoveEasing)
                             ) { direction * it / 3 } + fadeIn(
-                                tween(SnirectMotion.MediumDurationMillis)
+                                tween(SnirectMotion.MEDIUM_DURATION_MILLIS)
                             )
                             val exit = slideOutHorizontally(
-                                tween(SnirectMotion.ContentDurationMillis, easing = SnirectMotion.MoveEasing)
+                                tween(SnirectMotion.CONTENT_DURATION_MILLIS, easing = SnirectMotion.MoveEasing)
                             ) { -direction * it / 3 } + fadeOut(
-                                tween(SnirectMotion.ExitDurationMillis)
+                                tween(SnirectMotion.EXIT_DURATION_MILLIS)
                             )
                             enter togetherWith exit
                         },
@@ -232,60 +259,87 @@ fun HelpScreen(
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             when (step) {
-                            1 -> {
-                                Text(
-                                    text = stringResource(
-                                        if (useKeyChainInstall) R.string.setup_step_1_title_legacy
-                                        else R.string.setup_step_1_title
-                                    ),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    textAlign = TextAlign.Center
-                                )
-                                Text(
-                                    text = stringResource(
-                                        if (useKeyChainInstall) R.string.setup_step_1_desc_legacy
-                                        else R.string.setup_step_1_desc
-                                    ),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center
-                                )
+                                1 -> {
+                                    Text(
+                                        text = stringResource(
+                                            if (useKeyChainInstall) {
+                                                R.string.setup_step_1_title_legacy
+                                            } else {
+                                                R.string.setup_step_1_title
+                                            }
+                                        ),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            if (useKeyChainInstall) {
+                                                R.string.setup_step_1_desc_legacy
+                                            } else {
+                                                R.string.setup_step_1_desc
+                                            }
+                                        ),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
 
-                                val exportInteraction = remember { MutableInteractionSource() }
-                                Button(
-                                    onClick = {
-                                        if (!isExporting) {
-                                            isExporting = true
-                                            coroutineScope.launch {
-                                                if (useKeyChainInstall) {
-                                                    var launchedKeyChain = false
-                                                    try {
-                                                        val certBytes = SnirectClient.from(context).caCertificate()
-                                                            ?: throw Exception("Null cert")
-                                                        if (certBytes.isEmpty()) throw Exception("Empty cert")
-                                                        val derBytes = withContext(Dispatchers.IO) {
-                                                            decodeCertificateToDer(certBytes)
-                                                        }
-                                                        val result = launchCaCertificateInstall(
-                                                            launchKeyChain = {
-                                                                val installIntent = KeyChain.createInstallIntent().apply {
-                                                                    putExtra(KeyChain.EXTRA_NAME, SNIRECT_CA_CERT_NAME)
-                                                                    putExtra(KeyChain.EXTRA_CERTIFICATE, derBytes)
-                                                                }
-                                                                awaitingSettingsReturn = true
-                                                                context.startActivity(installIntent)
+                                    val exportInteraction = remember { MutableInteractionSource() }
+                                    Button(
+                                        onClick = {
+                                            if (!isExporting) {
+                                                isExporting = true
+                                                coroutineScope.launch {
+                                                    if (useKeyChainInstall) {
+                                                        var launchedKeyChain = false
+                                                        try {
+                                                            val certBytes =
+                                                                SnirectClient.from(context).caCertificate()
+                                                                    ?: throw Exception("Null cert")
+                                                            if (certBytes.isEmpty()) throw Exception("Empty cert")
+                                                            val derBytes = withContext(Dispatchers.IO) {
+                                                                decodeCertificateToDer(certBytes)
                                                             }
-                                                        )
-                                                        launchedKeyChain = result == CaInstallResult.KEYCHAIN_LAUNCHED
-                                                    } catch (e: Exception) {
-                                                        AppLogger.e("Failed to prepare KeyChain CA install, falling back to manual export", e)
-                                                    }
-                                                    if (launchedKeyChain) {
-                                                        isExporting = false
+                                                            val result = launchCaCertificateInstall(
+                                                                launchKeyChain = {
+                                                                    val installIntent =
+                                                                        KeyChain.createInstallIntent()
+                                                                    installIntent.putExtra(
+                                                                        KeyChain.EXTRA_NAME,
+                                                                        SNIRECT_CA_CERT_NAME
+                                                                    )
+                                                                    installIntent.putExtra(
+                                                                        KeyChain.EXTRA_CERTIFICATE,
+                                                                        derBytes
+                                                                    )
+                                                                    awaitingSettingsReturn = true
+                                                                    context.startActivity(installIntent)
+                                                                }
+                                                            )
+                                                            launchedKeyChain =
+                                                                result == CaInstallResult.KEYCHAIN_LAUNCHED
+                                                        } catch (e: Exception) {
+                                                            AppLogger.e(
+                                                                "Failed to prepare KeyChain CA " +
+                                                                    "install; falling back to export",
+                                                                e
+                                                            )
+                                                        }
+                                                        if (launchedKeyChain) {
+                                                            isExporting = false
+                                                        } else {
+                                                            awaitingSettingsReturn = false
+                                                            exportCertificate(context) { success ->
+                                                                isExporting = false
+                                                                if (success) {
+                                                                    isExported = true
+                                                                    currentStep = 2
+                                                                }
+                                                            }
+                                                        }
                                                     } else {
-                                                        awaitingSettingsReturn = false
                                                         exportCertificate(context) { success ->
                                                             isExporting = false
                                                             if (success) {
@@ -294,279 +348,298 @@ fun HelpScreen(
                                                             }
                                                         }
                                                     }
-                                                } else {
-                                                    exportCertificate(context) { success ->
-                                                        isExporting = false
-                                                        if (success) {
-                                                            isExported = true
-                                                            currentStep = 2
-                                                        }
-                                                    }
                                                 }
                                             }
-                                        }
-                                    },
-                                    shape = CircleShape,
-                                    interactionSource = exportInteraction,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(50.dp)
-                                        .pressScale(interactionSource = exportInteraction),
-                                    colors = if (isExported) {
-                                        ButtonDefaults.buttonColors(
-                                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                                        )
-                                    } else {
-                                        ButtonDefaults.buttonColors(
-                                            containerColor = MaterialTheme.colorScheme.primary,
-                                            contentColor = MaterialTheme.colorScheme.onPrimary
-                                        )
-                                    }
-                                ) {
-                                    if (isExporting) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(20.dp),
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            strokeWidth = 2.dp
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            stringResource(
-                                                if (useKeyChainInstall) R.string.installing_cert
-                                                else R.string.exporting
-                                            )
-                                        )
-                                    } else if (isExported) {
-                                        Icon(Icons.Default.Check, contentDescription = null)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(stringResource(R.string.certificate_exported))
-                                    } else {
-                                        Icon(Icons.Outlined.Download, contentDescription = null)
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            stringResource(
-                                                if (useKeyChainInstall) R.string.action_install_ca_direct
-                                                else R.string.action_export_downloads
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-
-                            2 -> {
-                                Text(
-                                    text = stringResource(R.string.setup_step_2_title),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    textAlign = TextAlign.Center
-                                )
-                                Text(
-                                    text = stringResource(R.string.setup_step_2_desc),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Start
-                                )
-
-                                if (settingsLaunchFailed) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.WarningAmber,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.error
-                                            )
-                                            Text(
-                                                text = stringResource(R.string.settings_open_failed),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                        }
-                                    }
-                                }
-
-                                val openSettingsInteraction = remember { MutableInteractionSource() }
-                                Button(
-                                    onClick = {
-                                        settingsLaunchFailed = false
-                                        awaitingSettingsReturn = true
-                                        val launched = launchSecuritySettings(
-                                            startAction = { action -> context.startActivity(Intent(action)) }
-                                        )
-                                        if (!launched) {
-                                            awaitingSettingsReturn = false
-                                            settingsLaunchFailed = true
-                                        }
-                                    },
-                                    shape = CircleShape,
-                                    interactionSource = openSettingsInteraction,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(50.dp)
-                                        .pressScale(interactionSource = openSettingsInteraction)
-                                ) {
-                                    Icon(Icons.Outlined.Settings, contentDescription = null)
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(stringResource(R.string.action_open_security_settings))
-                                }
-                            }
-
-                            3 -> {
-                                Text(
-                                    text = stringResource(R.string.setup_step_3_title),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    textAlign = TextAlign.Center
-                                )
-                                Text(
-                                    text = stringResource(R.string.setup_step_3_desc),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center
-                                )
-
-                                if (verifyChecked) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = if (isVerified) MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)
-                                        else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isVerified) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
-                                                contentDescription = null,
-                                                tint = if (isVerified) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
-                                            )
-                                            Text(
-                                                text = if (isVerified) stringResource(R.string.cert_verified_success) else stringResource(R.string.cert_not_verified),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                        }
-                                    }
-                                }
-
-                                if (isVerified) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalAlignment = Alignment.Top,
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.Info,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.secondary
-                                            )
-                                            Text(
-                                                text = stringResource(R.string.cert_trust_scope_notice),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-
-                                if (isVerified) {
-                                    val isVpnActive = viewModel?.vpnUiState == VpnUiState.Running ||
-                                        viewModel?.vpnUiState == VpnUiState.Starting
-                                    val primaryInteraction = remember { MutableInteractionSource() }
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Button(
-                                            onClick = {
-                                                if (!isVpnActive) {
-                                                    viewModel?.toggleVpn(context)
-                                                }
-                                                if (!navController.popBackStack("home", inclusive = false)) {
-                                                    navController.popBackStack()
-                                                }
-                                            },
-                                            shape = CircleShape,
-                                            interactionSource = primaryInteraction,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(50.dp)
-                                                .pressScale(interactionSource = primaryInteraction)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isVpnActive) Icons.Outlined.Home else Icons.Outlined.PowerSettingsNew,
-                                                contentDescription = null
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Text(
-                                                text = stringResource(
-                                                    if (isVpnActive) R.string.action_return_home
-                                                    else R.string.action_connect_and_return_home
-                                                )
-                                            )
-                                        }
-
-                                        TextButton(
-                                            onClick = runVerification,
-                                            enabled = !isVerifying,
-                                            shape = CircleShape,
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            if (isVerifying) {
-                                                CircularProgressIndicator(
-                                                    modifier = Modifier.size(16.dp),
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                    strokeWidth = 2.dp
-                                                )
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                            }
-                                            Text(stringResource(R.string.action_verify_again))
-                                        }
-                                    }
-                                } else {
-                                    val verifyInteraction = remember { MutableInteractionSource() }
-                                    Button(
-                                        onClick = runVerification,
+                                        },
                                         shape = CircleShape,
-                                        interactionSource = verifyInteraction,
+                                        interactionSource = exportInteraction,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(50.dp)
-                                            .pressScale(interactionSource = verifyInteraction)
+                                            .pressScale(interactionSource = exportInteraction),
+                                        colors = if (isExported) {
+                                            ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                                            )
+                                        } else {
+                                            ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.primary,
+                                                contentColor = MaterialTheme.colorScheme.onPrimary
+                                            )
+                                        }
                                     ) {
-                                        if (isVerifying) {
+                                        if (isExporting) {
                                             CircularProgressIndicator(
                                                 modifier = Modifier.size(20.dp),
                                                 color = MaterialTheme.colorScheme.onPrimary,
                                                 strokeWidth = 2.dp
                                             )
                                             Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                stringResource(
+                                                    if (useKeyChainInstall) {
+                                                        R.string.installing_cert
+                                                    } else {
+                                                        R.string.exporting
+                                                    }
+                                                )
+                                            )
+                                        } else if (isExported) {
+                                            Icon(Icons.Default.Check, contentDescription = null)
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(stringResource(R.string.certificate_exported))
+                                        } else {
+                                            Icon(Icons.Outlined.Download, contentDescription = null)
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                stringResource(
+                                                    if (useKeyChainInstall) {
+                                                        R.string.action_install_ca_direct
+                                                    } else {
+                                                        R.string.action_export_downloads
+                                                    }
+                                                )
+                                            )
                                         }
-                                        Text(stringResource(R.string.action_verify_cert))
+                                    }
+                                }
+
+                                2 -> {
+                                    Text(
+                                        text = stringResource(R.string.setup_step_2_title),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.setup_step_2_desc),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Start
+                                    )
+
+                                    if (settingsLaunchFailed) {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.WarningAmber,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.error
+                                                )
+                                                Text(
+                                                    text = stringResource(R.string.settings_open_failed),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    val openSettingsInteraction = remember { MutableInteractionSource() }
+                                    Button(
+                                        onClick = {
+                                            settingsLaunchFailed = false
+                                            awaitingSettingsReturn = true
+                                            val launched = launchSecuritySettings(
+                                                startAction = { action -> context.startActivity(Intent(action)) }
+                                            )
+                                            if (!launched) {
+                                                awaitingSettingsReturn = false
+                                                settingsLaunchFailed = true
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        interactionSource = openSettingsInteraction,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(50.dp)
+                                            .pressScale(interactionSource = openSettingsInteraction)
+                                    ) {
+                                        Icon(Icons.Outlined.Settings, contentDescription = null)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(stringResource(R.string.action_open_security_settings))
+                                    }
+                                }
+
+                                3 -> {
+                                    Text(
+                                        text = stringResource(R.string.setup_step_3_title),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.setup_step_3_desc),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
+
+                                    if (verifyChecked) {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (isVerified) {
+                                                MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)
+                                            } else {
+                                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isVerified) {
+                                                        Icons.Outlined.CheckCircle
+                                                    } else {
+                                                        Icons.Outlined.WarningAmber
+                                                    },
+                                                    contentDescription = null,
+                                                    tint = if (isVerified) {
+                                                        MaterialTheme.colorScheme.tertiary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.error
+                                                    }
+                                                )
+                                                Text(
+                                                    text = if (isVerified) {
+                                                        stringResource(R.string.cert_verified_success)
+                                                    } else {
+                                                        stringResource(R.string.cert_not_verified)
+                                                    },
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (isVerified) {
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(14.dp),
+                                                verticalAlignment = Alignment.Top,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Info,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.secondary
+                                                )
+                                                Text(
+                                                    text = stringResource(R.string.cert_trust_scope_notice),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (isVerified) {
+                                        val isVpnActive = viewModel?.vpnUiState == VpnUiState.Running ||
+                                            viewModel?.vpnUiState == VpnUiState.Starting
+                                        val primaryInteraction = remember { MutableInteractionSource() }
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Button(
+                                                onClick = {
+                                                    if (!isVpnActive) {
+                                                        viewModel?.toggleVpn(context)
+                                                    }
+                                                    if (!navController.popBackStack("home", inclusive = false)) {
+                                                        navController.popBackStack()
+                                                    }
+                                                },
+                                                shape = CircleShape,
+                                                interactionSource = primaryInteraction,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(50.dp)
+                                                    .pressScale(interactionSource = primaryInteraction)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isVpnActive) {
+                                                        Icons.Outlined.Home
+                                                    } else {
+                                                        Icons.Outlined.PowerSettingsNew
+                                                    },
+                                                    contentDescription = null
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text(
+                                                    text = stringResource(
+                                                        if (isVpnActive) {
+                                                            R.string.action_return_home
+                                                        } else {
+                                                            R.string.action_connect_and_return_home
+                                                        }
+                                                    )
+                                                )
+                                            }
+
+                                            TextButton(
+                                                onClick = runVerification,
+                                                enabled = !isVerifying,
+                                                shape = CircleShape,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                if (isVerifying) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(16.dp),
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        strokeWidth = 2.dp
+                                                    )
+                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                }
+                                                Text(stringResource(R.string.action_verify_again))
+                                            }
+                                        }
+                                    } else {
+                                        val verifyInteraction = remember { MutableInteractionSource() }
+                                        Button(
+                                            onClick = runVerification,
+                                            shape = CircleShape,
+                                            interactionSource = verifyInteraction,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(50.dp)
+                                                .pressScale(interactionSource = verifyInteraction)
+                                        ) {
+                                            if (isVerifying) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(20.dp),
+                                                    color = MaterialTheme.colorScheme.onPrimary,
+                                                    strokeWidth = 2.dp
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                            }
+                                            Text(stringResource(R.string.action_verify_cert))
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
             }
 
             // 3. FAQ / REFERENCE ACCORDION SECTION
@@ -603,14 +676,11 @@ fun HelpScreen(
 private val StepCircleSize = 40.dp
 
 @Composable
-private fun StepProgressHeader(
-    currentStep: Int,
-    onStepClick: (Int) -> Unit
-) {
+private fun StepProgressHeader(currentStep: Int, onStepClick: (Int) -> Unit) {
     val steps = listOf(
         Triple(1, stringResource(R.string.step_export), Icons.Outlined.Download),
         Triple(2, stringResource(R.string.step_install), Icons.Outlined.Settings),
-        Triple(3, stringResource(R.string.step_verify), Icons.Outlined.CheckCircle),
+        Triple(3, stringResource(R.string.step_verify), Icons.Outlined.CheckCircle)
     )
 
     BoxWithConstraints(
@@ -685,9 +755,12 @@ private fun StepProgressHeader(
 @Composable
 private fun RowScope.StepConnector(active: Boolean) {
     val color by animateColorAsState(
-        targetValue = if (active) MaterialTheme.colorScheme.primary
-        else MaterialTheme.colorScheme.outlineVariant,
-        animationSpec = tween(SnirectMotion.MediumDurationMillis),
+        targetValue = if (active) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.outlineVariant
+        },
+        animationSpec = tween(SnirectMotion.MEDIUM_DURATION_MILLIS),
         label = "connectorColor"
     )
     Box(
@@ -699,20 +772,14 @@ private fun RowScope.StepConnector(active: Boolean) {
 }
 
 @Composable
-private fun StepCircle(
-    label: String,
-    icon: ImageVector,
-    isActive: Boolean,
-    isCurrent: Boolean,
-    onClick: () -> Unit
-) {
+private fun StepCircle(label: String, icon: ImageVector, isActive: Boolean, isCurrent: Boolean, onClick: () -> Unit) {
     val bgColor by animateColorAsState(
         targetValue = when {
             isCurrent -> MaterialTheme.colorScheme.primary
             isActive -> MaterialTheme.colorScheme.primaryContainer
             else -> MaterialTheme.colorScheme.surfaceVariant
         },
-        animationSpec = tween(SnirectMotion.MediumDurationMillis),
+        animationSpec = tween(SnirectMotion.MEDIUM_DURATION_MILLIS),
         label = "stepBg"
     )
     val contentColor by animateColorAsState(
@@ -721,7 +788,7 @@ private fun StepCircle(
             isActive -> MaterialTheme.colorScheme.onPrimaryContainer
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         },
-        animationSpec = tween(SnirectMotion.MediumDurationMillis),
+        animationSpec = tween(SnirectMotion.MEDIUM_DURATION_MILLIS),
         label = "stepFg"
     )
 
@@ -744,10 +811,7 @@ private fun StepCircle(
 }
 
 @Composable
-private fun AccordionItem(
-    title: String,
-    content: String
-) {
+private fun AccordionItem(title: String, content: String) {
     var expanded by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -778,11 +842,10 @@ internal const val SNIRECT_CA_CERT_NAME = "Snirect CA"
 internal enum class CaInstallResult {
     KEYCHAIN_LAUNCHED,
     FALLBACK_TO_MANUAL,
-    MANUAL_REQUIRED,
+    MANUAL_REQUIRED
 }
 
-internal fun shouldUseKeyChainInstall(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
-    sdkInt < Build.VERSION_CODES.R
+internal fun shouldUseKeyChainInstall(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt < Build.VERSION_CODES.R
 
 internal fun decodeCertificateToDer(certBytes: ByteArray): ByteArray {
     val certFactory = CertificateFactory.getInstance("X.509")
@@ -794,7 +857,7 @@ internal fun launchCaCertificateInstall(
     sdkInt: Int = Build.VERSION.SDK_INT,
     launchKeyChain: () -> Unit,
     onManualFallback: () -> Unit = {},
-    onError: (String, Exception) -> Unit = { message, e -> AppLogger.e(message, e) },
+    onError: (String, Exception) -> Unit = { message, e -> AppLogger.e(message, e) }
 ): CaInstallResult {
     if (!shouldUseKeyChainInstall(sdkInt)) {
         onManualFallback()
@@ -839,7 +902,11 @@ private suspend fun exportCertificate(context: Context, onComplete: (Boolean) ->
                         outputStream.write(certBytes)
                     }
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(context, context.getString(R.string.toast_saved_to_downloads), Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.toast_saved_to_downloads),
+                            Toast.LENGTH_LONG
+                        ).show()
                         onComplete(true)
                     }
                 } else {
@@ -854,14 +921,22 @@ private suspend fun exportCertificate(context: Context, onComplete: (Boolean) ->
                 val outFile = File(downloadsDir, "snirect_ca.crt")
                 outFile.writeBytes(certBytes)
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(context, context.getString(R.string.toast_saved_to_path, outFile.absolutePath), Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.toast_saved_to_path, outFile.absolutePath),
+                        Toast.LENGTH_LONG
+                    ).show()
                     onComplete(true)
                 }
             }
         } catch (e: Exception) {
             AppLogger.e("Export error", e)
             withContext(Dispatchers.Main) {
-                Toast.makeText(context, context.getString(R.string.toast_export_failed, e.message), Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.toast_export_failed, e.message),
+                    Toast.LENGTH_SHORT
+                ).show()
                 onComplete(false)
             }
         }
@@ -871,18 +946,16 @@ private suspend fun exportCertificate(context: Context, onComplete: (Boolean) ->
 internal fun launchSecuritySettings(
     startAction: (String) -> Unit,
     onError: (String, Exception) -> Unit = { message, e -> AppLogger.e(message, e) }
-): Boolean {
-    return try {
-        startAction(Settings.ACTION_SECURITY_SETTINGS)
+): Boolean = try {
+    startAction(Settings.ACTION_SECURITY_SETTINGS)
+    true
+} catch (e: Exception) {
+    onError("Failed to open security settings, falling back to general settings", e)
+    try {
+        startAction(Settings.ACTION_SETTINGS)
         true
-    } catch (e: Exception) {
-        onError("Failed to open security settings, falling back to general settings", e)
-        try {
-            startAction(Settings.ACTION_SETTINGS)
-            true
-        } catch (fallbackError: Exception) {
-            onError("Failed to open system settings", fallbackError)
-            false
-        }
+    } catch (fallbackError: Exception) {
+        onError("Failed to open system settings", fallbackError)
+        false
     }
 }

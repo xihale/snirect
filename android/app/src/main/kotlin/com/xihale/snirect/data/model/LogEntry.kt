@@ -3,7 +3,10 @@ package com.xihale.snirect.data.model
 import java.util.concurrent.atomic.AtomicLong
 
 enum class LogLevel {
-    DEBUG, INFO, WARN, ERROR;
+    DEBUG,
+    INFO,
+    WARN,
+    ERROR
 }
 
 data class LogEntry(

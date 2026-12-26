@@ -27,12 +27,10 @@ object InstalledAppsCache {
     internal const val ICON_CACHE_MAX_ENTRIES = 64
     private const val ICON_SIZE_PX = 96
 
-    data class Snapshot(
-        val apps: List<AppItem>,
-        val browserPackages: Set<String>,
-    )
+    data class Snapshot(val apps: List<AppItem>, val browserPackages: Set<String>)
 
     private val mutex = Mutex()
+
     @Volatile private var snapshot: Snapshot? = null
     private val iconCache = LruCache<String, ImageBitmap>(ICON_CACHE_MAX_ENTRIES)
 
@@ -75,10 +73,7 @@ object InstalledAppsCache {
         }
     }
 
-    suspend fun resolvePackages(
-        context: Context,
-        packages: Set<String>,
-    ): Map<String, AppItem> {
+    suspend fun resolvePackages(context: Context, packages: Set<String>): Map<String, AppItem> {
         if (packages.isEmpty()) return emptyMap()
 
         peek()?.let { warm ->
@@ -97,7 +92,7 @@ object InstalledAppsCache {
                             AppItem(
                                 packageName = info.packageName,
                                 label = pm.getApplicationLabel(info).toString(),
-                                isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                                isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
                             )
                         )
                     } catch (e: CancellationException) {
@@ -125,7 +120,7 @@ object InstalledAppsCache {
                 AppItem(
                     packageName = info.packageName,
                     label = pm.getApplicationLabel(info).toString(),
-                    isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                    isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
                 )
             }
             .sortedBy { it.label.lowercase() }
@@ -133,14 +128,11 @@ object InstalledAppsCache {
         return Snapshot(apps = apps, browserPackages = browsers)
     }
 
-    private fun queryIntentActivitiesMatchAll(
-        pm: PackageManager,
-        intent: Intent,
-    ): List<ResolveInfo> =
+    private fun queryIntentActivitiesMatchAll(pm: PackageManager, intent: Intent): List<ResolveInfo> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(
                 intent,
-                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
             )
         } else {
             @Suppress("DEPRECATION")

@@ -21,14 +21,12 @@ data class RuleSyncMetadata(
     val syncedAtMs: Long = 0L,
     val sourceUrl: String = "",
     val hostsCount: Int = 0,
-    val alterCount: Int = 0,
+    val alterCount: Int = 0
 ) {
     val hasSynced: Boolean get() = syncedAtMs > 0L
 }
 
-class ConfigRepository(
-    private val context: Context,
-) {
+class ConfigRepository(private val context: Context) {
     companion object {
         val KEY_NAMESERVERS = stringPreferencesKey("nameservers")
         val KEY_BOOTSTRAP_DNS = stringPreferencesKey("bootstrap_dns")
@@ -58,6 +56,7 @@ class ConfigRepository(
         val KEY_LAST_RULES_SYNC_SOURCE = stringPreferencesKey("last_rules_sync_source")
         val KEY_LAST_RULES_SYNC_HOSTS_COUNT = intPreferencesKey("last_rules_sync_hosts_count")
         val KEY_LAST_RULES_SYNC_ALTER_COUNT = intPreferencesKey("last_rules_sync_alter_count")
+
         // Legacy keys, read once to migrate into KEY_IPV6_MODE.
         val KEY_ENABLE_IPV6 = booleanPreferencesKey("enable_ipv6")
         val KEY_BLOCK_IPV6 = booleanPreferencesKey("block_ipv6")
@@ -71,9 +70,9 @@ class ConfigRepository(
         const val FILTER_MODE_WHITELIST = 1
         const val FILTER_MODE_BLACKLIST = 2
 
-        const val IPV6_MODE_ONLY_V4 = 0     // TUN has no v6 route; engine IPv6 off
-        const val IPV6_MODE_EXCLUDE_V6 = 1  // v6 bypasses VPN; engine IPv6 off (default)
-        const val IPV6_MODE_FULL_V6 = 2     // v6 through VPN; engine IPv6 on
+        const val IPV6_MODE_ONLY_V4 = 0 // TUN has no v6 route; engine IPv6 off
+        const val IPV6_MODE_EXCLUDE_V6 = 1 // v6 bypasses VPN; engine IPv6 off (default)
+        const val IPV6_MODE_FULL_V6 = 2 // v6 through VPN; engine IPv6 on
 
         // Default upstream resolver.
         // Users can add/remove upstreams in the DNS screen.
@@ -159,7 +158,7 @@ class ConfigRepository(
             syncedAtMs = prefs[KEY_LAST_RULES_SYNC_TIME] ?: 0L,
             sourceUrl = prefs[KEY_LAST_RULES_SYNC_SOURCE].orEmpty(),
             hostsCount = prefs[KEY_LAST_RULES_SYNC_HOSTS_COUNT] ?: 0,
-            alterCount = prefs[KEY_LAST_RULES_SYNC_ALTER_COUNT] ?: 0,
+            alterCount = prefs[KEY_LAST_RULES_SYNC_ALTER_COUNT] ?: 0
         )
     }
 
@@ -179,11 +178,7 @@ class ConfigRepository(
         if (changed) VpnStatusManager.markPendingChanges()
     }
 
-    private suspend fun <T> updatePreference(
-        key: Preferences.Key<T>,
-        default: T,
-        value: T,
-    ) {
+    private suspend fun <T> updatePreference(key: Preferences.Key<T>, default: T, value: T) {
         editAndTrack { prefs ->
             val current = prefs[key] ?: default
             if (current != value) {
@@ -195,10 +190,7 @@ class ConfigRepository(
         }
     }
 
-    private suspend fun updatePackageSet(
-        key: Preferences.Key<String>,
-        packages: Set<String>,
-    ) {
+    private suspend fun updatePackageSet(key: Preferences.Key<String>, packages: Set<String>) {
         editAndTrack { prefs ->
             val current = prefs[key]?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
             if (current != packages) {
@@ -216,46 +208,37 @@ class ConfigRepository(
     suspend fun setBootstrapDns(dns: List<String>) =
         updatePreference(KEY_BOOTSTRAP_DNS, DEFAULT_BOOTSTRAP_DNS, dns.joinToString(","))
 
-    suspend fun setCheckHostname(check: Boolean) =
-        updatePreference(KEY_CHECK_HOSTNAME, true, check)
+    suspend fun setCheckHostname(check: Boolean) = updatePreference(KEY_CHECK_HOSTNAME, true, check)
 
-    suspend fun setMtu(mtu: Int) =
-        updatePreference(KEY_MTU, 1500, mtu)
+    suspend fun setMtu(mtu: Int) = updatePreference(KEY_MTU, 1500, mtu)
 
-    suspend fun setLogLevel(level: String) =
-        updatePreference(KEY_LOG_LEVEL, "info", level)
+    suspend fun setLogLevel(level: String) = updatePreference(KEY_LOG_LEVEL, "info", level)
 
     suspend fun setActivateOnStartup(enable: Boolean) = context.dataStore.edit { it[KEY_ACTIVATE_ON_STARTUP] = enable }
     suspend fun setActivateOnBoot(enable: Boolean) = context.dataStore.edit { it[KEY_ACTIVATE_ON_BOOT] = enable }
     suspend fun setSkipCertCheck(skip: Boolean) = context.dataStore.edit { it[KEY_SKIP_CERT_CHECK] = skip }
     suspend fun setLanguage(lang: String) = context.dataStore.edit { it[KEY_LANGUAGE] = lang }
 
-    suspend fun setFilterMode(mode: Int) =
-        updatePreference(KEY_FILTER_MODE, FILTER_MODE_NONE, mode)
+    suspend fun setFilterMode(mode: Int) = updatePreference(KEY_FILTER_MODE, FILTER_MODE_NONE, mode)
 
-    suspend fun setWhitelistPackages(packages: Set<String>) =
-        updatePackageSet(KEY_WHITELIST_PACKAGES, packages)
+    suspend fun setWhitelistPackages(packages: Set<String>) = updatePackageSet(KEY_WHITELIST_PACKAGES, packages)
 
     suspend fun setAutoBlacklistEnabled(enable: Boolean) = context.dataStore.edit {
         it[KEY_AUTO_BLACKLIST_ENABLED] = enable
     }
 
-    suspend fun setAutoExcludedPackages(packages: Set<String>) =
-        updatePackageSet(KEY_AUTO_EXCLUDED_PACKAGES, packages)
+    suspend fun setAutoExcludedPackages(packages: Set<String>) = updatePackageSet(KEY_AUTO_EXCLUDED_PACKAGES, packages)
 
-    suspend fun setBypassLan(enable: Boolean) =
-        updatePreference(KEY_BYPASS_LAN, true, enable)
+    suspend fun setBypassLan(enable: Boolean) = updatePreference(KEY_BYPASS_LAN, true, enable)
 
     suspend fun setRunMode(mode: String) {
         val normalized = if (mode == MODE_PROXY) MODE_PROXY else MODE_VPN
         updatePreference(KEY_RUN_MODE, MODE_VPN, normalized)
     }
 
-    suspend fun setProxyHost(host: String) =
-        updatePreference(KEY_PROXY_HOST, DEFAULT_PROXY_HOST, host.trim())
+    suspend fun setProxyHost(host: String) = updatePreference(KEY_PROXY_HOST, DEFAULT_PROXY_HOST, host.trim())
 
-    suspend fun setProxyPort(port: Int) =
-        updatePreference(KEY_PROXY_PORT, DEFAULT_PROXY_PORT, port)
+    suspend fun setProxyPort(port: Int) = updatePreference(KEY_PROXY_PORT, DEFAULT_PROXY_PORT, port)
 
     suspend fun setAutoUpdateCheck(enable: Boolean) = context.dataStore.edit { it[KEY_AUTO_UPDATE_CHECK] = enable }
     suspend fun setUpdateCheckInterval(mode: Int) = context.dataStore.edit { it[KEY_UPDATE_CHECK_INTERVAL] = mode }
@@ -336,9 +319,7 @@ class ConfigRepository(
      * Parses and validates a backup JSON string without modifying any stored preferences.
      * Throws [BackupValidationException] if the file is malformed, oversized, unsupported, or invalid.
      */
-    fun previewBackupJson(jsonText: String): BackupPreview {
-        return SettingsBackupCodec.parseAndValidate(jsonText).toPreview()
-    }
+    fun previewBackupJson(jsonText: String): BackupPreview = SettingsBackupCodec.parseAndValidate(jsonText).toPreview()
 
     /**
      * Validates and atomically imports selected sections from a JSON backup string.
@@ -346,7 +327,7 @@ class ConfigRepository(
      */
     suspend fun importBackupJson(
         jsonText: String,
-        options: BackupImportOptions = BackupImportOptions(),
+        options: BackupImportOptions = BackupImportOptions()
     ): BackupImportResult {
         val validated = SettingsBackupCodec.parseAndValidate(jsonText)
         if (!options.importGeneralSettings && !options.importAppFilterLists) {
@@ -461,7 +442,7 @@ class ConfigRepository(
             sourcePlatform = validated.sourcePlatform,
             restoredGeneralSettings = applyGeneral,
             restoredAppFilterLists = applyAppFilters,
-            vpnSettingsChanged = vpnChanged,
+            vpnSettingsChanged = vpnChanged
         )
     }
 
@@ -542,9 +523,11 @@ class ConfigRepository(
             skipCertCheck = prefs[KEY_SKIP_CERT_CHECK] ?: false,
             language = prefs[KEY_LANGUAGE] ?: LANGUAGE_SYSTEM,
             filterMode = prefs[KEY_FILTER_MODE] ?: FILTER_MODE_NONE,
-            whitelistPackages = prefs[KEY_WHITELIST_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet() ?: emptySet(),
+            whitelistPackages =
+                prefs[KEY_WHITELIST_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet() ?: emptySet(),
             autoBlacklistEnabled = prefs[KEY_AUTO_BLACKLIST_ENABLED] ?: false,
-            autoExcludedPackages = prefs[KEY_AUTO_EXCLUDED_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet() ?: emptySet(),
+            autoExcludedPackages =
+                prefs[KEY_AUTO_EXCLUDED_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet() ?: emptySet(),
             bypassLan = prefs[KEY_BYPASS_LAN] ?: true,
             ipv6Mode = effectiveIpv6Mode,
             autoUpdateCheck = prefs[KEY_AUTO_UPDATE_CHECK] ?: true,
@@ -565,7 +548,7 @@ class ConfigRepository(
                 ?.split("\n")
                 ?.map { it.trim() }
                 ?.filter { it.isNotEmpty() }
-                ?: emptyList(),
+                ?: emptyList()
         )
     }
 }

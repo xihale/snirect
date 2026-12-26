@@ -28,6 +28,7 @@ class SnirectTileService : TileService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var statusCollectorJob: Job? = null
     private var modeCollectorJob: Job? = null
+
     @Volatile
     private var savedRunMode: String = ConfigRepository.MODE_VPN
 
@@ -81,7 +82,9 @@ class SnirectTileService : TileService() {
         when (state) {
             VpnUiState.Starting,
             VpnUiState.Running -> stopFromTile()
+
             VpnUiState.Stopping -> Unit
+
             VpnUiState.Disconnected,
             is VpnUiState.Failed -> startFromTile()
         }
@@ -140,33 +143,31 @@ class SnirectTileService : TileService() {
         }
     }
 
-    private fun sendServiceStart(mode: String): Boolean =
-        try {
-            SnirectServiceController.startServiceForMode(this, mode)
-            true
-        } catch (e: Exception) {
-            AppLogger.e("Tile: startService($mode) failed", e)
-            Toast.makeText(
-                applicationContext,
-                getString(R.string.toast_error, e.message ?: mode),
-                Toast.LENGTH_SHORT
-            ).show()
-            false
-        }
+    private fun sendServiceStart(mode: String): Boolean = try {
+        SnirectServiceController.startServiceForMode(this, mode)
+        true
+    } catch (e: Exception) {
+        AppLogger.e("Tile: startService($mode) failed", e)
+        Toast.makeText(
+            applicationContext,
+            getString(R.string.toast_error, e.message ?: mode),
+            Toast.LENGTH_SHORT
+        ).show()
+        false
+    }
 
-    private fun sendServiceStop(mode: String): Boolean =
-        try {
-            SnirectServiceController.stopServiceForMode(this, mode)
-            true
-        } catch (e: Exception) {
-            AppLogger.e("Tile: stopService($mode) failed", e)
-            Toast.makeText(
-                applicationContext,
-                getString(R.string.toast_error, e.message ?: mode),
-                Toast.LENGTH_SHORT
-            ).show()
-            false
-        }
+    private fun sendServiceStop(mode: String): Boolean = try {
+        SnirectServiceController.stopServiceForMode(this, mode)
+        true
+    } catch (e: Exception) {
+        AppLogger.e("Tile: stopService($mode) failed", e)
+        Toast.makeText(
+            applicationContext,
+            getString(R.string.toast_error, e.message ?: mode),
+            Toast.LENGTH_SHORT
+        ).show()
+        false
+    }
 
     private fun collapseToActivity(intent: Intent) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -190,6 +191,7 @@ class SnirectTileService : TileService() {
         tile.state = when (state) {
             VpnUiState.Starting,
             VpnUiState.Running -> Tile.STATE_ACTIVE
+
             VpnUiState.Disconnected,
             VpnUiState.Stopping,
             is VpnUiState.Failed -> Tile.STATE_INACTIVE
@@ -198,8 +200,11 @@ class SnirectTileService : TileService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when (state) {
                 VpnUiState.Starting -> getString(R.string.vpn_status_starting)
+
                 VpnUiState.Stopping -> getString(R.string.vpn_status_stopping)
+
                 VpnUiState.Running -> getString(R.string.vpn_status_running)
+
                 VpnUiState.Disconnected,
                 is VpnUiState.Failed -> ""
             }

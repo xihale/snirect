@@ -15,7 +15,15 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -33,8 +41,30 @@ import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,11 +96,11 @@ import com.xihale.snirect.ui.theme.SnirectOnWarning
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.ui.theme.SnirectWarning
 import com.xihale.snirect.ui.theme.SnirectWarningContainer
-import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
 import com.xihale.snirect.util.AppLogger
+import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -233,8 +263,12 @@ fun LogsScreen(navController: NavController) {
             // Jump to latest FAB with smooth slide/fade
             AnimatedVisibility(
                 visible = !isAtBottom && filteredLogs.isNotEmpty(),
-                enter = fadeIn(tween(SnirectMotion.SmallDurationMillis)) + scaleIn(tween(SnirectMotion.SmallDurationMillis)),
-                exit = fadeOut(tween(SnirectMotion.SmallDurationMillis)) + scaleOut(tween(SnirectMotion.SmallDurationMillis))
+                enter =
+                    fadeIn(tween(SnirectMotion.SMALL_DURATION_MILLIS)) +
+                        scaleIn(tween(SnirectMotion.SMALL_DURATION_MILLIS)),
+                exit =
+                    fadeOut(tween(SnirectMotion.SMALL_DURATION_MILLIS)) +
+                        scaleOut(tween(SnirectMotion.SMALL_DURATION_MILLIS))
             ) {
                 ExtendedFloatingActionButton(
                     onClick = {
@@ -275,10 +309,16 @@ fun LogsScreen(navController: NavController) {
                         entry = entry,
                         dateFormat = dateFormat,
                         onCopy = {
-                            val formatted = "[" + dateFormat.format(Date(entry.timestamp)) + "] [" + entry.level + "] " + entry.message
+                            val formatted =
+                                "[" + dateFormat.format(Date(entry.timestamp)) + "] [" + entry.level + "] " +
+                                    entry.message
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             clipboard.setPrimaryClip(ClipData.newPlainText("Snirect Log", formatted))
-                            Toast.makeText(context, context.getString(R.string.toast_log_copied), Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.toast_log_copied),
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     )
                 }
@@ -286,8 +326,8 @@ fun LogsScreen(navController: NavController) {
 
             AnimatedVisibility(
                 visible = filteredLogs.isEmpty(),
-                enter = fadeIn(tween(SnirectMotion.MediumDurationMillis)),
-                exit = fadeOut(tween(SnirectMotion.ExitDurationMillis))
+                enter = fadeIn(tween(SnirectMotion.MEDIUM_DURATION_MILLIS)),
+                exit = fadeOut(tween(SnirectMotion.EXIT_DURATION_MILLIS))
             ) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
@@ -377,7 +417,11 @@ private fun LogFilterChip(
                     Text(
                         text = "(" + count + ")",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.outline
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.outline
+                        }
                     )
                 }
             }
@@ -410,16 +454,19 @@ private fun LogItemCard(
             MaterialTheme.colorScheme.onErrorContainer,
             Icons.Outlined.ErrorOutline
         )
+
         LogLevel.WARN -> Triple(
             if (isDark) SnirectWarning.copy(alpha = 0.22f) else SnirectWarningContainer,
             if (isDark) SnirectWarning else SnirectOnWarning,
             Icons.Outlined.WarningAmber
         )
+
         LogLevel.DEBUG -> Triple(
             MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
             MaterialTheme.colorScheme.onTertiaryContainer,
             Icons.Outlined.BugReport
         )
+
         LogLevel.INFO -> Triple(
             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
             MaterialTheme.colorScheme.onPrimaryContainer,
@@ -436,8 +483,11 @@ private fun LogItemCard(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
             1.dp,
-            if (entry.level == LogLevel.ERROR) MaterialTheme.colorScheme.error.copy(alpha = 0.25f)
-            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+            if (entry.level == LogLevel.ERROR) {
+                MaterialTheme.colorScheme.error.copy(alpha = 0.25f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+            }
         )
     ) {
         Column(
@@ -569,33 +619,31 @@ internal fun formatLogMessage(
     text: String,
     keyColor: Color,
     valueColor: Color,
-    errorColor: Color,
-): androidx.compose.ui.text.AnnotatedString {
-    return buildAnnotatedString {
-        var lastIndex = 0
+    errorColor: Color
+): androidx.compose.ui.text.AnnotatedString = buildAnnotatedString {
+    var lastIndex = 0
 
-        for (match in KV_TOKEN_REGEX.findAll(text)) {
-            val range = match.range
-            if (range.first > lastIndex) {
-                append(text.substring(lastIndex, range.first))
-            }
-
-            val key = match.groupValues[1]
-            val value = match.groupValues[2]
-            val isErrorKey = key.contains("err", ignoreCase = true)
-
-            withStyle(SpanStyle(color = if (isErrorKey) errorColor else keyColor, fontWeight = FontWeight.SemiBold)) {
-                append(key + "=")
-            }
-            withStyle(SpanStyle(color = if (isErrorKey) errorColor else valueColor)) {
-                append(value)
-            }
-
-            lastIndex = range.last + 1
+    for (match in KV_TOKEN_REGEX.findAll(text)) {
+        val range = match.range
+        if (range.first > lastIndex) {
+            append(text.substring(lastIndex, range.first))
         }
 
-        if (lastIndex < text.length) {
-            append(text.substring(lastIndex))
+        val key = match.groupValues[1]
+        val value = match.groupValues[2]
+        val isErrorKey = key.contains("err", ignoreCase = true)
+
+        withStyle(SpanStyle(color = if (isErrorKey) errorColor else keyColor, fontWeight = FontWeight.SemiBold)) {
+            append(key + "=")
         }
+        withStyle(SpanStyle(color = if (isErrorKey) errorColor else valueColor)) {
+            append(value)
+        }
+
+        lastIndex = range.last + 1
+    }
+
+    if (lastIndex < text.length) {
+        append(text.substring(lastIndex))
     }
 }

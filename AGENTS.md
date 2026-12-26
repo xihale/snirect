@@ -21,11 +21,14 @@ go vet ./...
 # Run all Go unit tests with the race detector (runs `go test -v -race ./...`)
 make test
 
-# Run Android Kotlin unit tests (./gradlew testDebugUnitTest, JUnit + Robolectric)
+# Run Android Kotlin unit tests (./gradlew testDebugUnitTest, JUnit + Robolectric, with Kotlin allWarningsAsErrors)
 make test-android
 
-# Run Android Lint (./gradlew lintDebug)
+# Run Android Kotlin formatting check (Spotless + ktlint) and Android Lint (./gradlew spotlessCheck lintDebug)
 make lint-android
+
+# Format Android Kotlin files in place with Spotless + ktlint (./gradlew spotlessApply)
+make format-android
 
 # Run iOS Go unit tests with the race detector (./ios/core and its repo dependencies)
 make test-ios-go
@@ -67,11 +70,12 @@ make lint-ios # macOS + swiftlint
 make test-ios # macOS + Xcode only
 ```
 
-### Android Unit Tests & Lint (`make test-android`, `make lint-android`)
+### Android Unit Tests & Lint (`make test-android`, `make lint-android`, `make format-android`)
 
-- `make test-android` runs `./gradlew testDebugUnitTest` inside `android/` (JUnit + Robolectric tests under `android/app/src/test/kotlin/com/xihale/snirect/`).
-- `make lint-android` runs `./gradlew lintDebug` inside `android/`, writes XML/HTML reports under `android/app/build/reports/`, and checks against `android/app/lint-baseline.xml` with `warningsAsErrors = true` so new lint errors and warnings fail the build.
-- Both require JDK 17+ and the Android SDK (`compileSdk 36`).
+- `make test-android` runs `./gradlew testDebugUnitTest` inside `android/` (JUnit + Robolectric tests under `android/app/src/test/kotlin/com/xihale/snirect/`). Kotlin compilation in `android/app/build.gradle` enables `allWarningsAsErrors = true`, so any Kotlin compiler warning fails the build.
+- `make lint-android` runs `./gradlew spotlessCheck lintDebug` inside `android/`, checking Kotlin formatting/style with Spotless + ktlint (configured via `android/.editorconfig` with `android_studio` style, 120-char line limit, and Compose naming support), writing Android Lint XML/HTML reports under `android/app/build/reports/`, and checking against `android/app/lint-baseline.xml` with `warningsAsErrors = true` so new lint errors and warnings fail the build.
+- `make format-android` runs `./gradlew spotlessApply` inside `android/` to auto-format Kotlin files under `android/app/src/**/*.kt`.
+- All three require JDK 17+ and the Android SDK (`compileSdk 36`).
 - Neither requires building `android/app/libs/core.aar` with `gomobile` first: when `core.aar` is absent, `android/app/build.gradle` adds a compile-only dependency on `:core-stub` (`android/core-stub/`), which provides the `core.Core`, `core.EngineCallbacks`, and `core.UpdateInfo` signatures and is never packaged into APKs. When `core.aar` is present (e.g. after `make core`), `:core-stub` is omitted automatically.
 - `make test-android` resolves Robolectric `org.robolectric:android-all-instrumented` SDK jars through per-API Gradle configurations (`robolectricSdkCoordinates` + `syncRobolectricSdks` task) and runs Robolectric in offline mode (`-Drobolectric.offline=true`, `-Drobolectric.dependency.dir=...`) so jars are cached in `~/.gradle/caches` instead of downloaded at test runtime into `~/.m2/repository`. When adding tests with a new `@Config(sdk = [...])` API level (or upgrading `org.robolectric:robolectric`), add or update the matching `android-all-instrumented` coordinate in `android/app/build.gradle`.
 - Keep `android/gradle.properties` build cache (`org.gradle.caching=true`) and configuration cache (`org.gradle.configuration-cache=true`) settings intact.
@@ -96,7 +100,7 @@ GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
 
 ## Pre-commit Hooks
 
-This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `golangci-lint`, `actionlint`, and `shellcheck`) that run automatically on Go, GitHub Actions workflow, and shell script changes without network fetches on each commit.
+This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `golangci-lint`, `actionlint`, `shellcheck`, and `android-spotless`) that run automatically on Go, GitHub Actions workflow, shell script, and Android Kotlin (`^android/.*\.kt$`) changes without network fetches on each commit.
 
 ### Prerequisites
 
@@ -104,6 +108,7 @@ This repository provides a lightweight `.pre-commit-config.yaml` with local syst
 - `golangci-lint` v2 (CI uses `v2.12.2`)
 - `actionlint` (CI uses `v1.7.12`)
 - `shellcheck` (CI uses `v0.12.0`, also required by `actionlint` for inline `run:` blocks)
+- JDK 17+ (for `android-spotless`, which runs `./gradlew spotlessCheck` in `android/` when Kotlin files change)
 - `pre-commit`
 
 ### Setup & Usage
@@ -122,11 +127,11 @@ pre-commit run --all-files
   - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`), `actionlint` (`v1.7.12` with `shellcheck` integration via `make lint-workflows`), and `shellcheck` (`v0.12.0` via `make lint-scripts`).
   - `test` (`ubuntu-latest`): `make test`.
   - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
-  - `android-unit-tests` (`ubuntu-latest`): uses `.github/actions/setup-android-sdk` (Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest`), followed by `./gradlew lintDebug` in `android/` (uploading lint reports on failure).
+  - `android-unit-tests` (`ubuntu-latest`): uses `.github/actions/setup-android-sdk` (Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), followed by `./gradlew spotlessCheck` and `./gradlew lintDebug` in `android/` (uploading lint reports on Android Lint failure).
   - `ios-unit-tests` (`macos-15`): Go setup with module caching, `make test-ios-go` (Go race tests across `./ios/core` and its repository dependencies), SHA-256-verified SwiftLint (`0.65.1`) running `make lint-ios` in strict mode, and `make test-ios` (builds the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework` and runs `xcodebuild test -scheme SnirectApp-Package` for `SnirectCoreTests` and `SnirectTests`).
 - **`.github/workflows/release-android.yml`** runs on `android-v*` tags and `workflow_dispatch`:
   - Validates Android signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) at the start of the `build` job before SDK/NDK/Gradle setup: `android-v*` tag releases require all four secrets (with valid base64 keystore), partial secret configurations fail on all triggers, and `workflow_dispatch` runs with all four secrets omitted run as unsigned dry-runs (`-unsigned.apk` filenames, skipping `apksigner verify` and `publish`).
-  - Runs Go unit tests (`make test`), invokes `.github/actions/setup-android-sdk` (JDK 17, Gradle caching, SDK licenses, and `./gradlew testDebugUnitTest`), and runs `./gradlew lintDebug` before installing the NDK and assembling `arm64` and `x86_64` release APKs (requiring exactly one APK per ABI and rejecting `*-unsigned.apk` when signing is enabled), verifying signed APKs with `apksigner verify` and confirming both ABIs exist in `dist/` before checksums, artifact upload, and publishing via `.github/workflows/reusable-publish-release.yml`.
+  - Runs Go unit tests (`make test`), invokes `.github/actions/setup-android-sdk` (JDK 17, Gradle caching, SDK licenses, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), and runs `./gradlew spotlessCheck` and `./gradlew lintDebug` before installing the NDK and assembling `arm64` and `x86_64` release APKs (requiring exactly one APK per ABI and rejecting `*-unsigned.apk` when signing is enabled), verifying signed APKs with `apksigner verify` and confirming both ABIs exist in `dist/` before checksums, artifact upload, and publishing via `.github/workflows/reusable-publish-release.yml`.
 - **`.github/workflows/release-ios.yml`** runs on `ios-v*` tags and `workflow_dispatch`:
   - Runs on `macos-15` with read-only permissions on `build` (`contents: read`): executes `make test-ios-go` (Go race tests across all repository packages linked into `./ios/core`), `make check-ios-deps`, SHA-256-verified SwiftLint (`0.65.1`) via `make lint-ios`, and `make test-ios` before installing `xtool` and packaging the unsigned `arm64` IPA via `./scripts/package_ios_ipa.sh`, then publishes via `.github/workflows/reusable-publish-release.yml`.
 - **Shared workflow building blocks**:

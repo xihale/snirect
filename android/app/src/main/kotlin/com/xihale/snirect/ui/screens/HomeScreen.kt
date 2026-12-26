@@ -18,7 +18,20 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,9 +46,33 @@ import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,17 +103,13 @@ import com.xihale.snirect.ui.theme.SnirectWarningSoft
 import com.xihale.snirect.ui.theme.pressScale
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.SettingsValidator
+import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(
-    navController: NavController,
-    viewModel: MainViewModel,
-    repository: ConfigRepository
-) {
+fun HomeScreen(navController: NavController, viewModel: MainViewModel, repository: ConfigRepository) {
     val context = LocalContext.current
 
     // Cached on the activity ViewModel so popping back to Home does not
@@ -100,7 +133,7 @@ fun HomeScreen(
     }
 
 // Dialog icon
-        if (showCertPrompt) {
+    if (showCertPrompt) {
         AlertDialog(
             onDismissRequest = { showCertPrompt = false },
             icon = {
@@ -249,14 +282,14 @@ fun HomeScreen(
             AnimatedVisibility(
                 visible = failedReason != null,
                 enter = fadeIn(
-                    tween(SnirectMotion.MediumDurationMillis, easing = SnirectMotion.EnterEasing)
+                    tween(SnirectMotion.MEDIUM_DURATION_MILLIS, easing = SnirectMotion.EnterEasing)
                 ) + expandVertically(
-                    tween(SnirectMotion.MediumDurationMillis, easing = SnirectMotion.EnterEasing)
+                    tween(SnirectMotion.MEDIUM_DURATION_MILLIS, easing = SnirectMotion.EnterEasing)
                 ),
                 exit = fadeOut(
-                    tween(SnirectMotion.ExitDurationMillis)
+                    tween(SnirectMotion.EXIT_DURATION_MILLIS)
                 ) + shrinkVertically(
-                    tween(SnirectMotion.ExitDurationMillis)
+                    tween(SnirectMotion.EXIT_DURATION_MILLIS)
                 )
             ) {
                 VpnErrorBannerCard(
@@ -319,33 +352,37 @@ fun HomeScreen(
 private enum class HeroButtonState { Connect, Starting, Disconnect, Stopping }
 
 @Composable
-private fun DashboardHeroCard(
-    vpnUiState: VpnUiState,
-    onToggle: () -> Unit
-) {
+private fun DashboardHeroCard(vpnUiState: VpnUiState, onToggle: () -> Unit) {
     val buttonState = when (vpnUiState) {
         VpnUiState.Disconnected,
         is VpnUiState.Failed -> HeroButtonState.Connect
+
         VpnUiState.Starting -> HeroButtonState.Starting
+
         VpnUiState.Running -> HeroButtonState.Disconnect
+
         VpnUiState.Stopping -> HeroButtonState.Stopping
     }
     val enabled = buttonState != HeroButtonState.Stopping
 
     val buttonContentColor = when (buttonState) {
         HeroButtonState.Disconnect -> MaterialTheme.colorScheme.onError
+
         HeroButtonState.Connect,
         HeroButtonState.Starting -> MaterialTheme.colorScheme.onPrimary
+
         HeroButtonState.Stopping -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val buttonContainer by animateColorAsState(
         targetValue = when (buttonState) {
             HeroButtonState.Disconnect -> MaterialTheme.colorScheme.error
+
             HeroButtonState.Connect,
             HeroButtonState.Starting -> MaterialTheme.colorScheme.primary
+
             HeroButtonState.Stopping -> MaterialTheme.colorScheme.surfaceContainer
         },
-        animationSpec = tween(SnirectMotion.MediumDurationMillis),
+        animationSpec = tween(SnirectMotion.MEDIUM_DURATION_MILLIS),
         label = "heroButtonContainer"
     )
     val buttonInteraction = remember { MutableInteractionSource() }
@@ -371,12 +408,12 @@ private fun DashboardHeroCard(
             targetState = buttonState,
             transitionSpec = {
                 val enter = fadeIn(
-                    tween(SnirectMotion.SmallDurationMillis, easing = SnirectMotion.EnterEasing)
+                    tween(SnirectMotion.SMALL_DURATION_MILLIS, easing = SnirectMotion.EnterEasing)
                 ) + scaleIn(
                     initialScale = 0.95f,
-                    animationSpec = tween(SnirectMotion.MediumDurationMillis, easing = SnirectMotion.EnterEasing)
+                    animationSpec = tween(SnirectMotion.MEDIUM_DURATION_MILLIS, easing = SnirectMotion.EnterEasing)
                 )
-                enter togetherWith fadeOut(tween(SnirectMotion.ExitDurationMillis))
+                enter togetherWith fadeOut(tween(SnirectMotion.EXIT_DURATION_MILLIS))
             },
             label = "heroButtonContent"
         ) { state ->
@@ -397,6 +434,7 @@ private fun DashboardHeroCard(
                             color = LocalContentColor.current
                         )
                     }
+
                     HeroButtonState.Connect,
                     HeroButtonState.Disconnect -> {
                         Icon(
@@ -534,10 +572,7 @@ private fun VpnErrorBannerCard(
 }
 
 @Composable
-private fun CaCertificateCard(
-    isInstalled: Boolean?,
-    onFixNow: () -> Unit
-) {
+private fun CaCertificateCard(isInstalled: Boolean?, onFixNow: () -> Unit) {
     val iconColor = when (isInstalled) {
         true -> MaterialTheme.colorScheme.tertiaryContainer
         false -> MaterialTheme.colorScheme.errorContainer
@@ -585,9 +620,17 @@ private fun CaCertificateCard(
                             )
                         } else {
                             Icon(
-                                imageVector = if (isInstalled) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
+                                imageVector = if (isInstalled) {
+                                    Icons.Outlined.CheckCircle
+                                } else {
+                                    Icons.Outlined.WarningAmber
+                                },
                                 contentDescription = null,
-                                tint = if (isInstalled) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                                tint = if (isInstalled) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onErrorContainer
+                                },
                                 modifier = Modifier.size(24.dp)
                             )
                         }
@@ -657,14 +700,17 @@ private fun HomeStatusSummaryCard(
     val whitelistFallback = filterMode == ConfigRepository.FILTER_MODE_WHITELIST && effectiveCount == 0
     val baseFilterSummary = when {
         whitelistFallback -> stringResource(R.string.home_filter_summary_whitelist_fallback)
+
         filterMode == ConfigRepository.FILTER_MODE_WHITELIST -> stringResource(
             R.string.home_filter_summary_whitelist,
             effectiveCount
         )
+
         filterMode == ConfigRepository.FILTER_MODE_BLACKLIST -> stringResource(
             R.string.home_filter_summary_blacklist,
             whitelistPackages.size
         )
+
         else -> stringResource(R.string.option_filter_none)
     }
     val filterSummary = if (autoExcludedPackages.isNotEmpty()) {
@@ -796,10 +842,7 @@ private fun HomeStatusSummaryCard(
 }
 
 @Composable
-private fun SessionUptimeText(
-    isVpnRunning: Boolean,
-    sessionStartElapsedMs: Long?
-) {
+private fun SessionUptimeText(isVpnRunning: Boolean, sessionStartElapsedMs: Long?) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var uptimeElapsedMs by remember(isVpnRunning, sessionStartElapsedMs) {
         mutableStateOf(
@@ -862,10 +905,8 @@ internal fun formatSessionUptime(elapsedMs: Long): String {
     }
 }
 
-internal fun effectiveWhitelistCount(
-    whitelistPackages: Set<String>,
-    autoExcludedPackages: Set<String>
-): Int = whitelistPackages.count { it !in autoExcludedPackages }
+internal fun effectiveWhitelistCount(whitelistPackages: Set<String>, autoExcludedPackages: Set<String>): Int =
+    whitelistPackages.count { it !in autoExcludedPackages }
 
 internal fun isWhitelistGlobalFallback(
     filterMode: Int,

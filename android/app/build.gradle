@@ -8,6 +8,7 @@ plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.plugin.compose'
     id 'org.jetbrains.kotlin.plugin.serialization'
+    id 'com.diffplug.spotless'
 }
 
 // 动态从 Git 获取版本号 (使用 commit 总数)
@@ -141,6 +142,20 @@ android {
             // Duplicate androidx LICENSE.txt copies (~80KB).
             excludes += '/META-INF/*.txt'
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
+    }
+}
+
+spotless {
+    kotlin {
+        target 'src/**/*.kt'
+        targetExclude '**/build/**/*.kt'
+        ktlint().setEditorConfigPath(rootProject.file('.editorconfig'))
     }
 }
 

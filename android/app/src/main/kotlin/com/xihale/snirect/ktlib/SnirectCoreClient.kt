@@ -3,6 +3,10 @@ package com.xihale.snirect.ktlib
 import android.content.Context
 import core.Core
 import core.EngineCallbacks
+import java.io.ByteArrayInputStream
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,10 +28,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
-import java.io.ByteArrayInputStream
-import java.security.KeyStore
-import java.security.cert.CertificateFactory
-import java.security.cert.X509Certificate
 
 /**
  * Thread-safe, coroutine-aware entry point to the Snirect engine.
@@ -42,7 +42,7 @@ import java.security.cert.X509Certificate
  */
 class SnirectClient private constructor(
     private val dataDir: String,
-    private val callbackDispatcher: CoroutineDispatcher,
+    private val callbackDispatcher: CoroutineDispatcher
 ) {
     private val stateLock = Any()
 
@@ -68,11 +68,7 @@ class SnirectClient private constructor(
      * [EngineState.Starting] immediately (resetting any terminal state from a
      * previous run) — await the outcome with [awaitStartup].
      */
-    suspend fun startEngine(
-        tunFd: Long,
-        config: SnirectEngineConfig,
-        callbacks: SnirectEngineCallbacks,
-    ) {
+    suspend fun startEngine(tunFd: Long, config: SnirectEngineConfig, callbacks: SnirectEngineCallbacks) {
         engineMutex.withLock {
             // Apply Starting synchronously on this caller, BEFORE the JNI
             // hand-off. postState() launches onto Main and would race
@@ -99,10 +95,7 @@ class SnirectClient private constructor(
      * Starts the engine in standalone local HTTP/HTTPS proxy mode without a
      * TUN file descriptor. Non-blocking; await the outcome with [awaitStartup].
      */
-    suspend fun startProxyEngine(
-        config: SnirectEngineConfig,
-        callbacks: SnirectEngineCallbacks,
-    ) {
+    suspend fun startProxyEngine(config: SnirectEngineConfig, callbacks: SnirectEngineCallbacks) {
         engineMutex.withLock {
             synchronized(stateLock) {
                 _engineState.value = EngineState.Starting
@@ -211,7 +204,7 @@ class SnirectClient private constructor(
         config: SnirectEngineConfig,
         caInstalled: Boolean,
         appVersion: String,
-        recentLogs: String,
+        recentLogs: String
     ): DiagnosticExportResult = withContext(Dispatchers.IO) {
         SnirectCoreBridge.exportDiagnostics(config, caInstalled, appVersion, recentLogs)
     }
@@ -223,12 +216,12 @@ class SnirectClient private constructor(
     suspend fun reloadRules(
         customRulesJson: String? = null,
         excludeDomains: List<String>? = null,
-        customRulesPath: String? = null,
+        customRulesPath: String? = null
     ) = withContext(Dispatchers.IO) {
         SnirectCoreBridge.reloadRules(
             customRulesJson = customRulesJson,
             excludeDomains = excludeDomains,
-            customRulesPath = customRulesPath,
+            customRulesPath = customRulesPath
         )
     }
 
@@ -322,7 +315,7 @@ internal data class CoreConfig(
     @SerialName("custom_rules_path") val customRulesPath: String? = null,
     @SerialName("custom_rules_json") val customRulesJson: String? = null,
     @SerialName("exclude_domains") val excludeDomains: List<String>? = null,
-    @SerialName("rule_update_urls") val ruleUpdateUrls: List<String>? = null,
+    @SerialName("rule_update_urls") val ruleUpdateUrls: List<String>? = null
 )
 
 internal object SnirectCoreBridge {
@@ -380,7 +373,7 @@ internal object SnirectCoreBridge {
         tunFd: Long,
         config: SnirectEngineConfig,
         callbacks: SnirectEngineCallbacks,
-        onEngineEvent: (EngineEvent) -> Unit,
+        onEngineEvent: (EngineEvent) -> Unit
     ) {
         requireInitialized()
         Core.startEngine(
@@ -393,7 +386,7 @@ internal object SnirectCoreBridge {
     fun startProxyEngine(
         config: SnirectEngineConfig,
         callbacks: SnirectEngineCallbacks,
-        onEngineEvent: (EngineEvent) -> Unit,
+        onEngineEvent: (EngineEvent) -> Unit
     ) {
         requireInitialized()
         Core.startProxyEngine(
@@ -430,7 +423,7 @@ internal object SnirectCoreBridge {
             latest = info.latest.orEmpty(),
             newer = info.newer,
             url = info.url.orEmpty(),
-            notes = info.notes.orEmpty(),
+            notes = info.notes.orEmpty()
         )
     }
 
@@ -456,14 +449,14 @@ internal object SnirectCoreBridge {
         config: SnirectEngineConfig,
         caInstalled: Boolean,
         appVersion: String,
-        recentLogs: String,
+        recentLogs: String
     ): DiagnosticExportResult {
         requireInitialized()
         val raw = Core.exportDiagnostics(
             json.encodeToString(config.toCoreConfig()),
             caInstalled,
             appVersion,
-            recentLogs,
+            recentLogs
         ).orEmpty()
         if (raw.isBlank()) {
             return DiagnosticExportResult(ok = false, error = "empty response from core")
@@ -474,7 +467,7 @@ internal object SnirectCoreBridge {
     fun reloadRules(
         customRulesJson: String? = null,
         excludeDomains: List<String>? = null,
-        customRulesPath: String? = null,
+        customRulesPath: String? = null
     ) {
         requireInitialized()
         val payload = buildJsonObject {
@@ -498,7 +491,7 @@ internal object SnirectCoreBridge {
             sourceUrl = info.sourceURL.orEmpty(),
             hostsCount = info.hostsCount.toInt(),
             alterCount = info.alterCount.toInt(),
-            changed = info.changed,
+            changed = info.changed
         )
     }
 
@@ -521,7 +514,7 @@ internal object SnirectCoreBridge {
      */
     private class EngineCallbacksAdapter(
         private val delegate: SnirectEngineCallbacks,
-        private val onEngineEvent: (EngineEvent) -> Unit,
+        private val onEngineEvent: (EngineEvent) -> Unit
     ) : EngineCallbacks {
         override fun onStatusChanged(status: String?) {
             delegate.onStatusChanged(status)
@@ -561,6 +554,6 @@ internal object SnirectCoreBridge {
         customRulesPath = customRulesPath.takeIf { it.isNotBlank() },
         customRulesJson = customRulesJson.takeIf { it.isNotBlank() },
         excludeDomains = excludeDomains.takeIf { it.isNotEmpty() },
-        ruleUpdateUrls = ruleUpdateUrls.takeIf { it.isNotEmpty() },
+        ruleUpdateUrls = ruleUpdateUrls.takeIf { it.isNotEmpty() }
     )
 }

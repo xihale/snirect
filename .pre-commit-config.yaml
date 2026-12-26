@@ -41,3 +41,11 @@ repos:
         language: system
         files: ^scripts/.*\.sh$
         types: [shell]
+
+      - id: android-spotless
+        name: android spotlessCheck
+        description: Check Android Kotlin formatting with Spotless (ktlint)
+        entry: bash -c 'cd android && ./gradlew spotlessCheck'
+        language: system
+        files: ^android/.*\.kt$
+        pass_filenames: false

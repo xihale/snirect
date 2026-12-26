@@ -27,8 +27,8 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.ArgumentMatchers.anyLong
-import org.mockito.Mockito.`when`
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -97,12 +97,12 @@ class SnirectVpnServiceTest {
         @Suppress("DEPRECATION")
         val packageInfo = app.packageManager.getPackageInfo(
             app.packageName,
-            PackageManager.GET_PERMISSIONS,
+            PackageManager.GET_PERMISSIONS
         )
         val requestedPermissions = packageInfo.requestedPermissions?.toSet().orEmpty()
         assertTrue(
             "Expected ${Manifest.permission.ACCESS_NETWORK_STATE} in merged manifest",
-            Manifest.permission.ACCESS_NETWORK_STATE in requestedPermissions,
+            Manifest.permission.ACCESS_NETWORK_STATE in requestedPermissions
         )
     }
 
@@ -111,7 +111,7 @@ class SnirectVpnServiceTest {
             val delayMs: Long,
             val block: () -> Unit,
             var cancelled: Boolean = false,
-            var executed: Boolean = false,
+            var executed: Boolean = false
         )
 
         val tasks = mutableListOf<ScheduledTask>()
@@ -158,7 +158,7 @@ class SnirectVpnServiceTest {
                 underlyingUpdates.add(networks?.toList())
             },
             notifyNetworkChange = { networkChangeCount++ },
-            scheduleDebounce = scheduler::schedule,
+            scheduleDebounce = scheduler::schedule
         )
 
         assertTrue(monitor.register())
@@ -189,7 +189,7 @@ class SnirectVpnServiceTest {
         assertEquals(1, scheduler.activeTasks.size)
         assertEquals(
             DefaultNetworkMonitor.DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS,
-            scheduler.activeTasks.single().delayMs,
+            scheduler.activeTasks.single().delayMs
         )
         scheduler.runActive()
         assertEquals(1, networkChangeCount)
@@ -232,7 +232,7 @@ class SnirectVpnServiceTest {
             unregisterCallback = {},
             updateUnderlyingNetworks = { networks -> underlyingUpdates.add(networks?.toList()) },
             notifyNetworkChange = { networkChangeCount++ },
-            scheduleDebounce = scheduler::schedule,
+            scheduleDebounce = scheduler::schedule
         )
 
         assertTrue(monitor.register())
@@ -277,7 +277,7 @@ class SnirectVpnServiceTest {
             unregisterCallback = {},
             updateUnderlyingNetworks = {},
             notifyNetworkChange = { networkChangeCount++ },
-            scheduleDebounce = scheduler::schedule,
+            scheduleDebounce = scheduler::schedule
         )
 
         assertTrue(monitor.register())
@@ -337,7 +337,7 @@ class SnirectVpnServiceTest {
             updateUnderlyingNetworks = {},
             notifyNetworkChange = { networkChangeCount++ },
             logWarning = { warnings.add(it) },
-            scheduleDebounce = scheduler::schedule,
+            scheduleDebounce = scheduler::schedule
         )
         assertFalse(failingRegisterMonitor.register())
         assertFalse(failingRegisterMonitor.isRegistered)
@@ -349,7 +349,7 @@ class SnirectVpnServiceTest {
             updateUnderlyingNetworks = { throw SecurityException("setUnderlyingNetworks failed") },
             notifyNetworkChange = { networkChangeCount++ },
             logWarning = { warnings.add(it) },
-            scheduleDebounce = scheduler::schedule,
+            scheduleDebounce = scheduler::schedule
         )
         assertTrue(monitor.register())
         val cb = registeredCb!!
@@ -388,7 +388,7 @@ class SnirectVpnServiceTest {
             },
             isDeviceIdleMode = { deviceIdle },
             onSleep = { sleepCount++ },
-            onWake = { wakeCount++ },
+            onWake = { wakeCount++ }
         )
 
         val idleIntent = mock(Intent::class.java).also {
@@ -481,7 +481,7 @@ class SnirectVpnServiceTest {
             isDeviceIdleMode = { true },
             onSleep = { sleepCount++ },
             onWake = { wakeCount++ },
-            logWarning = { warnings.add(it) },
+            logWarning = { warnings.add(it) }
         )
         assertFalse(failingRegisterMonitor.register())
         assertFalse(failingRegisterMonitor.isRegistered)
@@ -493,7 +493,7 @@ class SnirectVpnServiceTest {
             isDeviceIdleMode = { throw SecurityException("power service unavailable") },
             onSleep = { sleepCount++ },
             onWake = { wakeCount++ },
-            logWarning = { warnings.add(it) },
+            logWarning = { warnings.add(it) }
         )
         assertTrue(monitor.register())
         registeredReceiver!!.onReceive(null, null)
@@ -579,7 +579,7 @@ class SnirectVpnServiceTest {
         listOf(
             Intent(app, SnirectVpnService::class.java).setAction(SnirectVpnService.ACTION_START),
             Intent(app, SnirectVpnService::class.java).setAction(SnirectVpnService.ACTION_RESTART),
-            null,
+            null
         ).forEach { startIntent ->
             val controller = Robolectric.buildService(SnirectVpnService::class.java).create()
             val service = controller.get()

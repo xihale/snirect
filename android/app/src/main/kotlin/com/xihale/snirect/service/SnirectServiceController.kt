@@ -14,38 +14,35 @@ object SnirectServiceController {
 
     fun isProxyMode(mode: String?): Boolean = mode == ConfigRepository.MODE_PROXY
 
-    fun startIntent(context: Context, mode: String): Intent =
-        if (isProxyMode(mode)) {
-            Intent(context, SnirectProxyService::class.java).apply {
-                action = SnirectProxyService.ACTION_START
-            }
-        } else {
-            Intent(context, SnirectVpnService::class.java).apply {
-                action = SnirectVpnService.ACTION_START
-            }
+    fun startIntent(context: Context, mode: String): Intent = if (isProxyMode(mode)) {
+        Intent(context, SnirectProxyService::class.java).apply {
+            action = SnirectProxyService.ACTION_START
         }
+    } else {
+        Intent(context, SnirectVpnService::class.java).apply {
+            action = SnirectVpnService.ACTION_START
+        }
+    }
 
-    fun stopIntent(context: Context, mode: String): Intent =
-        if (isProxyMode(mode)) {
-            Intent(context, SnirectProxyService::class.java).apply {
-                action = SnirectProxyService.ACTION_STOP
-            }
-        } else {
-            Intent(context, SnirectVpnService::class.java).apply {
-                action = SnirectVpnService.ACTION_STOP
-            }
+    fun stopIntent(context: Context, mode: String): Intent = if (isProxyMode(mode)) {
+        Intent(context, SnirectProxyService::class.java).apply {
+            action = SnirectProxyService.ACTION_STOP
         }
+    } else {
+        Intent(context, SnirectVpnService::class.java).apply {
+            action = SnirectVpnService.ACTION_STOP
+        }
+    }
 
-    fun restartIntent(context: Context, mode: String): Intent =
-        if (isProxyMode(mode)) {
-            Intent(context, SnirectProxyService::class.java).apply {
-                action = SnirectProxyService.ACTION_RESTART
-            }
-        } else {
-            Intent(context, SnirectVpnService::class.java).apply {
-                action = SnirectVpnService.ACTION_RESTART
-            }
+    fun restartIntent(context: Context, mode: String): Intent = if (isProxyMode(mode)) {
+        Intent(context, SnirectProxyService::class.java).apply {
+            action = SnirectProxyService.ACTION_RESTART
         }
+    } else {
+        Intent(context, SnirectVpnService::class.java).apply {
+            action = SnirectVpnService.ACTION_RESTART
+        }
+    }
 
     fun startServiceForMode(context: Context, mode: String) {
         ContextCompat.startForegroundService(context, startIntent(context, mode))
@@ -63,8 +60,7 @@ object SnirectServiceController {
      * Stops whichever service is currently active (falling back to [fallbackMode]
      * if [VpnStatusManager.activeMode] is unset).
      */
-    fun resolveStopMode(fallbackMode: String): String =
-        VpnStatusManager.activeMode.value ?: fallbackMode
+    fun resolveStopMode(fallbackMode: String): String = VpnStatusManager.activeMode.value ?: fallbackMode
 
     fun stopActiveService(context: Context, fallbackMode: String = ConfigRepository.MODE_VPN) {
         stopServiceForMode(context, resolveStopMode(fallbackMode))

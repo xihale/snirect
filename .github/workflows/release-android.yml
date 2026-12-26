@@ -111,6 +111,10 @@ jobs:
       - name: Set up Android SDK and run unit tests
         uses: ./.github/actions/setup-android-sdk
 
+      - name: Check Android Kotlin formatting
+        working-directory: android
+        run: ./gradlew spotlessCheck
+
       - name: Run Android Lint
         working-directory: android
         run: ./gradlew lintDebug

@@ -35,7 +35,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test test-android test-ios test-ios-go lint lint-workflows lint-scripts lint-android lint-ios check-ios-deps core app debug release install run clean help
+        test test-android test-ios test-ios-go lint lint-workflows lint-scripts lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -57,7 +57,8 @@ help:
 	@echo ""
 	@echo "Android 指令:"
 	@echo "  make test-android    - 运行 Android Kotlin 单元测试 (./gradlew testDebugUnitTest)"
-	@echo "  make lint-android    - 运行 Android Lint 静态检查 (./gradlew lintDebug)"
+	@echo "  make lint-android    - 运行 Android Kotlin 格式检查与 Lint (./gradlew spotlessCheck lintDebug)"
+	@echo "  make format-android  - 格式化 Android Kotlin 代码 (./gradlew spotlessApply)"
 	@echo "  make core            - 编译 Go runtime AAR (当前 ARCH=$(ARCH))"
 	@echo "  make app             - 编译 Android APK (当前 BUILD_TYPE=$(BUILD_TYPE), 可选 ABI=x86_64 覆盖默认 arm64)"
 	@echo "  make debug           - 一键编译 Debug 版 (全 ABI core.aar + Debug APK)"
@@ -137,8 +138,12 @@ test-android:
 	@cd $(ANDROID_DIR) && $(GRADLE) testDebugUnitTest
 
 lint-android:
-	@echo ">>> 运行 Android Lint..."
-	@cd $(ANDROID_DIR) && $(GRADLE) lintDebug
+	@echo ">>> 运行 Android Spotless (ktlint) 与 Lint..."
+	@cd $(ANDROID_DIR) && $(GRADLE) spotlessCheck lintDebug
+
+format-android:
+	@echo ">>> 格式化 Android Kotlin 代码..."
+	@cd $(ANDROID_DIR) && $(GRADLE) spotlessApply
 
 lint-ios:
 	@if ! command -v swiftlint >/dev/null 2>&1; then \

@@ -78,10 +78,15 @@ object VpnStatusManager {
     /** Maps a ktlib engine state onto the app-wide [VpnUiState]. */
     fun onEngineState(state: EngineState) {
         when (state) {
-            EngineState.Idle -> Unit // nothing running yet; keep current app-level status
+            EngineState.Idle -> Unit
+
+            // nothing running yet; keep current app-level status
             EngineState.Starting -> onStarting()
+
             EngineState.Running -> onRunning()
+
             is EngineState.Failed -> onFailed(state.reason)
+
             is EngineState.Stopped -> {
                 // A user-initiated stop publishes Stopping first. Do not jump
                 // to Disconnected here: OnEngineStopped can fire while the
@@ -93,6 +98,7 @@ object VpnStatusManager {
                     when (current) {
                         VpnUiState.Stopping,
                         is VpnUiState.Failed -> current
+
                         else -> VpnUiState.Disconnected
                     }
                 }

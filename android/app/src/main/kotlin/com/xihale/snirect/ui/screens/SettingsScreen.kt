@@ -6,7 +6,13 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -37,8 +43,25 @@ import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.toString
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -70,17 +93,14 @@ import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.CustomRulesOverlayCodec
 import com.xihale.snirect.util.SettingsValidator
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 
 @Composable
-fun SettingsScreen(
-    navController: NavController,
-    repository: ConfigRepository
-) {
+fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -611,7 +631,8 @@ fun SettingsScreen(
                         icon = Icons.Outlined.Schedule,
                         title = stringResource(R.string.about_check_frequency),
                         options = listOf(
-                            ConfigRepository.UPDATE_INTERVAL_EVERY_LAUNCH to stringResource(R.string.option_freq_every_launch),
+                            ConfigRepository.UPDATE_INTERVAL_EVERY_LAUNCH to
+                                stringResource(R.string.option_freq_every_launch),
                             ConfigRepository.UPDATE_INTERVAL_DAILY to stringResource(R.string.option_freq_daily),
                             ConfigRepository.UPDATE_INTERVAL_WEEKLY to stringResource(R.string.option_freq_weekly)
                         ),
@@ -904,7 +925,7 @@ fun SettingsScreen(
                         val payload = importPayload
                         val options = BackupImportOptions(
                             importGeneralSettings = importGeneralChecked && preview.hasGeneralSettings,
-                            importAppFilterLists = importFiltersChecked && preview.hasAppFilterLists,
+                            importAppFilterLists = importFiltersChecked && preview.hasAppFilterLists
                         )
                         pendingImportPreview = null
                         pendingImportJson = null
@@ -917,7 +938,7 @@ fun SettingsScreen(
                                     runCatching {
                                         SnirectClient.from(context).reloadRules(
                                             customRulesJson = restoredRulesJson,
-                                            excludeDomains = restoredExcludes,
+                                            excludeDomains = restoredExcludes
                                         )
                                     }.onFailure { e ->
                                         AppLogger.w("hot-reload after backup import skipped: ${e.message}")

@@ -227,9 +227,8 @@ class InstalledAppsCacheTest {
         assertNull(resolved["com.example.uninstalled"])
     }
 
-    private fun appInfo(pkg: String, system: Boolean): ApplicationInfo =
-        ApplicationInfo().apply {
-            packageName = pkg
-            flags = if (system) ApplicationInfo.FLAG_SYSTEM else 0
-        }
+    private fun appInfo(pkg: String, system: Boolean): ApplicationInfo = ApplicationInfo().apply {
+        packageName = pkg
+        flags = if (system) ApplicationInfo.FLAG_SYSTEM else 0
+    }
 }
