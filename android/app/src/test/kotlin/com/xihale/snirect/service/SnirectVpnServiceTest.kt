@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.PowerManager
@@ -92,12 +93,57 @@ class SnirectVpnServiceTest {
     }
 
     @Test
+    fun mergedManifest_declaresAccessNetworkStatePermission() {
+        @Suppress("DEPRECATION")
+        val packageInfo = app.packageManager.getPackageInfo(
+            app.packageName,
+            PackageManager.GET_PERMISSIONS
+        )
+        val requestedPermissions = packageInfo.requestedPermissions?.toSet().orEmpty()
+        assertTrue(
+            "Expected ${Manifest.permission.ACCESS_NETWORK_STATE} in merged manifest",
+            Manifest.permission.ACCESS_NETWORK_STATE in requestedPermissions
+        )
+    }
+
+    private class FakeDebounceScheduler {
+        data class ScheduledTask(
+            val delayMs: Long,
+            val block: () -> Unit,
+            var cancelled: Boolean = false,
+            var executed: Boolean = false
+        )
+
+        val tasks = mutableListOf<ScheduledTask>()
+
+        val activeTasks: List<ScheduledTask>
+            get() = tasks.filter { !it.cancelled && !it.executed }
+
+        fun schedule(delayMs: Long, block: () -> Unit): () -> Unit {
+            val task = ScheduledTask(delayMs, block)
+            tasks.add(task)
+            return { task.cancelled = true }
+        }
+
+        fun runActive() {
+            val toRun = activeTasks.toList()
+            for (task in toRun) {
+                if (!task.cancelled && !task.executed) {
+                    task.executed = true
+                    task.block()
+                }
+            }
+        }
+    }
+
+    @Test
     fun defaultNetworkMonitor_registersHandlesChangesAndUnregisters() {
         var registeredCb: ConnectivityManager.NetworkCallback? = null
         var registerCount = 0
         var unregisterCount = 0
         val underlyingUpdates = mutableListOf<List<Network>?>()
         var networkChangeCount = 0
+        val scheduler = FakeDebounceScheduler()
 
         val monitor = DefaultNetworkMonitor(
             registerCallback = { cb ->
@@ -111,7 +157,8 @@ class SnirectVpnServiceTest {
             updateUnderlyingNetworks = { networks ->
                 underlyingUpdates.add(networks?.toList())
             },
-            notifyNetworkChange = { networkChangeCount++ }
+            notifyNetworkChange = { networkChangeCount++ },
+            scheduleDebounce = scheduler::schedule
         )
 
         assertTrue(monitor.register())
@@ -120,31 +167,45 @@ class SnirectVpnServiceTest {
         assertTrue(monitor.register())
         assertEquals(1, registerCount)
 
+        val cb = registeredCb!!
         val wifi = mock(Network::class.java)
         val cellular = mock(Network::class.java)
 
-        // Initial network available updates underlying networks and notifies core.
-        registeredCb!!.onAvailable(wifi)
+        // Initial network available updates underlying networks without flushing sockets.
+        cb.onAvailable(wifi)
         assertEquals(listOf(wifi), underlyingUpdates.last())
-        assertEquals(1, networkChangeCount)
+        assertEquals(0, networkChangeCount)
+        assertTrue(scheduler.tasks.isEmpty())
 
-        // Duplicate onAvailable for same network does not re-trigger onNetworkChange.
-        registeredCb.onAvailable(wifi)
-        assertEquals(1, networkChangeCount)
+        // Duplicate onAvailable for same network does not trigger onNetworkChange.
+        cb.onAvailable(wifi)
+        assertEquals(0, networkChangeCount)
+        assertTrue(scheduler.tasks.isEmpty())
 
-        // Handover to cellular updates underlying networks and notifies core.
-        registeredCb.onAvailable(cellular)
+        // Handover to cellular updates underlying networks and schedules debounced notify.
+        cb.onAvailable(cellular)
         assertEquals(listOf(cellular), underlyingUpdates.last())
-        assertEquals(2, networkChangeCount)
+        assertEquals(0, networkChangeCount)
+        assertEquals(1, scheduler.activeTasks.size)
+        assertEquals(
+            DefaultNetworkMonitor.DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS,
+            scheduler.activeTasks.single().delayMs
+        )
+        scheduler.runActive()
+        assertEquals(1, networkChangeCount)
 
         // Losing the old wifi network (no longer active) is ignored.
-        registeredCb.onLost(wifi)
-        assertEquals(2, networkChangeCount)
+        cb.onLost(wifi)
+        assertEquals(1, networkChangeCount)
+        assertTrue(scheduler.activeTasks.isEmpty())
 
-        // Losing the active cellular network clears underlying networks and notifies core.
-        registeredCb.onLost(cellular)
+        // Losing the active cellular network clears underlying networks and schedules notify.
+        cb.onLost(cellular)
         assertNull(underlyingUpdates.last())
-        assertEquals(3, networkChangeCount)
+        assertEquals(1, networkChangeCount)
+        assertEquals(1, scheduler.activeTasks.size)
+        scheduler.runActive()
+        assertEquals(2, networkChangeCount)
 
         // Unregister cleans up once and is idempotent.
         monitor.unregister()
@@ -154,8 +215,113 @@ class SnirectVpnServiceTest {
         assertEquals(1, unregisterCount)
 
         // Late callback after unregister is ignored.
-        registeredCb.onAvailable(wifi)
-        assertEquals(3, networkChangeCount)
+        cb.onAvailable(wifi)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(2, networkChangeCount)
+    }
+
+    @Test
+    fun defaultNetworkMonitor_debouncesRapidHandoverEvents() {
+        var registeredCb: ConnectivityManager.NetworkCallback? = null
+        val underlyingUpdates = mutableListOf<List<Network>?>()
+        var networkChangeCount = 0
+        val scheduler = FakeDebounceScheduler()
+
+        val monitor = DefaultNetworkMonitor(
+            registerCallback = { cb -> registeredCb = cb },
+            unregisterCallback = {},
+            updateUnderlyingNetworks = { networks -> underlyingUpdates.add(networks?.toList()) },
+            notifyNetworkChange = { networkChangeCount++ },
+            scheduleDebounce = scheduler::schedule
+        )
+
+        assertTrue(monitor.register())
+        val cb = registeredCb!!
+        val wifi = mock(Network::class.java)
+        val cellular = mock(Network::class.java)
+
+        // Initial callback is suppressed.
+        cb.onAvailable(wifi)
+        assertEquals(0, networkChangeCount)
+        assertTrue(scheduler.tasks.isEmpty())
+
+        // Rapid break-before-make handover (onLost -> onAvailable) coalesces into one flush.
+        cb.onLost(wifi)
+        assertNull(underlyingUpdates.last())
+        assertEquals(1, scheduler.activeTasks.size)
+
+        cb.onAvailable(cellular)
+        assertEquals(listOf(cellular), underlyingUpdates.last())
+        assertEquals(2, scheduler.tasks.size)
+        assertTrue(scheduler.tasks[0].cancelled)
+        assertEquals(1, scheduler.activeTasks.size)
+        assertEquals(0, networkChangeCount)
+
+        // Even if the superseded timer fires late, it must be ignored.
+        scheduler.tasks[0].block()
+        assertEquals(0, networkChangeCount)
+
+        // Only the latest debounced timer triggers notifyNetworkChange once.
+        scheduler.runActive()
+        assertEquals(1, networkChangeCount)
+    }
+
+    @Test
+    fun defaultNetworkMonitor_cancelsPendingFlushOnWakeAndUnregister() {
+        var registeredCb: ConnectivityManager.NetworkCallback? = null
+        var networkChangeCount = 0
+        val scheduler = FakeDebounceScheduler()
+
+        val monitor = DefaultNetworkMonitor(
+            registerCallback = { cb -> registeredCb = cb },
+            unregisterCallback = {},
+            updateUnderlyingNetworks = {},
+            notifyNetworkChange = { networkChangeCount++ },
+            scheduleDebounce = scheduler::schedule
+        )
+
+        assertTrue(monitor.register())
+        val firstCb = registeredCb!!
+        val wifi = mock(Network::class.java)
+        val cellular = mock(Network::class.java)
+
+        firstCb.onAvailable(wifi)
+        firstCb.onAvailable(cellular)
+        assertEquals(1, scheduler.activeTasks.size)
+
+        // Doze wake coalescing cancels pending debounced network change.
+        val wakeCancelledTask = scheduler.activeTasks.single()
+        monitor.cancelPendingNetworkChange()
+        assertTrue(wakeCancelledTask.cancelled)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        // Late execution of cancelled task must not notify.
+        wakeCancelledTask.block()
+        assertEquals(0, networkChangeCount)
+
+        // Subsequent network change schedules and fires normally.
+        firstCb.onAvailable(wifi)
+        assertEquals(1, scheduler.activeTasks.size)
+        scheduler.runActive()
+        assertEquals(1, networkChangeCount)
+
+        // Pending timer is cancelled on unregister().
+        firstCb.onLost(wifi)
+        val unregisterCancelledTask = scheduler.activeTasks.single()
+        monitor.unregister()
+        assertTrue(unregisterCancelledTask.cancelled)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        // Late execution after unregister must not notify.
+        unregisterCancelledTask.block()
+        assertEquals(1, networkChangeCount)
+
+        // Re-registration resets initial-callback suppression and ignores stale callback.
+        assertTrue(monitor.register())
+        val secondCb = checkNotNull(registeredCb)
+        firstCb.onAvailable(cellular)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        secondCb.onAvailable(wifi)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(1, networkChangeCount)
     }
 
     @Test
@@ -163,13 +329,15 @@ class SnirectVpnServiceTest {
         val warnings = mutableListOf<String>()
         var registeredCb: ConnectivityManager.NetworkCallback? = null
         var networkChangeCount = 0
+        val scheduler = FakeDebounceScheduler()
 
         val failingRegisterMonitor = DefaultNetworkMonitor(
             registerCallback = { throw SecurityException("denied") },
             unregisterCallback = {},
             updateUnderlyingNetworks = {},
             notifyNetworkChange = { networkChangeCount++ },
-            logWarning = { warnings.add(it) }
+            logWarning = { warnings.add(it) },
+            scheduleDebounce = scheduler::schedule
         )
         assertFalse(failingRegisterMonitor.register())
         assertFalse(failingRegisterMonitor.isRegistered)
@@ -180,16 +348,24 @@ class SnirectVpnServiceTest {
             unregisterCallback = { throw IllegalArgumentException("already unregistered") },
             updateUnderlyingNetworks = { throw SecurityException("setUnderlyingNetworks failed") },
             notifyNetworkChange = { networkChangeCount++ },
-            logWarning = { warnings.add(it) }
+            logWarning = { warnings.add(it) },
+            scheduleDebounce = scheduler::schedule
         )
         assertTrue(monitor.register())
-        val net = mock(Network::class.java)
-        registeredCb!!.onAvailable(net)
-        // Even if setUnderlyingNetworks throws, onNetworkChange still runs and warning is logged.
+        val cb = registeredCb!!
+        val net1 = mock(Network::class.java)
+        val net2 = mock(Network::class.java)
+        // Initial onAvailable still guards setUnderlyingNetworks failure without notifying.
+        cb.onAvailable(net1)
+        assertEquals(0, networkChangeCount)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        // Subsequent handover still schedules onNetworkChange even if setUnderlyingNetworks throws.
+        cb.onAvailable(net2)
+        scheduler.runActive()
         assertEquals(1, networkChangeCount)
         monitor.unregister()
         assertFalse(monitor.isRegistered)
-        assertTrue(warnings.size >= 3)
+        assertTrue(warnings.size >= 4)
     }
 
     @Test

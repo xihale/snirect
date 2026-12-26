@@ -34,6 +34,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -147,7 +148,15 @@ class SnirectVpnService :
                     }
                 }
             },
-            logWarning = { msg -> AppLogger.w(msg) }
+            logWarning = { msg -> AppLogger.w(msg) },
+            scheduleDebounce = { delayMs, block ->
+                val job = serviceScope.launch {
+                    delay(delayMs)
+                    block()
+                }
+                val cancel: () -> Unit = { job.cancel() }
+                cancel
+            }
         )
     }
 
@@ -179,6 +188,7 @@ class SnirectVpnService :
                 }
             },
             onWake = {
+                defaultNetworkMonitor.cancelPendingNetworkChange()
                 if (!isDestroyed && isRunning) {
                     serviceScope.launch {
                         runCatching {
@@ -414,7 +424,11 @@ class SnirectVpnService :
                 if (outcome is EngineState.Running) {
                     AppLogger.i("VPN Setup Complete: engine running")
                     isRunning = true
-                    defaultNetworkMonitor.register()
+                    if (!defaultNetworkMonitor.register()) {
+                        AppLogger.e(
+                            "VPN: Default network monitoring unavailable; network handovers will not trigger socket resets"
+                        )
+                    }
                     deviceIdleMonitor.register()
                 } else {
                     throw IllegalStateException("engine startup did not complete: $outcome")
@@ -946,11 +960,25 @@ internal class DefaultNetworkMonitor(
     private val unregisterCallback: (ConnectivityManager.NetworkCallback) -> Unit,
     private val updateUnderlyingNetworks: (Array<Network>?) -> Unit,
     private val notifyNetworkChange: () -> Unit,
-    private val logWarning: (String) -> Unit = {}
+    private val logWarning: (String) -> Unit = {},
+    private val debounceMs: Long = DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS,
+    private val scheduleDebounce: (Long, () -> Unit) -> () -> Unit = { _, block ->
+        block()
+        val noop: () -> Unit = {}
+        noop
+    }
 ) {
+    companion object {
+        /** Aligned with `defaultNetworkDebounce` in `internal/cli/lifecycle_watch.go`. */
+        internal const val DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS = 300L
+    }
+
     private val lock = Any()
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var activeNetwork: Network? = null
+    private var hasReceivedInitialAvailable: Boolean = false
+    private var pendingNotificationCancel: (() -> Unit)? = null
+    private var pendingNotificationGeneration: Long = 0L
 
     val isRegistered: Boolean
         get() = synchronized(lock) { callback != null }
@@ -960,16 +988,18 @@ internal class DefaultNetworkMonitor(
             if (callback != null) return true
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    handleNetworkAvailable(network)
+                    handleNetworkAvailable(this, network)
                 }
 
                 override fun onLost(network: Network) {
-                    handleNetworkLost(network)
+                    handleNetworkLost(this, network)
                 }
             }
             return try {
                 registerCallback(cb)
                 callback = cb
+                activeNetwork = null
+                hasReceivedInitialAvailable = false
                 true
             } catch (t: Throwable) {
                 logWarning("VPN: Failed to register default network callback: ${t.message}")
@@ -978,13 +1008,29 @@ internal class DefaultNetworkMonitor(
         }
     }
 
-    fun unregister() {
-        val cb = synchronized(lock) {
-            val current = callback ?: return
-            callback = null
-            activeNetwork = null
+    fun cancelPendingNetworkChange() {
+        val cancel = synchronized(lock) {
+            pendingNotificationGeneration++
+            val current = pendingNotificationCancel
+            pendingNotificationCancel = null
             current
         }
+        cancel?.invoke()
+    }
+
+    fun unregister() {
+        val (cb, cancel) = synchronized(lock) {
+            pendingNotificationGeneration++
+            val pendingCancel = pendingNotificationCancel
+            pendingNotificationCancel = null
+            val current = callback
+            callback = null
+            activeNetwork = null
+            hasReceivedInitialAvailable = false
+            current to pendingCancel
+        }
+        cancel?.invoke()
+        if (cb == null) return
         try {
             unregisterCallback(cb)
         } catch (t: Throwable) {
@@ -992,29 +1038,83 @@ internal class DefaultNetworkMonitor(
         }
     }
 
-    private fun handleNetworkAvailable(network: Network) {
-        val changed = synchronized(lock) {
-            if (callback == null) return
+    private fun handleNetworkAvailable(source: ConnectivityManager.NetworkCallback, network: Network) {
+        val shouldNotify = synchronized(lock) {
+            if (callback !== source) return
             val prev = activeNetwork
             activeNetwork = network
-            prev != network
+            if (!hasReceivedInitialAvailable) {
+                hasReceivedInitialAvailable = true
+                false
+            } else {
+                prev != network
+            }
         }
         safeSetUnderlyingNetworks(arrayOf(network))
-        if (changed) {
-            notifyNetworkChange()
+        if (shouldNotify) {
+            scheduleNetworkChangeNotification()
         }
     }
 
-    private fun handleNetworkLost(network: Network) {
+    private fun handleNetworkLost(source: ConnectivityManager.NetworkCallback, network: Network) {
         val lostActive = synchronized(lock) {
-            if (callback == null) return
+            if (callback !== source) return
             if (activeNetwork != network) return
             activeNetwork = null
             true
         }
         if (lostActive) {
             safeSetUnderlyingNetworks(null)
-            notifyNetworkChange()
+            scheduleNetworkChangeNotification()
+        }
+    }
+
+    private fun scheduleNetworkChangeNotification() {
+        if (debounceMs <= 0L) {
+            val shouldNotify = synchronized(lock) { callback != null }
+            if (shouldNotify) {
+                notifyNetworkChange()
+            }
+            return
+        }
+        val (previousCancel, generation) = synchronized(lock) {
+            if (callback == null) return
+            val prev = pendingNotificationCancel
+            pendingNotificationCancel = null
+            pendingNotificationGeneration++
+            prev to pendingNotificationGeneration
+        }
+        previousCancel?.invoke()
+
+        val cancel = try {
+            scheduleDebounce(debounceMs) {
+                val shouldFire = synchronized(lock) {
+                    if (callback == null || pendingNotificationGeneration != generation) {
+                        false
+                    } else {
+                        pendingNotificationCancel = null
+                        true
+                    }
+                }
+                if (shouldFire) {
+                    notifyNetworkChange()
+                }
+            }
+        } catch (t: Throwable) {
+            logWarning("VPN: Failed to schedule network change notification: ${t.message}")
+            return
+        }
+
+        val cancelImmediately = synchronized(lock) {
+            if (callback == null || pendingNotificationGeneration != generation) {
+                true
+            } else {
+                pendingNotificationCancel = cancel
+                false
+            }
+        }
+        if (cancelImmediately) {
+            cancel()
         }
     }
 

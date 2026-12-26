@@ -12,8 +12,13 @@ on:
         required: false
         type: string
         default: ""
+      verify-cli-artifacts:
+        description: Whether to verify all 6 expected CLI binaries and checksums.txt before publishing
+        required: false
+        type: boolean
+        default: false
       verify-android-artifacts:
-        description: Whether to verify expected signed Android APKs and reject unsigned APKs before publishing
+        description: Whether to verify expected signed Android APKs, reject unsigned APKs, and validate checksums.txt before publishing
         required: false
         type: boolean
         default: false
@@ -32,6 +37,7 @@ jobs:
   publish:
     name: Publish Release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
@@ -43,18 +49,53 @@ jobs:
           name: ${{ inputs.artifact-name }}
           path: dist
 
+      - name: Verify CLI release artifacts before publish
+        if: inputs.verify-cli-artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_bins=(
+            "snirect-darwin-amd64"
+            "snirect-darwin-arm64"
+            "snirect-linux-amd64"
+            "snirect-linux-arm64"
+            "snirect-windows-amd64.exe"
+            "snirect-windows-arm64.exe"
+          )
+          for f in "${expected_bins[@]}" "checksums.txt"; do
+            if [ ! -s "dist/${f}" ]; then
+              echo "::error::Required release artifact missing or empty: dist/${f}" >&2
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            if ! sha256sum -c checksums.txt; then
+              echo "::error::CLI artifact checksum verification failed" >&2
+              exit 1
+            fi
+            expected="$(printf '%s\n' "${expected_bins[@]}" | LC_ALL=C sort)"
+            listed="$(awk '{f=$2; sub(/^\*/, "", f); print f}' checksums.txt | LC_ALL=C sort)"
+            if [ "$listed" != "$expected" ]; then
+              echo "::error::checksums.txt must list exactly the 6 expected CLI binaries" >&2
+              cat checksums.txt >&2
+              exit 1
+            fi
+          )
+
       - name: Verify release artifacts before publish
         if: inputs.verify-android-artifacts
         shell: bash
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#android-}"
-          for f in \
-            "dist/snirect-android-arm64-${version}.apk" \
-            "dist/snirect-android-x86_64-${version}.apk" \
-            "dist/checksums.txt"; do
-            if [ ! -s "$f" ]; then
-              echo "::error::Required release artifact missing or empty: ${f}" >&2
+          expected_apks=(
+            "snirect-android-arm64-${version}.apk"
+            "snirect-android-x86_64-${version}.apk"
+          )
+          for f in "${expected_apks[@]}" "checksums.txt"; do
+            if [ ! -s "dist/${f}" ]; then
+              echo "::error::Required release artifact missing or empty: dist/${f}" >&2
               exit 1
             fi
           done
@@ -62,6 +103,20 @@ jobs:
             echo "::error::Refusing to publish unsigned APK artifacts." >&2
             exit 1
           fi
+          (
+            cd dist
+            if ! sha256sum -c checksums.txt; then
+              echo "::error::Android artifact checksum verification failed" >&2
+              exit 1
+            fi
+            expected="$(printf '%s\n' "${expected_apks[@]}" | LC_ALL=C sort)"
+            listed="$(awk '{f=$2; sub(/^\*/, "", f); print f}' checksums.txt | LC_ALL=C sort)"
+            if [ "$listed" != "$expected" ]; then
+              echo "::error::checksums.txt must list only ${expected_apks[0]} and ${expected_apks[1]}" >&2
+              cat checksums.txt >&2
+              exit 1
+            fi
+          )
 
       - name: Verify iOS release artifacts before publish
         if: inputs.verify-ios-artifacts

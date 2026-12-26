@@ -107,6 +107,10 @@ type ProxyServer struct {
 	dialEpochCtx    context.Context
 	dialEpochCancel context.CancelFunc
 
+	quiesceEpochMu     sync.Mutex
+	quiesceEpochCtx    context.Context
+	quiesceEpochCancel context.CancelFunc
+
 	mu            sync.Mutex
 	shuttingDown  bool
 	hijackedConns map[net.Conn]struct{}
@@ -288,13 +292,49 @@ func (s *ProxyServer) withDialEpoch(ctx context.Context) (context.Context, conte
 	}
 }
 
-// OnSleep cancels in-flight outbound dials, closes active hijacked connections,
-// and quiesces idle DNS pools without closing the local proxy listener.
+func (s *ProxyServer) quiesceEpochContext() context.Context {
+	base := s.serverContext()
+	s.quiesceEpochMu.Lock()
+	defer s.quiesceEpochMu.Unlock()
+	if s.quiesceEpochCtx == nil {
+		s.quiesceEpochCtx, s.quiesceEpochCancel = context.WithCancel(base)
+	}
+	return s.quiesceEpochCtx
+}
+
+func (s *ProxyServer) resetQuiesceEpoch() {
+	base := s.serverContext()
+	s.quiesceEpochMu.Lock()
+	prevCancel := s.quiesceEpochCancel
+	s.quiesceEpochCtx, s.quiesceEpochCancel = context.WithCancel(base)
+	s.quiesceEpochMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
+func (s *ProxyServer) withQuiesceEpoch(ctx context.Context) (context.Context, context.CancelFunc) {
+	epochCtx := s.quiesceEpochContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	quiesceCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(epochCtx, cancel)
+	return quiesceCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// OnSleep cancels in-flight outbound dials, cancels active quiesce-scoped
+// tunnel contexts, closes active hijacked connections, and quiesces idle DNS
+// pools without closing the local proxy listener.
 func (s *ProxyServer) OnSleep() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.resetQuiesceEpoch()
 	s.closeHijackedConns()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
@@ -303,14 +343,15 @@ func (s *ProxyServer) OnSleep() {
 	}
 }
 
-// OnWake resets in-flight outbound dials, closes active hijacked connections,
-// drains idle DNS pools, and flushes stale DNS cache entries without closing
-// the local proxy listener.
+// OnWake resets in-flight outbound dials, cancels active quiesce-scoped tunnel
+// contexts, closes active hijacked connections, drains idle DNS pools, and
+// flushes stale DNS cache entries without closing the local proxy listener.
 func (s *ProxyServer) OnWake() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.resetQuiesceEpoch()
 	s.closeHijackedConns()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
@@ -322,14 +363,16 @@ func (s *ProxyServer) OnWake() {
 	}
 }
 
-// OnNetworkChange resets in-flight outbound dials, closes active hijacked
-// connections, drains idle DNS pools, and flushes stale DNS cache entries
-// without closing the local proxy listener.
+// OnNetworkChange resets in-flight outbound dials, cancels active
+// quiesce-scoped tunnel contexts, closes active hijacked connections, drains
+// idle DNS pools, and flushes stale DNS cache entries without closing the
+// local proxy listener.
 func (s *ProxyServer) OnNetworkChange() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.resetQuiesceEpoch()
 	s.closeHijackedConns()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
@@ -776,6 +819,8 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
+	quiesceCtx, cancelQuiesce := s.withQuiesceEpoch(r.Context())
+	defer cancelQuiesce()
 	if !s.trackHijackedConn(rawClientConn) {
 		rawClientConn.Close()
 		return
@@ -798,7 +843,7 @@ func (s *ProxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 		src = r.Header.Get("X-Snirect-Src")
 	}
 
-	s.handleConn(r.Context(), clientConn, host, port, r.RemoteAddr, uid, src)
+	s.handleConn(quiesceCtx, clientConn, host, port, r.RemoteAddr, uid, src)
 }
 
 // HandleTransparentConn handles an in-process raw TCP connection (such as a
@@ -824,6 +869,8 @@ func (s *ProxyServer) HandleTransparentConn(clientConn net.Conn, dstHost, dstPor
 		}
 	}
 
+	quiesceCtx, cancelQuiesce := s.withQuiesceEpoch(ctx)
+	defer cancelQuiesce()
 	if !s.trackHijackedConn(clientConn) {
 		_ = clientConn.Close()
 		return
@@ -838,13 +885,17 @@ func (s *ProxyServer) HandleTransparentConn(clientConn net.Conn, dstHost, dstPor
 		clientAddr = clientConn.RemoteAddr().String()
 	}
 
-	s.handleConn(ctx, clientConn, dstHost, dstPort, clientAddr, uid, src)
+	s.handleConn(quiesceCtx, clientConn, dstHost, dstPort, clientAddr, uid, src)
 }
 
 // handleConn runs the shared post-hijack SNI peeking, MITM/ALPN, site-hook,
 // and direct-tunnel pipeline for both HTTP CONNECT and in-process transparent
 // connections. It always closes clientConn before returning.
 func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host, port, clientAddr string, uid int, src string) {
+	if ctx.Err() != nil {
+		clientConn.Close()
+		return
+	}
 	s.activeConns.Add(1)
 	defer s.activeConns.Add(-1)
 

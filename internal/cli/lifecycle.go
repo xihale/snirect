@@ -180,7 +180,9 @@ func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
 		cachePath := resolveRulePath(appDir, cfg.Rules.CacheFile, defaultUpstreamCacheFile)
 		seedRules, _ := loadActiveRules(cfg, appDir)
 		syncCtx, syncCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		res, syncErr := newRuleSyncClientFn(seedRules).SyncToFile(syncCtx, cfg.Rules.UpstreamURLs, cachePath, false)
+		client := newRuleSyncClientFn(seedRules)
+		defer client.CloseIdleConnections()
+		res, syncErr := client.SyncToFile(syncCtx, cfg.Rules.UpstreamURLs, cachePath, false)
 		syncCancel()
 		if syncErr != nil {
 			logger.Control().Warn("startup upstream rule sync failed; continuing with local rules", "error", syncErr)
