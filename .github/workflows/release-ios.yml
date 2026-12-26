@@ -21,6 +21,18 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
+      - name: Validate release tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'ios-v0.1.0-beta.1' }}
+        run: |
+          set -euo pipefail
+          TAG_REGEX='^(ios-)?v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ ! "$TAG" =~ $TAG_REGEX ]]; then
+            echo "::error::Invalid release tag '${TAG}' (expected format like ios-v0.1.0-beta.1 or v1.2.3)" >&2
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

@@ -204,6 +204,7 @@ func SyncUpstreamRules(ctx context.Context, in SyncUpstreamRulesInput) (update.R
 		newClient = update.NewRuleSyncClient
 	}
 	client := newClient(in.ActiveRules, in.Dialer)
+	defer client.CloseIdleConnections()
 	return client.SyncToFile(ctx, urls, UpstreamCachePath(in.DataDir), false)
 }
 

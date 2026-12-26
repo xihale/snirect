@@ -286,6 +286,7 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 	defer cancel()
 
 	client := newRuleSyncClientFn(activeRules)
+	defer client.CloseIdleConnections()
 	client.Progress = out
 	res, err := client.SyncToFile(ctx, cfg.Rules.UpstreamURLs, cachePath, rulesUpdateCheck)
 	if err != nil {

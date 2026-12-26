@@ -132,7 +132,7 @@ pre-commit run --all-files
   - Runs on `macos-15` with read-only permissions on `build` (`contents: read`): executes `make test-ios-go` (Go race tests across all repository packages linked into `./ios/core`), `make check-ios-deps`, SHA-256-verified SwiftLint (`0.65.1`) via `make lint-ios`, and `make test-ios` before installing `xtool` and packaging the unsigned `arm64` IPA via `./scripts/package_ios_ipa.sh`, then publishes via `.github/workflows/reusable-publish-release.yml`.
 - **Shared workflow building blocks**:
   - `.github/actions/setup-android-sdk/action.yml`: composite action shared by `ci.yml` and `release-android.yml` to configure Temurin JDK 17, Gradle, Android SDK licenses (exporting `ANDROID_HOME` and `sdkmanager`), and optionally run `./gradlew testDebugUnitTest`.
-  - `.github/workflows/reusable-publish-release.yml`: reusable `workflow_call` workflow shared by `release-cli.yml`, `release-android.yml`, and `release-ios.yml` to download build artifacts, attest build provenance (`actions/attest-build-provenance`), and publish GitHub Releases with unified `-alpha`/`-beta`/`-rc` prerelease matching.
+  - `.github/workflows/reusable-publish-release.yml`: reusable `workflow_call` workflow shared by `release-cli.yml`, `release-android.yml`, and `release-ios.yml` to download build artifacts, verify expected release files and `checksums.txt` SHA256 digests/manifest membership (`verify-cli-artifacts`, `verify-android-artifacts`, `verify-ios-artifacts`), attest build provenance (`actions/attest-build-provenance`), and publish GitHub Releases with unified `-alpha`/`-beta`/`-rc` prerelease matching.
 
 ## Guardrails
 

@@ -5,10 +5,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
 import com.xihale.snirect.data.model.LogLevel
@@ -44,6 +49,9 @@ class SnirectProxyService :
         const val ACTION_STOP = "com.xihale.snirect.PROXY_STOP"
         const val ACTION_RESTART = "com.xihale.snirect.PROXY_RESTART"
 
+        internal var clientProvider: (Context) -> SnirectClient = { SnirectClient.from(it) }
+        internal var setupProxyOverride: (suspend () -> String)? = null
+
         private const val CHANNEL_ID = "snirect_proxy_channel"
         private const val NOTIFICATION_ID = 2001
         private const val PENDING_INTENT_OPEN_APP = 100
@@ -51,7 +59,10 @@ class SnirectProxyService :
         private const val STARTUP_TIMEOUT_MS = 15_000L
     }
 
+    @Volatile
     private var isRunning = false
+
+    @Volatile
     private var isDestroyed = false
     private var teardownJob: Job? = null
     private var startJob: Job? = null
@@ -65,11 +76,87 @@ class SnirectProxyService :
     private lateinit var repository: ConfigRepository
     private lateinit var snirectClient: SnirectClient
 
+    private val connectivityManager: ConnectivityManager? by lazy {
+        applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
+
+    private val powerManager: PowerManager? by lazy {
+        applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    }
+
+    internal val defaultNetworkMonitor by lazy {
+        DefaultNetworkMonitor(
+            registerCallback = { cb ->
+                val cm = connectivityManager
+                    ?: throw IllegalStateException("ConnectivityManager unavailable")
+                cm.registerDefaultNetworkCallback(cb)
+            },
+            unregisterCallback = { cb ->
+                connectivityManager?.unregisterNetworkCallback(cb)
+            },
+            updateUnderlyingNetworks = {},
+            notifyNetworkChange = {
+                if (!isDestroyed && isRunning) {
+                    serviceScope.launch {
+                        runCatching {
+                            snirectClient.onNetworkChange()
+                        }.onFailure { e ->
+                            AppLogger.w("Proxy: onNetworkChange failed: ${e.message}")
+                        }
+                    }
+                }
+            },
+            logWarning = { msg -> AppLogger.w(msg) }
+        )
+    }
+
+    internal val deviceIdleMonitor by lazy {
+        DeviceIdleMonitor(
+            registerReceiver = { receiver ->
+                ContextCompat.registerReceiver(
+                    this,
+                    receiver,
+                    IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+            },
+            unregisterReceiver = { receiver ->
+                unregisterReceiver(receiver)
+            },
+            isDeviceIdleMode = {
+                powerManager?.isDeviceIdleMode == true
+            },
+            onSleep = {
+                if (!isDestroyed && isRunning) {
+                    serviceScope.launch {
+                        runCatching {
+                            snirectClient.onSleep()
+                        }.onFailure { e ->
+                            AppLogger.w("Proxy: onSleep failed: ${e.message}")
+                        }
+                    }
+                }
+            },
+            onWake = {
+                if (!isDestroyed && isRunning) {
+                    serviceScope.launch {
+                        runCatching {
+                            snirectClient.onWake()
+                        }.onFailure { e ->
+                            AppLogger.w("Proxy: onWake failed: ${e.message}")
+                        }
+                    }
+                }
+            },
+            logWarning = { msg -> AppLogger.w(msg) }
+        )
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        snirectClient = SnirectClient.from(this)
+        snirectClient = clientProvider(this)
         repository = ConfigRepository(this)
         VpnStatusManager.attach(snirectClient)
         AppLogger.init(this)
@@ -79,6 +166,8 @@ class SnirectProxyService :
 
     override fun onDestroy() {
         isDestroyed = true
+        defaultNetworkMonitor.unregister()
+        deviceIdleMonitor.unregister()
         val engineAlive = snirectClient.engineState.value.let {
             it is EngineState.Starting || it is EngineState.Running
         }
@@ -172,11 +261,18 @@ class SnirectProxyService :
         startJob?.cancel()
         startJob = serviceScope.launch {
             try {
-                val endpoint = setupProxy()
+                val override = setupProxyOverride
+                val endpoint = if (override != null) {
+                    override()
+                } else {
+                    setupProxy()
+                }
                 val outcome = snirectClient.awaitStartup(STARTUP_TIMEOUT_MS)
                 if (outcome is EngineState.Running) {
                     AppLogger.i("Proxy Setup Complete: listening on $endpoint")
                     isRunning = true
+                    defaultNetworkMonitor.register()
+                    deviceIdleMonitor.register()
                     updateNotification(getString(R.string.proxy_notification_listening, endpoint))
                 } else {
                     throw IllegalStateException("proxy engine startup did not complete: $outcome")
@@ -265,6 +361,8 @@ class SnirectProxyService :
 
     private suspend fun runTeardown(callStopEngine: Boolean) {
         isRunning = false
+        defaultNetworkMonitor.unregister()
+        deviceIdleMonitor.unregister()
         startJob?.cancel()
         startJob = null
         if (callStopEngine) {

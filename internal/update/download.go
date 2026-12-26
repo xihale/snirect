@@ -61,7 +61,7 @@ func (c *Client) Download(ctx context.Context, info *Info, dest string) error {
 			return err
 		}
 		c.progressf("\n  retry %d/%d after: %v\n", attempt, downloadAttempts-1, err)
-		c.closeIdle()
+		c.CloseIdleConnections()
 	}
 }
 
@@ -201,17 +201,6 @@ func (c *Client) progressf(format string, args ...any) {
 		return
 	}
 	fmt.Fprintf(c.Progress, format, args...)
-}
-
-// closeIdle drops pooled connections so a retry redials instead of reusing the
-// flow that just proved to be bad.
-func (c *Client) closeIdle() {
-	if c.HTTP == nil {
-		return
-	}
-	if t, ok := c.HTTP.Transport.(interface{ CloseIdleConnections() }); ok {
-		t.CloseIdleConnections()
-	}
 }
 
 func (c *Client) fetchChecksum(ctx context.Context, url, name, ua string) (string, error) {

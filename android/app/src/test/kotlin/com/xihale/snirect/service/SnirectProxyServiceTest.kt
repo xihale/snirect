@@ -1,0 +1,336 @@
+package com.xihale.snirect.service
+
+import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.PowerManager
+import com.xihale.snirect.ktlib.EngineState
+import com.xihale.snirect.ktlib.SnirectClient
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.mockito.ArgumentMatchers.anyLong
+import org.mockito.Mockito.doAnswer
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class SnirectProxyServiceTest {
+
+    private lateinit var app: Application
+    private lateinit var mockClient: SnirectClient
+    private lateinit var connectivityManager: ConnectivityManager
+    private lateinit var powerManager: PowerManager
+
+    private val networkChangeCount = AtomicInteger(0)
+    private val sleepCount = AtomicInteger(0)
+    private val wakeCount = AtomicInteger(0)
+
+    @Before
+    fun setUp() {
+        app = RuntimeEnvironment.getApplication()
+        connectivityManager = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        powerManager = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+
+        networkChangeCount.set(0)
+        sleepCount.set(0)
+        wakeCount.set(0)
+
+        mockClient = mock(SnirectClient::class.java)
+        `when`(mockClient.engineState).thenReturn(MutableStateFlow(EngineState.Idle))
+        runBlocking {
+            `when`(mockClient.awaitStartup(anyLong())).thenReturn(EngineState.Running)
+            doAnswer {
+                networkChangeCount.incrementAndGet()
+                Unit
+            }.`when`(mockClient).onNetworkChange()
+            doAnswer {
+                sleepCount.incrementAndGet()
+                Unit
+            }.`when`(mockClient).onSleep()
+            doAnswer {
+                wakeCount.incrementAndGet()
+                Unit
+            }.`when`(mockClient).onWake()
+        }
+
+        SnirectProxyService.clientProvider = { mockClient }
+        SnirectProxyService.setupProxyOverride = { "127.0.0.1:7654" }
+        VpnStatusManager.resetForTest()
+    }
+
+    @After
+    fun tearDown() {
+        SnirectProxyService.clientProvider = { SnirectClient.from(it) }
+        SnirectProxyService.setupProxyOverride = null
+        VpnStatusManager.resetForTest()
+    }
+
+    @Test
+    fun startProxy_registersMonitorsOnlyAfterEngineRunning() {
+        val startupGate = CompletableDeferred<EngineState>()
+        val startupEntered = CompletableDeferred<Unit>()
+        runBlocking {
+            doAnswer {
+                startupEntered.complete(Unit)
+                runBlocking { startupGate.await() }
+            }.`when`(mockClient).awaitStartup(anyLong())
+        }
+
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+
+            assertTrue(waitUntil { startupEntered.isCompleted })
+            assertFalse(service.defaultNetworkMonitor.isRegistered)
+            assertFalse(service.deviceIdleMonitor.isRegistered)
+
+            startupGate.complete(EngineState.Running)
+
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
+            assertEquals(1, Shadows.shadowOf(connectivityManager).networkCallbacks.size)
+            assertNotNull(findDeviceIdleReceiver())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun runningProxy_forwardsNetworkSleepAndWakeEvents() {
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
+
+            val networkCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
+            val wifi = mock(Network::class.java)
+            val cellular = mock(Network::class.java)
+
+            networkCallback.onAvailable(wifi)
+            assertTrue(waitUntil { networkChangeCount.get() == 1 })
+
+            networkCallback.onAvailable(cellular)
+            assertTrue(waitUntil { networkChangeCount.get() == 2 })
+
+            networkCallback.onLost(cellular)
+            assertTrue(waitUntil { networkChangeCount.get() == 3 })
+
+            val idleReceiver = findDeviceIdleReceiver()
+            assertNotNull(idleReceiver)
+
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(true)
+            idleReceiver!!.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { sleepCount.get() == 1 })
+            assertEquals(0, wakeCount.get())
+
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(false)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { wakeCount.get() == 1 })
+            assertEquals(1, sleepCount.get())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun stopProxy_unregistersMonitorsAndSuppressesLateEvents() {
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
+
+            val networkCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
+            val idleReceiver = findDeviceIdleReceiver()
+            assertNotNull(idleReceiver)
+
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_STOP),
+                0,
+                2
+            )
+            assertTrue(
+                waitUntil {
+                    !service.defaultNetworkMonitor.isRegistered &&
+                        !service.deviceIdleMonitor.isRegistered
+                }
+            )
+            assertTrue(waitUntil { Shadows.shadowOf(connectivityManager).networkCallbacks.isEmpty() })
+            assertEquals(null, findDeviceIdleReceiver())
+
+            // Late callbacks after teardown must not invoke client hooks.
+            networkCallback.onAvailable(mock(Network::class.java))
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(true)
+            idleReceiver!!.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(false)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+
+            Thread.sleep(100L)
+            assertEquals(0, networkChangeCount.get())
+            assertEquals(0, sleepCount.get())
+            assertEquals(0, wakeCount.get())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun onDestroy_unregistersMonitors() {
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        service.onStartCommand(
+            Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+            0,
+            1
+        )
+        assertTrue(waitUntil { service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered })
+
+        controller.destroy()
+
+        assertFalse(service.defaultNetworkMonitor.isRegistered)
+        assertFalse(service.deviceIdleMonitor.isRegistered)
+        assertTrue(Shadows.shadowOf(connectivityManager).networkCallbacks.isEmpty())
+    }
+
+    @Test
+    fun startupFailure_leavesMonitorsUnregistered() {
+        runBlocking {
+            `when`(mockClient.awaitStartup(anyLong())).thenReturn(EngineState.Failed("bind failed"))
+        }
+
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+
+            assertTrue(waitUntil { Shadows.shadowOf(service).isForegroundStopped })
+            assertFalse(service.defaultNetworkMonitor.isRegistered)
+            assertFalse(service.deviceIdleMonitor.isRegistered)
+            assertTrue(Shadows.shadowOf(connectivityManager).networkCallbacks.isEmpty())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun restartProxy_unregistersAndReregistersMonitors() {
+        val restartGate = CompletableDeferred<EngineState>()
+        val startupCalls = AtomicInteger(0)
+        runBlocking {
+            doAnswer {
+                if (startupCalls.incrementAndGet() == 1) {
+                    EngineState.Running
+                } else {
+                    runBlocking { restartGate.await() }
+                }
+            }.`when`(mockClient).awaitStartup(anyLong())
+        }
+
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
+            val initialCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
+
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_RESTART),
+                0,
+                2
+            )
+            assertTrue(
+                waitUntil {
+                    !service.defaultNetworkMonitor.isRegistered &&
+                        !service.deviceIdleMonitor.isRegistered
+                }
+            )
+
+            restartGate.complete(EngineState.Running)
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
+
+            val restartedCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
+            assertNotSame(initialCallback, restartedCallback)
+
+            restartedCallback.onAvailable(mock(Network::class.java))
+            assertTrue(waitUntil { networkChangeCount.get() == 1 })
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    private fun findDeviceIdleReceiver(): BroadcastReceiver? = Shadows.shadowOf(app).registeredReceivers
+        .firstOrNull { wrapper ->
+            wrapper.intentFilter?.hasAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) == true
+        }
+        ?.broadcastReceiver
+
+    private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return true
+            Thread.sleep(20L)
+        }
+        return predicate()
+    }
+}
