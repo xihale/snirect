@@ -39,6 +39,7 @@ func runUpdate(cmd *cobra.Command, args []string) error {
 	defer cancel()
 
 	client := update.New()
+	defer client.CloseIdleConnections()
 	client.Progress = os.Stdout
 	fmt.Println("checking GitHub Releases...")
 	info, err := client.Check(ctx, Version, runtime.GOOS, runtime.GOARCH)

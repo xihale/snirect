@@ -821,3 +821,419 @@ func TestDNSUpstream_CloseStopsIdleTimer(t *testing.T) {
 		t.Fatal("expected pooled connection to be closed by Close")
 	}
 }
+
+type customExchangeBackend struct {
+	exchange func(q *miekgdns.Msg) (*miekgdns.Msg, string, error)
+}
+
+func (b *customExchangeBackend) Exchange(q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+	return b.exchange(q)
+}
+
+func makeRcodeResponse(rcode int) *miekgdns.Msg {
+	m := new(miekgdns.Msg)
+	m.Rcode = rcode
+	return m
+}
+
+func TestResolver_Resolve_SkipsSystemFallbackOnAuthoritativeNegative(t *testing.T) {
+	cases := []struct {
+		name     string
+		ipv6     bool
+		aaaaResp func() *miekgdns.Msg
+		aResp    func() *miekgdns.Msg
+		wantAAAA int
+		wantA    int
+		host     string
+	}{
+		{
+			name:     "IPv4_NXDOMAIN",
+			ipv6:     false,
+			aResp:    func() *miekgdns.Msg { return makeRcodeResponse(miekgdns.RcodeNameError) },
+			wantAAAA: 0,
+			wantA:    1,
+			host:     "nx-v4.example.com",
+		},
+		{
+			name:     "IPv4_NODATA",
+			ipv6:     false,
+			aResp:    func() *miekgdns.Msg { return makeDNSResponse(miekgdns.TypeA, nil, 0) },
+			wantAAAA: 0,
+			wantA:    1,
+			host:     "nodata-v4.example.com",
+		},
+		{
+			name:     "DualStack_NXDOMAIN",
+			ipv6:     true,
+			aaaaResp: func() *miekgdns.Msg { return makeRcodeResponse(miekgdns.RcodeNameError) },
+			aResp:    func() *miekgdns.Msg { return makeRcodeResponse(miekgdns.RcodeNameError) },
+			wantAAAA: 1,
+			wantA:    1,
+			host:     "nx-dual.example.com",
+		},
+		{
+			name:     "DualStack_NODATA",
+			ipv6:     true,
+			aaaaResp: func() *miekgdns.Msg { return makeDNSResponse(miekgdns.TypeAAAA, nil, 0) },
+			aResp:    func() *miekgdns.Msg { return makeDNSResponse(miekgdns.TypeA, nil, 0) },
+			wantAAAA: 1,
+			wantA:    1,
+			host:     "nodata-dual.example.com",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &countingMockBackend{
+				aaaaResp: tc.aaaaResp,
+				aResp:    tc.aResp,
+			}
+			var sysCalls atomic.Int32
+			r := NewResolver(&config.Config{
+				IPv6:    tc.ipv6,
+				Timeout: config.TimeoutConfig{DNS: 5},
+			}, nil)
+			defer r.Close()
+			r.backend = backend
+			r.systemLookup = func(ctx context.Context, host string) ([]string, error) {
+				sysCalls.Add(1)
+				return []string{"192.0.2.55"}, nil
+			}
+
+			for i := 0; i < 5; i++ {
+				ip, err := r.Resolve(context.Background(), tc.host, nil)
+				if err == nil || ip != "" {
+					t.Fatalf("call %d: expected negative error, got ip=%q err=%v", i, ip, err)
+				}
+			}
+
+			backend.mu.Lock()
+			gotAAAA, gotA := backend.aaaaCount, backend.aCount
+			backend.mu.Unlock()
+			if gotAAAA != tc.wantAAAA || gotA != tc.wantA {
+				t.Fatalf("upstream queries: got AAAA=%d A=%d, want AAAA=%d A=%d", gotAAAA, gotA, tc.wantAAAA, tc.wantA)
+			}
+			if got := sysCalls.Load(); got != 0 {
+				t.Fatalf("expected 0 systemLookup calls on authoritative negative DNS, got %d", got)
+			}
+		})
+	}
+}
+
+func TestResolver_Resolve_FallsBackToSystemOnTransientErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		exchange func(q *miekgdns.Msg) (*miekgdns.Msg, string, error)
+		host     string
+	}{
+		{
+			name: "SERVFAIL",
+			exchange: func(q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+				return makeRcodeResponse(miekgdns.RcodeServerFailure), "mock", nil
+			},
+			host: "servfail.example.com",
+		},
+		{
+			name: "TransportError",
+			exchange: func(q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+				return nil, "", errors.New("udp dial failed")
+			},
+			host: "transport.example.com",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sysCalls atomic.Int32
+			r := NewResolver(&config.Config{
+				IPv6:    false,
+				Timeout: config.TimeoutConfig{DNS: 5},
+			}, nil)
+			defer r.Close()
+			r.backend = &customExchangeBackend{exchange: tc.exchange}
+			r.systemLookup = func(ctx context.Context, host string) ([]string, error) {
+				sysCalls.Add(1)
+				return []string{"192.0.2.77"}, nil
+			}
+
+			ip, err := r.Resolve(context.Background(), tc.host, nil)
+			if err != nil || ip != "192.0.2.77" {
+				t.Fatalf("expected system fallback IP 192.0.2.77, got ip=%q err=%v", ip, err)
+			}
+			if got := sysCalls.Load(); got != 1 {
+				t.Fatalf("expected 1 systemLookup call, got %d", got)
+			}
+		})
+	}
+}
+
+func TestResolver_Resolve_DualStack_MixedSERVFAILAndNODATA_FallsBackToSystem(t *testing.T) {
+	cases := []struct {
+		name      string
+		aaaaDelay time.Duration
+		aDelay    time.Duration
+		aaaaResp  *miekgdns.Msg
+		aResp     *miekgdns.Msg
+	}{
+		{
+			name:      "AAAA_SERVFAIL_First_A_NODATA",
+			aaaaDelay: 0,
+			aDelay:    15 * time.Millisecond,
+			aaaaResp:  makeRcodeResponse(miekgdns.RcodeServerFailure),
+			aResp:     makeDNSResponse(miekgdns.TypeA, nil, 0),
+		},
+		{
+			name:      "A_NODATA_First_AAAA_SERVFAIL",
+			aaaaDelay: 15 * time.Millisecond,
+			aDelay:    0,
+			aaaaResp:  makeRcodeResponse(miekgdns.RcodeServerFailure),
+			aResp:     makeDNSResponse(miekgdns.TypeA, nil, 0),
+		},
+		{
+			name:      "AAAA_NODATA_A_SERVFAIL",
+			aaaaDelay: 0,
+			aDelay:    10 * time.Millisecond,
+			aaaaResp:  makeDNSResponse(miekgdns.TypeAAAA, nil, 0),
+			aResp:     makeRcodeResponse(miekgdns.RcodeServerFailure),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sysCalls atomic.Int32
+			r := NewResolver(&config.Config{
+				IPv6:    true,
+				Timeout: config.TimeoutConfig{DNS: 5},
+			}, nil)
+			defer r.Close()
+			r.backend = &customExchangeBackend{
+				exchange: func(q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+					switch q.Question[0].Qtype {
+					case miekgdns.TypeAAAA:
+						if tc.aaaaDelay > 0 {
+							time.Sleep(tc.aaaaDelay)
+						}
+						return tc.aaaaResp.Copy(), "mock", nil
+					case miekgdns.TypeA:
+						if tc.aDelay > 0 {
+							time.Sleep(tc.aDelay)
+						}
+						return tc.aResp.Copy(), "mock", nil
+					default:
+						return nil, "", errors.New("unexpected qtype")
+					}
+				},
+			}
+			r.systemLookup = func(ctx context.Context, host string) ([]string, error) {
+				sysCalls.Add(1)
+				return []string{"192.0.2.88"}, nil
+			}
+
+			ip, err := r.Resolve(context.Background(), tc.name+".example.com", nil)
+			if err != nil || ip != "192.0.2.88" {
+				t.Fatalf("expected fallback to system DNS (192.0.2.88), got ip=%q err=%v", ip, err)
+			}
+			if got := sysCalls.Load(); got != 1 {
+				t.Fatalf("expected 1 systemLookup call, got %d", got)
+			}
+		})
+	}
+}
+
+func TestResolver_ResolveSystem_NegativeCaching(t *testing.T) {
+	t.Run("IsNotFound_CachedWithinTTL_NilBackend", func(t *testing.T) {
+		var sysCalls atomic.Int32
+		r := NewResolver(&config.Config{
+			Timeout: config.TimeoutConfig{DNS: 5},
+		}, nil)
+		defer r.Close()
+		r.backend = nil
+		r.negativeCacheTTL = 50 * time.Millisecond
+		r.systemLookup = func(ctx context.Context, host string) ([]string, error) {
+			sysCalls.Add(1)
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+
+		for i := 0; i < 5; i++ {
+			_, err := r.Resolve(context.Background(), "notfound-nil.example.com", nil)
+			if err == nil {
+				t.Fatalf("call %d: expected error", i)
+			}
+			if i > 0 && !errors.Is(err, errNegativeCacheHit) {
+				t.Fatalf("call %d: expected errNegativeCacheHit, got %v", i, err)
+			}
+		}
+		if got := sysCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 systemLookup call within negative TTL, got %d", got)
+		}
+
+		time.Sleep(70 * time.Millisecond)
+		if _, err := r.Resolve(context.Background(), "notfound-nil.example.com", nil); err == nil {
+			t.Fatal("expected error after negative TTL expiry")
+		}
+		if got := sysCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 systemLookup calls after negative TTL expiry, got %d", got)
+		}
+	})
+
+	t.Run("IsNotFound_CachedWithinTTL_UpstreamFallback", func(t *testing.T) {
+		var sysCalls atomic.Int32
+		r := NewResolver(&config.Config{
+			Timeout: config.TimeoutConfig{DNS: 5},
+		}, nil)
+		defer r.Close()
+		r.backend = &customExchangeBackend{
+			exchange: func(q *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+				return makeRcodeResponse(miekgdns.RcodeServerFailure), "mock", nil
+			},
+		}
+		r.systemLookup = func(ctx context.Context, host string) ([]string, error) {
+			sysCalls.Add(1)
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+
+		for i := 0; i < 5; i++ {
+			if _, err := r.Resolve(context.Background(), "notfound-fallback.example.com", nil); err == nil {
+				t.Fatalf("call %d: expected error", i)
+			}
+		}
+		if got := sysCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 systemLookup call during upstream SERVFAIL fallback, got %d", got)
+		}
+	})
+
+	t.Run("NoUsableAddressFamily_Cached", func(t *testing.T) {
+		var sysCalls atomic.Int32
+		r := NewResolver(&config.Config{
+			IPv6:    false,
+			Timeout: config.TimeoutConfig{DNS: 5},
+		}, nil)
+		defer r.Close()
+		r.backend = nil
+		r.systemLookup = func(ctx context.Context, host string) ([]string, error) {
+			sysCalls.Add(1)
+			return []string{"2001:db8::1"}, nil
+		}
+
+		for i := 0; i < 5; i++ {
+			if _, err := r.Resolve(context.Background(), "v6only-sys.example.com", nil); err == nil {
+				t.Fatalf("call %d: expected error for IPv6-only host with IPv6 disabled", i)
+			}
+		}
+		if got := sysCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 systemLookup call for unusable family negative cache, got %d", got)
+		}
+	})
+
+	t.Run("TransientErrorsNotCached", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+		}{
+			{name: "ContextCanceled", err: context.Canceled},
+			{name: "ContextDeadlineExceeded", err: context.DeadlineExceeded},
+			{name: "DNSTimeout", err: &net.DNSError{Err: "i/o timeout", IsTimeout: true}},
+			{name: "DNSTemporary", err: &net.DNSError{Err: "temporary failure", IsTemporary: true}},
+			{name: "DNSTimeoutAndNotFound", err: &net.DNSError{Err: "timeout", IsTimeout: true, IsNotFound: true}},
+			{name: "DNSTemporaryAndNotFound", err: &net.DNSError{Err: "temp", IsTemporary: true, IsNotFound: true}},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var sysCalls atomic.Int32
+				r := NewResolver(&config.Config{
+					Timeout: config.TimeoutConfig{DNS: 5},
+				}, nil)
+				defer r.Close()
+				r.backend = nil
+				r.systemLookup = func(ctx context.Context, host string) ([]string, error) {
+					sysCalls.Add(1)
+					return nil, tc.err
+				}
+
+				for i := 0; i < 2; i++ {
+					if _, err := r.Resolve(context.Background(), tc.name+".example.com", nil); err == nil {
+						t.Fatalf("call %d: expected error", i)
+					}
+				}
+				if got := sysCalls.Load(); got != 2 {
+					t.Fatalf("expected transient error %s not to be cached (2 calls), got %d", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("InvalidateAndFlushCache_ClearNegativeSystemEntry", func(t *testing.T) {
+		var sysCalls atomic.Int32
+		r := NewResolver(&config.Config{
+			Timeout: config.TimeoutConfig{DNS: 5},
+		}, nil)
+		defer r.Close()
+		r.backend = nil
+		r.systemLookup = func(ctx context.Context, host string) ([]string, error) {
+			sysCalls.Add(1)
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+
+		const host = "clear-neg-sys.example.com"
+		_, _ = r.Resolve(context.Background(), host, nil)
+		_, _ = r.Resolve(context.Background(), host, nil)
+		if got := sysCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 call before Invalidate, got %d", got)
+		}
+
+		r.Invalidate(host)
+		_, _ = r.Resolve(context.Background(), host, nil)
+		if got := sysCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 calls after Invalidate, got %d", got)
+		}
+
+		r.FlushCache()
+		_, _ = r.Resolve(context.Background(), host, nil)
+		if got := sysCalls.Load(); got != 3 {
+			t.Fatalf("expected 3 calls after FlushCache, got %d", got)
+		}
+	})
+
+	t.Run("FlushCache_InFlight_EpochGuard", func(t *testing.T) {
+		var sysCalls atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+
+		r := NewResolver(&config.Config{
+			Timeout: config.TimeoutConfig{DNS: 5},
+		}, nil)
+		defer r.Close()
+		r.backend = nil
+		r.systemLookup = func(ctx context.Context, host string) ([]string, error) {
+			n := sysCalls.Add(1)
+			if n == 1 {
+				once.Do(func() { close(started) })
+				<-release
+			}
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.Resolve(context.Background(), "epoch-sys.example.com", nil)
+			done <- err
+		}()
+
+		<-started
+		r.FlushCache()
+		close(release)
+		if err := <-done; err == nil {
+			t.Fatal("expected error from in-flight resolve")
+		}
+
+		// Stale negative entry must not have been cached across FlushCache epoch change.
+		if _, err := r.Resolve(context.Background(), "epoch-sys.example.com", nil); err == nil {
+			t.Fatal("expected error on retry after epoch change")
+		}
+		if got := sysCalls.Load(); got != 2 {
+			t.Fatalf("expected 2 systemLookup calls after in-flight FlushCache, got %d", got)
+		}
+	})
+}

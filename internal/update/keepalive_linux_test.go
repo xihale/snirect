@@ -19,7 +19,8 @@ import (
 	"github.com/xihale/snirect/internal/rules"
 )
 
-func TestDialTLS_DisablesKeepAlive(t *testing.T) {
+func startLoopbackTLSServer(t *testing.T) net.Listener {
+	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
@@ -48,7 +49,7 @@ func TestDialTLS_DisablesKeepAlive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tls.Listen: %v", err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { _ = ln.Close() })
 
 	go func() {
 		c, err := ln.Accept()
@@ -63,16 +64,11 @@ func TestDialTLS_DisablesKeepAlive(t *testing.T) {
 		_, _ = c.Read(buf)
 	}()
 
-	r := rules.NewRules()
-	// Disable cert verification for this ephemeral self-signed loopback cert.
-	r.CertVerify["127.0.0.1"] = false
+	return ln
+}
 
-	conn, err := dialTLS(context.Background(), r, ln.Addr().String())
-	if err != nil {
-		t.Fatalf("dialTLS: %v", err)
-	}
-	defer conn.Close()
-
+func assertSocketKeepAliveDisabled(t *testing.T, conn net.Conn) {
+	t.Helper()
 	tlsConn, ok := conn.(*tls.Conn)
 	if !ok {
 		t.Fatalf("expected *tls.Conn, got %T", conn)
@@ -98,4 +94,36 @@ func TestDialTLS_DisablesKeepAlive(t *testing.T) {
 	if enabled != 0 {
 		t.Fatalf("update client SO_KEEPALIVE = %d, want 0", enabled)
 	}
+}
+
+func TestDialTLS_DisablesKeepAlive(t *testing.T) {
+	ln := startLoopbackTLSServer(t)
+
+	r := rules.NewRules()
+	// Disable cert verification for this ephemeral self-signed loopback cert.
+	r.CertVerify["127.0.0.1"] = false
+
+	conn, err := dialTLS(context.Background(), r, ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dialTLS: %v", err)
+	}
+	defer conn.Close()
+
+	assertSocketKeepAliveDisabled(t, conn)
+}
+
+func TestDialTLSWithDialer_NilDialerDisablesKeepAlive(t *testing.T) {
+	ln := startLoopbackTLSServer(t)
+
+	r := rules.NewRules()
+	// Disable cert verification for this ephemeral self-signed loopback cert.
+	r.CertVerify["127.0.0.1"] = false
+
+	conn, err := dialTLSWithDialer(context.Background(), r, nil, ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dialTLSWithDialer: %v", err)
+	}
+	defer conn.Close()
+
+	assertSocketKeepAliveDisabled(t, conn)
 }
