@@ -2,17 +2,6 @@
 <issues format="6" by="lint 9.0.0" type="baseline" client="gradle" dependencies="false" name="AGP (9.0.0)" variant="all" version="9.0.0">
 
     <issue
-        id="MissingPermission"
-        message="Missing permissions required by ConnectivityManager.registerDefaultNetworkCallback: android.permission.ACCESS_NETWORK_STATE"
-        errorLine1="                cm.registerDefaultNetworkCallback(cb)"
-        errorLine2="                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/service/SnirectVpnService.kt"
-            line="118"
-            column="17"/>
-    </issue>
-
-    <issue
         id="InlinedApi"
         message="Field requires API level 30 (current min is 26): `android.Manifest.permission#QUERY_ALL_PACKAGES`"
         errorLine1="                context, Manifest.permission.QUERY_ALL_PACKAGES"
