@@ -1,7 +1,9 @@
 version: 2
 updates:
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: "weekly"
     groups:
@@ -26,12 +28,27 @@ updates:
     schedule:
       interval: "weekly"
     groups:
+      kotlin-plugins:
+        patterns:
+          - "org.jetbrains.kotlin.*"
+      android-toolchain:
+        patterns:
+          - "com.android.*"
+          - "gradle-wrapper"
+      androidx:
+        patterns:
+          - "androidx.*"
+        update-types:
+          - "minor"
+          - "patch"
       gradle-minor-and-patch:
         patterns:
           - "*"
         exclude-patterns:
           - "com.android.*"
           - "org.jetbrains.kotlin.*"
+          - "gradle-wrapper"
+          - "androidx.*"
         update-types:
           - "minor"
           - "patch"
