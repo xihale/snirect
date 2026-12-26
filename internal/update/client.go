@@ -50,6 +50,7 @@ func newTransport(r *rules.Rules) *http.Transport {
 	return &http.Transport{
 		Proxy:             nil, // never inherit HTTP_PROXY (loop / chicken-egg)
 		ForceAttemptHTTP2: false,
+		DisableKeepAlives: true,
 		DialContext:       rejectPlaintextDial,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialTLS(ctx, r, addr)
@@ -92,6 +93,18 @@ func dialTLS(ctx context.Context, r *rules.Rules, addr string) (net.Conn, error)
 		return nil, fmt.Errorf("certificate rejected for %s", host)
 	}
 	return tc, nil
+}
+
+// CloseIdleConnections closes any idle connections held by the underlying HTTP
+// transport. It is a safe no-op when the client, HTTP client, or transport is
+// nil or does not support closing idle connections.
+func (c *Client) CloseIdleConnections() {
+	if c == nil || c.HTTP == nil {
+		return
+	}
+	if t, ok := c.HTTP.Transport.(interface{ CloseIdleConnections() }); ok {
+		t.CloseIdleConnections()
+	}
 }
 
 func (c *Client) roundTrip(req *http.Request) (*http.Response, error) {

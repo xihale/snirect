@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
 )
@@ -90,6 +91,7 @@ func newTransportWithDialer(r *rules.Rules, dialer *net.Dialer) *http.Transport 
 	return &http.Transport{
 		Proxy:             nil, // never inherit HTTP_PROXY (loop / chicken-egg)
 		ForceAttemptHTTP2: false,
+		DisableKeepAlives: true,
 		DialContext:       rejectPlaintextDial,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialTLSWithDialer(ctx, r, dialer, addr)
@@ -108,7 +110,7 @@ func dialTLSWithDialer(ctx context.Context, r *rules.Rules, dialer *net.Dialer, 
 	}
 	d := dialer
 	if d == nil {
-		d = &net.Dialer{Timeout: 30 * time.Second}
+		d = keepalive.NewNoKeepAliveDialer(30 * time.Second)
 	}
 	raw, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
 	if err != nil {
@@ -136,6 +138,18 @@ func dialTLSWithDialer(ctx context.Context, r *rules.Rules, dialer *net.Dialer, 
 		return nil, fmt.Errorf("certificate rejected for %s", host)
 	}
 	return tc, nil
+}
+
+// CloseIdleConnections closes any idle connections held by the underlying HTTP
+// transport. It is a safe no-op when the client, HTTP client, or transport is
+// nil or does not support closing idle connections.
+func (c *RuleSyncClient) CloseIdleConnections() {
+	if c == nil || c.HTTP == nil {
+		return
+	}
+	if t, ok := c.HTTP.Transport.(interface{ CloseIdleConnections() }); ok {
+		t.CloseIdleConnections()
+	}
 }
 
 func (c *RuleSyncClient) maxBytes() int64 {
@@ -251,7 +265,7 @@ func (c *RuleSyncClient) SyncToFile(ctx context.Context, urls []string, cachePat
 		PayloadLength: len(payload),
 	}
 
-	if checkOnly || cachePath == "" {
+	if checkOnly || cachePath == "" || !changed {
 		return res, nil
 	}
 
