@@ -45,7 +45,7 @@ make lint
 # Lint GitHub Actions workflows with actionlint + shellcheck
 make lint-workflows
 
-# Lint repository shell scripts (scripts/*.sh) with shellcheck
+# Lint repository shell scripts (scripts/ and .github/actions/) with shellcheck
 make lint-scripts
 
 # Verify ./ios/core has zero gVisor dependencies (required for the 24 MiB iOS memory cap)

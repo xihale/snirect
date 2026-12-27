@@ -52,7 +52,7 @@ help:
 	@echo "  make test            - 运行全部 Go 单元测试"
 	@echo "  make lint            - 运行 golangci-lint 代码检查"
 	@echo "  make lint-workflows  - 运行 actionlint + shellcheck 检查 GitHub Actions workflow"
-	@echo "  make lint-scripts    - 运行 shellcheck 检查 scripts/*.sh"
+	@echo "  make lint-scripts    - 运行 shellcheck 检查 scripts/ 与 .github/actions/ 下的 .sh 脚本"
 	@echo "  make check-ios-deps  - 检查 ./ios/core 是否意外引入 gVisor 依赖"
 	@echo ""
 	@echo "Android 指令:"
@@ -200,7 +200,7 @@ lint-workflows:
 lint-scripts:
 	@echo ">>> 运行 shellcheck..."
 	@command -v shellcheck >/dev/null 2>&1 || { echo "ERROR: shellcheck not found in PATH" >&2; exit 1; }
-	shellcheck scripts/*.sh
+	find scripts .github/actions -type f -name '*.sh' -exec shellcheck {} +
 
 check-ios-deps:
 	@echo ">>> 检查 $(IOS_CORE_PKG) zero-gVisor 依赖约束..."
