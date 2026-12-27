@@ -245,7 +245,13 @@ class SnirectVpnService :
     override fun onDestroy() {
         isDestroyed = true
         demoteFromForeground()
-        debugReceiver?.let { runCatching { unregisterReceiver(it) } }
+        debugReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: IllegalArgumentException) {
+                // Already unregistered.
+            }
+        }
         debugReceiver = null
         defaultNetworkMonitor.unregister()
         deviceIdleMonitor.unregister()

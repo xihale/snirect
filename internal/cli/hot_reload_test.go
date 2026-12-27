@@ -15,8 +15,10 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
@@ -26,6 +28,105 @@ import (
 	"github.com/xihale/snirect/internal/service"
 	"github.com/xihale/snirect/internal/update"
 )
+
+func TestRuleFileWatcher_Debounce(t *testing.T) {
+	dir := t.TempDir()
+	upstreamPath := filepath.Join(dir, "rules_upstream.json")
+	customPath := filepath.Join(dir, "custom.toml")
+	unrelatedPath := filepath.Join(dir, "unrelated.txt")
+
+	synctest.Test(t, func(t *testing.T) {
+		fsEvents := make(chan fsnotify.Event)
+		fsErrors := make(chan error)
+		var closed atomic.Bool
+
+		w := newRuleFileWatcherWithChannels(
+			[]string{upstreamPath, customPath},
+			80*time.Millisecond,
+			fsEvents,
+			fsErrors,
+			func() error {
+				closed.Store(true)
+				return nil
+			},
+		)
+		defer func() {
+			if err := w.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			if !closed.Load() {
+				t.Error("expected close callback to be invoked")
+			}
+		}()
+
+		expectNoEvent := func(msg string) {
+			t.Helper()
+			select {
+			case <-w.Events():
+				t.Fatal(msg)
+			default:
+			}
+		}
+
+		expectEvent := func(msg string) {
+			t.Helper()
+			select {
+			case <-w.Events():
+			default:
+				t.Fatal(msg)
+			}
+		}
+
+		// 1. Unrelated file writes and non-reload ops must not trigger reload.
+		fsEvents <- fsnotify.Event{Name: unrelatedPath, Op: fsnotify.Write}
+		fsEvents <- fsnotify.Event{Name: customPath, Op: fsnotify.Chmod}
+		synctest.Wait()
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		expectNoEvent("unrelated file or chmod event triggered watcher")
+
+		// 2. Five-event burst spaced 15ms apart coalesces into a single debounced signal.
+		for i := 0; i < 5; i++ {
+			fsEvents <- fsnotify.Event{Name: customPath, Op: fsnotify.Write}
+			synctest.Wait()
+			if i < 4 {
+				time.Sleep(15 * time.Millisecond)
+				synctest.Wait()
+			}
+		}
+		// Must not fire before the full 80ms debounce window elapses after the last event.
+		time.Sleep(79 * time.Millisecond)
+		synctest.Wait()
+		expectNoEvent("debounced event fired before debounce window elapsed")
+
+		// Fires right at 80ms after the last event in the burst.
+		time.Sleep(1 * time.Millisecond)
+		synctest.Wait()
+		expectEvent("expected debounced event after five-event burst")
+
+		// 3. No duplicate trailing signal fires after another full window.
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		expectNoEvent("unexpected duplicate debounced event")
+
+		// 4. Events in separate debounce windows produce separate reload signals.
+		fsEvents <- fsnotify.Event{Name: upstreamPath, Op: fsnotify.Rename}
+		synctest.Wait()
+		time.Sleep(80 * time.Millisecond)
+		synctest.Wait()
+		expectEvent("expected first signal for upstream rename window")
+
+		fsEvents <- fsnotify.Event{Name: customPath, Op: fsnotify.Write}
+		synctest.Wait()
+		time.Sleep(80 * time.Millisecond)
+		synctest.Wait()
+		expectEvent("expected second signal for subsequent custom write window")
+
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		expectNoEvent("unexpected trailing event after separate windows")
+	})
+}
 
 func TestRuleFileWatcher_AtomicRenameAndDebounce(t *testing.T) {
 	dir := t.TempDir()
@@ -49,24 +150,15 @@ func TestRuleFileWatcher_AtomicRenameAndDebounce(t *testing.T) {
 	case <-time.After(180 * time.Millisecond):
 	}
 
-	// 2. Rapid burst of writes to custom.toml debounces to a single event within 1s.
-	for i := 0; i < 5; i++ {
-		body := fmt.Sprintf("[hosts]\n\"burst%d.example\" = \"1.2.3.4\"\n", i)
-		if err := os.WriteFile(customPath, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(15 * time.Millisecond)
+	// 2. Single-file update to custom.toml triggers reload within 1s.
+	body := "[hosts]\n\"single.example\" = \"1.2.3.4\"\n"
+	if err := os.WriteFile(customPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case <-w.Events():
 	case <-time.After(time.Second):
-		t.Fatal("expected debounced event after custom.toml write burst")
-	}
-	// Ensure no extra trailing duplicate event fires.
-	select {
-	case <-w.Events():
-		t.Fatal("unexpected duplicate debounced event")
-	case <-time.After(180 * time.Millisecond):
+		t.Fatal("expected watcher event after custom.toml update")
 	}
 
 	// 3. Atomic write-temp + rename to rules_upstream.json triggers reload within 1s.
