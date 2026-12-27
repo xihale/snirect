@@ -492,7 +492,7 @@ func TestBootstrapResolver_Singleflight(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ip, err := resolve("boot.example.com")
+			ip, err := resolve(context.Background(), "boot.example.com")
 			if err != nil || ip != "198.51.100.7" {
 				t.Errorf("bootstrap resolve failed: ip=%q err=%v", ip, err)
 			}

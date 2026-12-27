@@ -18,7 +18,7 @@ import (
 	miekgdns "github.com/miekg/dns"
 )
 
-func assertDoHTransportConfig(t *testing.T, tr *http.Transport, wantTLSTimeout time.Duration, checkNilTLSConfig bool) {
+func assertDoHTransportConfig(t *testing.T, tr *http.Transport, wantTLSTimeout time.Duration) {
 	t.Helper()
 	if tr == nil {
 		t.Fatal("expected non-nil *http.Transport")
@@ -38,8 +38,10 @@ func assertDoHTransportConfig(t *testing.T, tr *http.Transport, wantTLSTimeout t
 	if tr.TLSHandshakeTimeout != wantTLSTimeout {
 		t.Errorf("TLSHandshakeTimeout = %v, want %v", tr.TLSHandshakeTimeout, wantTLSTimeout)
 	}
-	if checkNilTLSConfig && tr.TLSClientConfig != nil {
-		t.Errorf("TLSClientConfig = %v, want nil", tr.TLSClientConfig)
+	if tr.TLSClientConfig == nil {
+		t.Errorf("TLSClientConfig = nil, want non-nil")
+	} else if tr.TLSClientConfig.ClientSessionCache == nil {
+		t.Errorf("TLSClientConfig.ClientSessionCache = nil, want non-nil")
 	}
 	if tr.DialContext == nil {
 		t.Errorf("DialContext = nil, want non-nil")
@@ -102,7 +104,7 @@ func TestNewDoHTransport_SharedConfig(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected *http.Transport, got %T", doh.client.Transport)
 		}
-		assertDoHTransportConfig(t, tr, 3*time.Second, true)
+		assertDoHTransportConfig(t, tr, 3*time.Second)
 	})
 
 	t.Run("parseUpstream defaults TLSHandshakeTimeout when timeout unset", func(t *testing.T) {
@@ -113,7 +115,7 @@ func TestNewDoHTransport_SharedConfig(t *testing.T) {
 		doh := up.(*dohUpstream)
 		defer doh.Close()
 		tr := doh.client.Transport.(*http.Transport)
-		assertDoHTransportConfig(t, tr, 5*time.Second, true)
+		assertDoHTransportConfig(t, tr, 5*time.Second)
 	})
 
 	t.Run("lazy ExchangeContext fallback uses shared helper", func(t *testing.T) {
@@ -141,8 +143,7 @@ func TestNewDoHTransport_SharedConfig(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected *http.Transport after lazy init, got %T", u.client.Transport)
 		}
-		// After the first request, net/http populates TLSClientConfig.NextProtos via onceSetNextProtoDefaults.
-		assertDoHTransportConfig(t, tr, 4*time.Second, false)
+		assertDoHTransportConfig(t, tr, 4*time.Second)
 	})
 }
 
@@ -177,12 +178,12 @@ func TestDoHUpstream_HTTP2_ConcurrentBursts(t *testing.T) {
 	defer doh.Close()
 
 	tr := doh.client.Transport.(*http.Transport)
-	if tr.TLSClientConfig != nil {
-		t.Fatalf("expected nil TLSClientConfig from parseUpstream")
+	if tr.TLSClientConfig == nil {
+		t.Fatalf("expected non-nil TLSClientConfig from parseUpstream")
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(srv.Certificate())
-	tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+	tr.TLSClientConfig.RootCAs = pool
 
 	// Establish the HTTP/2 session before launching concurrent bursts so
 	// net/http knows the upstream negotiated h2 and multiplexes all burst requests.
@@ -456,4 +457,90 @@ func TestDoHUpstream_CloseViaStdBackend(t *testing.T) {
 		t.Errorf("after Close + second exchange accepts = %d, want 2", got)
 	}
 	_ = backend.Close()
+}
+
+func TestDoHUpstream_TLSSessionResumption(t *testing.T) {
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	cl := &countingListener{Listener: rawLn}
+	respIP := net.ParseIP("192.0.2.51").To4()
+
+	type reqInfo struct {
+		proto     string
+		version   uint16
+		didResume bool
+	}
+	var mu sync.Mutex
+	var reqs []reqInfo
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil {
+			http.Error(w, "missing TLS state", http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		reqs = append(reqs, reqInfo{
+			proto:     r.Proto,
+			version:   r.TLS.Version,
+			didResume: r.TLS.DidResume,
+		})
+		mu.Unlock()
+		writeDoHOKResponse(w, r, respIP)
+	}))
+	srv.Listener = cl
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	defer srv.Close()
+
+	up, err := parseUpstream(srv.URL+"/dns-query", 5*time.Second, nil, nil)
+	if err != nil {
+		t.Fatalf("parseUpstream: %v", err)
+	}
+	doh := up.(*dohUpstream)
+	defer doh.Close()
+
+	tr := doh.client.Transport.(*http.Transport)
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.ClientSessionCache == nil {
+		t.Fatalf("expected non-nil TLSClientConfig with ClientSessionCache from parseUpstream")
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	tr.TLSClientConfig.RootCAs = pool
+
+	if _, err := doh.ExchangeContext(context.Background(), makeDoHQuery("resume1.example.com")); err != nil {
+		t.Fatalf("first exchange failed: %v", err)
+	}
+
+	doh.CloseIdleConnections()
+
+	if _, err := doh.ExchangeContext(context.Background(), makeDoHQuery("resume2.example.com")); err != nil {
+		t.Fatalf("second exchange failed: %v", err)
+	}
+
+	if got := cl.accepts.Load(); got != 2 {
+		t.Errorf("accepted TCP connections = %d, want 2", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("recorded requests = %d, want 2", len(reqs))
+	}
+	for i, req := range reqs {
+		if req.proto != "HTTP/2.0" {
+			t.Errorf("req[%d].Proto = %q, want %q", i, req.proto, "HTTP/2.0")
+		}
+		if req.version != tls.VersionTLS13 {
+			t.Errorf("req[%d].TLS.Version = 0x%x, want TLS 1.3 (0x%x)", i, req.version, tls.VersionTLS13)
+		}
+	}
+	if reqs[0].didResume {
+		t.Errorf("req[0].TLS.DidResume = true, want false on initial handshake")
+	}
+	if !reqs[1].didResume {
+		t.Errorf("req[1].TLS.DidResume = false, want true after CloseIdleConnections()")
+	}
 }

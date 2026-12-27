@@ -1,9 +1,6 @@
 name: Release iOS
 
 on:
-  push:
-    tags:
-      - "ios-v*"
   workflow_dispatch:
     inputs:
       tag:
