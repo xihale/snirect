@@ -100,7 +100,7 @@ func TestFetchProxyStats_Non200AndInvalidPort(t *testing.T) {
 func TestGatherStatus_LiveStatsAndPortProbeFallback(t *testing.T) {
 	t.Run("uses live stats when HTTP probe succeeds", func(t *testing.T) {
 		resetStatusSeams(t)
-		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		config.SetAppDataDirForTest(t, t.TempDir())
 		inspectTrustFn = func(string) sysproxy.TrustReport { return sysproxy.TrustReport{} }
 
 		probeCalled := false
@@ -136,7 +136,7 @@ func TestGatherStatus_LiveStatsAndPortProbeFallback(t *testing.T) {
 
 	t.Run("falls back to probeProxyPort when HTTP probe fails", func(t *testing.T) {
 		resetStatusSeams(t)
-		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		config.SetAppDataDirForTest(t, t.TempDir())
 		inspectTrustFn = func(string) sysproxy.TrustReport { return sysproxy.TrustReport{} }
 
 		fetchProxyStatsFn = func(port int) (*proxy.Stats, error) {
