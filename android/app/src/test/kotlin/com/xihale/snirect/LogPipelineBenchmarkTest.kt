@@ -5,12 +5,12 @@ import com.xihale.snirect.ui.screens.formatLogMessage
 import com.xihale.snirect.ui.screens.parseLogMessage
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.RotatingLogFileWriter
+import kotlin.system.measureNanoTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import kotlin.system.measureNanoTime
 
 class LogPipelineBenchmarkTest {
 
@@ -40,7 +40,7 @@ class LogPipelineBenchmarkTest {
             var warmupSnap = LogSnapshot()
             val warmupBuf = BatchedLogBuffer(
                 scheduleFlush = {},
-                publishSnapshot = { warmupSnap = it },
+                publishSnapshot = { warmupSnap = it }
             )
             for (i in 0 until 500) {
                 warmupBuf.append(sampleLines[i])
@@ -56,7 +56,7 @@ class LogPipelineBenchmarkTest {
         val fileWriter = RotatingLogFileWriter(
             dir = benchDir,
             fileName = AppLogger.LOG_FILE_NAME,
-            maxBytes = AppLogger.LOG_FILE_MAX_BYTES,
+            maxBytes = AppLogger.LOG_FILE_MAX_BYTES
         )
         var latestSnapshot = LogSnapshot()
         var bufferFlushCount = 0
@@ -66,7 +66,7 @@ class LogPipelineBenchmarkTest {
             publishSnapshot = {
                 latestSnapshot = it
                 bufferFlushCount++
-            },
+            }
         )
 
         val ingestNanos = measureNanoTime {
@@ -107,9 +107,9 @@ class LogPipelineBenchmarkTest {
         val ingestMs = ingestNanos / 1_000_000.0
         val formatMs = formatNanos / 1_000_000.0
         println(
-            "LogPipelineBenchmark: ingest=${ingestLines} lines in %.2f ms (uiFlushes=%d, fileFlushes=%d, fileOpens=%d) | "
+            "LogPipelineBenchmark: ingest=$ingestLines lines in %.2f ms (uiFlushes=%d, fileFlushes=%d, fileOpens=%d) | "
                 .format(ingestMs, bufferFlushCount, fileFlushCount, fileOpenCount) +
-                "format=${cardCount}x${formatIterations} cards in %.2f ms (chars=%d)"
+                "format=${cardCount}x$formatIterations cards in %.2f ms (chars=%d)"
                     .format(formatMs, totalFormattedChars)
         )
 

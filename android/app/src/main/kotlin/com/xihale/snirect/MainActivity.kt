@@ -11,13 +11,17 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import androidx.activity.compose.setContent
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
-import androidx.activity.compose.setContent
-import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.with
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -38,10 +42,10 @@ import com.xihale.snirect.R
 import com.xihale.snirect.data.model.LogEntry
 import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.service.SnirectServiceController
 import com.xihale.snirect.service.VpnStatusManager
 import com.xihale.snirect.service.VpnUiState
-import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ui.screens.AppWhitelistScreen
 import com.xihale.snirect.ui.screens.AutoExcludeScreen
 import com.xihale.snirect.ui.screens.DiagnosticsScreen
@@ -55,15 +59,15 @@ import com.xihale.snirect.ui.screens.SettingsScreen
 import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectTheme
 import com.xihale.snirect.util.AppLogger
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import java.util.Collections
 import java.util.EnumMap
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 data class LogSnapshot(
     val entries: List<LogEntry> = emptyList(),
     val countsByLevel: Map<LogLevel, Int> = emptyMap(),
-    val revision: Long = 0L,
+    val revision: Long = 0L
 )
 
 internal class BatchedLogBuffer(
@@ -71,7 +75,7 @@ internal class BatchedLogBuffer(
     private val scheduleFlush: (() -> Unit) -> Unit,
     private val cancelScheduledFlush: () -> Unit = {},
     private val publishSnapshot: (LogSnapshot) -> Unit,
-    initialActive: Boolean = true,
+    initialActive: Boolean = true
 ) {
     private val lock = Any()
     private val ring = ArrayDeque<LogEntry>(maxEntries.coerceAtMost(256))
@@ -192,7 +196,7 @@ internal class BatchedLogBuffer(
         return LogSnapshot(
             entries = entriesCopy,
             countsByLevel = countsCopy,
-            revision = revision,
+            revision = revision
         )
     }
 
@@ -231,7 +235,7 @@ interface PermissionGateway {
 class MainViewModelFactory(
     private val appContext: Context,
     private val repository: ConfigRepository,
-    private val permissionGateway: PermissionGateway,
+    private val permissionGateway: PermissionGateway
 ) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (modelClass.isAssignableFrom(MainViewModel::class.java)) {
@@ -245,7 +249,7 @@ class MainViewModelFactory(
 class MainViewModel(
     private val appContext: Context,
     private val repository: ConfigRepository,
-    private var permissionGateway: PermissionGateway,
+    private var permissionGateway: PermissionGateway
 ) : ViewModel() {
     var vpnUiState by mutableStateOf(VpnStatusManager.uiState.value)
         private set
@@ -309,12 +313,14 @@ class MainViewModel(
         when (VpnStatusManager.uiState.value) {
             VpnUiState.Starting,
             VpnUiState.Running -> stopVpn(context)
+
             VpnUiState.Stopping -> {
                 // Teardown is still closing the TUN; a start here used to race
                 // the previous session and crash. The button is disabled, but
                 // keep the ViewModel itself idempotent.
                 return
             }
+
             VpnUiState.Disconnected,
             is VpnUiState.Failed -> {
                 // Publish before the suspend cert scan so a tile launch and the
@@ -329,7 +335,11 @@ class MainViewModel(
                         val installed = if (isCertInstalled == true) true else scanCertStatus()
                         if (!installed) {
                             VpnStatusManager.onDisconnected()
-                            Toast.makeText(context, context.getString(R.string.toast_cert_install_required), Toast.LENGTH_LONG).show()
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.toast_cert_install_required),
+                                Toast.LENGTH_LONG
+                            ).show()
                             return@launch
                         }
                     }
@@ -358,7 +368,11 @@ class MainViewModel(
         if (!granted) {
             AppLogger.w("VPN consent denied by user")
             VpnStatusManager.onDisconnected()
-            Toast.makeText(appContext, appContext.getString(R.string.toast_vpn_permission_denied), Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                appContext,
+                appContext.getString(R.string.toast_vpn_permission_denied),
+                Toast.LENGTH_SHORT
+            ).show()
             return
         }
         viewModelScope.launch {
@@ -368,7 +382,11 @@ class MainViewModel(
                 if (!installed) {
                     AppLogger.w("VPN Launcher: Blocked - CA certificate not installed")
                     VpnStatusManager.onDisconnected()
-                    Toast.makeText(appContext, appContext.getString(R.string.toast_cert_install_required), Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        appContext,
+                        appContext.getString(R.string.toast_cert_install_required),
+                        Toast.LENGTH_LONG
+                    ).show()
                     return@launch
                 }
             }
@@ -459,7 +477,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             },
-            initialActive = false,
+            initialActive = false
         )
 
         fun log(message: String) {
@@ -546,27 +564,27 @@ class MainActivity : AppCompatActivity() {
                         enterTransition = {
                             slideInHorizontally(
                                 animationSpec = tween(
-                                    SnirectMotion.ContentDurationMillis,
+                                    SnirectMotion.CONTENT_DURATION_MILLIS,
                                     easing = SnirectMotion.EnterEasing
                                 )
                             ) { it / 4 } + fadeIn(
-                                animationSpec = tween(SnirectMotion.MediumDurationMillis)
+                                animationSpec = tween(SnirectMotion.MEDIUM_DURATION_MILLIS)
                             )
                         },
                         exitTransition = {
-                            fadeOut(animationSpec = tween(SnirectMotion.ExitDurationMillis))
+                            fadeOut(animationSpec = tween(SnirectMotion.EXIT_DURATION_MILLIS))
                         },
                         popEnterTransition = {
-                            fadeIn(animationSpec = tween(SnirectMotion.MediumDurationMillis))
+                            fadeIn(animationSpec = tween(SnirectMotion.MEDIUM_DURATION_MILLIS))
                         },
                         popExitTransition = {
                             slideOutHorizontally(
                                 animationSpec = tween(
-                                    SnirectMotion.ContentDurationMillis,
+                                    SnirectMotion.CONTENT_DURATION_MILLIS,
                                     easing = SnirectMotion.EnterEasing
                                 )
                             ) { it / 4 } + fadeOut(
-                                animationSpec = tween(SnirectMotion.ExitDurationMillis)
+                                animationSpec = tween(SnirectMotion.EXIT_DURATION_MILLIS)
                             )
                         }
                     ) {

@@ -21,9 +21,8 @@ class UpdateCheckTest {
     fun openInBrowser_showsToastWhenNoBrowserInstalled() {
         val baseContext = RuntimeEnvironment.getApplication()
         val throwingContext = object : ContextWrapper(baseContext) {
-            override fun startActivity(intent: Intent?) {
+            override fun startActivity(intent: Intent?): Unit =
                 throw ActivityNotFoundException("No Activity found to handle Intent")
-            }
         }
 
         openInBrowser(throwingContext, SOURCE_URL)

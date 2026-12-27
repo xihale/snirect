@@ -2,7 +2,15 @@ package com.xihale.snirect.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.add
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -13,8 +21,26 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Speed
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -41,10 +67,7 @@ private sealed interface DnsTestResult {
 }
 
 @Composable
-fun DnsScreen(
-    navController: NavController,
-    repository: ConfigRepository
-) {
+fun DnsScreen(navController: NavController, repository: ConfigRepository) {
     var nameservers by remember { mutableStateOf<List<String>>(emptyList()) }
     var bootstrapDnsText by remember { mutableStateOf("") }
     // Last persisted value — drives the inline save affordance and back-navigation guard.
@@ -88,6 +111,7 @@ fun DnsScreen(
                     scope.launch { repository.setBootstrapDns(entries) }
                     navController.popBackStack()
                 }
+
                 is SettingsValidator.BootstrapDnsValidationResult.Invalid -> {
                     showDiscardBootstrapDialog = true
                 }
@@ -142,6 +166,7 @@ fun DnsScreen(
                             text = when (bootstrapValidation) {
                                 is SettingsValidator.BootstrapDnsValidationResult.Valid ->
                                     stringResource(R.string.bootstrap_hint)
+
                                 is SettingsValidator.BootstrapDnsValidationResult.Invalid ->
                                     stringResource(R.string.dns_bootstrap_invalid, bootstrapValidation.invalidEntry)
                             }
@@ -247,11 +272,13 @@ fun DnsScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+
                                     is DnsTestResult.Ok -> Text(
                                         text = stringResource(R.string.dns_test_ok, test.latencyMs),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.tertiary
                                     )
+
                                     is DnsTestResult.Failed -> Text(
                                         text = stringResource(
                                             R.string.dns_test_failed,
@@ -260,6 +287,7 @@ fun DnsScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.error
                                     )
+
                                     null -> Unit
                                 }
                             }
@@ -273,7 +301,9 @@ fun DnsScreen(
                                         testStates[server] = DnsTestResult.Running
                                         testStates[server] = DnsProbe.test(context, server, savedBootstrapList).fold(
                                             onSuccess = { DnsTestResult.Ok(it) },
-                                            onFailure = { DnsTestResult.Failed(it.message?.takeIf { msg -> msg.isNotBlank() }) }
+                                            onFailure = {
+                                                DnsTestResult.Failed(it.message?.takeIf { msg -> msg.isNotBlank() })
+                                            }
                                         )
                                     }
                                 }
@@ -374,6 +404,7 @@ fun DnsScreen(
                                 text = when (upstreamValidation) {
                                     SettingsValidator.UpstreamDnsValidationResult.Duplicate ->
                                         stringResource(R.string.dns_upstream_duplicate)
+
                                     else ->
                                         stringResource(R.string.dns_upstream_invalid)
                                 }

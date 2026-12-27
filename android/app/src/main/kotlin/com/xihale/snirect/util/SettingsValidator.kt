@@ -132,10 +132,9 @@ object SettingsValidator {
         return BootstrapDnsValidationResult.Valid(entries)
     }
 
-    fun parseBootstrapEntries(input: String): List<String> =
-        input.split(",")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+    fun parseBootstrapEntries(input: String): List<String> = input.split(",")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
 
     /**
      * Validates a domain or leading-wildcard pattern (e.g. `example.com`, `*.internal.corp`),
@@ -143,7 +142,7 @@ object SettingsValidator {
      */
     fun validateExcludeDomainPattern(
         input: String,
-        existing: List<String> = emptyList(),
+        existing: List<String> = emptyList()
     ): ExcludeDomainValidationResult {
         val normalized = input.trim().trimEnd('.').lowercase()
         if (normalized.isEmpty()) return ExcludeDomainValidationResult.Blank
@@ -178,10 +177,7 @@ object SettingsValidator {
     /**
      * Validates an HTTP(S) mirror URL for upstream rule updates.
      */
-    fun validateRuleUpdateUrl(
-        input: String,
-        existing: List<String> = emptyList(),
-    ): RuleUpdateUrlValidationResult {
+    fun validateRuleUpdateUrl(input: String, existing: List<String> = emptyList()): RuleUpdateUrlValidationResult {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return RuleUpdateUrlValidationResult.Blank
         if (trimmed.any { it.isWhitespace() }) return RuleUpdateUrlValidationResult.InvalidFormat
@@ -225,7 +221,9 @@ object SettingsValidator {
                 isValidHttpsEndpoint(raw, requireIpLiteral)
             } else {
                 val remainder = raw.substring(schemeSeparator + 3)
-                if (remainder.isEmpty() || remainder.contains('/') || remainder.contains('?') || remainder.contains('#')) {
+                if (remainder.isEmpty() || remainder.contains('/') || remainder.contains('?') ||
+                    remainder.contains('#')
+                ) {
                     return false
                 }
                 isValidHostPort(remainder, requireIpLiteral)

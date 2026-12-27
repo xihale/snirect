@@ -14,7 +14,7 @@ class LogBufferTest {
         val buffer = BatchedLogBuffer(
             maxEntries = BatchedLogBuffer.MAX_LOG_ENTRIES,
             scheduleFlush = { scheduleCount++ },
-            publishSnapshot = { published = it },
+            publishSnapshot = { published = it }
         )
 
         for (i in 0 until 2500) {
@@ -36,7 +36,7 @@ class LogBufferTest {
         val buffer = BatchedLogBuffer(
             maxEntries = BatchedLogBuffer.MAX_LOG_ENTRIES,
             scheduleFlush = {},
-            publishSnapshot = { published = it },
+            publishSnapshot = { published = it }
         )
 
         for (i in 0 until 2000) {
@@ -62,7 +62,7 @@ class LogBufferTest {
         val buffer = BatchedLogBuffer(
             maxEntries = 10,
             scheduleFlush = {},
-            publishSnapshot = { published = it },
+            publishSnapshot = { published = it }
         )
 
         val levels = listOf("[DEBUG]", "[INFO]", "[WARN]", "[ERROR]")
@@ -94,7 +94,7 @@ class LogBufferTest {
                 cancelCount++
                 pendingFlush = null
             },
-            publishSnapshot = { publishedHistory.add(it) },
+            publishSnapshot = { publishedHistory.add(it) }
         )
 
         buffer.append("[ERROR] boom-1")
@@ -145,7 +145,7 @@ class LogBufferTest {
             scheduleFlush = { scheduleCount++ },
             cancelScheduledFlush = { cancelCount++ },
             publishSnapshot = { publishedHistory.add(it) },
-            initialActive = false,
+            initialActive = false
         )
 
         buffer.append("[INFO] background-1")
@@ -192,7 +192,7 @@ class LogBufferTest {
                 pendingFlush = null
             },
             publishSnapshot = { publishedHistory.add(it) },
-            initialActive = true,
+            initialActive = true
         )
 
         buffer.append("[INFO] foreground-1")

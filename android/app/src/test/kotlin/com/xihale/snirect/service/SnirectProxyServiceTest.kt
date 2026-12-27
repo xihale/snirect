@@ -9,6 +9,7 @@ import android.net.Network
 import android.os.PowerManager
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -30,7 +31,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
-import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -102,7 +102,7 @@ class SnirectProxyServiceTest {
             service.onStartCommand(
                 Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
                 0,
-                1,
+                1
             )
 
             assertTrue(waitUntil { startupEntered.isCompleted })
@@ -111,7 +111,11 @@ class SnirectProxyServiceTest {
 
             startupGate.complete(EngineState.Running)
 
-            assertTrue(waitUntil { service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered })
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
             assertEquals(1, Shadows.shadowOf(connectivityManager).networkCallbacks.size)
             assertNotNull(findDeviceIdleReceiver())
         } finally {
@@ -127,22 +131,28 @@ class SnirectProxyServiceTest {
             service.onStartCommand(
                 Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
                 0,
-                1,
+                1
             )
-            assertTrue(waitUntil { service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered })
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
 
             val networkCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
             val wifi = mock(Network::class.java)
             val cellular = mock(Network::class.java)
 
+            // Initial onAvailable establishes the active network without triggering a reset.
             networkCallback.onAvailable(wifi)
-            assertTrue(waitUntil { networkChangeCount.get() == 1 })
+            Thread.sleep(50L)
+            assertEquals(0, networkChangeCount.get())
 
             networkCallback.onAvailable(cellular)
-            assertTrue(waitUntil { networkChangeCount.get() == 2 })
+            assertTrue(waitUntil { networkChangeCount.get() == 1 })
 
             networkCallback.onLost(cellular)
-            assertTrue(waitUntil { networkChangeCount.get() == 3 })
+            assertTrue(waitUntil { networkChangeCount.get() == 2 })
 
             val idleReceiver = findDeviceIdleReceiver()
             assertNotNull(idleReceiver)
@@ -169,9 +179,13 @@ class SnirectProxyServiceTest {
             service.onStartCommand(
                 Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
                 0,
-                1,
+                1
             )
-            assertTrue(waitUntil { service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered })
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
 
             val networkCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
             val idleReceiver = findDeviceIdleReceiver()
@@ -180,9 +194,14 @@ class SnirectProxyServiceTest {
             service.onStartCommand(
                 Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_STOP),
                 0,
-                2,
+                2
             )
-            assertTrue(waitUntil { !service.defaultNetworkMonitor.isRegistered && !service.deviceIdleMonitor.isRegistered })
+            assertTrue(
+                waitUntil {
+                    !service.defaultNetworkMonitor.isRegistered &&
+                        !service.deviceIdleMonitor.isRegistered
+                }
+            )
             assertTrue(waitUntil { Shadows.shadowOf(connectivityManager).networkCallbacks.isEmpty() })
             assertEquals(null, findDeviceIdleReceiver())
 
@@ -209,7 +228,7 @@ class SnirectProxyServiceTest {
         service.onStartCommand(
             Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
             0,
-            1,
+            1
         )
         assertTrue(waitUntil { service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered })
 
@@ -232,7 +251,7 @@ class SnirectProxyServiceTest {
             service.onStartCommand(
                 Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
                 0,
-                1,
+                1
             )
 
             assertTrue(waitUntil { Shadows.shadowOf(service).isForegroundStopped })
@@ -264,24 +283,39 @@ class SnirectProxyServiceTest {
             service.onStartCommand(
                 Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
                 0,
-                1,
+                1
             )
-            assertTrue(waitUntil { service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered })
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
             val initialCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
 
             service.onStartCommand(
                 Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_RESTART),
                 0,
-                2,
+                2
             )
-            assertTrue(waitUntil { !service.defaultNetworkMonitor.isRegistered && !service.deviceIdleMonitor.isRegistered })
+            assertTrue(
+                waitUntil {
+                    !service.defaultNetworkMonitor.isRegistered &&
+                        !service.deviceIdleMonitor.isRegistered
+                }
+            )
 
             restartGate.complete(EngineState.Running)
-            assertTrue(waitUntil { service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered })
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
 
             val restartedCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
             assertNotSame(initialCallback, restartedCallback)
 
+            // Initial onAvailable after re-registering is suppressed; subsequent handover notifies.
+            restartedCallback.onAvailable(mock(Network::class.java))
             restartedCallback.onAvailable(mock(Network::class.java))
             assertTrue(waitUntil { networkChangeCount.get() == 1 })
         } finally {
@@ -289,13 +323,11 @@ class SnirectProxyServiceTest {
         }
     }
 
-    private fun findDeviceIdleReceiver(): BroadcastReceiver? {
-        return Shadows.shadowOf(app).registeredReceivers
-            .firstOrNull { wrapper ->
-                wrapper.intentFilter?.hasAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) == true
-            }
-            ?.broadcastReceiver
-    }
+    private fun findDeviceIdleReceiver(): BroadcastReceiver? = Shadows.shadowOf(app).registeredReceivers
+        .firstOrNull { wrapper ->
+            wrapper.intentFilter?.hasAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) == true
+        }
+        ?.broadcastReceiver
 
     private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs

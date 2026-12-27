@@ -34,7 +34,7 @@ class SettingsBackupCodecTest {
         proxyPort = 9090,
         customRulesJson = """{"alter_hostname":{"*.example.com":""},"hosts":{"*.example.com":"104.18.0.1"}}""",
         excludeDomains = listOf("bank.example.com", "*.local.test"),
-        ruleUpdateUrls = listOf("https://rules.example.com/cealing.json"),
+        ruleUpdateUrls = listOf("https://rules.example.com/cealing.json")
     )
 
     @Test
@@ -149,9 +149,12 @@ class SettingsBackupCodecTest {
             """{"schema_version": 0, "shared": {"ipv6": true}}""" to "schema_version 0",
             """{"schema_version": 2, "shared": {"ipv6": true}}""" to "future schema_version",
             """{"schema_version": 1}""" to "no recognized settings",
-            """{"schema_version": 1, "shared": {"nameservers": ["http://insecure.example"]}}""" to "invalid upstream DNS",
-            """{"schema_version": 1, "shared": {"nameservers": ["tls://1.1.1.1", "TLS://1.1.1.1"]}}""" to "duplicate upstream DNS",
-            """{"schema_version": 1, "shared": {"bootstrap_dns": ["https://dns.google/dns-query"]}}""" to "non-IP bootstrap DNS",
+            """{"schema_version": 1, "shared": {"nameservers": ["http://insecure.example"]}}""" to
+                "invalid upstream DNS",
+            """{"schema_version": 1, "shared": {"nameservers": ["tls://1.1.1.1", "TLS://1.1.1.1"]}}""" to
+                "duplicate upstream DNS",
+            """{"schema_version": 1, "shared": {"bootstrap_dns": ["https://dns.google/dns-query"]}}""" to
+                "non-IP bootstrap DNS",
             """{"schema_version": 1, "shared": {"log_level": "verbose"}}""" to "invalid log_level",
             """{"schema_version": 1, "shared": {"check_hostname": "maybe"}}""" to "invalid check_hostname",
             """{"schema_version": 1, "android": {"mtu": 1000}}""" to "MTU below min",
@@ -165,10 +168,16 @@ class SettingsBackupCodecTest {
             """{"schema_version": 1, "android": {"proxy_port": 0}}""" to "proxy_port below min",
             """{"schema_version": 1, "android": {"proxy_port": 70000}}""" to "proxy_port above max",
             """{"schema_version": 1, "android": {"whitelist_packages": ["com.bad,pkg"]}}""" to "comma in package name",
-            """{"schema_version": 1, "android": {"custom_rules_json": "{malformed"}}""" to "malformed custom_rules_json",
-            """{"schema_version": 1, "android": {"custom_rules_json": "{\"alter_hostname\":{\"https://bad.com\":\"sni\"}}"}}""" to "invalid pattern in custom_rules_json",
-            """{"schema_version": 1, "android": {"exclude_domains": ["a.*.bad.com"]}}""" to "mid-string wildcard in exclude_domains",
-            """{"schema_version": 1, "android": {"rule_update_urls": ["ftp://unsupported.example/rules.json"]}}""" to "invalid scheme in rule_update_urls",
+            """{"schema_version": 1, "android": {"custom_rules_json": "{malformed"}}""" to
+                "malformed custom_rules_json",
+            (
+                """{"schema_version": 1, "android": {"custom_rules_json": """ +
+                    """"{\"alter_hostname\":{\"https://bad.com\":\"sni\"}}"}}"""
+                ) to "invalid pattern in custom_rules_json",
+            """{"schema_version": 1, "android": {"exclude_domains": ["a.*.bad.com"]}}""" to
+                "mid-string wildcard in exclude_domains",
+            """{"schema_version": 1, "android": {"rule_update_urls": ["ftp://unsupported.example/rules.json"]}}""" to
+                "invalid scheme in rule_update_urls"
         )
 
         for ((payload, label) in invalidPayloads) {

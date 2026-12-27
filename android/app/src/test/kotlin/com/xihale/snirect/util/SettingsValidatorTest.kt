@@ -40,7 +40,11 @@ class SettingsValidatorTest {
         )
         for (input in validInputs) {
             val result = SettingsValidator.validateUpstreamDns(input, emptyList())
-            assertEquals("Expected valid for $input", SettingsValidator.UpstreamDnsValidationResult.Valid(input), result)
+            assertEquals(
+                "Expected valid for $input",
+                SettingsValidator.UpstreamDnsValidationResult.Valid(input),
+                result
+            )
         }
     }
 
@@ -61,7 +65,11 @@ class SettingsValidatorTest {
         )
         for (input in invalidInputs) {
             val result = SettingsValidator.validateUpstreamDns(input, emptyList())
-            assertEquals("Expected InvalidFormat for $input", SettingsValidator.UpstreamDnsValidationResult.InvalidFormat, result)
+            assertEquals(
+                "Expected InvalidFormat for $input",
+                SettingsValidator.UpstreamDnsValidationResult.InvalidFormat,
+                result
+            )
         }
     }
 
@@ -93,7 +101,9 @@ class SettingsValidatorTest {
             SettingsValidator.BootstrapDnsValidationResult.Valid(
                 listOf("tls://223.5.5.5", "udp://8.8.8.8:53", "https://[2606:4700:4700::1111]/dns-query", "1.1.1.1")
             ),
-            SettingsValidator.validateBootstrapDns("tls://223.5.5.5, udp://8.8.8.8:53, https://[2606:4700:4700::1111]/dns-query, 1.1.1.1")
+            SettingsValidator.validateBootstrapDns(
+                "tls://223.5.5.5, udp://8.8.8.8:53, https://[2606:4700:4700::1111]/dns-query, 1.1.1.1"
+            )
         )
     }
 
@@ -101,11 +111,17 @@ class SettingsValidatorTest {
     fun validateBootstrapDns_rejectsHostnamesAndMalformedEntries() {
         val hostnameResult = SettingsValidator.validateBootstrapDns("tls://dns.google")
         assertTrue(hostnameResult is SettingsValidator.BootstrapDnsValidationResult.Invalid)
-        assertEquals("tls://dns.google", (hostnameResult as SettingsValidator.BootstrapDnsValidationResult.Invalid).invalidEntry)
+        assertEquals(
+            "tls://dns.google",
+            (hostnameResult as SettingsValidator.BootstrapDnsValidationResult.Invalid).invalidEntry
+        )
 
         val mixedResult = SettingsValidator.validateBootstrapDns("tls://223.5.5.5, https://dns.google/dns-query")
         assertTrue(mixedResult is SettingsValidator.BootstrapDnsValidationResult.Invalid)
-        assertEquals("https://dns.google/dns-query", (mixedResult as SettingsValidator.BootstrapDnsValidationResult.Invalid).invalidEntry)
+        assertEquals(
+            "https://dns.google/dns-query",
+            (mixedResult as SettingsValidator.BootstrapDnsValidationResult.Invalid).invalidEntry
+        )
     }
 
     @Test
@@ -121,7 +137,11 @@ class SettingsValidatorTest {
 
     @Test
     fun validateExcludeDomainPattern_rejectsBlankDuplicatesAndInvalidPatterns() {
-        assertTrue(SettingsValidator.validateExcludeDomainPattern("   ") is SettingsValidator.ExcludeDomainValidationResult.Blank)
+        assertTrue(
+            SettingsValidator.validateExcludeDomainPattern(
+                "   "
+            ) is SettingsValidator.ExcludeDomainValidationResult.Blank
+        )
         assertTrue(
             SettingsValidator.validateExcludeDomainPattern("example.com", listOf("EXAMPLE.COM"))
                 is SettingsValidator.ExcludeDomainValidationResult.Duplicate
@@ -129,14 +149,18 @@ class SettingsValidatorTest {
         listOf("*", "*.", "https://example.com", "example.com/path", "foo.*.bar", "example.com:443").forEach { bad ->
             assertTrue(
                 "Expected invalid for $bad",
-                SettingsValidator.validateExcludeDomainPattern(bad) is SettingsValidator.ExcludeDomainValidationResult.InvalidFormat
+                SettingsValidator.validateExcludeDomainPattern(
+                    bad
+                ) is SettingsValidator.ExcludeDomainValidationResult.InvalidFormat
             )
         }
     }
 
     @Test
     fun validateRuleUpdateUrl_acceptsHttpAndHttpsAndRejectsInvalid() {
-        val https = SettingsValidator.validateRuleUpdateUrl(" https://raw.githubusercontent.com/org/repo/main/rules.json ")
+        val https = SettingsValidator.validateRuleUpdateUrl(
+            " https://raw.githubusercontent.com/org/repo/main/rules.json "
+        )
         assertTrue(https is SettingsValidator.RuleUpdateUrlValidationResult.Valid)
         assertEquals(
             "https://raw.githubusercontent.com/org/repo/main/rules.json",
@@ -151,7 +175,9 @@ class SettingsValidatorTest {
         listOf("ftp://example.com/rules.json", "not a url", "https://", "file:///etc/hosts").forEach { bad ->
             assertTrue(
                 "Expected invalid for $bad",
-                SettingsValidator.validateRuleUpdateUrl(bad) is SettingsValidator.RuleUpdateUrlValidationResult.InvalidFormat
+                SettingsValidator.validateRuleUpdateUrl(
+                    bad
+                ) is SettingsValidator.RuleUpdateUrlValidationResult.InvalidFormat
             )
         }
     }
@@ -197,8 +223,14 @@ class SettingsValidatorTest {
     @Test
     fun validateProxyPort_acceptsBoundariesAndRejectsOutOfRange() {
         assertEquals(SettingsValidator.ProxyPortValidationResult.Valid(1), SettingsValidator.validateProxyPort("1"))
-        assertEquals(SettingsValidator.ProxyPortValidationResult.Valid(8080), SettingsValidator.validateProxyPort(" 8080 "))
-        assertEquals(SettingsValidator.ProxyPortValidationResult.Valid(65535), SettingsValidator.validateProxyPort("65535"))
+        assertEquals(
+            SettingsValidator.ProxyPortValidationResult.Valid(8080),
+            SettingsValidator.validateProxyPort(" 8080 ")
+        )
+        assertEquals(
+            SettingsValidator.ProxyPortValidationResult.Valid(65535),
+            SettingsValidator.validateProxyPort("65535")
+        )
 
         val invalid = listOf("", "0", "-1", "65536", "abc")
         for (input in invalid) {

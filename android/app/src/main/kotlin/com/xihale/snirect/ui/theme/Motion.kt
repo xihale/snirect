@@ -39,22 +39,22 @@ object SnirectMotion {
     val AmbientEasing = LinearEasing
 
     /** Press feedback settles in ~120ms. */
-    const val PressDurationMillis = 120
+    const val PRESS_DURATION_MILLIS = 120
 
     /** Small elements: chips, tags, checkboxes. */
-    const val SmallDurationMillis = 150
+    const val SMALL_DURATION_MILLIS = 150
 
     /** Color and fade transitions. */
-    const val MediumDurationMillis = 220
+    const val MEDIUM_DURATION_MILLIS = 220
 
     /** Content transitions (navigation slides, step changes). */
-    const val ContentDurationMillis = 320
+    const val CONTENT_DURATION_MILLIS = 320
 
     /** Exits finish faster than the matching entrance. */
-    const val ExitDurationMillis = 160
+    const val EXIT_DURATION_MILLIS = 160
 
     /** Subtle press-down scale; big surfaces feel dead without it. */
-    const val PressScale = 0.97f
+    const val PRESS_SCALE = 0.97f
 }
 
 /**
@@ -63,7 +63,7 @@ object SnirectMotion {
  */
 fun Modifier.pressScale(
     interactionSource: InteractionSource,
-    pressedScale: Float = SnirectMotion.PressScale
+    pressedScale: Float = SnirectMotion.PRESS_SCALE
 ): Modifier = this then PressScaleElement(
     interactionSource = interactionSource,
     pressedScale = pressedScale
@@ -92,10 +92,9 @@ private data class PressScaleElement(
     }
 }
 
-private class PressScaleNode(
-    private var interactionSource: InteractionSource,
-    private var pressedScale: Float
-) : Modifier.Node(), LayoutModifierNode {
+private class PressScaleNode(private var interactionSource: InteractionSource, private var pressedScale: Float) :
+    Modifier.Node(),
+    LayoutModifierNode {
     private val scale = Animatable(1f)
     private var isPressed = false
     private var collectJob: Job? = null
@@ -168,10 +167,7 @@ private class PressScaleNode(
         }
     }
 
-    override fun MeasureScope.measure(
-        measurable: Measurable,
-        constraints: Constraints
-    ): MeasureResult {
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
         val placeable = measurable.measure(constraints)
         return layout(placeable.width, placeable.height) {
             placeable.placeWithLayer(0, 0) {

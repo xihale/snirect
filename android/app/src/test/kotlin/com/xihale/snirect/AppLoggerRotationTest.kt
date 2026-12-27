@@ -3,16 +3,16 @@ package com.xihale.snirect
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.CoalescingLogWriter
 import com.xihale.snirect.util.RotatingLogFileWriter
+import java.io.File
+import java.util.concurrent.Delayed
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.File
-import java.util.concurrent.Delayed
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.TimeUnit
 
 class AppLoggerRotationTest {
 
@@ -26,7 +26,7 @@ class AppLoggerRotationTest {
         val writer = RotatingLogFileWriter(
             dir = dir,
             fileName = AppLogger.LOG_FILE_NAME,
-            maxBytes = AppLogger.LOG_FILE_MAX_BYTES,
+            maxBytes = AppLogger.LOG_FILE_MAX_BYTES
         )
 
         // Each line is 100 ASCII bytes (99 chars + '\n'); 2700 lines = 270,000 bytes > 262,144 (256 KB).
@@ -57,7 +57,7 @@ class AppLoggerRotationTest {
         val writer = RotatingLogFileWriter(
             dir = dir,
             fileName = AppLogger.LOG_FILE_NAME,
-            maxBytes = AppLogger.LOG_FILE_MAX_BYTES,
+            maxBytes = AppLogger.LOG_FILE_MAX_BYTES
         )
         val logFile = File(dir, AppLogger.LOG_FILE_NAME)
 
@@ -103,7 +103,7 @@ class AppLoggerRotationTest {
             writer = rotating,
             scheduleIdleFlush = { _, task -> FakeScheduledFuture(task).also { scheduled.add(it) } },
             idleDelayMs = 3_000L,
-            byteThreshold = 4 * 1024,
+            byteThreshold = 4 * 1024
         )
 
         // Multiple small non-error lines coalesce into a single scheduled idle flush.
@@ -138,7 +138,7 @@ class AppLoggerRotationTest {
         val scheduled = mutableListOf<FakeScheduledFuture>()
         val coalescing = CoalescingLogWriter(
             writer = rotating,
-            scheduleIdleFlush = { _, task -> FakeScheduledFuture(task).also { scheduled.add(it) } },
+            scheduleIdleFlush = { _, task -> FakeScheduledFuture(task).also { scheduled.add(it) } }
         )
 
         coalescing.write("info line\n", immediate = false)

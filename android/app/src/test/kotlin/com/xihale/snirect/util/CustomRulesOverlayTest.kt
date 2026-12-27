@@ -33,7 +33,7 @@ class CustomRulesOverlayTest {
             "a.*.example.com",
             "example.*",
             "bad host.com",
-            "user@example.com",
+            "user@example.com"
         )
         for (pattern in invalid) {
             assertNotNull("Expected error for '$pattern'", RuleValidator.validatePattern(pattern))
@@ -72,8 +72,8 @@ class CustomRulesOverlayTest {
                 pattern = "Example.COM",
                 hasSniOverride = true,
                 sniTarget = "front.example.com",
-                hostTarget = "104.18.0.1",
-            ),
+                hostTarget = "104.18.0.1"
+            )
         )
         // Create strip-SNI rule (empty string target)
         overlay = overlay.upsertRule(
@@ -82,8 +82,8 @@ class CustomRulesOverlayTest {
                 pattern = "*.strip.test",
                 hasSniOverride = true,
                 sniTarget = "",
-                hostTarget = null,
-            ),
+                hostTarget = null
+            )
         )
 
         val encoded = CustomRulesOverlayCodec.encode(overlay)
@@ -110,8 +110,8 @@ class CustomRulesOverlayTest {
                 pattern = "renamed.example.com",
                 hasSniOverride = false,
                 sniTarget = "",
-                hostTarget = "1.2.3.4",
-            ),
+                hostTarget = "1.2.3.4"
+            )
         )
         assertFalse(renamed.alterHostname.containsKey("example.com"))
         assertFalse(renamed.hosts.containsKey("example.com"))
@@ -145,8 +145,8 @@ class CustomRulesOverlayTest {
                     pattern = "new.example.com",
                     hasSniOverride = true,
                     sniTarget = "",
-                    hostTarget = "10.0.0.2",
-                ),
+                    hostTarget = "10.0.0.2"
+                )
             )
 
         val encoded = CustomRulesOverlayCodec.encode(updated)
@@ -156,15 +156,15 @@ class CustomRulesOverlayTest {
         assertNotNull("exclude must be preserved", jsonObj["exclude"])
         assertEquals(
             parsed.preservedCertVerify,
-            CustomRulesOverlayCodec.parse(encoded).preservedCertVerify,
+            CustomRulesOverlayCodec.parse(encoded).preservedCertVerify
         )
         assertEquals(
             parsed.preservedIgnoreExpiry,
-            CustomRulesOverlayCodec.parse(encoded).preservedIgnoreExpiry,
+            CustomRulesOverlayCodec.parse(encoded).preservedIgnoreExpiry
         )
         assertEquals(
             parsed.preservedExclude,
-            CustomRulesOverlayCodec.parse(encoded).preservedExclude,
+            CustomRulesOverlayCodec.parse(encoded).preservedExclude
         )
     }
 
@@ -176,7 +176,7 @@ class CustomRulesOverlayTest {
             """{"alter_hostname": {"https://bad.com": "sni"}}""",
             """{"alter_hostname": {"good.com": "*.wildcard-sni.com"}}""",
             """{"hosts": {"good.com": "https://1.2.3.4"}}""",
-            """{"exclude": ["a.*.bad.com"]}""",
+            """{"exclude": ["a.*.bad.com"]}"""
         )
         for (payload in invalidPayloads) {
             try {
