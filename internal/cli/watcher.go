@@ -18,9 +18,12 @@ const defaultRuleWatchDebounce = 250 * time.Millisecond
 // atomic rename writes (such as `snirect rules update` and text editors) and
 // removals trigger a debounced reload signal.
 type ruleFileWatcher struct {
-	watcher  *fsnotify.Watcher
-	debounce time.Duration
-	events   chan struct{}
+	watcher   *fsnotify.Watcher
+	rawEvents <-chan fsnotify.Event
+	rawErrors <-chan error
+	closeFn   func() error
+	debounce  time.Duration
+	events    chan struct{}
 
 	mu          sync.Mutex
 	targetFiles map[string]struct{}
@@ -35,6 +38,27 @@ func newRuleFileWatcher(paths []string, debounce time.Duration) (*ruleFileWatche
 	if err != nil {
 		return nil, err
 	}
+	return newRuleFileWatcherWithSource(w, w.Events, w.Errors, w.Close, paths, debounce), nil
+}
+
+func newRuleFileWatcherWithChannels(
+	paths []string,
+	debounce time.Duration,
+	rawEvents <-chan fsnotify.Event,
+	rawErrors <-chan error,
+	closeFn func() error,
+) *ruleFileWatcher {
+	return newRuleFileWatcherWithSource(nil, rawEvents, rawErrors, closeFn, paths, debounce)
+}
+
+func newRuleFileWatcherWithSource(
+	w *fsnotify.Watcher,
+	rawEvents <-chan fsnotify.Event,
+	rawErrors <-chan error,
+	closeFn func() error,
+	paths []string,
+	debounce time.Duration,
+) *ruleFileWatcher {
 	if debounce <= 0 {
 		debounce = defaultRuleWatchDebounce
 	}
@@ -42,6 +66,9 @@ func newRuleFileWatcher(paths []string, debounce time.Duration) (*ruleFileWatche
 	ctx, cancel := context.WithCancel(context.Background())
 	rw := &ruleFileWatcher{
 		watcher:     w,
+		rawEvents:   rawEvents,
+		rawErrors:   rawErrors,
+		closeFn:     closeFn,
 		debounce:    debounce,
 		events:      make(chan struct{}, 1),
 		targetFiles: make(map[string]struct{}),
@@ -51,7 +78,7 @@ func newRuleFileWatcher(paths []string, debounce time.Duration) (*ruleFileWatche
 	}
 	rw.UpdatePaths(paths)
 	go rw.run(ctx)
-	return rw, nil
+	return rw
 }
 
 // Events returns a channel that receives a coalesced signal after watched files
@@ -88,23 +115,25 @@ func (w *ruleFileWatcher) UpdatePaths(paths []string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	for dir := range desiredDirs {
-		if _, exists := w.watchedDirs[dir]; exists {
-			continue
+	if w.watcher != nil {
+		for dir := range desiredDirs {
+			if _, exists := w.watchedDirs[dir]; exists {
+				continue
+			}
+			if err := w.watcher.Add(dir); err != nil {
+				logger.Control().Warn("failed to watch rule directory", "dir", dir, "error", err)
+				continue
+			}
+			w.watchedDirs[dir] = struct{}{}
 		}
-		if err := w.watcher.Add(dir); err != nil {
-			logger.Control().Warn("failed to watch rule directory", "dir", dir, "error", err)
-			continue
-		}
-		w.watchedDirs[dir] = struct{}{}
-	}
 
-	for dir := range w.watchedDirs {
-		if _, keep := desiredDirs[dir]; keep {
-			continue
+		for dir := range w.watchedDirs {
+			if _, keep := desiredDirs[dir]; keep {
+				continue
+			}
+			_ = w.watcher.Remove(dir)
+			delete(w.watchedDirs, dir)
 		}
-		_ = w.watcher.Remove(dir)
-		delete(w.watchedDirs, dir)
 	}
 
 	w.targetFiles = newTargets
@@ -122,7 +151,11 @@ func (w *ruleFileWatcher) Close() error {
 
 func (w *ruleFileWatcher) run(ctx context.Context) {
 	defer close(w.done)
-	defer func() { _ = w.watcher.Close() }()
+	defer func() {
+		if w.closeFn != nil {
+			_ = w.closeFn()
+		}
+	}()
 
 	var (
 		timer  *time.Timer
@@ -147,7 +180,7 @@ func (w *ruleFileWatcher) run(ctx context.Context) {
 		case <-ctx.Done():
 			stopTimer()
 			return
-		case event, ok := <-w.watcher.Events:
+		case event, ok := <-w.rawEvents:
 			if !ok {
 				stopTimer()
 				return
@@ -177,7 +210,7 @@ func (w *ruleFileWatcher) run(ctx context.Context) {
 			case w.events <- struct{}{}:
 			default:
 			}
-		case err, ok := <-w.watcher.Errors:
+		case err, ok := <-w.rawErrors:
 			if !ok {
 				stopTimer()
 				return

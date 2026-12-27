@@ -15,8 +15,10 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
@@ -49,24 +51,15 @@ func TestRuleFileWatcher_AtomicRenameAndDebounce(t *testing.T) {
 	case <-time.After(180 * time.Millisecond):
 	}
 
-	// 2. Rapid burst of writes to custom.toml debounces to a single event within 1s.
-	for i := 0; i < 5; i++ {
-		body := fmt.Sprintf("[hosts]\n\"burst%d.example\" = \"1.2.3.4\"\n", i)
-		if err := os.WriteFile(customPath, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(15 * time.Millisecond)
+	// 2. Single update to custom.toml triggers reload within 1s.
+	body := "[hosts]\n\"updated.example\" = \"1.2.3.4\"\n"
+	if err := os.WriteFile(customPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case <-w.Events():
 	case <-time.After(time.Second):
-		t.Fatal("expected debounced event after custom.toml write burst")
-	}
-	// Ensure no extra trailing duplicate event fires.
-	select {
-	case <-w.Events():
-		t.Fatal("unexpected duplicate debounced event")
-	case <-time.After(180 * time.Millisecond):
+		t.Fatal("expected event after custom.toml write")
 	}
 
 	// 3. Atomic write-temp + rename to rules_upstream.json triggers reload within 1s.
@@ -82,6 +75,100 @@ func TestRuleFileWatcher_AtomicRenameAndDebounce(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("expected event after atomic rename of rules_upstream.json")
 	}
+}
+
+func TestRuleFileWatcher_Debounce(t *testing.T) {
+	dir := t.TempDir()
+	upstreamPath := filepath.Join(dir, "rules_upstream.json")
+	customPath := filepath.Join(dir, "custom.toml")
+	unrelatedPath := filepath.Join(dir, "unrelated.txt")
+
+	synctest.Test(t, func(t *testing.T) {
+		const debounce = 80 * time.Millisecond
+
+		rawEvents := make(chan fsnotify.Event)
+		rawErrors := make(chan error)
+		var closed atomic.Int32
+		w := newRuleFileWatcherWithChannels(
+			[]string{upstreamPath, customPath},
+			debounce,
+			rawEvents,
+			rawErrors,
+			func() error {
+				closed.Add(1)
+				return nil
+			},
+		)
+		defer func() {
+			_ = w.Close()
+			if closed.Load() != 1 {
+				t.Fatalf("expected closeFn to be called once, got %d", closed.Load())
+			}
+		}()
+
+		expectNoEvent := func(msg string) {
+			t.Helper()
+			select {
+			case <-w.Events():
+				t.Fatal(msg)
+			default:
+			}
+		}
+
+		expectEvent := func(msg string) {
+			t.Helper()
+			select {
+			case <-w.Events():
+			default:
+				t.Fatal(msg)
+			}
+		}
+
+		// 1. Unrelated file writes and non-triggering ops must not emit a signal.
+		rawEvents <- fsnotify.Event{Name: unrelatedPath, Op: fsnotify.Write}
+		rawEvents <- fsnotify.Event{Name: customPath, Op: fsnotify.Chmod}
+		synctest.Wait()
+		time.Sleep(2 * debounce)
+		synctest.Wait()
+		expectNoEvent("unrelated file or chmod event triggered watcher")
+
+		// 2. Five-event burst separated by 15ms coalesces into a single debounced signal.
+		for i := 0; i < 5; i++ {
+			rawEvents <- fsnotify.Event{Name: customPath, Op: fsnotify.Write}
+			synctest.Wait()
+			if i < 4 {
+				time.Sleep(15 * time.Millisecond)
+				synctest.Wait()
+				expectNoEvent("debounce timer fired prematurely during burst")
+			}
+		}
+
+		// Still within debounce window after the final burst event.
+		time.Sleep(debounce - time.Millisecond)
+		synctest.Wait()
+		expectNoEvent("debounce timer fired before debounce window elapsed")
+
+		// Complete the debounce window: exactly one signal should arrive.
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		expectEvent("expected debounced event after burst")
+
+		// Ensure no duplicate signal fires after settling.
+		time.Sleep(2 * debounce)
+		synctest.Wait()
+		expectNoEvent("unexpected duplicate debounced event")
+
+		// 3. A subsequent event in a new debounce window emits a separate signal.
+		rawEvents <- fsnotify.Event{Name: upstreamPath, Op: fsnotify.Create}
+		synctest.Wait()
+		time.Sleep(debounce)
+		synctest.Wait()
+		expectEvent("expected separate event in new debounce window")
+
+		time.Sleep(2 * debounce)
+		synctest.Wait()
+		expectNoEvent("unexpected duplicate event after second debounce window")
+	})
 }
 
 func TestLiveHotReload_FileWatcherSIGHUPAndInvalidFiles(t *testing.T) {
