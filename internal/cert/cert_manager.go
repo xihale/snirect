@@ -129,7 +129,7 @@ func verifyKey(cert *x509.Certificate, key interface{}) error {
 			return errors.New("algorithm mismatch: expected ECDSA")
 		}
 		pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-		if !ok || pub.X.Cmp(k.X) != 0 || pub.Y.Cmp(k.Y) != 0 {
+		if !ok || !pub.Equal(&k.PublicKey) {
 			return errors.New("private key does not match certificate")
 		}
 	default:
