@@ -882,15 +882,9 @@ func TestHijackConnection_Error(t *testing.T) {
 
 // TestHandleHTTP_PAC_WithFile tests the PAC endpoint when a custom pac file exists in the config directory.
 func TestHandleHTTP_PAC_WithFile(t *testing.T) {
-	// Save and restore XDG_CONFIG_HOME to isolate test environment
-	origEnv := os.Getenv("XDG_CONFIG_HOME")
-	defer os.Setenv("XDG_CONFIG_HOME", origEnv)
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	config.SetAppDataDirForTest(t, appDir)
 
-	tmp := t.TempDir()
-	os.Setenv("XDG_CONFIG_HOME", tmp)
-
-	// Create app directory: $XDG_CONFIG_HOME/snirect
-	appDir := filepath.Join(tmp, "snirect")
 	if err := os.MkdirAll(appDir, 0700); err != nil {
 		t.Fatalf("mkdir failed: %v", err)
 	}
@@ -1663,7 +1657,7 @@ func TestHandleTransparentConn_ShutdownAndSemaphore(t *testing.T) {
 }
 
 func TestHandleHTTP_PAC_DynamicFromRules(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	config.SetAppDataDirForTest(t, t.TempDir())
 
 	r, err := rules.LoadRules()
 	if err != nil {
@@ -1718,10 +1712,9 @@ func TestHandleHTTP_PAC_DynamicFromRules(t *testing.T) {
 }
 
 func TestHandleHTTP_PAC_IgnoresUntouchedLegacyFile(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	config.SetAppDataDirForTest(t, appDir)
 
-	appDir := filepath.Join(tmp, "snirect")
 	if err := os.MkdirAll(appDir, 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -1933,10 +1926,9 @@ function FindProxyForURL(url, host) {
 }
 
 func TestHandleHTTP_PAC_CustomOverridePrecedenceAndPlaceholders(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	config.SetAppDataDirForTest(t, appDir)
 
-	appDir := filepath.Join(tmp, "snirect")
 	if err := os.MkdirAll(appDir, 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}

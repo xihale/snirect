@@ -677,6 +677,7 @@ func TestRunDoctorCmd_LoadsConfigOnceAndOverlapsProbes(t *testing.T) {
 	resetDoctorSeams(t)
 
 	appDir := t.TempDir()
+	config.SetAppDataDirForTest(t, appDir)
 	configFile = ""
 	doctorJSONFlag = false
 	doctorExport = false
@@ -775,6 +776,7 @@ func TestRunDoctorCmd_ConfigFileOverride(t *testing.T) {
 	resetDoctorSeams(t)
 
 	appDir := t.TempDir()
+	config.SetAppDataDirForTest(t, appDir)
 	customCfgPath := filepath.Join(t.TempDir(), "custom.toml")
 	configFile = customCfgPath
 	doctorJSONFlag = false

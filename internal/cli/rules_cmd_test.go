@@ -168,6 +168,7 @@ exclude = ["excluded.github.com"]
 
 func TestRulesUpdateCmd_CheckUpdateAndReset(t *testing.T) {
 	dir := t.TempDir()
+	config.SetAppDataDirForTest(t, dir)
 	cachePath := filepath.Join(dir, "rules_upstream.json")
 	cfgPath := filepath.Join(dir, "config.toml")
 	cfgBody := "[rules]\ncache_file = " + `"` + filepath.ToSlash(cachePath) + `"` + "\n" +
@@ -247,6 +248,7 @@ func TestRulesUpdateCmd_CheckUpdateAndReset(t *testing.T) {
 
 func TestRulesUpdateCmd_MirrorProgressAndRestartNotice(t *testing.T) {
 	dir := t.TempDir()
+	config.SetAppDataDirForTest(t, dir)
 	cachePath := filepath.Join(dir, "rules_upstream.json")
 	cfgPath := filepath.Join(dir, "config.toml")
 	cfgBody := "[server]\nport = 17654\n[rules]\ncache_file = " + `"` + filepath.ToSlash(cachePath) + `"` + "\n" +
@@ -353,6 +355,7 @@ func TestRulesUpdateCmd_MirrorProgressAndRestartNotice(t *testing.T) {
 }
 
 func TestRulesExportPAC(t *testing.T) {
+	config.SetAppDataDirForTest(t, t.TempDir())
 	origHost := rulesPACHost
 	origPort := rulesPACPort
 	defer func() {

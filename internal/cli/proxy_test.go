@@ -14,6 +14,7 @@ import (
 )
 
 func TestProxyOnCmd_PropagatesErrorAndPrintsOnlyOnSuccess(t *testing.T) {
+	config.SetAppDataDirForTest(t, t.TempDir())
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(cfgPath, []byte("[server]\nport = 18080\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -187,6 +188,7 @@ func TestProxyEnv_EnableSystemProxyAndCleanup(t *testing.T) {
 }
 
 func TestProxyOnCmd_GlobalModeAndPortOverride(t *testing.T) {
+	config.SetAppDataDirForTest(t, t.TempDir())
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(cfgPath, []byte("[server]\nport = 7654\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -295,6 +297,7 @@ func TestProxyEnv_GlobalModeLifecycle(t *testing.T) {
 }
 
 func TestProxyEnvCmd_AllShellsAndPortProbe(t *testing.T) {
+	config.SetAppDataDirForTest(t, t.TempDir())
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(cfgPath, []byte("[server]\nport = 7654\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
@@ -466,6 +469,7 @@ func TestProxyEnvCmd_AllShellsAndPortProbe(t *testing.T) {
 }
 
 func TestProxyOnCmd_PortProbeGuardAndForce(t *testing.T) {
+	config.SetAppDataDirForTest(t, t.TempDir())
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(cfgPath, []byte("[server]\nport = 18081\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)

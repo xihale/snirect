@@ -332,6 +332,7 @@ func TestServiceReloadCmd_SuccessAndWindowsUnsupported(t *testing.T) {
 
 func TestRulesUpdateCmd_SignalsRunningService(t *testing.T) {
 	dir := t.TempDir()
+	config.SetAppDataDirForTest(t, dir)
 	cachePath := filepath.Join(dir, "rules_upstream.json")
 	cfgPath := filepath.Join(dir, "config.toml")
 	cfgBody := "[rules]\ncache_file = " + `"` + filepath.ToSlash(cachePath) + `"` + "\n" +

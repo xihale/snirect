@@ -608,7 +608,7 @@ func TestIsLegacyDefaultPAC(t *testing.T) {
 }
 
 func TestEnsureConfig_NoDefaultPACWritten(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	SetAppDataDirForTest(t, filepath.Join(t.TempDir(), "snirect"))
 
 	appDir, err := EnsureConfig(false)
 	if err != nil {
@@ -626,10 +626,9 @@ func TestEnsureConfig_NoDefaultPACWritten(t *testing.T) {
 }
 
 func TestEnsureConfig_IgnoresUntouchedLegacyPAC(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	SetAppDataDirForTest(t, appDir)
 
-	appDir := filepath.Join(tmp, "snirect")
 	if err := os.MkdirAll(appDir, 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -647,10 +646,9 @@ func TestEnsureConfig_IgnoresUntouchedLegacyPAC(t *testing.T) {
 }
 
 func TestEnsureConfig_MigratesUserModifiedLegacyPAC(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	SetAppDataDirForTest(t, appDir)
 
-	appDir := filepath.Join(tmp, "snirect")
 	if err := os.MkdirAll(appDir, 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -757,9 +755,9 @@ func TestLoadConfig_StrictValidation(t *testing.T) {
 
 func TestResetConfig_CustomPathPreservesDefaultAndCustomPAC(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
-
 	defaultDir := filepath.Join(tmp, "snirect")
+	SetAppDataDirForTest(t, defaultDir)
+
 	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
 		t.Fatalf("mkdir defaultDir: %v", err)
 	}
@@ -840,5 +838,88 @@ func TestLoadConfig_DoesNotMutateDefaultConfig(t *testing.T) {
 	if strings.Join(cfg.Rules.UpstreamURLs, ",") != strings.Join(origUpstreamURLs, ",") {
 		t.Fatalf("subsequent cfg.Rules.UpstreamURLs = %v, want %v", cfg.Rules.UpstreamURLs, origUpstreamURLs)
 
+	}
+}
+
+func TestSetAppDataDirForTest_OverridesAndRestores(t *testing.T) {
+	wantOrig, wantOrigErr := GetAppDataDir()
+
+	t.Run("override and nested restore", func(t *testing.T) {
+		outerDir := filepath.Join(t.TempDir(), "outer-snirect")
+		SetAppDataDirForTest(t, outerDir)
+
+		got, err := GetAppDataDir()
+		if err != nil {
+			t.Fatalf("GetAppDataDir() under outer override: %v", err)
+		}
+		if got != outerDir {
+			t.Fatalf("GetAppDataDir() = %q, want %q", got, outerDir)
+		}
+
+		t.Run("nested override", func(t *testing.T) {
+			innerDir := filepath.Join(t.TempDir(), "inner-snirect")
+			SetAppDataDirForTest(t, innerDir)
+
+			gotInner, err := GetAppDataDir()
+			if err != nil {
+				t.Fatalf("GetAppDataDir() under inner override: %v", err)
+			}
+			if gotInner != innerDir {
+				t.Fatalf("GetAppDataDir() = %q, want %q", gotInner, innerDir)
+			}
+		})
+
+		gotAfterInner, err := GetAppDataDir()
+		if err != nil {
+			t.Fatalf("GetAppDataDir() after inner cleanup: %v", err)
+		}
+		if gotAfterInner != outerDir {
+			t.Fatalf("GetAppDataDir() after inner cleanup = %q, want %q", gotAfterInner, outerDir)
+		}
+	})
+
+	gotAfterOuter, gotAfterOuterErr := GetAppDataDir()
+	if (gotAfterOuterErr == nil) != (wantOrigErr == nil) {
+		t.Fatalf("GetAppDataDir() error after cleanup = %v, want error status matching %v", gotAfterOuterErr, wantOrigErr)
+	}
+	if gotAfterOuter != wantOrig {
+		t.Fatalf("GetAppDataDir() after cleanup = %q, want %q", gotAfterOuter, wantOrig)
+	}
+}
+
+func TestGetAppDataDir_UsesUserConfigDirHook(t *testing.T) {
+	appDataDirMu.Lock()
+	origUserConfigDirFn := userConfigDirFn
+	appDataDirMu.Unlock()
+	t.Cleanup(func() {
+		appDataDirMu.Lock()
+		userConfigDirFn = origUserConfigDirFn
+		appDataDirMu.Unlock()
+	})
+
+	fakeBase := filepath.Join(t.TempDir(), "user-config-base")
+	appDataDirMu.Lock()
+	userConfigDirFn = func() (string, error) {
+		return fakeBase, nil
+	}
+	appDataDirMu.Unlock()
+
+	got, err := GetAppDataDir()
+	if err != nil {
+		t.Fatalf("GetAppDataDir(): %v", err)
+	}
+	want := filepath.Join(fakeBase, "snirect")
+	if got != want {
+		t.Fatalf("GetAppDataDir() = %q, want %q", got, want)
+	}
+
+	appDataDirMu.Lock()
+	userConfigDirFn = func() (string, error) {
+		return "", os.ErrNotExist
+	}
+	appDataDirMu.Unlock()
+
+	if _, err := GetAppDataDir(); err != os.ErrNotExist {
+		t.Fatalf("GetAppDataDir() err = %v, want %v", err, os.ErrNotExist)
 	}
 }
