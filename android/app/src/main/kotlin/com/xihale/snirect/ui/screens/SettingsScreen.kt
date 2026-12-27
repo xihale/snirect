@@ -1045,12 +1045,12 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
 private fun readBoundedUtf8Text(context: Context, uri: Uri, maxBytes: Int): String {
     val input = context.contentResolver.openInputStream(uri)
         ?: throw BackupValidationException(context.getString(R.string.backup_read_failed))
-    return input.use { stream ->
+    return try {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         var total = 0
         while (true) {
-            val read = stream.read(buffer)
+            val read = input.read(buffer)
             if (read <= 0) break
             total += read
             if (total > maxBytes) {
@@ -1059,5 +1059,7 @@ private fun readBoundedUtf8Text(context: Context, uri: Uri, maxBytes: Int): Stri
             out.write(buffer, 0, read)
         }
         out.toString(Charsets.UTF_8.name())
+    } finally {
+        input.close()
     }
 }
