@@ -18,7 +18,6 @@ import (
 	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/rules"
-	"golang.org/x/sync/singleflight"
 )
 
 const defaultHedgeDelay = 200 * time.Millisecond
@@ -210,7 +209,7 @@ func (b *stdBackend) FlushCache() {
 
 // nameResolver maps a hostname to an IP literal using bootstrap DNS.
 // It is nil when no usable bootstrap servers are configured.
-type nameResolver func(host string) (string, error)
+type nameResolver func(ctx context.Context, host string) (string, error)
 
 func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsBackend {
 	timeout := time.Duration(cfg.Timeout.DNS) * time.Second
@@ -249,39 +248,30 @@ type bootstrapCacheEntry struct {
 	expires time.Time
 }
 
+type bootstrapFlight struct {
+	cancel  context.CancelFunc
+	done    chan struct{}
+	waiters int
+	ip      string
+	err     error
+}
+
 type bootstrapResolver struct {
 	backend    *stdBackend
 	mu         sync.Mutex
 	cache      map[string]bootstrapCacheEntry
 	cacheEpoch atomic.Uint64
-	sf         singleflight.Group
-	sfMu       sync.Mutex
-	activeSF   map[string]int
+	flights    map[string]*bootstrapFlight
 }
 
-func (b *bootstrapResolver) trackSF(key string) {
-	b.sfMu.Lock()
-	if b.activeSF == nil {
-		b.activeSF = make(map[string]int)
-	}
-	b.activeSF[key]++
-	b.sfMu.Unlock()
-}
-
-func (b *bootstrapResolver) untrackSF(key string) {
-	b.sfMu.Lock()
-	if n := b.activeSF[key]; n <= 1 {
-		delete(b.activeSF, key)
-	} else {
-		b.activeSF[key] = n - 1
-	}
-	b.sfMu.Unlock()
-}
-
-func (b *bootstrapResolver) Resolve(host string) (string, error) {
+func (b *bootstrapResolver) Resolve(ctx context.Context, host string) (string, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return host, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	now := time.Now()
 	b.mu.Lock()
 	if e, ok := b.cache[host]; ok && now.Before(e.expires) {
@@ -289,61 +279,117 @@ func (b *bootstrapResolver) Resolve(host string) (string, error) {
 		b.mu.Unlock()
 		return ip, nil
 	}
-	b.mu.Unlock()
-
-	v, err, _ := b.sf.Do(host, func() (any, error) {
-		b.trackSF(host)
-		defer b.untrackSF(host)
-
-		epoch := b.cacheEpoch.Load()
-		now := time.Now()
-		b.mu.Lock()
-		if e, ok := b.cache[host]; ok && now.Before(e.expires) {
-			ip := e.ip
-			b.mu.Unlock()
-			return ip, nil
-		}
+	if err := ctx.Err(); err != nil {
 		b.mu.Unlock()
-
-		m := new(dns.Msg)
-		m.SetQuestion(dns.Fqdn(host), dns.TypeA)
-		reply, addr, err := b.backend.Exchange(m)
-		if err != nil {
-			return nil, fmt.Errorf("bootstrap resolve %s: %w", host, err)
-		}
-		var ip string
-		ttl := uint32(300)
-		for _, ans := range reply.Answer {
-			if a, ok := ans.(*dns.A); ok {
-				ip = a.A.String()
-				ttl = a.Hdr.Ttl
-				break
-			}
-		}
-		if ip == "" {
-			return nil, fmt.Errorf("bootstrap resolve %s: no A record from %s", host, addr)
-		}
-		if ttl == 0 {
-			ttl = 60
-		}
-		b.mu.Lock()
-		if b.cacheEpoch.Load() == epoch {
-			if b.cache == nil {
-				b.cache = make(map[string]bootstrapCacheEntry)
-			}
-			b.cache[host] = bootstrapCacheEntry{
-				ip:      ip,
-				expires: time.Now().Add(time.Duration(ttl) * time.Second),
-			}
-		}
-		b.mu.Unlock()
-		logger.DNS().Debug("dns bootstrap resolved", "host", host, "ip", ip, "via", addr)
-		return ip, nil
-	})
-	if err != nil {
 		return "", err
 	}
-	return v.(string), nil
+
+	flight := b.flights[host]
+	if flight == nil {
+		timeout := 5 * time.Second
+		if b.backend != nil && b.backend.timeout > 0 {
+			timeout = b.backend.timeout
+		}
+		flightCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		flight = &bootstrapFlight{
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
+		if b.flights == nil {
+			b.flights = make(map[string]*bootstrapFlight)
+		}
+		b.flights[host] = flight
+		epoch := b.cacheEpoch.Load()
+		go b.runFlight(flightCtx, host, epoch, flight)
+	}
+	flight.waiters++
+	b.mu.Unlock()
+
+	select {
+	case <-flight.done:
+		b.mu.Lock()
+		flight.waiters--
+		b.mu.Unlock()
+		return flight.ip, flight.err
+	case <-ctx.Done():
+		var cancel context.CancelFunc
+		b.mu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 {
+			if b.flights[host] == flight {
+				delete(b.flights, host)
+			}
+			cancel = flight.cancel
+		}
+		b.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return "", ctx.Err()
+	}
+}
+
+func (b *bootstrapResolver) runFlight(flightCtx context.Context, host string, epoch uint64, flight *bootstrapFlight) {
+	defer func() {
+		flight.cancel()
+		b.mu.Lock()
+		if b.flights[host] == flight {
+			delete(b.flights, host)
+		}
+		b.mu.Unlock()
+		close(flight.done)
+	}()
+
+	m := new(dns.Msg)
+	m.SetQuestion(dns.Fqdn(host), dns.TypeA)
+	reply, addr, err := b.backend.ExchangeContext(flightCtx, m)
+	if err != nil {
+		flight.err = fmt.Errorf("bootstrap resolve %s: %w", host, err)
+		return
+	}
+	var ip string
+	ttl := uint32(300)
+	for _, ans := range reply.Answer {
+		if a, ok := ans.(*dns.A); ok {
+			ip = a.A.String()
+			ttl = a.Hdr.Ttl
+			break
+		}
+	}
+	if ip == "" {
+		flight.err = fmt.Errorf("bootstrap resolve %s: no A record from %s", host, addr)
+		return
+	}
+	if ttl == 0 {
+		ttl = 60
+	}
+	b.mu.Lock()
+	if b.cacheEpoch.Load() == epoch {
+		if b.cache == nil {
+			b.cache = make(map[string]bootstrapCacheEntry)
+		}
+		b.cache[host] = bootstrapCacheEntry{
+			ip:      ip,
+			expires: time.Now().Add(time.Duration(ttl) * time.Second),
+		}
+	}
+	b.mu.Unlock()
+	logger.DNS().Debug("dns bootstrap resolved", "host", host, "ip", ip, "via", addr)
+	flight.ip = ip
+}
+
+func (b *bootstrapResolver) detachFlightsLocked() []context.CancelFunc {
+	if len(b.flights) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(b.flights))
+	for host, flight := range b.flights {
+		if flight != nil && flight.cancel != nil {
+			cancels = append(cancels, flight.cancel)
+		}
+		delete(b.flights, host)
+	}
+	return cancels
 }
 
 func (b *bootstrapResolver) FlushCache() {
@@ -353,17 +399,11 @@ func (b *bootstrapResolver) FlushCache() {
 	b.mu.Lock()
 	b.cacheEpoch.Add(1)
 	clear(b.cache)
+	cancels := b.detachFlightsLocked()
 	b.mu.Unlock()
 
-	b.sfMu.Lock()
-	keys := make([]string, 0, len(b.activeSF))
-	for k := range b.activeSF {
-		keys = append(keys, k)
-	}
-	b.sfMu.Unlock()
-
-	for _, k := range keys {
-		b.sf.Forget(k)
+	for _, cancel := range cancels {
+		cancel()
 	}
 }
 
@@ -375,7 +415,17 @@ func (b *bootstrapResolver) CloseIdleConnections() {
 }
 
 func (b *bootstrapResolver) Close() error {
-	if b == nil || b.backend == nil {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	cancels := b.detachFlightsLocked()
+	b.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	if b.backend == nil {
 		return nil
 	}
 	return b.backend.Close()
@@ -407,6 +457,7 @@ func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.D
 	br := &bootstrapResolver{
 		backend: &stdBackend{upstreams: upstreams, timeout: timeout},
 		cache:   make(map[string]bootstrapCacheEntry),
+		flights: make(map[string]*bootstrapFlight),
 	}
 	return br.Resolve, br
 }
@@ -497,7 +548,7 @@ func dialResolved(ctx context.Context, network, address string, dialer *net.Dial
 	if resolve != nil {
 		host, port, err := net.SplitHostPort(address)
 		if err == nil && net.ParseIP(host) == nil {
-			ip, rerr := resolve(host)
+			ip, rerr := resolve(ctx, host)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -752,7 +803,7 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 	if u.resolve != nil {
 		host, port, err := net.SplitHostPort(addr)
 		if err == nil && net.ParseIP(host) == nil {
-			ip, rerr := u.resolve(host)
+			ip, rerr := u.resolve(ctx, host)
 			if rerr != nil {
 				return nil, rerr
 			}

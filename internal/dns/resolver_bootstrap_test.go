@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -323,7 +324,7 @@ func TestBootstrapResolver_FlushCache_ForgetsActiveSingleflight(t *testing.T) {
 
 	firstDone := make(chan string, 1)
 	go func() {
-		ip, err := br.Resolve("sf.bootstrap.test")
+		ip, err := br.Resolve(context.Background(), "sf.bootstrap.test")
 		if err != nil {
 			firstDone <- ""
 			return
@@ -335,7 +336,7 @@ func TestBootstrapResolver_FlushCache_ForgetsActiveSingleflight(t *testing.T) {
 	br.FlushCache()
 
 	// Second lookup must not block on the forgotten first singleflight call.
-	ip2, err := br.Resolve("sf.bootstrap.test")
+	ip2, err := br.Resolve(context.Background(), "sf.bootstrap.test")
 	if err != nil {
 		t.Fatalf("second Resolve after FlushCache failed: %v", err)
 	}
@@ -349,7 +350,7 @@ func TestBootstrapResolver_FlushCache_ForgetsActiveSingleflight(t *testing.T) {
 	}
 
 	// Stale first lookup must not overwrite the fresh cached IP.
-	ip3, err := br.Resolve("sf.bootstrap.test")
+	ip3, err := br.Resolve(context.Background(), "sf.bootstrap.test")
 	if err != nil || ip3 != "198.51.100.2" {
 		t.Fatalf("stale in-flight bootstrap lookup overwrote cache: ip=%q err=%v", ip3, err)
 	}
@@ -390,4 +391,412 @@ func (u *blockingBootstrapUpstream) Exchange(m *miekgdns.Msg) (*miekgdns.Msg, er
 		A: net.ParseIP(ip).To4(),
 	})
 	return resp, nil
+}
+
+type ctxBlockingBootstrapUpstream struct {
+	addr       string
+	calls      atomic.Int32
+	started    chan struct{}
+	canceled   chan struct{}
+	release    chan struct{}
+	ip         string
+	startOnce  sync.Once
+	cancelOnce sync.Once
+	onCall     func(call int32, ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error)
+}
+
+func (u *ctxBlockingBootstrapUpstream) Address() string {
+	if u.addr != "" {
+		return u.addr
+	}
+	return "mock-ctx-bootstrap:53"
+}
+
+func (u *ctxBlockingBootstrapUpstream) Exchange(m *miekgdns.Msg) (*miekgdns.Msg, error) {
+	return u.ExchangeContext(context.Background(), m)
+}
+
+func (u *ctxBlockingBootstrapUpstream) ExchangeContext(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+	call := u.calls.Add(1)
+	if u.onCall != nil {
+		return u.onCall(call, ctx, m)
+	}
+	u.startOnce.Do(func() {
+		if u.started != nil {
+			close(u.started)
+		}
+	})
+	select {
+	case <-ctx.Done():
+		u.cancelOnce.Do(func() {
+			if u.canceled != nil {
+				close(u.canceled)
+			}
+		})
+		return nil, ctx.Err()
+	case <-u.release:
+		return makeBootstrapAResponse(m, u.ip), nil
+	}
+}
+
+func makeBootstrapAResponse(m *miekgdns.Msg, ip string) *miekgdns.Msg {
+	resp := new(miekgdns.Msg)
+	resp.SetReply(m)
+	resp.Answer = append(resp.Answer, &miekgdns.A{
+		Hdr: miekgdns.RR_Header{
+			Name:   m.Question[0].Name,
+			Rrtype: miekgdns.TypeA,
+			Class:  miekgdns.ClassINET,
+			Ttl:    300,
+		},
+		A: net.ParseIP(ip).To4(),
+	})
+	return resp
+}
+
+func TestDialResolved_CancelsBootstrapFlight(t *testing.T) {
+	up := &ctxBlockingBootstrapUpstream{
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+		release:  make(chan struct{}),
+		ip:       "198.51.100.10",
+	}
+	br := &bootstrapResolver{
+		backend: &stdBackend{upstreams: []stdUpstream{up}, timeout: 5 * time.Second},
+		cache:   make(map[string]bootstrapCacheEntry),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		conn, err := dialResolved(ctx, "tcp", "doh.cancel.test:443", nil, br.Resolve, 5*time.Second)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		errCh <- err
+	}()
+
+	select {
+	case <-up.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for bootstrap lookup to start")
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from dialResolved, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dialResolved did not abort promptly after context cancellation")
+	}
+
+	select {
+	case <-up.canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bootstrap upstream context was not cancelled after dialResolved caller cancelled")
+	}
+}
+
+func TestDNSUpstream_ExchangeContext_CancelsBootstrapFlight(t *testing.T) {
+	up := &ctxBlockingBootstrapUpstream{
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+		release:  make(chan struct{}),
+		ip:       "198.51.100.11",
+	}
+	br := &bootstrapResolver{
+		backend: &stdBackend{upstreams: []stdUpstream{up}, timeout: 5 * time.Second},
+		cache:   make(map[string]bootstrapCacheEntry),
+	}
+
+	dnsUp := &dnsUpstream{
+		addr:    "dot.cancel.test:853",
+		network: "tcp-tls",
+		timeout: 5 * time.Second,
+		resolve: br.Resolve,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		q := new(miekgdns.Msg)
+		q.SetQuestion("example.com.", miekgdns.TypeA)
+		_, err := dnsUp.ExchangeContext(ctx, q)
+		errCh <- err
+	}()
+
+	select {
+	case <-up.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for bootstrap lookup to start")
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from dnsUpstream.ExchangeContext, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dnsUpstream.ExchangeContext did not abort promptly after context cancellation")
+	}
+
+	select {
+	case <-up.canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bootstrap upstream context was not cancelled after ExchangeContext caller cancelled")
+	}
+}
+
+func TestBootstrapResolver_CoalescedPeerPreservedOnSingleCancel(t *testing.T) {
+	up := &ctxBlockingBootstrapUpstream{
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+		release:  make(chan struct{}),
+		ip:       "198.51.100.12",
+	}
+	br := &bootstrapResolver{
+		backend: &stdBackend{upstreams: []stdUpstream{up}, timeout: 5 * time.Second},
+		cache:   make(map[string]bootstrapCacheEntry),
+	}
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errChA := make(chan error, 1)
+	go func() {
+		_, err := br.Resolve(ctxA, "coalesce.bootstrap.test")
+		errChA <- err
+	}()
+
+	select {
+	case <-up.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for bootstrap lookup to start")
+	}
+
+	type resolveResult struct {
+		ip  string
+		err error
+	}
+	resChB := make(chan resolveResult, 1)
+	go func() {
+		ip, err := br.Resolve(context.Background(), "coalesce.bootstrap.test")
+		resChB <- resolveResult{ip: ip, err: err}
+	}()
+
+	// Wait until caller B has joined the active flight.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		br.mu.Lock()
+		f := br.flights["coalesce.bootstrap.test"]
+		waiters := 0
+		if f != nil {
+			waiters = f.waiters
+		}
+		br.mu.Unlock()
+		if waiters == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for coalesced peer to join flight (waiters=%d)", waiters)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Cancel caller A only; the shared flight must stay alive for caller B.
+	cancelA()
+
+	select {
+	case err := <-errChA:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected caller A to get context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller A did not return promptly after cancellation")
+	}
+
+	select {
+	case <-up.canceled:
+		t.Fatal("shared bootstrap flight was cancelled while caller B was still waiting")
+	default:
+	}
+
+	close(up.release)
+
+	select {
+	case resB := <-resChB:
+		if resB.err != nil || resB.ip != "198.51.100.12" {
+			t.Fatalf("expected caller B to succeed with 198.51.100.12, got ip=%q err=%v", resB.ip, resB.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller B did not complete after releasing bootstrap upstream")
+	}
+
+	if got := up.calls.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced bootstrap query, got %d", got)
+	}
+}
+
+func TestBootstrapResolver_CancellationPreventsSecondaryHedge(t *testing.T) {
+	primary := &ctxBlockingBootstrapUpstream{
+		addr:     "primary-bootstrap:53",
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+		release:  make(chan struct{}),
+		ip:       "198.51.100.13",
+	}
+	secondary := &ctxBlockingBootstrapUpstream{
+		addr: "secondary-bootstrap:53",
+		onCall: func(_ int32, _ context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+			return makeBootstrapAResponse(m, "198.51.100.14"), nil
+		},
+	}
+
+	br := &bootstrapResolver{
+		backend: &stdBackend{
+			upstreams:  []stdUpstream{primary, secondary},
+			timeout:    5 * time.Second,
+			hedgeDelay: 60 * time.Millisecond,
+		},
+		cache: make(map[string]bootstrapCacheEntry),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := br.Resolve(ctx, "hedge.bootstrap.test")
+		errCh <- err
+	}()
+
+	select {
+	case <-primary.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for primary bootstrap lookup to start")
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Resolve did not return promptly after cancellation")
+	}
+
+	select {
+	case <-primary.canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("primary bootstrap upstream was not cancelled")
+	}
+
+	// Wait past hedgeDelay to confirm no secondary hedge dial is launched.
+	time.Sleep(120 * time.Millisecond)
+	if got := secondary.calls.Load(); got != 0 {
+		t.Fatalf("expected 0 secondary hedge calls after cancellation, got %d", got)
+	}
+}
+
+func TestBootstrapResolver_FlushCache_CancelsActiveFlight(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	up := &ctxBlockingBootstrapUpstream{
+		onCall: func(call int32, ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+			if call == 1 {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				return nil, ctx.Err()
+			}
+			return makeBootstrapAResponse(m, "198.51.100.20"), nil
+		},
+	}
+
+	br := &bootstrapResolver{
+		backend: &stdBackend{upstreams: []stdUpstream{up}, timeout: 5 * time.Second},
+		cache:   make(map[string]bootstrapCacheEntry),
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := br.Resolve(context.Background(), "flush.bootstrap.test")
+		errCh <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for bootstrap lookup to start")
+	}
+
+	br.FlushCache()
+
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("FlushCache did not cancel active bootstrap flight")
+	}
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected active flight to fail with context.Canceled after FlushCache, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Resolve did not unblock after FlushCache")
+	}
+
+	ip, err := br.Resolve(context.Background(), "flush.bootstrap.test")
+	if err != nil || ip != "198.51.100.20" {
+		t.Fatalf("expected fresh Resolve after FlushCache to return 198.51.100.20, got ip=%q err=%v", ip, err)
+	}
+}
+
+func TestBootstrapResolver_Close_CancelsActiveFlight(t *testing.T) {
+	up := &ctxBlockingBootstrapUpstream{
+		started:  make(chan struct{}),
+		canceled: make(chan struct{}),
+		release:  make(chan struct{}),
+		ip:       "198.51.100.21",
+	}
+
+	br := &bootstrapResolver{
+		backend: &stdBackend{upstreams: []stdUpstream{up}, timeout: 5 * time.Second},
+		cache:   make(map[string]bootstrapCacheEntry),
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := br.Resolve(context.Background(), "close.bootstrap.test")
+		errCh <- err
+	}()
+
+	select {
+	case <-up.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for bootstrap lookup to start")
+	}
+
+	if err := br.Close(); err != nil {
+		t.Fatalf("br.Close: %v", err)
+	}
+
+	select {
+	case <-up.canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not cancel active bootstrap flight")
+	}
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected active flight to fail with context.Canceled after Close, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Resolve did not unblock after Close")
+	}
 }
