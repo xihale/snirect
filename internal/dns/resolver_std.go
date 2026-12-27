@@ -852,6 +852,7 @@ const (
 	dohIdleConnTimeout     = 90 * time.Second
 	dohDefaultTLSTimeout   = 5 * time.Second
 	dohMaxErrorBodyDrain   = 4096
+	dohTLSSessionCacheSize = 64
 )
 
 func newDoHTransport(dialContext func(ctx context.Context, network, address string) (net.Conn, error), timeout time.Duration) *http.Transport {
@@ -866,6 +867,9 @@ func newDoHTransport(dialContext func(ctx context.Context, network, address stri
 		MaxIdleConnsPerHost: dohMaxIdleConnsPerHost,
 		IdleConnTimeout:     dohIdleConnTimeout,
 		TLSHandshakeTimeout: tlsTimeout,
+		TLSClientConfig: &tls.Config{
+			ClientSessionCache: tls.NewLRUClientSessionCache(dohTLSSessionCacheSize),
+		},
 	}
 }
 
