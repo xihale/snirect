@@ -36,21 +36,10 @@ sealed interface EngineState {
 }
 
 /** Result of [SnirectClient.checkUpdate]. */
-data class AppUpdate(
-    val current: String,
-    val latest: String,
-    val newer: Boolean,
-    val url: String,
-    val notes: String,
-)
+data class AppUpdate(val current: String, val latest: String, val newer: Boolean, val url: String, val notes: String)
 
 /** Result of [SnirectClient.syncUpstreamRules]. */
-data class RuleSyncInfo(
-    val sourceUrl: String,
-    val hostsCount: Int,
-    val alterCount: Int,
-    val changed: Boolean,
-)
+data class RuleSyncInfo(val sourceUrl: String, val hostsCount: Int, val alterCount: Int, val changed: Boolean)
 
 data class SnirectEngineConfig(
     val nameservers: List<String> = emptyList(),
@@ -64,7 +53,7 @@ data class SnirectEngineConfig(
     val customRulesPath: String = "",
     val customRulesJson: String = "",
     val excludeDomains: List<String> = emptyList(),
-    val ruleUpdateUrls: List<String> = emptyList(),
+    val ruleUpdateUrls: List<String> = emptyList()
 ) {
     class Builder {
         private var nameservers: List<String> = emptyList()
@@ -115,7 +104,7 @@ data class SnirectEngineConfig(
             customRulesPath = customRulesPath,
             customRulesJson = customRulesJson,
             excludeDomains = excludeDomains,
-            ruleUpdateUrls = ruleUpdateUrls,
+            ruleUpdateUrls = ruleUpdateUrls
         )
     }
 }
@@ -129,7 +118,7 @@ data class DnsProbeResult(
     @SerialName("addresses") val addresses: List<String> = emptyList(),
     @SerialName("category") val category: String = "",
     @SerialName("error") val error: String = "",
-    @SerialName("hint") val hint: String = "",
+    @SerialName("hint") val hint: String = ""
 )
 
 @Serializable
@@ -137,7 +126,7 @@ data class DnsProbeSummary(
     @SerialName("probe_host") val probeHost: String = "",
     @SerialName("ok") val ok: Boolean = false,
     @SerialName("results") val results: List<DnsProbeResult> = emptyList(),
-    @SerialName("error") val error: String = "",
+    @SerialName("error") val error: String = ""
 )
 
 @Serializable
@@ -149,7 +138,7 @@ data class DiagnosticStageResult(
     @SerialName("category") val category: String = "",
     @SerialName("detail") val detail: String = "",
     @SerialName("error") val error: String = "",
-    @SerialName("hint") val hint: String = "",
+    @SerialName("hint") val hint: String = ""
 )
 
 @Serializable
@@ -165,12 +154,12 @@ data class HostTestResult(
     @SerialName("tls_version") val tlsVersion: String = "",
     @SerialName("alpn") val alpn: String = "",
     @SerialName("total_duration_ms") val totalDurationMs: Long = 0,
-    @SerialName("stages") val stages: List<DiagnosticStageResult> = emptyList(),
+    @SerialName("stages") val stages: List<DiagnosticStageResult> = emptyList()
 )
 
 @Serializable
 data class DiagnosticExportResult(
     @SerialName("ok") val ok: Boolean = false,
     @SerialName("text") val text: String = "",
-    @SerialName("error") val error: String = "",
+    @SerialName("error") val error: String = ""
 )

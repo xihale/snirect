@@ -1,13 +1,27 @@
 package com.xihale.snirect.ui.screens
 
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -24,10 +38,7 @@ import com.xihale.snirect.ui.theme.SnirectSpacing
 import kotlinx.coroutines.launch
 
 @Composable
-fun RiskSettingsScreen(
-    navController: NavController,
-    repository: ConfigRepository
-) {
+fun RiskSettingsScreen(navController: NavController, repository: ConfigRepository) {
     val scope = rememberCoroutineScope()
 
     var skipCertCheck by remember { mutableStateOf(false) }
@@ -78,8 +89,11 @@ fun RiskSettingsScreen(
 
                 SettingsRiskTile(
                     title = stringResource(R.string.setting_check_hostname),
-                    subtitle = if (checkHostname) stringResource(R.string.setting_check_hostname_desc)
-                    else stringResource(R.string.setting_check_hostname_warning),
+                    subtitle = if (checkHostname) {
+                        stringResource(R.string.setting_check_hostname_desc)
+                    } else {
+                        stringResource(R.string.setting_check_hostname_warning)
+                    },
                     checked = checkHostname,
                     isRisky = !checkHostname,
                     onCheckedChange = {
@@ -96,8 +110,11 @@ fun RiskSettingsScreen(
             SettingsGroup(title = stringResource(R.string.group_auto_blacklist)) {
                 SettingsRiskTile(
                     title = stringResource(R.string.setting_auto_blacklist),
-                    subtitle = if (autoBlacklistEnabled) stringResource(R.string.setting_auto_blacklist_desc)
-                    else stringResource(R.string.setting_auto_blacklist_off),
+                    subtitle = if (autoBlacklistEnabled) {
+                        stringResource(R.string.setting_auto_blacklist_desc)
+                    } else {
+                        stringResource(R.string.setting_auto_blacklist_off)
+                    },
                     checked = autoBlacklistEnabled,
                     isRisky = false,
                     onCheckedChange = {

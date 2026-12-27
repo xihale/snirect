@@ -32,6 +32,7 @@ object AppLogger {
     private val hostPattern = Regex("(?i)(host|target|target_sni|sni|domain|remote_addr|addr|ip)=([^\\s,]+)")
     private val fdPattern = Regex("(?i)(fd)=\\d+")
     private val ipv4Pattern = Regex("\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b")
+
     // Bracketed IPv6 with at least two colon groups, so hex-word brackets like
     // [DEBUG]/[ERROR] (non-hex letters) and single-colon spans never match.
     private val ipv6Pattern = Regex("\\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\\]")
@@ -172,11 +173,11 @@ object AppLogger {
                     writer = RotatingLogFileWriter(
                         dir = context.filesDir,
                         fileName = LOG_FILE_NAME,
-                        maxBytes = LOG_FILE_MAX_BYTES,
+                        maxBytes = LOG_FILE_MAX_BYTES
                     ),
                     scheduleIdleFlush = { delayMs, task ->
                         logWriter.schedule(task, delayMs, TimeUnit.MILLISECONDS)
-                    },
+                    }
                 ).also { coalescingWriter = it }
                 writer.write(line, immediate = (level == "ERROR"))
             } catch (_: Exception) {
@@ -191,7 +192,7 @@ internal class CoalescingLogWriter(
     private val writer: RotatingLogFileWriter,
     private val scheduleIdleFlush: (Long, Runnable) -> ScheduledFuture<*>,
     private val idleDelayMs: Long = AppLogger.FLUSH_IDLE_DELAY_MS,
-    private val byteThreshold: Int = AppLogger.FLUSH_BYTE_THRESHOLD,
+    private val byteThreshold: Int = AppLogger.FLUSH_BYTE_THRESHOLD
 ) {
     private var pendingFlush: ScheduledFuture<*>? = null
 
@@ -209,10 +210,13 @@ internal class CoalescingLogWriter(
             cancelScheduledFlush()
             writer.flush()
         } else if (writer.unflushedBytes > 0 && pendingFlush == null) {
-            pendingFlush = scheduleIdleFlush(idleDelayMs, Runnable {
-                pendingFlush = null
-                writer.flush()
-            })
+            pendingFlush = scheduleIdleFlush(
+                idleDelayMs,
+                Runnable {
+                    pendingFlush = null
+                    writer.flush()
+                }
+            )
         }
     }
 
@@ -235,7 +239,7 @@ internal class CoalescingLogWriter(
 internal class RotatingLogFileWriter(
     private val dir: File,
     private val fileName: String = AppLogger.LOG_FILE_NAME,
-    private val maxBytes: Long = AppLogger.LOG_FILE_MAX_BYTES,
+    private val maxBytes: Long = AppLogger.LOG_FILE_MAX_BYTES
 ) {
     private var writer: BufferedWriter? = null
     private var currentFileBytes: Long = 0L
@@ -338,11 +342,14 @@ internal class RotatingLogFileWriter(
                 val c = s[i]
                 when {
                     c.code < 0x80 -> count += 1
+
                     c.code < 0x800 -> count += 2
+
                     Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s[i + 1]) -> {
                         count += 4
                         i++
                     }
+
                     else -> count += 3
                 }
                 i++

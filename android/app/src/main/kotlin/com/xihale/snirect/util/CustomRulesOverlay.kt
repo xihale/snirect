@@ -96,8 +96,7 @@ object RuleValidator {
         return null
     }
 
-    private fun isHostChar(c: Char): Boolean =
-        (c in 'a'..'z') || (c in '0'..'9') || c == '.' || c == '-' || c == '_'
+    private fun isHostChar(c: Char): Boolean = (c in 'a'..'z') || (c in '0'..'9') || c == '.' || c == '-' || c == '_'
 }
 
 /**
@@ -108,7 +107,7 @@ data class CustomRuleEntry(
     val pattern: String,
     val hasSniOverride: Boolean,
     val sniTarget: String = "",
-    val hostTarget: String? = null,
+    val hostTarget: String? = null
 ) {
     val isStripSni: Boolean get() = hasSniOverride && sniTarget.isEmpty()
 }
@@ -125,7 +124,7 @@ data class CustomRulesOverlay(
     val hosts: Map<String, String> = emptyMap(),
     val preservedCertVerify: JsonObject? = null,
     val preservedIgnoreExpiry: JsonObject? = null,
-    val preservedExclude: JsonArray? = null,
+    val preservedExclude: JsonArray? = null
 ) {
     val isEmpty: Boolean
         get() = alterHostname.isEmpty() &&
@@ -142,7 +141,7 @@ data class CustomRulesOverlay(
                 pattern = pattern,
                 hasSniOverride = hasSni,
                 sniTarget = alterHostname[pattern].orEmpty(),
-                hostTarget = hosts[pattern],
+                hostTarget = hosts[pattern]
             )
         }
     }
@@ -175,7 +174,7 @@ data class CustomRulesOverlay(
 
         return copy(
             alterHostname = nextAlter.toSortedMap(),
-            hosts = nextHosts.toSortedMap(),
+            hosts = nextHosts.toSortedMap()
         )
     }
 
@@ -185,7 +184,7 @@ data class CustomRulesOverlay(
         val nextHosts = hosts.toMutableMap().apply { remove(norm) }
         return copy(
             alterHostname = nextAlter.toSortedMap(),
-            hosts = nextHosts.toSortedMap(),
+            hosts = nextHosts.toSortedMap()
         )
     }
 }
@@ -282,7 +281,7 @@ object CustomRulesOverlayCodec {
             hosts = hostsMap.toSortedMap(),
             preservedCertVerify = certVerify?.takeIf { it.isNotEmpty() },
             preservedIgnoreExpiry = ignoreExpiry?.takeIf { it.isNotEmpty() },
-            preservedExclude = exclude?.takeIf { it.isNotEmpty() },
+            preservedExclude = exclude?.takeIf { it.isNotEmpty() }
         )
     }
 
@@ -290,18 +289,24 @@ object CustomRulesOverlayCodec {
         if (overlay.isEmpty) return ""
         val obj = buildJsonObject {
             if (overlay.alterHostname.isNotEmpty()) {
-                put("alter_hostname", buildJsonObject {
-                    overlay.alterHostname.toSortedMap().forEach { (k, v) ->
-                        put(k, JsonPrimitive(v))
+                put(
+                    "alter_hostname",
+                    buildJsonObject {
+                        overlay.alterHostname.toSortedMap().forEach { (k, v) ->
+                            put(k, JsonPrimitive(v))
+                        }
                     }
-                })
+                )
             }
             if (overlay.hosts.isNotEmpty()) {
-                put("hosts", buildJsonObject {
-                    overlay.hosts.toSortedMap().forEach { (k, v) ->
-                        put(k, JsonPrimitive(v))
+                put(
+                    "hosts",
+                    buildJsonObject {
+                        overlay.hosts.toSortedMap().forEach { (k, v) ->
+                            put(k, JsonPrimitive(v))
+                        }
                     }
-                })
+                )
             }
             overlay.preservedCertVerify?.takeIf { it.isNotEmpty() }?.let {
                 put("cert_verify", it)

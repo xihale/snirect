@@ -2,7 +2,17 @@ package com.xihale.snirect.ui.screens
 
 import android.widget.Toast
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.add
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -14,8 +24,26 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.toString
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -38,16 +66,13 @@ import com.xihale.snirect.util.CustomRuleEntry
 import com.xihale.snirect.util.CustomRulesOverlay
 import com.xihale.snirect.util.CustomRulesOverlayCodec
 import com.xihale.snirect.util.RuleValidator
-import kotlinx.coroutines.launch
 import java.net.URI
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.launch
 
 @Composable
-fun RulesScreen(
-    navController: NavController,
-    repository: ConfigRepository,
-) {
+fun RulesScreen(navController: NavController, repository: ConfigRepository) {
     val context = LocalContext.current
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
@@ -85,7 +110,7 @@ fun RulesScreen(
     AppScreenScaffold(
         title = stringResource(R.string.rules_title),
         onBack = { navController.popBackStack() },
-        backContentDescription = stringResource(R.string.action_back),
+        backContentDescription = stringResource(R.string.action_back)
     ) { padding ->
         Column(
             modifier = Modifier
@@ -93,7 +118,7 @@ fun RulesScreen(
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = SnirectSpacing.marginMobile, vertical = SnirectSpacing.medium),
-            verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large),
+            verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large)
         ) {
             // 1. UPSTREAM RULES GROUP
             SettingsGroup(title = stringResource(R.string.rules_group_upstream)) {
@@ -101,7 +126,7 @@ fun RulesScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     if (syncMetadata.hasSynced) {
                         val formattedTime = remember(syncMetadata.syncedAtMs) {
@@ -115,10 +140,10 @@ fun RulesScreen(
                             text = stringResource(
                                 R.string.rules_upstream_synced_counts,
                                 syncMetadata.hostsCount,
-                                syncMetadata.alterCount,
+                                syncMetadata.alterCount
                             ),
                             style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         if (sourceLabel.isNotBlank()) {
                             Text(
@@ -126,24 +151,24 @@ fun RulesScreen(
                                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Text(
                             text = stringResource(R.string.rules_upstream_last_sync, formattedTime),
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     } else {
                         Text(
                             text = stringResource(R.string.rules_upstream_bundled_status),
                             style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
                             text = stringResource(R.string.rules_upstream_desc),
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
@@ -151,13 +176,13 @@ fun RulesScreen(
                         Text(
                             text = err,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = MaterialTheme.colorScheme.error
                         )
                     }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
                             onClick = {
@@ -171,7 +196,7 @@ fun RulesScreen(
                                             syncedAtMs = System.currentTimeMillis(),
                                             sourceUrl = info.sourceUrl,
                                             hostsCount = info.hostsCount,
-                                            alterCount = info.alterCount,
+                                            alterCount = info.alterCount
                                         )
                                         repository.setLastRuleSyncMetadata(meta)
                                         Toast.makeText(
@@ -179,9 +204,9 @@ fun RulesScreen(
                                             resources.getString(
                                                 R.string.rules_upstream_sync_success,
                                                 info.hostsCount,
-                                                info.alterCount,
+                                                info.alterCount
                                             ),
-                                            Toast.LENGTH_SHORT,
+                                            Toast.LENGTH_SHORT
                                         ).show()
                                     } catch (e: Exception) {
                                         AppLogger.e("upstream rules sync failed", e)
@@ -192,18 +217,22 @@ fun RulesScreen(
                                 }
                             },
                             enabled = !isUpstreamBusy,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f)
                         ) {
                             if (syncingUpstream) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    color = MaterialTheme.colorScheme.onPrimary
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(stringResource(R.string.rules_action_syncing))
                             } else {
-                                Icon(Icons.Outlined.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    Icons.Outlined.CloudSync,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(stringResource(R.string.rules_action_sync_now))
                             }
@@ -211,15 +240,19 @@ fun RulesScreen(
 
                         OutlinedButton(
                             onClick = { showResetUpstreamDialog = true },
-                            enabled = !isUpstreamBusy,
+                            enabled = !isUpstreamBusy
                         ) {
                             if (resettingUpstream) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
+                                    strokeWidth = 2.dp
                                 )
                             } else {
-                                Icon(Icons.Outlined.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    Icons.Outlined.RestartAlt,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(stringResource(R.string.rules_action_reset_bundled))
@@ -235,7 +268,7 @@ fun RulesScreen(
                         text = overlayParseError,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                     )
                 }
 
@@ -244,7 +277,7 @@ fun RulesScreen(
                         text = err,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                     )
                 }
 
@@ -253,12 +286,12 @@ fun RulesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = SnirectSpacing.large),
-                        contentAlignment = Alignment.Center,
+                        contentAlignment = Alignment.Center
                     ) {
                         AppEmptyState(
                             icon = Icons.AutoMirrored.Outlined.Rule,
                             title = stringResource(R.string.rules_custom_empty_title),
-                            supportingText = stringResource(R.string.rules_custom_empty_hint),
+                            supportingText = stringResource(R.string.rules_custom_empty_hint)
                         )
                     }
                 } else {
@@ -281,7 +314,7 @@ fun RulesScreen(
                                     try {
                                         SnirectClient.from(context).reloadRules(
                                             customRulesJson = nextJson,
-                                            excludeDomains = excludeDomains,
+                                            excludeDomains = excludeDomains
                                         )
                                         repository.setCustomRulesJson(nextJson)
                                     } catch (e: Exception) {
@@ -289,7 +322,7 @@ fun RulesScreen(
                                         ruleActionError = e.message ?: e.toString()
                                     }
                                 }
-                            },
+                            }
                         )
                     }
                 }
@@ -299,7 +332,7 @@ fun RulesScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     OutlinedButton(
                         onClick = {
@@ -307,7 +340,7 @@ fun RulesScreen(
                             editingRule = null
                             showRuleDialog = true
                         },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
@@ -322,7 +355,7 @@ fun RulesScreen(
                     text = stringResource(R.string.rules_excluded_desc),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
 
                 if (excludeDomains.isEmpty()) {
@@ -330,12 +363,12 @@ fun RulesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = SnirectSpacing.large),
-                        contentAlignment = Alignment.Center,
+                        contentAlignment = Alignment.Center
                     ) {
                         AppEmptyState(
                             icon = Icons.Outlined.Block,
                             title = stringResource(R.string.rules_excluded_empty_title),
-                            supportingText = stringResource(R.string.rules_excluded_empty_hint),
+                            supportingText = stringResource(R.string.rules_excluded_empty_hint)
                         )
                     }
                 } else {
@@ -348,19 +381,19 @@ fun RulesScreen(
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Block,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(20.dp)
                             )
                             Text(
                                 text = domain,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                                 color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f)
                             )
                             IconButton(
                                 onClick = {
@@ -370,7 +403,7 @@ fun RulesScreen(
                                         try {
                                             SnirectClient.from(context).reloadRules(
                                                 customRulesJson = customRulesJson,
-                                                excludeDomains = nextExcludes,
+                                                excludeDomains = nextExcludes
                                             )
                                             repository.setExcludeDomains(nextExcludes)
                                         } catch (e: Exception) {
@@ -378,12 +411,12 @@ fun RulesScreen(
                                             ruleActionError = e.message ?: e.toString()
                                         }
                                     }
-                                },
+                                }
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Delete,
                                     contentDescription = stringResource(R.string.action_remove),
-                                    tint = MaterialTheme.colorScheme.error,
+                                    tint = MaterialTheme.colorScheme.error
                                 )
                             }
                         }
@@ -395,11 +428,11 @@ fun RulesScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     OutlinedButton(
                         onClick = { showExcludeDialog = true },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
@@ -418,7 +451,7 @@ fun RulesScreen(
                 Icon(
                     Icons.Outlined.WarningAmber,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error,
+                    tint = MaterialTheme.colorScheme.error
                 )
             },
             title = { Text(stringResource(R.string.rules_reset_upstream_title)) },
@@ -436,7 +469,7 @@ fun RulesScreen(
                                 Toast.makeText(
                                     context,
                                     resources.getString(R.string.rules_upstream_reset_success),
-                                    Toast.LENGTH_SHORT,
+                                    Toast.LENGTH_SHORT
                                 ).show()
                             } catch (e: Exception) {
                                 AppLogger.e("reset upstream rules failed", e)
@@ -445,11 +478,11 @@ fun RulesScreen(
                                 resettingUpstream = false
                             }
                         }
-                    },
+                    }
                 ) {
                     Text(
                         text = stringResource(R.string.action_reset),
-                        color = MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
             },
@@ -457,7 +490,7 @@ fun RulesScreen(
                 TextButton(onClick = { showResetUpstreamDialog = false }) {
                     Text(stringResource(R.string.action_cancel))
                 }
-            },
+            }
         )
     }
 
@@ -471,11 +504,11 @@ fun RulesScreen(
                 val nextJson = CustomRulesOverlayCodec.encode(nextOverlay)
                 SnirectClient.from(context).reloadRules(
                     customRulesJson = nextJson,
-                    excludeDomains = excludeDomains,
+                    excludeDomains = excludeDomains
                 )
                 repository.setCustomRulesJson(nextJson)
                 showRuleDialog = false
-            },
+            }
         )
     }
 
@@ -488,43 +521,39 @@ fun RulesScreen(
                 val nextExcludes = (excludeDomains + normalizedPattern).distinct().sorted()
                 SnirectClient.from(context).reloadRules(
                     customRulesJson = customRulesJson,
-                    excludeDomains = nextExcludes,
+                    excludeDomains = nextExcludes
                 )
                 repository.setExcludeDomains(nextExcludes)
                 showExcludeDialog = false
-            },
+            }
         )
     }
 }
 
 @Composable
-private fun CustomRuleRow(
-    entry: CustomRuleEntry,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
-) {
+private fun CustomRuleRow(entry: CustomRuleEntry, onEdit: () -> Unit, onDelete: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onEdit)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Icon(
             imageVector = Icons.AutoMirrored.Outlined.Rule,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.secondary,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(22.dp)
         )
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 text = entry.pattern,
                 style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                color = MaterialTheme.colorScheme.onSurface,
+                color = MaterialTheme.colorScheme.onSurface
             )
             if (entry.hasSniOverride) {
                 val sniLabel = if (entry.isStripSni) {
@@ -535,14 +564,14 @@ private fun CustomRuleRow(
                 Text(
                     text = sniLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
             entry.hostTarget?.takeIf { it.isNotBlank() }?.let { host ->
                 Text(
                     text = stringResource(R.string.rules_host_target_summary, host),
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -550,7 +579,7 @@ private fun CustomRuleRow(
             Icon(
                 imageVector = Icons.Outlined.Delete,
                 contentDescription = stringResource(R.string.action_remove),
-                tint = MaterialTheme.colorScheme.error,
+                tint = MaterialTheme.colorScheme.error
             )
         }
     }
@@ -560,7 +589,7 @@ private fun CustomRuleRow(
 private fun CustomRuleEditorDialog(
     initial: CustomRuleEntry?,
     onDismiss: () -> Unit,
-    onSave: suspend (CustomRuleEntry) -> Unit,
+    onSave: suspend (CustomRuleEntry) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var pattern by remember { mutableStateOf(initial?.pattern.orEmpty()) }
@@ -602,7 +631,7 @@ private fun CustomRuleEditorDialog(
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 OutlinedTextField(
                     value = pattern,
@@ -619,24 +648,24 @@ private fun CustomRuleEditorDialog(
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth()
                 )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
                         text = stringResource(R.string.rules_label_override_sni),
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodyMedium
                     )
                     Switch(
                         checked = overrideSni,
                         onCheckedChange = {
                             overrideSni = it
                             submitError = null
-                        },
+                        }
                     )
                 }
 
@@ -644,17 +673,17 @@ private fun CustomRuleEditorDialog(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = stringResource(R.string.rules_label_strip_sni),
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = MaterialTheme.typography.bodyMedium
                             )
                             Text(
                                 text = stringResource(R.string.rules_strip_sni_hint),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Switch(
@@ -662,7 +691,7 @@ private fun CustomRuleEditorDialog(
                             onCheckedChange = {
                                 stripSni = it
                                 submitError = null
-                            },
+                            }
                         )
                     }
 
@@ -680,7 +709,7 @@ private fun CustomRuleEditorDialog(
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
@@ -700,14 +729,14 @@ private fun CustomRuleEditorDialog(
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth()
                 )
 
                 if (!hasAnyAction) {
                     Text(
                         text = stringResource(R.string.rules_validation_need_action),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
 
@@ -715,7 +744,7 @@ private fun CustomRuleEditorDialog(
                     Text(
                         text = err,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
             }
@@ -728,7 +757,7 @@ private fun CustomRuleEditorDialog(
                         pattern = RuleValidator.normalizeHost(pattern),
                         hasSniOverride = overrideSni,
                         sniTarget = if (overrideSni && !stripSni) sniTarget.trim() else "",
-                        hostTarget = hostTarget.trim().takeIf { it.isNotEmpty() },
+                        hostTarget = hostTarget.trim().takeIf { it.isNotEmpty() }
                     )
                     saving = true
                     submitError = null
@@ -742,13 +771,13 @@ private fun CustomRuleEditorDialog(
                             saving = false
                         }
                     }
-                },
+                }
             ) {
                 if (saving) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
+                        color = MaterialTheme.colorScheme.onPrimary
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                 }
@@ -758,11 +787,11 @@ private fun CustomRuleEditorDialog(
         dismissButton = {
             TextButton(
                 enabled = !saving,
-                onClick = onDismiss,
+                onClick = onDismiss
             ) {
                 Text(stringResource(R.string.action_cancel))
             }
-        },
+        }
     )
 }
 
@@ -770,7 +799,7 @@ private fun CustomRuleEditorDialog(
 private fun AddExcludedDomainDialog(
     existingDomains: List<String>,
     onDismiss: () -> Unit,
-    onSave: suspend (String) -> Unit,
+    onSave: suspend (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var pattern by remember { mutableStateOf("") }
@@ -815,14 +844,14 @@ private fun AddExcludedDomainDialog(
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth()
                 )
 
                 submitError?.let { err ->
                     Text(
                         text = err,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
             }
@@ -843,13 +872,13 @@ private fun AddExcludedDomainDialog(
                             saving = false
                         }
                     }
-                },
+                }
             ) {
                 if (saving) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
+                        color = MaterialTheme.colorScheme.onPrimary
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                 }
@@ -859,11 +888,11 @@ private fun AddExcludedDomainDialog(
         dismissButton = {
             TextButton(
                 enabled = !saving,
-                onClick = onDismiss,
+                onClick = onDismiss
             ) {
                 Text(stringResource(R.string.action_cancel))
             }
-        },
+        }
     )
 }
 

@@ -3,7 +3,17 @@ package com.xihale.snirect.ui.screens
 import android.content.Context
 import android.content.Intent
 import androidx.annotation.StringRes
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -16,8 +26,25 @@ import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.outlined.RemoveCircleOutline
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Speed
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.toString
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -39,8 +66,8 @@ import com.xihale.snirect.ui.components.SettingsGroup
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.DnsProbe
-import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 private val QUICK_TEST_DOMAINS = listOf("github.com", "google.com", "wikipedia.org")
 
@@ -53,7 +80,7 @@ internal fun buildDiagnosticsEngineConfig(
     logLevel: String,
     customRulesJson: String = "",
     excludeDomains: List<String> = emptyList(),
-    ruleUpdateUrls: List<String> = emptyList(),
+    ruleUpdateUrls: List<String> = emptyList()
 ): SnirectEngineConfig = SnirectEngineConfig(
     nameservers = nameservers,
     bootstrapDns = bootstrapDns,
@@ -63,40 +90,38 @@ internal fun buildDiagnosticsEngineConfig(
     logLevel = logLevel,
     customRulesJson = customRulesJson,
     excludeDomains = excludeDomains,
-    ruleUpdateUrls = ruleUpdateUrls,
+    ruleUpdateUrls = ruleUpdateUrls
 )
 
 @StringRes
-internal fun diagnosticStageStringRes(stageName: String): Int? =
-    when (stageName.trim().lowercase(Locale.ROOT)) {
-        "rules" -> R.string.diag_stage_rules
-        "dns" -> R.string.diag_stage_dns
-        "tls" -> R.string.diag_stage_tls
-        "cert" -> R.string.diag_stage_cert
-        else -> null
-    }
+internal fun diagnosticStageStringRes(stageName: String): Int? = when (stageName.trim().lowercase(Locale.ROOT)) {
+    "rules" -> R.string.diag_stage_rules
+    "dns" -> R.string.diag_stage_dns
+    "tls" -> R.string.diag_stage_tls
+    "cert" -> R.string.diag_stage_cert
+    else -> null
+}
 
 @StringRes
-internal fun diagnosticCategoryStringRes(category: String): Int? =
-    when (category.trim().lowercase(Locale.ROOT)) {
-        "dns_timeout" -> R.string.diag_category_dns_timeout
-        "dns_error" -> R.string.diag_category_dns_error
-        "sinkhole_ip" -> R.string.diag_category_sinkhole_ip
-        "tcp_timeout" -> R.string.diag_category_tcp_timeout
-        "tcp_refused" -> R.string.diag_category_tcp_refused
-        "tcp_reset" -> R.string.diag_category_tcp_reset
-        "tcp_error" -> R.string.diag_category_tcp_error
-        "tls_timeout" -> R.string.diag_category_tls_timeout
-        "tls_handshake_abort" -> R.string.diag_category_tls_handshake_abort
-        "tls_error" -> R.string.diag_category_tls_error
-        "cert_expired" -> R.string.diag_category_cert_expired
-        "cert_untrusted" -> R.string.diag_category_cert_untrusted
-        "cert_mismatch" -> R.string.diag_category_cert_mismatch
-        "cert_missing" -> R.string.diag_category_cert_missing
-        "cert_error" -> R.string.diag_category_cert_error
-        "invalid_input" -> R.string.diag_category_invalid_input
-        else -> null
-    }
+internal fun diagnosticCategoryStringRes(category: String): Int? = when (category.trim().lowercase(Locale.ROOT)) {
+    "dns_timeout" -> R.string.diag_category_dns_timeout
+    "dns_error" -> R.string.diag_category_dns_error
+    "sinkhole_ip" -> R.string.diag_category_sinkhole_ip
+    "tcp_timeout" -> R.string.diag_category_tcp_timeout
+    "tcp_refused" -> R.string.diag_category_tcp_refused
+    "tcp_reset" -> R.string.diag_category_tcp_reset
+    "tcp_error" -> R.string.diag_category_tcp_error
+    "tls_timeout" -> R.string.diag_category_tls_timeout
+    "tls_handshake_abort" -> R.string.diag_category_tls_handshake_abort
+    "tls_error" -> R.string.diag_category_tls_error
+    "cert_expired" -> R.string.diag_category_cert_expired
+    "cert_untrusted" -> R.string.diag_category_cert_untrusted
+    "cert_mismatch" -> R.string.diag_category_cert_mismatch
+    "cert_missing" -> R.string.diag_category_cert_missing
+    "cert_error" -> R.string.diag_category_cert_error
+    "invalid_input" -> R.string.diag_category_invalid_input
+    else -> null
+}
 
 internal fun formatFallbackDiagnosticToken(raw: String): String {
     val trimmed = raw.trim()
@@ -121,11 +146,7 @@ internal fun resolveDiagnosticCategoryLabel(context: Context, category: String):
     return if (resId != null) context.getString(resId) else formatFallbackDiagnosticToken(category)
 }
 
-internal fun formatDiagnosticErrorLine(
-    categoryLabel: String,
-    error: String,
-    fallback: String,
-): String {
+internal fun formatDiagnosticErrorLine(categoryLabel: String, error: String, fallback: String): String {
     val trimmedCategory = categoryLabel.trim()
     val trimmedError = error.trim()
     return when {
@@ -139,10 +160,7 @@ internal fun formatDiagnosticErrorLine(
 internal fun formatDiagnosticException(throwable: Throwable, fallback: String): String =
     throwable.message?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
 
-internal fun resolveTopLevelDnsProbeError(
-    caughtError: String?,
-    summary: DnsProbeSummary?,
-): String? =
+internal fun resolveTopLevelDnsProbeError(caughtError: String?, summary: DnsProbeSummary?): String? =
     caughtError?.trim()?.takeIf { it.isNotEmpty() }
         ?: summary?.error?.trim()?.takeIf { it.isNotEmpty() }
 
@@ -159,21 +177,18 @@ private fun localizedCategoryLabel(category: String): String {
 }
 
 @Composable
-private fun DiagnosticErrorBanner(
-    message: String,
-    modifier: Modifier = Modifier,
-) {
+private fun DiagnosticErrorBanner(message: String, modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.errorContainer,
+        color = MaterialTheme.colorScheme.errorContainer
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Icon(
                 imageVector = Icons.Outlined.ErrorOutline,
@@ -181,13 +196,13 @@ private fun DiagnosticErrorBanner(
                 tint = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier
                     .padding(top = 1.dp)
-                    .size(18.dp),
+                    .size(18.dp)
             )
             Text(
                 text = message,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f)
             )
         }
     }
@@ -195,10 +210,7 @@ private fun DiagnosticErrorBanner(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun DiagnosticsScreen(
-    navController: NavController,
-    repository: ConfigRepository,
-) {
+fun DiagnosticsScreen(navController: NavController, repository: ConfigRepository) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val hostTestFailedFallback = stringResource(R.string.diag_host_test_failed)
@@ -248,7 +260,7 @@ fun DiagnosticsScreen(
         logLevel = logLevel,
         customRulesJson = customRulesJson,
         excludeDomains = excludeDomains,
-        ruleUpdateUrls = ruleUpdateUrls,
+        ruleUpdateUrls = ruleUpdateUrls
     )
 
     fun runHostTest(target: String) {
@@ -273,7 +285,7 @@ fun DiagnosticsScreen(
     AppScreenScaffold(
         title = stringResource(R.string.diagnostics_title),
         onBack = { navController.popBackStack() },
-        backContentDescription = stringResource(R.string.action_back),
+        backContentDescription = stringResource(R.string.action_back)
     ) { padding ->
         Column(
             modifier = Modifier
@@ -281,7 +293,7 @@ fun DiagnosticsScreen(
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = SnirectSpacing.marginMobile, vertical = SnirectSpacing.medium),
-            verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large),
+            verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large)
         ) {
             // 1. DOMAIN CONNECTIVITY TESTER
             SettingsGroup(title = stringResource(R.string.diag_group_domain_test)) {
@@ -289,7 +301,7 @@ fun DiagnosticsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedTextField(
                         value = hostInput,
@@ -301,18 +313,18 @@ fun DiagnosticsScreen(
                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { runHostTest(hostInput) }),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth()
                     )
 
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         QUICK_TEST_DOMAINS.forEach { domain ->
                             AssistChip(
                                 onClick = { runHostTest(domain) },
-                                label = { Text(domain, style = MaterialTheme.typography.labelSmall) },
+                                label = { Text(domain, style = MaterialTheme.typography.labelSmall) }
                             )
                         }
                     }
@@ -320,13 +332,13 @@ fun DiagnosticsScreen(
                     Button(
                         onClick = { runHostTest(hostInput) },
                         enabled = !testingHost && hostInput.isNotBlank(),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         if (testingHost) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary,
+                                color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(stringResource(R.string.diag_running))
@@ -354,7 +366,7 @@ fun DiagnosticsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedButton(
                         onClick = {
@@ -371,7 +383,7 @@ fun DiagnosticsScreen(
                                     dnsSummary = null
                                     dnsProbeError = formatDiagnosticException(
                                         e,
-                                        dnsProbeFailedFallback,
+                                        dnsProbeFailedFallback
                                     )
                                 } finally {
                                     probingDns = false
@@ -379,7 +391,7 @@ fun DiagnosticsScreen(
                             }
                         },
                         enabled = !probingDns,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         if (probingDns) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -401,23 +413,27 @@ fun DiagnosticsScreen(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Icon(
                                 imageVector = if (item.ok) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
                                 contentDescription = null,
-                                tint = if (item.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                tint = if (item.ok) {
+                                    MaterialTheme.colorScheme.tertiary
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                },
                                 modifier = Modifier
                                     .padding(top = 1.dp)
-                                    .size(18.dp),
+                                    .size(18.dp)
                             )
                             Column(
                                 modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
                                     text = item.upstream,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
                                 )
                                 Text(
                                     text = if (item.ok) {
@@ -426,17 +442,21 @@ fun DiagnosticsScreen(
                                         formatDiagnosticErrorLine(
                                             categoryLabel = localizedCategoryLabel(item.category),
                                             error = item.error,
-                                            fallback = unknownErrorFallback,
+                                            fallback = unknownErrorFallback
                                         )
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (item.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                    color = if (item.ok) {
+                                        MaterialTheme.colorScheme.tertiary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    }
                                 )
                                 if (!item.ok && item.hint.isNotBlank()) {
                                     Text(
                                         text = item.hint,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        color = MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }
@@ -451,12 +471,12 @@ fun DiagnosticsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = stringResource(R.string.diag_export_desc),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Button(
                         onClick = {
@@ -466,7 +486,9 @@ fun DiagnosticsScreen(
                             scope.launch {
                                 try {
                                     val client = SnirectClient.from(context)
-                                    val caInstalled = runCatching { client.isCaCertificateInstalled() }.getOrDefault(false)
+                                    val caInstalled = runCatching {
+                                        client.isCaCertificateInstalled()
+                                    }.getOrDefault(false)
                                     val recentLogs = MainActivity.logSnapshot.entries
                                         .takeLast(100)
                                         .joinToString("\n") { "[${it.level.name}] ${it.message}" }
@@ -474,7 +496,7 @@ fun DiagnosticsScreen(
                                         config = currentConfig(),
                                         caInstalled = caInstalled,
                                         appVersion = BuildConfig.VERSION_NAME,
-                                        recentLogs = recentLogs,
+                                        recentLogs = recentLogs
                                     )
                                     if (!exported.ok || exported.text.isBlank()) {
                                         exportError = exported.error.ifBlank {
@@ -492,7 +514,7 @@ fun DiagnosticsScreen(
                                     AppLogger.e("diagnostic export failed", e)
                                     exportError = formatDiagnosticException(
                                         e,
-                                        exportFailedFallback,
+                                        exportFailedFallback
                                     )
                                 } finally {
                                     exporting = false
@@ -500,13 +522,13 @@ fun DiagnosticsScreen(
                             }
                         },
                         enabled = !exporting,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         if (exporting) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary,
+                                color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(stringResource(R.string.diag_exporting))
@@ -532,11 +554,11 @@ private fun HostTestResultView(res: HostTestResult) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
                 text = "${res.host}:${res.port}",
-                style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
+                style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace)
             )
             Text(
                 text = if (res.ok) {
@@ -545,7 +567,7 @@ private fun HostTestResultView(res: HostTestResult) {
                     stringResource(R.string.diag_result_fail, res.totalDurationMs)
                 },
                 style = MaterialTheme.typography.labelMedium,
-                color = if (res.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                color = if (res.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
             )
         }
 
@@ -563,7 +585,7 @@ private fun HostTestResultView(res: HostTestResult) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.Top,
+                verticalAlignment = Alignment.Top
             ) {
                 Icon(
                     imageVector = icon,
@@ -571,17 +593,17 @@ private fun HostTestResultView(res: HostTestResult) {
                     tint = tint,
                     modifier = Modifier
                         .padding(top = 1.dp)
-                        .size(18.dp),
+                        .size(18.dp)
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
                             text = localizedStageLabel(stage.name),
                             style = MaterialTheme.typography.labelMedium,
-                            color = tint,
+                            color = tint
                         )
                         Text(
                             text = if (stage.skipped) {
@@ -590,32 +612,32 @@ private fun HostTestResultView(res: HostTestResult) {
                                 stringResource(R.string.diag_duration_ms, stage.durationMs)
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     if (stage.detail.isNotBlank()) {
                         Text(
                             text = stage.detail,
                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     if (!stage.skipped && !stage.ok) {
                         val errorLine = formatDiagnosticErrorLine(
                             categoryLabel = localizedCategoryLabel(stage.category),
                             error = stage.error,
-                            fallback = unknownErrorFallback,
+                            fallback = unknownErrorFallback
                         )
                         Text(
                             text = errorLine,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = MaterialTheme.colorScheme.error
                         )
                         if (stage.hint.isNotBlank()) {
                             Text(
                                 text = stage.hint,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
+                                color = MaterialTheme.colorScheme.primary
                             )
                         }
                     }

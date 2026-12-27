@@ -5,6 +5,8 @@ import android.content.res.Configuration
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ktlib.DnsProbeSummary
+import java.io.IOException
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -15,8 +17,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
-import java.io.IOException
-import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -38,7 +38,7 @@ class DiagnosticsScreenLogicTest {
             checkHostname = false,
             ipv6Mode = ConfigRepository.IPV6_MODE_FULL_V6,
             mtu = 1400,
-            logLevel = "debug",
+            logLevel = "debug"
         )
 
         assertEquals(listOf("https://dns.example/dns-query"), cfg.nameservers)
@@ -54,7 +54,7 @@ class DiagnosticsScreenLogicTest {
             checkHostname = true,
             ipv6Mode = ConfigRepository.IPV6_MODE_EXCLUDE_V6,
             mtu = 1500,
-            logLevel = "info",
+            logLevel = "info"
         )
         assertFalse(excludeV6.enableIpv6)
         assertEquals(1500, excludeV6.mtu)
@@ -70,7 +70,7 @@ class DiagnosticsScreenLogicTest {
             "rules" to ("Rules" to "规则匹配"),
             "dns" to ("DNS Resolution" to "DNS 解析"),
             "tls" to ("TLS Handshake" to "TLS 握手"),
-            "cert" to ("Certificate" to "证书验证"),
+            "cert" to ("Certificate" to "证书验证")
         )
 
         expectedStages.forEach { (token, labels) ->
@@ -102,7 +102,7 @@ class DiagnosticsScreenLogicTest {
             "cert_mismatch",
             "cert_missing",
             "cert_error",
-            "invalid_input",
+            "invalid_input"
         )
 
         allCategories.forEach { token ->
@@ -137,19 +137,19 @@ class DiagnosticsScreenLogicTest {
     fun formatDiagnosticErrorLine_handlesAllCombinations() {
         assertEquals(
             "DNS Timeout: context deadline exceeded",
-            formatDiagnosticErrorLine("DNS Timeout", "context deadline exceeded", "Unknown error"),
+            formatDiagnosticErrorLine("DNS Timeout", "context deadline exceeded", "Unknown error")
         )
         assertEquals(
             "DNS Timeout",
-            formatDiagnosticErrorLine("DNS Timeout", "   ", "Unknown error"),
+            formatDiagnosticErrorLine("DNS Timeout", "   ", "Unknown error")
         )
         assertEquals(
             "connection reset by peer",
-            formatDiagnosticErrorLine("", "connection reset by peer", "Unknown error"),
+            formatDiagnosticErrorLine("", "connection reset by peer", "Unknown error")
         )
         assertEquals(
             "Unknown error",
-            formatDiagnosticErrorLine("", "", "Unknown error"),
+            formatDiagnosticErrorLine("", "", "Unknown error")
         )
     }
 
@@ -157,15 +157,15 @@ class DiagnosticsScreenLogicTest {
     fun formatDiagnosticException_prefersMessageAndFallsBackWhenBlank() {
         assertEquals(
             "bridge unreachable",
-            formatDiagnosticException(IOException("bridge unreachable"), "fallback"),
+            formatDiagnosticException(IOException("bridge unreachable"), "fallback")
         )
         assertEquals(
             "fallback",
-            formatDiagnosticException(IOException(), "fallback"),
+            formatDiagnosticException(IOException(), "fallback")
         )
         assertEquals(
             "fallback",
-            formatDiagnosticException(IllegalStateException("   "), "fallback"),
+            formatDiagnosticException(IllegalStateException("   "), "fallback")
         )
     }
 
@@ -175,11 +175,11 @@ class DiagnosticsScreenLogicTest {
         assertNull(resolveTopLevelDnsProbeError("  ", DnsProbeSummary(ok = true, error = "")))
         assertEquals(
             "empty response from core",
-            resolveTopLevelDnsProbeError(null, DnsProbeSummary(ok = false, error = "empty response from core")),
+            resolveTopLevelDnsProbeError(null, DnsProbeSummary(ok = false, error = "empty response from core"))
         )
         assertEquals(
             "JNI failure",
-            resolveTopLevelDnsProbeError("JNI failure", DnsProbeSummary(ok = false, error = "ignored")),
+            resolveTopLevelDnsProbeError("JNI failure", DnsProbeSummary(ok = false, error = "ignored"))
         )
     }
 
