@@ -1,9 +1,11 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -608,7 +610,7 @@ func TestIsLegacyDefaultPAC(t *testing.T) {
 }
 
 func TestEnsureConfig_NoDefaultPACWritten(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	SetAppDataDirForTest(t, filepath.Join(t.TempDir(), "snirect"))
 
 	appDir, err := EnsureConfig(false)
 	if err != nil {
@@ -626,10 +628,8 @@ func TestEnsureConfig_NoDefaultPACWritten(t *testing.T) {
 }
 
 func TestEnsureConfig_IgnoresUntouchedLegacyPAC(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
-
-	appDir := filepath.Join(tmp, "snirect")
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	SetAppDataDirForTest(t, appDir)
 	if err := os.MkdirAll(appDir, 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -647,10 +647,8 @@ func TestEnsureConfig_IgnoresUntouchedLegacyPAC(t *testing.T) {
 }
 
 func TestEnsureConfig_MigratesUserModifiedLegacyPAC(t *testing.T) {
-	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
-
-	appDir := filepath.Join(tmp, "snirect")
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	SetAppDataDirForTest(t, appDir)
 	if err := os.MkdirAll(appDir, 0700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -757,9 +755,8 @@ func TestLoadConfig_StrictValidation(t *testing.T) {
 
 func TestResetConfig_CustomPathPreservesDefaultAndCustomPAC(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
-
 	defaultDir := filepath.Join(tmp, "snirect")
+	SetAppDataDirForTest(t, defaultDir)
 	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
 		t.Fatalf("mkdir defaultDir: %v", err)
 	}
@@ -841,4 +838,106 @@ func TestLoadConfig_DoesNotMutateDefaultConfig(t *testing.T) {
 		t.Fatalf("subsequent cfg.Rules.UpstreamURLs = %v, want %v", cfg.Rules.UpstreamURLs, origUpstreamURLs)
 
 	}
+}
+
+func TestSetAppDataDirForTest_OverridesAndRestores(t *testing.T) {
+	origDir, origErr := GetAppDataDir()
+
+	outerDir := filepath.Join(t.TempDir(), "outer")
+	innerDir := filepath.Join(t.TempDir(), "inner")
+
+	t.Run("overrides and restores nested subtests", func(t *testing.T) {
+		SetAppDataDirForTest(t, outerDir)
+
+		got, err := GetAppDataDir()
+		if err != nil {
+			t.Fatalf("GetAppDataDir() in outer subtest: %v", err)
+		}
+		if got != outerDir {
+			t.Fatalf("GetAppDataDir() = %q, want %q", got, outerDir)
+		}
+
+		t.Run("inner override", func(t *testing.T) {
+			SetAppDataDirForTest(t, innerDir)
+
+			gotInner, err := GetAppDataDir()
+			if err != nil {
+				t.Fatalf("GetAppDataDir() in inner subtest: %v", err)
+			}
+			if gotInner != innerDir {
+				t.Fatalf("GetAppDataDir() = %q, want %q", gotInner, innerDir)
+			}
+		})
+
+		gotAfterInner, err := GetAppDataDir()
+		if err != nil {
+			t.Fatalf("GetAppDataDir() after inner cleanup: %v", err)
+		}
+		if gotAfterInner != outerDir {
+			t.Fatalf("GetAppDataDir() after inner cleanup = %q, want %q", gotAfterInner, outerDir)
+		}
+	})
+
+	gotAfterOuter, errAfterOuter := GetAppDataDir()
+	if (errAfterOuter != nil) != (origErr != nil) {
+		t.Fatalf("GetAppDataDir() error after cleanup = %v, want error parity with %v", errAfterOuter, origErr)
+	}
+	if origErr == nil && gotAfterOuter != origDir {
+		t.Fatalf("GetAppDataDir() after cleanup = %q, want %q", gotAfterOuter, origDir)
+	}
+}
+
+func TestGetAppDataDir_UsesUserConfigDirHookAndRaceSafe(t *testing.T) {
+	appDataDirMu.Lock()
+	origUserConfigDir := userConfigDirFn
+	appDataDirMu.Unlock()
+	t.Cleanup(func() {
+		appDataDirMu.Lock()
+		userConfigDirFn = origUserConfigDir
+		appDataDirMu.Unlock()
+	})
+
+	fakeBase := t.TempDir()
+	appDataDirMu.Lock()
+	userConfigDirFn = func() (string, error) { return fakeBase, nil }
+	appDataDirMu.Unlock()
+
+	want := filepath.Join(fakeBase, "snirect")
+	got, err := GetAppDataDir()
+	if err != nil {
+		t.Fatalf("GetAppDataDir(): %v", err)
+	}
+	if got != want {
+		t.Fatalf("GetAppDataDir() = %q, want %q", got, want)
+	}
+
+	// Verify error propagation when userConfigDirFn fails.
+	wantErr := errors.New("boom")
+	appDataDirMu.Lock()
+	userConfigDirFn = func() (string, error) { return "", wantErr }
+	appDataDirMu.Unlock()
+
+	if _, err := GetAppDataDir(); !errors.Is(err, wantErr) {
+		t.Fatalf("GetAppDataDir() err = %v, want %v", err, wantErr)
+	}
+
+	// Verify concurrent reads under SetAppDataDirForTest do not race.
+	overrideDir := t.TempDir()
+	SetAppDataDirForTest(t, overrideDir)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				dir, err := GetAppDataDir()
+				if err != nil || dir != overrideDir {
+					t.Errorf("concurrent GetAppDataDir() = (%q, %v), want (%q, nil)", dir, err, overrideDir)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -28,9 +28,8 @@ func TestConfigResetCmd_ConfirmationBackupAndPACPreservation(t *testing.T) {
 
 	setupConfigDir := func(t *testing.T, customTOML string) (string, string, string) {
 		t.Helper()
-		tmp := t.TempDir()
-		t.Setenv("XDG_CONFIG_HOME", tmp)
-		appDir := filepath.Join(tmp, "snirect")
+		appDir := filepath.Join(t.TempDir(), "snirect")
+		config.SetAppDataDirForTest(t, appDir)
 		if err := os.MkdirAll(appDir, 0o700); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}

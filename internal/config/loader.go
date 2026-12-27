@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"testing"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/xihale/snirect/internal/logger"
@@ -291,14 +293,47 @@ func ensureFile(path, content string, force bool) error {
 	return nil
 }
 
+var (
+	appDataDirMu    sync.RWMutex
+	userConfigDirFn = os.UserConfigDir
+	appDataDirFn    func() (string, error)
+)
+
 // GetAppDataDir returns the application data directory.
 func GetAppDataDir() (string, error) {
-	configDir, err := os.UserConfigDir()
+	appDataDirMu.RLock()
+	override := appDataDirFn
+	userConfigDir := userConfigDirFn
+	appDataDirMu.RUnlock()
+
+	if override != nil {
+		return override()
+	}
+	configDir, err := userConfigDir()
 	if err != nil {
 		return "", err
 	}
 	appDir := filepath.Join(configDir, "snirect")
 	return appDir, nil
+}
+
+// SetAppDataDirForTest overrides GetAppDataDir to return dir for the duration
+// of t and restores the previous hook via t.Cleanup. Tests using this helper
+// must not run concurrently with other tests that rely on GetAppDataDir.
+func SetAppDataDirForTest(t testing.TB, dir string) {
+	t.Helper()
+	appDataDirMu.Lock()
+	prev := appDataDirFn
+	appDataDirFn = func() (string, error) {
+		return dir, nil
+	}
+	appDataDirMu.Unlock()
+
+	t.Cleanup(func() {
+		appDataDirMu.Lock()
+		appDataDirFn = prev
+		appDataDirMu.Unlock()
+	})
 }
 
 // DefaultServiceLogPath returns the default background service log file path
