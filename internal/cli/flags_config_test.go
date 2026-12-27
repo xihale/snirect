@@ -197,8 +197,7 @@ func TestPortShorthandParity_TestCmd(t *testing.T) {
 func TestPortShorthandParity_ExportPACCmd(t *testing.T) {
 	resetCLIState(t)
 
-	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
+	config.SetAppDataDirForTest(t, t.TempDir())
 
 	for _, args := range [][]string{
 		{"rules", "export", "pac", "-p", "8080"},
@@ -227,10 +226,9 @@ func TestConfigFlag_StatusAndDoctorHonorCustomConfigOverBrokenDefault(t *testing
 	resetCLIState(t)
 
 	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
-
 	// Write an invalid default config.toml to prove status and doctor ignore it when -c is set.
 	defaultDir := filepath.Join(tmp, "snirect")
+	config.SetAppDataDirForTest(t, defaultDir)
 	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
 		t.Fatalf("mkdir defaultDir: %v", err)
 	}
@@ -297,9 +295,8 @@ func TestConfigFlag_ResetTargetsCustomPathOnly(t *testing.T) {
 	resetCLIState(t)
 
 	tmp := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", tmp)
-
 	defaultDir := filepath.Join(tmp, "snirect")
+	config.SetAppDataDirForTest(t, defaultDir)
 	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
 		t.Fatalf("mkdir defaultDir: %v", err)
 	}

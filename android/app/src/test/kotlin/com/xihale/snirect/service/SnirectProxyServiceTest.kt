@@ -143,14 +143,16 @@ class SnirectProxyServiceTest {
             val wifi = mock(Network::class.java)
             val cellular = mock(Network::class.java)
 
+            // Initial onAvailable establishes the active network without triggering a reset.
             networkCallback.onAvailable(wifi)
-            assertTrue(waitUntil { networkChangeCount.get() == 1 })
+            Thread.sleep(50L)
+            assertEquals(0, networkChangeCount.get())
 
             networkCallback.onAvailable(cellular)
-            assertTrue(waitUntil { networkChangeCount.get() == 2 })
+            assertTrue(waitUntil { networkChangeCount.get() == 1 })
 
             networkCallback.onLost(cellular)
-            assertTrue(waitUntil { networkChangeCount.get() == 3 })
+            assertTrue(waitUntil { networkChangeCount.get() == 2 })
 
             val idleReceiver = findDeviceIdleReceiver()
             assertNotNull(idleReceiver)
@@ -312,6 +314,8 @@ class SnirectProxyServiceTest {
             val restartedCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
             assertNotSame(initialCallback, restartedCallback)
 
+            // Initial onAvailable after re-registering is suppressed; subsequent handover notifies.
+            restartedCallback.onAvailable(mock(Network::class.java))
             restartedCallback.onAvailable(mock(Network::class.java))
             assertTrue(waitUntil { networkChangeCount.get() == 1 })
         } finally {

@@ -898,8 +898,13 @@ private suspend fun exportCertificate(context: Context, onComplete: (Boolean) ->
 
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
                 if (uri != null) {
-                    resolver.openOutputStream(uri)?.use { outputStream ->
-                        outputStream.write(certBytes)
+                    val outputStream = resolver.openOutputStream(uri)
+                    if (outputStream != null) {
+                        try {
+                            outputStream.write(certBytes)
+                        } finally {
+                            outputStream.close()
+                        }
                     }
                     withContext(Dispatchers.Main) {
                         Toast.makeText(
