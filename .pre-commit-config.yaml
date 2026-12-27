@@ -39,7 +39,7 @@ repos:
         description: Lint shell scripts with shellcheck
         entry: shellcheck
         language: system
-        files: ^scripts/.*\.sh$
+        files: ^(scripts|\.github/actions)/.*\.sh$
         types: [shell]
 
       - id: android-spotless
