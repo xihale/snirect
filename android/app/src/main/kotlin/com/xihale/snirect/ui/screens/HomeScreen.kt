@@ -168,9 +168,10 @@ fun HomeScreen(navController: NavController, viewModel: MainViewModel, repositor
     // failed check is logged, leaving lastUpdateCheck untouched so the next
     // launch retries.
     LaunchedEffect(Unit) {
-        if (!repository.autoUpdateCheck.first()) return@LaunchedEffect
-        val intervalMs = ConfigRepository.updateIntervalMs(repository.updateCheckInterval.first())
-        val last = repository.lastUpdateCheck.first()
+        val snapshot = repository.readConfigSnapshot()
+        if (!snapshot.autoUpdateCheck) return@LaunchedEffect
+        val intervalMs = ConfigRepository.updateIntervalMs(snapshot.updateCheckInterval)
+        val last = snapshot.lastUpdateCheck
         if (System.currentTimeMillis() - last < intervalMs) return@LaunchedEffect
         try {
             val info = checkForUpdate(context)
@@ -191,12 +192,11 @@ fun HomeScreen(navController: NavController, viewModel: MainViewModel, repositor
     LaunchedEffect(isCertInstalled) {
         if (didAttemptAutoStart || isCertInstalled == null) return@LaunchedEffect
         didAttemptAutoStart = true
-        val shouldActivate = repository.activateOnStartup.first()
-        val skipCheck = repository.skipCertCheck.first()
+        val snapshot = repository.readConfigSnapshot()
         if (shouldAutoStartVpn(
-                activateOnStartup = shouldActivate,
+                activateOnStartup = snapshot.activateOnStartup,
                 isCertInstalled = isCertInstalled,
-                skipCertCheck = skipCheck,
+                skipCertCheck = snapshot.skipCertCheck,
                 vpnUiState = viewModel.vpnUiState
             )
         ) {

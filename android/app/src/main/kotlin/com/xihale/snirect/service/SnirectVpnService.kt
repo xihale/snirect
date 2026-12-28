@@ -52,6 +52,7 @@ class SnirectVpnService :
         private const val ACTION_DEBUG_AUTO_EXCLUDE = "com.xihale.snirect.debug.AUTO_EXCLUDE"
 
         internal var clientProvider: (Context) -> SnirectClient = { SnirectClient.from(it) }
+        internal var repositoryProvider: (Context) -> ConfigRepository = { ConfigRepository(it) }
         internal var setupVpnOverride: (suspend () -> Unit)? = null
 
         /** Startup watchdog: engine must be Running within this window. */
@@ -206,7 +207,7 @@ class SnirectVpnService :
     override fun onCreate() {
         super.onCreate()
         snirectClient = clientProvider(this)
-        repository = ConfigRepository(this)
+        repository = repositoryProvider(this)
         VpnStatusManager.attach(snirectClient)
         AppLogger.init(this)
         observeEngineState()
@@ -550,24 +551,25 @@ class SnirectVpnService :
         vpnInterface = null
     }
 
-    private suspend fun setupVpn() {
+    internal suspend fun setupVpn() {
         if (vpnInterface != null) return
 
         VpnStatusManager.clearPendingChanges()
         AppLogger.i("VPN Setup: Loading configuration...")
-        val nameservers = repository.nameservers.first()
-        val bootstrapDns = repository.bootstrapDns.first()
-        val checkHostname = repository.checkHostname.first()
-        val mtuValue = repository.mtu.first()
-        val ipv6Mode = repository.ipv6Mode.first()
-        val logLvl = repository.logLevel.first()
-        val filterMode = repository.filterMode.first()
-        val whitelistPackages = repository.whitelistPackages.first()
-        val autoExcluded = repository.autoExcludedPackages.first()
-        val bypassLan = repository.bypassLan.first()
-        val customRulesJson = repository.customRulesJson.first()
-        val excludeDomains = repository.excludeDomains.first()
-        val ruleUpdateUrls = repository.ruleUpdateUrls.first()
+        val snapshot = repository.readConfigSnapshot()
+        val nameservers = snapshot.nameservers
+        val bootstrapDns = snapshot.bootstrapDns
+        val checkHostname = snapshot.checkHostname
+        val mtuValue = snapshot.mtu
+        val ipv6Mode = snapshot.ipv6Mode
+        val logLvl = snapshot.logLevel
+        val filterMode = snapshot.filterMode
+        val whitelistPackages = snapshot.whitelistPackages
+        val autoExcluded = snapshot.autoExcludedPackages
+        val bypassLan = snapshot.bypassLan
+        val customRulesJson = snapshot.customRulesJson
+        val excludeDomains = snapshot.excludeDomains
+        val ruleUpdateUrls = snapshot.ruleUpdateUrls
         val blockIpv6 = ipv6Mode == ConfigRepository.IPV6_MODE_ONLY_V4
         val ipv6Enabled = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6
 

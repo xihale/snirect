@@ -31,7 +31,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -50,6 +49,7 @@ class SnirectProxyService :
         const val ACTION_RESTART = "com.xihale.snirect.PROXY_RESTART"
 
         internal var clientProvider: (Context) -> SnirectClient = { SnirectClient.from(it) }
+        internal var repositoryProvider: (Context) -> ConfigRepository = { ConfigRepository(it) }
         internal var setupProxyOverride: (suspend () -> String)? = null
 
         private const val CHANNEL_ID = "snirect_proxy_channel"
@@ -157,7 +157,7 @@ class SnirectProxyService :
     override fun onCreate() {
         super.onCreate()
         snirectClient = clientProvider(this)
-        repository = ConfigRepository(this)
+        repository = repositoryProvider(this)
         VpnStatusManager.attach(snirectClient)
         AppLogger.init(this)
         ensureNotificationChannel()
@@ -289,16 +289,17 @@ class SnirectProxyService :
         }
     }
 
-    private suspend fun setupProxy(): String {
+    internal suspend fun setupProxy(): String {
         VpnStatusManager.clearPendingChanges()
         AppLogger.i("Proxy Setup: Loading configuration...")
-        val nameservers = repository.nameservers.first()
-        val bootstrapDns = repository.bootstrapDns.first()
-        val checkHostname = repository.checkHostname.first()
-        val ipv6Mode = repository.ipv6Mode.first()
-        val logLvl = repository.logLevel.first()
-        val rawHost = repository.proxyHost.first()
-        val proxyPort = repository.proxyPort.first()
+        val snapshot = repository.readConfigSnapshot()
+        val nameservers = snapshot.nameservers
+        val bootstrapDns = snapshot.bootstrapDns
+        val checkHostname = snapshot.checkHostname
+        val ipv6Mode = snapshot.ipv6Mode
+        val logLvl = snapshot.logLevel
+        val rawHost = snapshot.proxyHost
+        val proxyPort = snapshot.proxyPort
         val ipv6Enabled = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6
 
         val hostResult = SettingsValidator.validateProxyHost(rawHost)

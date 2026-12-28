@@ -327,11 +327,11 @@ class MainViewModel(
                 // Home auto-start cannot both decide to connect.
                 VpnStatusManager.onStarting()
                 viewModelScope.launch {
-                    val skipCheck = repository.skipCertCheck.first()
+                    val snapshot = repository.readConfigSnapshot()
                     // Reuse the Home cache when it already says installed; only
                     // rescan when unknown or previously missing (user may have
                     // just imported the CA).
-                    if (!skipCheck) {
+                    if (!snapshot.skipCertCheck) {
                         val installed = if (isCertInstalled == true) true else scanCertStatus()
                         if (!installed) {
                             VpnStatusManager.onDisconnected()
@@ -343,8 +343,7 @@ class MainViewModel(
                             return@launch
                         }
                     }
-                    val runMode = repository.runMode.first()
-                    if (SnirectServiceController.isProxyMode(runMode)) {
+                    if (SnirectServiceController.isProxyMode(snapshot.runMode)) {
                         startProxy(context)
                     } else {
                         prepareVpn(context)

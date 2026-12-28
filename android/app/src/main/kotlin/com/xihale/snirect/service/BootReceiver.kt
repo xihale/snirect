@@ -11,7 +11,6 @@ import com.xihale.snirect.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class BootReceiver : BroadcastReceiver() {
@@ -38,10 +37,9 @@ class BootReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.Main).launch {
             try {
-                val shouldActivate = repository.activateOnBoot.first()
-                if (shouldActivate) {
-                    val skipCheck = repository.skipCertCheck.first()
-                    if (!skipCheck && !snirectClient.isCaCertificateInstalled()) {
+                val snapshot = repository.readConfigSnapshot()
+                if (snapshot.activateOnBoot) {
+                    if (!snapshot.skipCertCheck && !snirectClient.isCaCertificateInstalled()) {
                         AppLogger.w("BootReceiver: Auto-start blocked - CA certificate not installed")
                         Toast.makeText(
                             context,
@@ -51,7 +49,7 @@ class BootReceiver : BroadcastReceiver() {
                         return@launch
                     }
 
-                    val runMode = repository.runMode.first()
+                    val runMode = snapshot.runMode
                     AppLogger.i("BootReceiver: Auto-starting service in mode=$runMode")
                     SnirectServiceController.startServiceForMode(context, runMode)
                 } else {
