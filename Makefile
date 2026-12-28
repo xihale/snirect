@@ -23,7 +23,7 @@ ANDROID_API ?= 26
 BUILD_TYPE ?= Debug
 PKG := com.xihale.snirect$(if $(filter Debug,$(BUILD_TYPE)),.debug)
 MAIN := com.xihale.snirect.MainActivity
-GRADLE := $(shell cd $(ANDROID_DIR) 2>/dev/null && ./gradlew --version >/dev/null 2>&1 && echo "./gradlew" || echo "gradle")
+GRADLE ?= $(if $(wildcard $(ANDROID_DIR)/gradlew),./gradlew,gradle)
 
 # Target platforms for cross-compilation
 CROSS_TARGETS := \
@@ -229,8 +229,8 @@ core:
 	@ls -lh $(CORE_AAR)
 
 app:
-	@echo ">>> 正在构建 Android 应用 [$(BUILD_TYPE)]$(if $(ABI), ABI=$(ABI),)..."
-	@cd $(ANDROID_DIR) && $(GRADLE) assemble$(BUILD_TYPE) $(if $(ABI),-Pabi=$(ABI))
+	@echo ">>> 正在构建 Android 应用 [$(BUILD_TYPE)]$(if $(ABI), ABI=$(ABI),)$(if $(VERSION_NAME), VERSION_NAME=$(VERSION_NAME),)..."
+	@cd $(ANDROID_DIR) && $(GRADLE) assemble$(BUILD_TYPE) $(if $(ABI),-Pabi=$(ABI)) $(if $(VERSION_NAME),-PversionName=$(VERSION_NAME))
 	@echo ">>> APK 路径:"
 	@find $(ANDROID_DIR)/app/build/outputs/apk -name "*.apk" 2>/dev/null | xargs ls -lh 2>/dev/null || true
 

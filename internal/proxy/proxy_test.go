@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -2348,5 +2349,210 @@ func TestProxyServer_RuntimeCounters(t *testing.T) {
 	}
 	if afterMITM.PassthroughHits != 1 {
 		t.Fatalf("passthrough_hits = %d, want 1", afterMITM.PassthroughHits)
+	}
+}
+
+func TestHandleHTTP_PAC_CachesAndInvalidatesOnReload(t *testing.T) {
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	config.SetAppDataDirForTest(t, appDir)
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	customPath := config.CustomPACPath(appDir)
+	v1 := `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; /* v1 */ }`
+	if err := os.WriteFile(customPath, []byte(v1), 0o644); err != nil {
+		t.Fatalf("write pac.custom v1: %v", err)
+	}
+
+	r, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+
+	// Direct &ProxyServer{} construction without NewProxyServer must populate the cache lazily.
+	ps := &ProxyServer{
+		Config: &config.Config{
+			Server: config.ServerConfig{PACHost: "127.0.0.1", Port: 7654},
+		},
+		CA: &mockCertificateManager{},
+	}
+	ps.rules.Store(r)
+
+	fetch := func() *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		ps.ServeHTTP(rr, httptest.NewRequest("GET", "/pac/", nil))
+		return rr
+	}
+
+	// 1. First request populates the cache with rendered v1 and expected headers.
+	rr1 := fetch()
+	wantV1 := `function FindProxyForURL(url, host) { return "PROXY 127.0.0.1:7654"; /* v1 */ }`
+	if rr1.Body.String() != wantV1 {
+		t.Fatalf("first response = %q, want %q", rr1.Body.String(), wantV1)
+	}
+	if got := rr1.Header().Get("Content-Type"); got != "application/x-ns-proxy-autoconfig" {
+		t.Fatalf("Content-Type = %q, want application/x-ns-proxy-autoconfig", got)
+	}
+	if got := rr1.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	if !ps.pacCached {
+		t.Fatal("expected pacCached to be true after first request")
+	}
+
+	// 2. Updating pac.custom on disk without reload still serves cached v1 (zero disk reads).
+	v2 := `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; /* v2 */ }`
+	if err := os.WriteFile(customPath, []byte(v2), 0o644); err != nil {
+		t.Fatalf("write pac.custom v2: %v", err)
+	}
+	rr2 := fetch()
+	if rr2.Body.String() != wantV1 {
+		t.Fatalf("cached response = %q, want cached %q", rr2.Body.String(), wantV1)
+	}
+
+	// 3. OnReload invalidates the cache without requiring SwapRules.
+	ps.OnReload()
+	rr3 := fetch()
+	wantV2 := `function FindProxyForURL(url, host) { return "PROXY 127.0.0.1:7654"; /* v2 */ }`
+	if rr3.Body.String() != wantV2 {
+		t.Fatalf("response after OnReload = %q, want %q", rr3.Body.String(), wantV2)
+	}
+
+	// 4. SwapRules invalidates the cache and picks up v3.
+	v3 := `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; /* v3 */ }`
+	if err := os.WriteFile(customPath, []byte(v3), 0o644); err != nil {
+		t.Fatalf("write pac.custom v3: %v", err)
+	}
+	ps.SwapRules(r)
+	rr4 := fetch()
+	wantV3 := `function FindProxyForURL(url, host) { return "PROXY 127.0.0.1:7654"; /* v3 */ }`
+	if rr4.Body.String() != wantV3 {
+		t.Fatalf("response after SwapRules = %q, want %q", rr4.Body.String(), wantV3)
+	}
+
+	// 5. Removing pac.custom and calling OnReload falls back to dynamic PAC and caches it.
+	if err := os.Remove(customPath); err != nil {
+		t.Fatalf("remove pac.custom: %v", err)
+	}
+	ps.OnReload()
+	rr5 := fetch()
+	if !strings.Contains(rr5.Body.String(), `"bsky.app": 1`) || !strings.Contains(rr5.Body.String(), `PROXY 127.0.0.1:7654`) {
+		t.Fatalf("expected dynamic PAC after removing pac.custom and OnReload, got:\n%s", rr5.Body.String())
+	}
+}
+
+func TestHandleHTTP_PAC_ConcurrentReloadAndRequests(t *testing.T) {
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	config.SetAppDataDirForTest(t, appDir)
+	if err := os.MkdirAll(appDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	r, err := rules.LoadRules()
+	if err != nil {
+		t.Fatalf("LoadRules: %v", err)
+	}
+	ps := NewProxyServer(&config.Config{
+		Server: config.ServerConfig{PACHost: "127.0.0.1", Port: 7654},
+	}, r, &mockCertificateManager{}, nil)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest("GET", "/pac/", nil)
+			for range 50 {
+				rr := httptest.NewRecorder()
+				ps.ServeHTTP(rr, req)
+				if rr.Body.Len() == 0 {
+					t.Errorf("empty PAC body")
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 25 {
+			ps.SwapRules(r)
+			ps.OnReload()
+		}
+	}()
+	wg.Wait()
+}
+
+type discardResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *discardResponseWriter) Header() http.Header         { return w.header }
+func (w *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *discardResponseWriter) WriteHeader(code int)        { w.status = code }
+
+func BenchmarkHandlePAC(b *testing.B) {
+	r, err := rules.LoadRules()
+	if err != nil {
+		b.Fatalf("LoadRules: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		setup func(b *testing.B, appDir string)
+	}{
+		{
+			name:  "NoCustomPAC",
+			setup: func(b *testing.B, appDir string) {},
+		},
+		{
+			name: "CustomPAC4KiB",
+			setup: func(b *testing.B, appDir string) {
+				padding := strings.Repeat("// pad\n", 560)
+				content := padding + `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; }`
+				if err := os.WriteFile(config.CustomPACPath(appDir), []byte(content), 0o644); err != nil {
+					b.Fatalf("write pac.custom: %v", err)
+				}
+			},
+		},
+		{
+			name: "LegacyPAC4KiB",
+			setup: func(b *testing.B, appDir string) {
+				padding := strings.Repeat("// legacy\n", 400)
+				content := padding + `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; }`
+				if err := os.WriteFile(filepath.Join(appDir, config.LegacyPACFileName), []byte(content), 0o644); err != nil {
+					b.Fatalf("write legacy pac: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			appDir := filepath.Join(b.TempDir(), "snirect")
+			config.SetAppDataDirForTest(b, appDir)
+			if err := os.MkdirAll(appDir, 0o700); err != nil {
+				b.Fatalf("mkdir: %v", err)
+			}
+			tc.setup(b, appDir)
+
+			ps := NewProxyServer(&config.Config{
+				Server: config.ServerConfig{PACHost: "127.0.0.1", Port: 7654},
+			}, r, &mockCertificateManager{}, nil)
+
+			req := httptest.NewRequest("GET", "/pac/", nil)
+			rw := &discardResponseWriter{header: make(http.Header)}
+
+			// Warm cache.
+			ps.handlePAC(rw, req)
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ps.handlePAC(rw, req)
+			}
+		})
 	}
 }
