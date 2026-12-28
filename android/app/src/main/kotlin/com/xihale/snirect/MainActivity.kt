@@ -68,8 +68,35 @@ import kotlinx.coroutines.launch
 data class LogSnapshot(
     val entries: List<LogEntry> = emptyList(),
     val countsByLevel: Map<LogLevel, Int> = emptyMap(),
-    val revision: Long = 0L
-)
+    val revision: Long = 0L,
+    val baseRevision: Long = 0L,
+    val firstSequence: Long = 0L,
+    val appendedCount: Int = 0,
+    val isReset: Boolean = false
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is LogSnapshot) return false
+        if (revision != other.revision) return false
+        if (baseRevision != other.baseRevision) return false
+        if (firstSequence != other.firstSequence) return false
+        if (appendedCount != other.appendedCount) return false
+        if (isReset != other.isReset) return false
+        if (countsByLevel != other.countsByLevel) return false
+        return entries == other.entries
+    }
+
+    override fun hashCode(): Int {
+        var result = revision.hashCode()
+        result = 31 * result + baseRevision.hashCode()
+        result = 31 * result + firstSequence.hashCode()
+        result = 31 * result + appendedCount
+        result = 31 * result + isReset.hashCode()
+        result = 31 * result + countsByLevel.size
+        result = 31 * result + entries.size
+        return result
+    }
+}
 
 internal class BatchedLogBuffer(
     private val maxEntries: Int = MAX_LOG_ENTRIES,
@@ -79,12 +106,20 @@ internal class BatchedLogBuffer(
     initialActive: Boolean = true
 ) {
     private val lock = Any()
-    private val ring = ArrayDeque<LogEntry>(maxEntries.coerceAtMost(256))
+    private val ring = ChunkedRingBuffer<LogEntry>()
     private val levelCounts = EnumMap<LogLevel, Int>(LogLevel::class.java)
     private var revision: Long = 0L
+    private var lastPublishedRevision: Long = 0L
+    private var nextSequence: Long = 0L
+    private var appendedSincePublish: Long = 0L
+    private var resetSincePublish: Boolean = false
     private var active: Boolean = initialActive
     private var dirty: Boolean = false
     private var flushPending: Boolean = false
+
+    init {
+        require(maxEntries > 0) { "maxEntries must be positive" }
+    }
 
     fun append(rawMessage: String, timestamp: Long = System.currentTimeMillis()) {
         val (level, cleanMessage) = parseRawLog(rawMessage)
@@ -100,6 +135,8 @@ internal class BatchedLogBuffer(
             }
             ring.addLast(entry)
             incrementCount(entry.level)
+            nextSequence++
+            appendedSincePublish++
             revision++
             dirty = true
             shouldSchedule = active && !flushPending
@@ -155,6 +192,8 @@ internal class BatchedLogBuffer(
             ring.clear()
             levelCounts.clear()
             revision++
+            appendedSincePublish = 0L
+            resetSincePublish = true
             flushPending = false
             cancelScheduledFlush()
             if (active) {
@@ -184,20 +223,28 @@ internal class BatchedLogBuffer(
     }
 
     private fun buildSnapshotLocked(): LogSnapshot {
-        val entriesCopy = if (ring.isEmpty()) {
-            emptyList()
-        } else {
-            Collections.unmodifiableList(ArrayList(ring))
-        }
+        val entriesCopy = ring.snapshot()
         val countsCopy = if (levelCounts.isEmpty()) {
             emptyMap()
         } else {
             Collections.unmodifiableMap(EnumMap(levelCounts))
         }
+        val firstSequence = nextSequence - entriesCopy.size
+        val isBurstOverflow = appendedSincePublish >= maxEntries.toLong()
+        val clampedAppended = appendedSincePublish.coerceAtMost(entriesCopy.size.toLong()).toInt()
+        val isReset = resetSincePublish || isBurstOverflow
+        val baseRevision = lastPublishedRevision
+        lastPublishedRevision = revision
+        appendedSincePublish = 0L
+        resetSincePublish = false
         return LogSnapshot(
             entries = entriesCopy,
             countsByLevel = countsCopy,
-            revision = revision
+            revision = revision,
+            baseRevision = baseRevision,
+            firstSequence = firstSequence,
+            appendedCount = clampedAppended,
+            isReset = isReset
         )
     }
 
@@ -483,12 +530,12 @@ class MainActivity : AppCompatActivity() {
             cancelScheduledFlush = { mainHandler.removeCallbacks(flushRunnable) },
             publishSnapshot = { snapshot ->
                 if (Looper.myLooper() == Looper.getMainLooper()) {
-                    if (snapshot.revision >= logSnapshot.revision) {
+                    if (snapshot.revision > logSnapshot.revision) {
                         logSnapshot = snapshot
                     }
                 } else {
                     mainHandler.post {
-                        if (snapshot.revision >= logSnapshot.revision) {
+                        if (snapshot.revision > logSnapshot.revision) {
                             logSnapshot = snapshot
                         }
                     }

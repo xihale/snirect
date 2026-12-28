@@ -1,6 +1,7 @@
 package com.xihale.snirect
 
 import androidx.compose.ui.graphics.Color
+import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.ui.screens.formatLogMessage
 import com.xihale.snirect.ui.screens.parseLogMessage
 import com.xihale.snirect.util.AppLogger
@@ -118,5 +119,105 @@ class LogPipelineBenchmarkTest {
         assertTrue("UI flushes should be heavily coalesced (actual=$bufferFlushCount)", bufferFlushCount <= 25)
         assertTrue("File opens should be minimal across 5,000 lines (actual=$fileOpenCount)", fileOpenCount <= 4)
         assertTrue("Formatted output must be non-empty", totalFormattedChars > 0L)
+    }
+
+    @Test
+    fun benchmark100FlushesAtCapacityWithActiveFilter() {
+        val capacity = BatchedLogBuffer.MAX_LOG_ENTRIES
+        val flushCount = 100
+        val linesPerFlush = 5
+        val selectedLevel = LogLevel.ERROR
+        val searchQuery = "timeout"
+
+        val seedLines = List(capacity) { i ->
+            when (i % 20) {
+                0 -> "[ERROR] [upstream] dial failed host=example-$i.com error=timeout"
+                1, 2 -> "[WARN] [rules] fallback host=cdn-$i.example.com policy=direct"
+                3, 4, 5 -> "[DEBUG] [dns] cache hit host=api-$i.example.com ttl=300"
+                else -> "[INFO] [proxy] forward host=svc-$i.example.com bytes=4096"
+            }
+        }
+        val streamLines = List(flushCount * linesPerFlush) { i ->
+            if (i % 25 == 0) {
+                "[ERROR] [upstream] dial failed host=stream-$i.com error=timeout"
+            } else {
+                "[INFO] [proxy] forward host=stream-$i.example.com bytes=2048"
+            }
+        }
+
+        // Warmup
+        run {
+            var snap = LogSnapshot()
+            val buf = BatchedLogBuffer(maxEntries = capacity, scheduleFlush = {}, publishSnapshot = { snap = it })
+            val filter = IncrementalLogFilter()
+            for (line in seedLines) buf.append(line)
+            buf.flushNow()
+            filter.update(snap, selectedLevel, searchQuery)
+            for (f in 0 until 20) {
+                for (k in 0 until linesPerFlush) {
+                    buf.append(streamLines[f * linesPerFlush + k])
+                }
+                buf.flushNow()
+                filter.update(snap, selectedLevel, searchQuery)
+            }
+        }
+
+        // Baseline: full ArrayList copy + full-list rescan on every flush
+        val baselineRing = ArrayDeque<com.xihale.snirect.data.model.LogEntry>(capacity)
+        for (line in seedLines) {
+            val (level, msg) = BatchedLogBuffer.parseRawLog(line)
+            baselineRing.addLast(com.xihale.snirect.data.model.LogEntry(level = level, message = msg))
+        }
+        var baselineMatchedCount = 0
+        val baselineNanos = measureNanoTime {
+            for (f in 0 until flushCount) {
+                for (k in 0 until linesPerFlush) {
+                    val (level, msg) = BatchedLogBuffer.parseRawLog(streamLines[f * linesPerFlush + k])
+                    if (baselineRing.size >= capacity) baselineRing.removeFirst()
+                    baselineRing.addLast(com.xihale.snirect.data.model.LogEntry(level = level, message = msg))
+                }
+                val copied = ArrayList(baselineRing)
+                val filtered = copied.filter { entry ->
+                    entry.level == selectedLevel && entry.message.contains(searchQuery, ignoreCase = true)
+                }
+                baselineMatchedCount = filtered.size
+            }
+        }
+
+        // Optimized: chunked CoW snapshot + IncrementalLogFilter on every flush
+        var latestSnap = LogSnapshot()
+        val chunkedBuffer = BatchedLogBuffer(
+            maxEntries = capacity,
+            scheduleFlush = {},
+            publishSnapshot = { latestSnap = it }
+        )
+        val incrementalFilter = IncrementalLogFilter()
+        for (line in seedLines) {
+            chunkedBuffer.append(line)
+        }
+        chunkedBuffer.flushNow()
+        var incrementalResult = incrementalFilter.update(latestSnap, selectedLevel, searchQuery)
+
+        val incrementalNanos = measureNanoTime {
+            for (f in 0 until flushCount) {
+                for (k in 0 until linesPerFlush) {
+                    chunkedBuffer.append(streamLines[f * linesPerFlush + k])
+                }
+                chunkedBuffer.flushNow()
+                incrementalResult = incrementalFilter.update(latestSnap, selectedLevel, searchQuery)
+            }
+        }
+
+        val baselineMs = baselineNanos / 1_000_000.0
+        val incrementalMs = incrementalNanos / 1_000_000.0
+        val speedup = if (incrementalNanos > 0) baselineNanos.toDouble() / incrementalNanos.toDouble() else 0.0
+        println(
+            "LogFlushFilterBenchmark ($flushCount flushes x $linesPerFlush lines @ $capacity cap): " +
+                "baseline=%.2f ms, incremental=%.2f ms (%.1fx faster, matched=%d)"
+                    .format(baselineMs, incrementalMs, speedup, incrementalResult.entries.size)
+        )
+
+        assertEquals(capacity, latestSnap.entries.size)
+        assertEquals(baselineMatchedCount, incrementalResult.entries.size)
     }
 }
