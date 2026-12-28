@@ -49,3 +49,10 @@ repos:
         language: system
         files: ^android/.*\.kt$
         pass_filenames: false
+
+      - id: check-merge-conflict
+        name: check merge conflict markers
+        description: Check text files for unresolved Git merge conflict markers
+        entry: ./scripts/check_merge_conflicts.sh
+        language: system
+        types: [text]

@@ -35,7 +35,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test test-android test-ios test-ios-go lint lint-workflows lint-scripts lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
+        test test-android test-ios test-ios-go lint lint-workflows lint-scripts check-merge-conflict lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -51,9 +51,10 @@ help:
 	@echo "  make release-cli     - 完整发布流程: 清理 -> 交叉编译 -> 生成校验和 (UPX=1 才压缩)"
 	@echo "  make test            - 运行全部 Go 单元测试"
 	@echo "  make lint            - 运行 golangci-lint 代码检查"
-	@echo "  make lint-workflows  - 运行 actionlint + shellcheck 检查 GitHub Actions workflow"
-	@echo "  make lint-scripts    - 运行 shellcheck 检查 scripts/ 与 .github/actions/ 下的 .sh 脚本"
-	@echo "  make check-ios-deps  - 检查 ./ios/core 是否意外引入 gVisor 依赖"
+	@echo "  make lint-workflows       - 运行 actionlint + shellcheck 检查 GitHub Actions workflow"
+	@echo "  make lint-scripts         - 运行 shellcheck 检查 scripts/ 与 .github/actions/ 下的 .sh 脚本"
+	@echo "  make check-merge-conflict - 检查已跟踪文件中的 Git 合并冲突标记"
+	@echo "  make check-ios-deps       - 检查 ./ios/core 是否意外引入 gVisor 依赖"
 	@echo ""
 	@echo "Android 指令:"
 	@echo "  make test-android    - 运行 Android Kotlin 单元测试 (./gradlew testDebugUnitTest)"
@@ -201,6 +202,10 @@ lint-scripts:
 	@echo ">>> 运行 shellcheck..."
 	@command -v shellcheck >/dev/null 2>&1 || { echo "ERROR: shellcheck not found in PATH" >&2; exit 1; }
 	find scripts .github/actions -type f -name '*.sh' -exec shellcheck {} +
+
+check-merge-conflict:
+	@echo ">>> 检查已跟踪文件中的 Git 合并冲突标记..."
+	@./scripts/check_merge_conflicts.sh
 
 check-ios-deps:
 	@echo ">>> 检查 $(IOS_CORE_PKG) zero-gVisor 依赖约束..."
