@@ -296,19 +296,49 @@ fun SettingsRiskTile(
     }
 }
 
+internal enum class PendingRestartBannerVariant {
+    VPN,
+    PROXY,
+    MODE_SWITCH
+}
+
+internal fun resolvePendingRestartBannerVariant(
+    activeMode: String?,
+    savedRunMode: String
+): PendingRestartBannerVariant = when {
+    activeMode != null && activeMode != savedRunMode -> PendingRestartBannerVariant.MODE_SWITCH
+    (activeMode ?: savedRunMode) == ConfigRepository.MODE_PROXY -> PendingRestartBannerVariant.PROXY
+    else -> PendingRestartBannerVariant.VPN
+}
+
 /**
- * Persistent warm-amber banner shown across settings screens when VPN-scoped
- * configuration changed while the VPN is running. Tapping Reconnect dispatches
- * [SnirectVpnService.ACTION_RESTART] so the user can batch edits and apply them
- * with a single restart.
+ * Persistent warm-amber banner shown across settings screens when service-scoped
+ * configuration changed while the VPN or local proxy is running. Tapping the action
+ * button restarts or switches the active service so the user can batch edits and
+ * apply them with a single restart.
  */
 @Composable
 fun PendingVpnRestartBanner(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val repository = remember(context) { ConfigRepository(context.applicationContext) }
     val uiState by VpnStatusManager.uiState.collectAsState()
     val isRunning = uiState is VpnUiState.Running
     val hasPendingChanges by VpnStatusManager.hasPendingChanges.collectAsState()
+    val activeMode by VpnStatusManager.activeMode.collectAsState()
+    val savedRunMode by repository.runMode.collectAsState(initial = activeMode ?: ConfigRepository.MODE_VPN)
+    val bannerVariant = resolvePendingRestartBannerVariant(activeMode, savedRunMode)
+    val bannerMessageRes = when (bannerVariant) {
+        PendingRestartBannerVariant.VPN -> R.string.vpn_pending_restart_banner
+        PendingRestartBannerVariant.PROXY -> R.string.proxy_pending_restart_banner
+        PendingRestartBannerVariant.MODE_SWITCH -> R.string.mode_switch_pending_restart_banner
+    }
+    val actionLabelRes = when (bannerVariant) {
+        PendingRestartBannerVariant.VPN -> R.string.action_reconnect
+
+        PendingRestartBannerVariant.PROXY,
+        PendingRestartBannerVariant.MODE_SWITCH -> R.string.action_restart
+    }
     val isDark = isSystemInDarkTheme()
 
     val containerColor = if (isDark) SnirectWarning.copy(alpha = 0.22f) else SnirectWarningContainer
@@ -344,7 +374,7 @@ fun PendingVpnRestartBanner(modifier: Modifier = Modifier) {
                     modifier = Modifier.size(20.dp)
                 )
                 Text(
-                    text = stringResource(R.string.vpn_pending_restart_banner),
+                    text = stringResource(bannerMessageRes),
                     style = MaterialTheme.typography.bodyMedium,
                     color = contentColor,
                     modifier = Modifier.weight(1f)
@@ -352,16 +382,16 @@ fun PendingVpnRestartBanner(modifier: Modifier = Modifier) {
                 Button(
                     onClick = {
                         scope.launch {
-                            val savedMode = ConfigRepository(context.applicationContext).runMode.first()
-                            val activeMode = VpnStatusManager.activeMode.value
-                            if (activeMode == null || activeMode == savedMode) {
+                            val savedMode = repository.runMode.first()
+                            val currentActiveMode = VpnStatusManager.activeMode.value
+                            if (currentActiveMode == null || currentActiveMode == savedMode) {
                                 SnirectServiceController.restartServiceForMode(context, savedMode)
                             } else {
                                 // Switching between VPN and Proxy while running: stop the active
                                 // service cleanly first so two engines never compete.
                                 VpnStatusManager.clearPendingChanges()
                                 VpnStatusManager.onStopping()
-                                SnirectServiceController.stopServiceForMode(context, activeMode)
+                                SnirectServiceController.stopServiceForMode(context, currentActiveMode)
                                 withTimeoutOrNull(5_000L) {
                                     VpnStatusManager.uiState.first {
                                         it is VpnUiState.Disconnected || it is VpnUiState.Failed
@@ -396,7 +426,7 @@ fun PendingVpnRestartBanner(modifier: Modifier = Modifier) {
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Text(
-                        text = stringResource(R.string.action_reconnect),
+                        text = stringResource(actionLabelRes),
                         style = MaterialTheme.typography.labelLarge
                     )
                 }

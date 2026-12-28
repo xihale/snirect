@@ -276,4 +276,50 @@ class VpnStatusManagerTest {
         VpnStatusManager.resetForTest()
         assertNull(VpnStatusManager.activeMode.value)
     }
+
+    @Test
+    fun failedState_preservesProxyModeAcrossTeardownUntilDismissed() {
+        VpnStatusManager.onStarting(mode = "proxy")
+        VpnStatusManager.onFailed("address already in use")
+
+        assertNull(VpnStatusManager.activeMode.value)
+        assertEquals(
+            VpnUiState.Failed("address already in use", mode = "proxy"),
+            VpnStatusManager.uiState.value
+        )
+
+        // Teardown events must preserve both reason and failed mode.
+        VpnStatusManager.onEngineState(EngineState.Stopped("teardown"))
+        VpnStatusManager.onStopping()
+        VpnStatusManager.onDisconnected()
+        assertEquals(
+            VpnUiState.Failed("address already in use", mode = "proxy"),
+            VpnStatusManager.uiState.value
+        )
+
+        VpnStatusManager.dismissFailure()
+        assertEquals(VpnUiState.Disconnected, VpnStatusManager.uiState.value)
+    }
+
+    @Test
+    fun engineFailure_preservesActiveModeBeforeClearingActiveMode() {
+        VpnStatusManager.onStarting(mode = "proxy")
+        VpnStatusManager.onEngineState(EngineState.Running)
+        VpnStatusManager.onEngineState(EngineState.Failed("listener closed"))
+
+        assertNull(VpnStatusManager.activeMode.value)
+        assertEquals(
+            VpnUiState.Failed("listener closed", mode = "proxy"),
+            VpnStatusManager.uiState.value
+        )
+
+        // Switching to VPN failure preserves VPN mode.
+        VpnStatusManager.onStarting(mode = "vpn")
+        VpnStatusManager.onEngineState(EngineState.Failed("tun failed"))
+        assertNull(VpnStatusManager.activeMode.value)
+        assertEquals(
+            VpnUiState.Failed("tun failed", mode = "vpn"),
+            VpnStatusManager.uiState.value
+        )
+    }
 }

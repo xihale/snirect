@@ -266,10 +266,13 @@ fun HomeScreen(navController: NavController, viewModel: MainViewModel, repositor
             val whitelistPackages by repository.whitelistPackages.collectAsState(initial = emptySet())
             val autoExcludedPackages by repository.autoExcludedPackages.collectAsState(initial = emptySet())
 
-            val failedReason = (vpnUiState as? VpnUiState.Failed)?.reason
+            val failedState = vpnUiState as? VpnUiState.Failed
+            val failedReason = failedState?.reason
             var lastFailedReason by remember { mutableStateOf("") }
-            if (failedReason != null) {
-                lastFailedReason = failedReason
+            var lastFailedMode by remember { mutableStateOf<String?>(null) }
+            if (failedState != null) {
+                lastFailedReason = failedState.reason
+                lastFailedMode = failedState.mode ?: savedRunMode
             }
 
             // 1. Hero: the entire block is one big connect button
@@ -294,6 +297,7 @@ fun HomeScreen(navController: NavController, viewModel: MainViewModel, repositor
             ) {
                 VpnErrorBannerCard(
                     reason = lastFailedReason,
+                    failedMode = lastFailedMode,
                     onDiagnostics = { navController.navigate("diagnostics") },
                     onRetry = { viewModel.toggleVpn(context) },
                     onViewLogs = { navController.navigate("logs") },
@@ -463,11 +467,17 @@ private fun DashboardHeroCard(vpnUiState: VpnUiState, onToggle: () -> Unit) {
 @Composable
 private fun VpnErrorBannerCard(
     reason: String,
+    failedMode: String?,
     onDiagnostics: () -> Unit,
     onRetry: () -> Unit,
     onViewLogs: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val errorTitleRes = if (failedMode == ConfigRepository.MODE_PROXY) {
+        R.string.proxy_error_title
+    } else {
+        R.string.vpn_error_title
+    }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -498,7 +508,7 @@ private fun VpnErrorBannerCard(
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = stringResource(R.string.vpn_error_title),
+                        text = stringResource(errorTitleRes),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onErrorContainer
