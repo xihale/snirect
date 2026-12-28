@@ -912,3 +912,47 @@ func TestJournalctlArgsAndStreamFilter(t *testing.T) {
 		}
 	})
 }
+
+func TestRunLogsWithFilter_BrokenConfigReturnsError(t *testing.T) {
+	resetLogSeams(t)
+	origConfigFile := configFile
+	t.Cleanup(func() { configFile = origConfigFile })
+	configFile = ""
+
+	for _, tc := range []struct {
+		name        string
+		content     string
+		wantErrPart string
+	}{
+		{
+			name:        "malformed TOML",
+			content:     "broken = [toml\n",
+			wantErrPart: "toml",
+		},
+		{
+			name:        "validation error",
+			content:     "[server]\nport = 99999\n",
+			wantErrPart: "server.port",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			appDir := filepath.Join(t.TempDir(), "snirect")
+			config.SetAppDataDirForTest(t, appDir)
+			if err := os.MkdirAll(appDir, 0o700); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(appDir, "config.toml"), []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write config.toml: %v", err)
+			}
+
+			var outBuf, errBuf bytes.Buffer
+			err := runLogsWithFilter(context.Background(), &outBuf, &errBuf, 20, false, logFilter{})
+			if err == nil {
+				t.Fatalf("runLogsWithFilter() error = nil, want error containing %q", tc.wantErrPart)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrPart) {
+				t.Fatalf("runLogsWithFilter() error = %q, want substring %q", err.Error(), tc.wantErrPart)
+			}
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -168,7 +169,11 @@ type RunOptions struct {
 // the resolver + CA + proxy server. It does NOT start serving. On error any
 // partial state is cleaned up.
 func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
-	cfg, appDir, err := loadAppConfig()
+	var errOut io.Writer = os.Stderr
+	if cmd != nil {
+		errOut = cmd.ErrOrStderr()
+	}
+	cfg, appDir, err := loadAppConfigOrFallback(errOut)
 	if err != nil {
 		return nil, err
 	}

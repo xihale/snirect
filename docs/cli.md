@@ -40,7 +40,7 @@ snirect update --check      # 检查新版本
 | `snirect proxy on [-m\|--mode pac\|global\|none] [--force]` | 手动开启系统代理，默认遵循 `server.proxy_mode`，可用 `--mode` 临时指定 `pac`、`global` 或 `none`；若 Snirect 未监听配置端口会拒绝开启，传 `--force` 可强制覆盖 |
 | `snirect proxy off \| status` | 关闭系统代理，或查看系统代理状态 |
 | `snirect proxy env [--shell SHELL] [--unset]` | 输出当前终端代理环境变量（支持 `sh`/`bash`/`zsh`/`fish`/`pwsh`/`powershell`/`cmd`，默认自动检测；传 `--unset` 输出清除命令）。POSIX：`eval "$(snirect proxy env)"`；Fish：`snirect proxy env --shell fish \| source`；PowerShell：`snirect proxy env --shell pwsh \| Invoke-Expression`；Windows CMD：`FOR /F "tokens=*" %i IN ('snirect proxy env --shell cmd') DO %i` |
-| `snirect config show \| path \| reset [--yes]` | 查看生效配置、打印 `config.toml` 路径、重置默认 `config.toml`（PAC 动态生成；保留自定义 `pac.custom` 与证书；`--yes` 跳过确认提示） |
+| `snirect config show \| path \| validate \| reset [--yes]` | 查看生效配置、打印 `config.toml` 路径、校验 `config.toml` 语法与配置项（不修改文件）、重置默认 `config.toml`（PAC 动态生成；保留自定义 `pac.custom` 与证书；`--yes` 跳过确认提示） |
 | `snirect rules list` | 打印当前生效的分层规则表（内置、上游缓存、本地自定义与排除） |
 | `snirect rules match <host> [--probe]` | 测试单个域名命中的 IP、SNI 改写与证书策略；传 `--probe` 追加实时 TCP/TLS 与证书探测 |
 | `snirect rules update [--check] [--reset]` | 从上游 Cealing-Host 源拉取并校验规则写入本地缓存；`--check` 仅检查不写入，`--reset` 删除上游缓存并恢复内置默认规则 |
