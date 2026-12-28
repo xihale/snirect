@@ -83,6 +83,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
+import com.xihale.snirect.IncrementalLogFilter
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
 import com.xihale.snirect.data.model.LogEntry
@@ -137,21 +138,16 @@ fun LogsScreen(navController: NavController) {
     var selectedLevel by remember { mutableStateOf<LogLevel?>(null) }
     var showClearDialog by remember { mutableStateOf(false) }
 
-    val filteredLogs: List<LogEntry> = remember(revision, searchQuery, selectedLevel) {
-        if (selectedLevel == null && searchQuery.isEmpty()) {
-            logs
-        } else {
-            logs.filter { entry ->
-                (selectedLevel == null || entry.level == selectedLevel) &&
-                    (searchQuery.isEmpty() || entry.message.contains(searchQuery, ignoreCase = true))
-            }
-        }
+    val logFilter = remember { IncrementalLogFilter() }
+    val filteredResult = remember(logFilter, revision, searchQuery, selectedLevel) {
+        logFilter.update(logSnapshot, selectedLevel, searchQuery)
     }
+    val filteredLogs: List<LogEntry> = filteredResult.entries
 
     val dateFormat = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()) }
 
     // Follow incoming logs when user is at the bottom
-    LaunchedEffect(revision, filteredLogs.size) {
+    LaunchedEffect(filteredResult.filteredRevision, filteredLogs.size) {
         if (filteredLogs.isEmpty()) return@LaunchedEffect
         val info = listState.layoutInfo
         val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1

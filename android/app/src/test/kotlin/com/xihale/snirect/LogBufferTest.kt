@@ -216,4 +216,154 @@ class LogBufferTest {
         assertEquals("foreground-1", publishedHistory.single().entries[0].message)
         assertEquals("background-2", publishedHistory.single().entries[1].message)
     }
+
+    @Test
+    fun chunkedSnapshotsRemainImmutableAcrossChunkBoundariesEvictionsAndClear() {
+        val snapshots = mutableListOf<LogSnapshot>()
+        val buffer = BatchedLogBuffer(
+            maxEntries = BatchedLogBuffer.MAX_LOG_ENTRIES,
+            scheduleFlush = {},
+            publishSnapshot = { snapshots.add(it) }
+        )
+
+        // 1. Mid-chunk snapshot (partial tail chunk)
+        for (i in 0 until 20) {
+            buffer.append("[INFO] entry-$i")
+        }
+        buffer.flushNow()
+        val snapMidFirstChunk = snapshots.last()
+        val expectedMidFirstChunk = (0 until 20).map { "entry-$it" }
+
+        // 2. Cross chunk boundary (64 entries -> 130 entries)
+        for (i in 20 until 130) {
+            buffer.append("[DEBUG] entry-$i")
+        }
+        buffer.flushNow()
+        val snapAcrossChunks = snapshots.last()
+        val expectedAcrossChunks = (0 until 130).map { "entry-$it" }
+
+        // 3. Fill to capacity (2,000 entries) and evict past multiple chunk boundaries
+        for (i in 130 until 2000) {
+            buffer.append("[WARN] entry-$i")
+        }
+        buffer.flushNow()
+        val snapAtCapacity = snapshots.last()
+        val expectedAtCapacity = (0 until 2000).map { "entry-$it" }
+
+        for (i in 2000 until 2150) {
+            buffer.append("[ERROR] entry-$i")
+        }
+        buffer.flushNow()
+        val snapAfterEvictions = snapshots.last()
+        val expectedAfterEvictions = (150 until 2150).map { "entry-$it" }
+
+        // 4. Clear and append new entries
+        buffer.clear()
+        val snapCleared = snapshots.last()
+        buffer.append("[INFO] post-clear-0")
+        buffer.flushNow()
+        val snapPostClear = snapshots.last()
+
+        // Verify RandomAccess and every previously published snapshot is untouched
+        assertTrue(snapMidFirstChunk.entries is RandomAccess)
+        assertEquals(expectedMidFirstChunk, snapMidFirstChunk.entries.map { it.message })
+        assertEquals(expectedAcrossChunks, snapAcrossChunks.entries.map { it.message })
+        assertEquals(expectedAtCapacity, snapAtCapacity.entries.map { it.message })
+        assertEquals(expectedAfterEvictions, snapAfterEvictions.entries.map { it.message })
+        assertEquals((2050 until 2150).map { "entry-$it" }, snapAfterEvictions.entries.takeLast(100).map { it.message })
+        assertTrue(snapCleared.entries.isEmpty())
+        assertTrue(snapCleared.isReset)
+        assertEquals(listOf("post-clear-0"), snapPostClear.entries.map { it.message })
+    }
+
+    @Test
+    fun deltaFieldsTrackBaseRevisionFirstSequenceAppendedCountAndBurstClamp() {
+        val snapshots = mutableListOf<LogSnapshot>()
+        val buffer = BatchedLogBuffer(
+            maxEntries = 100,
+            scheduleFlush = {},
+            publishSnapshot = { snapshots.add(it) }
+        )
+
+        for (i in 0 until 10) {
+            buffer.append("[INFO] m-$i")
+        }
+        buffer.flushNow()
+        val s1 = snapshots.last()
+        assertEquals(10L, s1.revision)
+        assertEquals(0L, s1.baseRevision)
+        assertEquals(0L, s1.firstSequence)
+        assertEquals(10, s1.appendedCount)
+        assertEquals(false, s1.isReset)
+
+        // Append 5 more (no eviction yet)
+        for (i in 10 until 15) {
+            buffer.append("[WARN] m-$i")
+        }
+        buffer.flushNow()
+        val s2 = snapshots.last()
+        assertEquals(15L, s2.revision)
+        assertEquals(10L, s2.baseRevision)
+        assertEquals(0L, s2.firstSequence)
+        assertEquals(5, s2.appendedCount)
+        assertEquals(false, s2.isReset)
+
+        // Burst exceeding maxEntries (150 > 100) clamps appendedCount to entries.size and sets isReset
+        for (i in 15 until 165) {
+            buffer.append("[ERROR] m-$i")
+        }
+        buffer.flushNow()
+        val s3 = snapshots.last()
+        assertEquals(165L, s3.revision)
+        assertEquals(15L, s3.baseRevision)
+        assertEquals(65L, s3.firstSequence)
+        assertEquals(100, s3.appendedCount)
+        assertEquals(true, s3.isReset)
+        assertEquals("m-65", s3.entries.first().message)
+        assertEquals("m-164", s3.entries.last().message)
+
+        // Normal eviction of 3 entries after capacity
+        for (i in 165 until 168) {
+            buffer.append("[DEBUG] m-$i")
+        }
+        buffer.flushNow()
+        val s4 = snapshots.last()
+        assertEquals(168L, s4.revision)
+        assertEquals(165L, s4.baseRevision)
+        assertEquals(68L, s4.firstSequence)
+        assertEquals(3, s4.appendedCount)
+        assertEquals(false, s4.isReset)
+    }
+
+    @Test
+    fun concurrentAppendsAndClearsDoNotCorruptPublishedSnapshots() {
+        val captured = java.util.concurrent.CopyOnWriteArrayList<Pair<LogSnapshot, List<String>>>()
+        val buffer = BatchedLogBuffer(
+            maxEntries = 128,
+            scheduleFlush = {},
+            publishSnapshot = { snap ->
+                captured.add(snap to snap.entries.map { it.message })
+            }
+        )
+
+        val writer = Thread {
+            for (i in 0 until 2000) {
+                buffer.append("[INFO] concurrent-$i")
+                if (i % 50 == 0) {
+                    buffer.flushNow()
+                }
+                if (i % 333 == 0) {
+                    buffer.clear()
+                }
+            }
+            buffer.flushNow()
+        }
+        writer.start()
+        writer.join()
+
+        assertTrue(captured.isNotEmpty())
+        for ((snap, expectedMessages) in captured) {
+            assertEquals(expectedMessages, snap.entries.map { it.message })
+        }
+    }
 }
