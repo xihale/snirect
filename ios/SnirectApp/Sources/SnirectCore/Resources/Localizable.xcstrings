@@ -1412,6 +1412,23 @@
         }
       }
     },
+    "onDemand.summary.needsSSID": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · Needs SSID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · 需添加 Wi-Fi"
+          }
+        }
+      }
+    },
     "onDemand.summary.off": {
       "extractionState": "manual",
       "localizations": {

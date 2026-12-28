@@ -547,7 +547,11 @@ final class VPNManager: ObservableObject {
         }
         if settings.hasOnDemandChanges(comparedTo: previous) {
             let toggledOn = !previous.onDemandEnabled && settings.onDemandEnabled
-            scheduleOnDemandSync(enableIfPreviouslySuspended: toggledOn)
+            let resumedFromEmptyAllowlist = isConnectedOrTransitioning
+                && previous.isOnDemandPausedForMissingSSIDs
+                && settings.onDemandEnabled
+                && !settings.isOnDemandPausedForMissingSSIDs
+            scheduleOnDemandSync(enableIfPreviouslySuspended: toggledOn || resumedFromEmptyAllowlist)
         }
     }
 
@@ -607,6 +611,10 @@ final class VPNManager: ObservableObject {
             guard let self else { return }
             await self.syncOnDemandPreferences(enableIfPreviouslySuspended: enableIfPreviouslySuspended)
         }
+    }
+
+    func waitForPendingOnDemandSync() async {
+        await onDemandSyncTask?.value
     }
 
     func dismissLiveReloadNotice() {

@@ -2534,6 +2534,23 @@
         }
       }
     },
+    "onDemand.action.useAnySSID": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use Any SSID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改用任意 Wi-Fi"
+          }
+        }
+      }
+    },
     "onDemand.caRequired.action": {
       "extractionState": "manual",
       "localizations": {
@@ -2615,6 +2632,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "生效网络"
+          }
+        }
+      }
+    },
+    "onDemand.paused.message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add at least one Wi-Fi name to activate Only Specific SSIDs. Your current VPN connection stays active."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加至少一个 Wi-Fi 名称以启用「仅指定 Wi-Fi」。当前 VPN 连接将保持开启。"
+          }
+        }
+      }
+    },
+    "onDemand.paused.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect On Demand paused"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按需连接已暂停"
           }
         }
       }

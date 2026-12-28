@@ -682,6 +682,36 @@ final class TunnelControllerTests: XCTestCase {
         ))
     }
 
+    func testStartTunnelKeepsOnDemandDisabledForEmptyOnlySpecificAllowlist() async throws {
+        let settings = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: []
+        )
+        let adapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: true,
+            onDemandRules: OnDemandRules.makeRules(for: SnirectSettings(
+                onDemandEnabled: true,
+                onDemandInterface: .wifiOnly,
+                onDemandSSIDMode: .any
+            )),
+            connectionStatus: .disconnected
+        )
+        let client = NETunnelProviderManagerClient(managerLoader: { adapter })
+
+        let state = try await client.startTunnel(settings: settings)
+        XCTAssertEqual(state, .connecting)
+        XCTAssertFalse(adapter.isOnDemandEnabled)
+        XCTAssertEqual(adapter.onDemandRules?.count, 0)
+        XCTAssertEqual(adapter.events, [
+            .save(isEnabled: true, isOnDemandEnabled: false, ruleCount: 0),
+            .load,
+            .start(configJSON: settings.toConfigJSON()),
+        ])
+    }
+
     // MARK: - Preference Write Guards & Single-Load Deduplication
 
     func testStartTunnelSkipsPreferenceWritesWhenAlreadyMatching() async throws {
