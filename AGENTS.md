@@ -18,6 +18,9 @@ gofmt -w .
 # Run static analysis
 go vet ./...
 
+# Run cross-OS static analysis (android/arm64 bindings, windows/amd64, darwin/arm64)
+make vet-cross
+
 # Run all Go unit tests with the race detector (runs `go test -v -race ./...`)
 make test
 
@@ -106,7 +109,7 @@ GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
 
 ## Pre-commit Hooks
 
-This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `golangci-lint`, `actionlint`, `shellcheck`, `android-spotless`, and `check-merge-conflict`) that run automatically on Go, GitHub Actions workflow, shell script, Android Kotlin (`^android/.*\.kt$`), and tracked text file changes without network fetches on each commit.
+This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `go-vet-cross`, `golangci-lint`, `actionlint`, `shellcheck`, `android-spotless`, and `check-merge-conflict`) that run automatically on Go, GitHub Actions workflow, shell script, Android Kotlin (`^android/.*\.kt$`), and tracked text file changes without network fetches on each commit.
 
 ### Prerequisites
 
@@ -130,7 +133,7 @@ pre-commit run --all-files
 ## CI Workflows
 
 - **`.github/workflows/ci.yml`** runs on `ubuntu-latest` for pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags and `**/*.md`, `docs/**`, `LICENSE*`, `ios/**` paths), pull requests targeting `main` (ignoring `**/*.md`, `docs/**`, `LICENSE*`, `ios/**` paths), and `workflow_dispatch`, using concurrency group `ci-${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}`:
-  - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`), `actionlint` (`v1.7.12` with `shellcheck` integration via `make lint-workflows`), and `shellcheck` (`v0.12.0` via `make lint-scripts`).
+  - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`), cross-OS `go vet` via `make vet-cross` (`android/arm64` on `./android/bindings/...`, `windows/amd64` on `./...`, and `darwin/arm64` on `./...`), `actionlint` (`v1.7.12` with `shellcheck` integration via `make lint-workflows`), and `shellcheck` (`v0.12.0` via `make lint-scripts`).
   - `test` (`ubuntu-latest`): `make test`.
   - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
   - `changes` (`ubuntu-latest`): detects changed files against the base commit and sets `outputs.android=true` when edits touch `android/`, `go.mod`, `go.sum`, `.github/workflows/ci.yml`, `.github/actions/setup-android-sdk/`, or `scripts/git_version.sh` (defaulting to `android=true` on `workflow_dispatch`, force pushes, or unavailable base commits).
