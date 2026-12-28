@@ -18,6 +18,9 @@ gofmt -w .
 # Run static analysis
 go vet ./...
 
+# Run cross-OS static analysis (android/arm64 bindings, windows/amd64, darwin/arm64)
+make vet-cross
+
 # Run all Go unit tests with the race detector (runs `go test -v -race ./...`)
 make test
 
@@ -100,7 +103,7 @@ GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
 
 ## Pre-commit Hooks
 
-This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `golangci-lint`, `actionlint`, `shellcheck`, and `android-spotless`) that run automatically on Go, GitHub Actions workflow, shell script, and Android Kotlin (`^android/.*\.kt$`) changes without network fetches on each commit.
+This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `go-vet-cross`, `golangci-lint`, `actionlint`, `shellcheck`, and `android-spotless`) that run automatically on Go, GitHub Actions workflow, shell script, and Android Kotlin (`^android/.*\.kt$`) changes without network fetches on each commit.
 
 ### Prerequisites
 
@@ -124,7 +127,7 @@ pre-commit run --all-files
 ## CI Workflows
 
 - **`.github/workflows/ci.yml`** runs five parallel jobs — four on `ubuntu-latest` and one on `macos-15` — triggered on pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags), pull requests targeting `main`, and `workflow_dispatch` (concurrency groups pull request runs by `github.ref` with `cancel-in-progress: true`, while `main` pushes and manual `workflow_dispatch` runs each use a per-run `github.run_id` group with `cancel-in-progress: false` so they execute independently without cancelling each other):
-  - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`), `actionlint` (`v1.7.12` with `shellcheck` integration via `make lint-workflows`), and `shellcheck` (`v0.12.0` via `make lint-scripts`).
+  - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`), cross-OS `go vet` via `make vet-cross` (`android/arm64` on `./android/bindings/...`, `windows/amd64` on `./...`, and `darwin/arm64` on `./...`), `actionlint` (`v1.7.12` with `shellcheck` integration via `make lint-workflows`), and `shellcheck` (`v0.12.0` via `make lint-scripts`).
   - `test` (`ubuntu-latest`): `make test`.
   - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
   - `android-unit-tests` (`ubuntu-latest`): uses `.github/actions/setup-android-sdk` (Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), followed by `./gradlew spotlessCheck` and `./gradlew lintDebug` in `android/` (uploading lint reports on Android Lint failure).
