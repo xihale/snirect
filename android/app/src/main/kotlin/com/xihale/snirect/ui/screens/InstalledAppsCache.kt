@@ -13,6 +13,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -27,11 +29,19 @@ object InstalledAppsCache {
     internal const val ICON_CACHE_MAX_ENTRIES = 64
     private const val ICON_SIZE_PX = 96
 
-    data class Snapshot(val apps: List<AppItem>, val browserPackages: Set<String>)
+    data class Snapshot(
+        val apps: List<AppItem>,
+        val browserPackages: Set<String>,
+        val includesSystemApps: Boolean = true
+    )
+
+    private data class QueryResult(val snapshot: Snapshot, val pendingSystemApps: List<ApplicationInfo>?)
 
     private val mutex = Mutex()
 
     @Volatile private var snapshot: Snapshot? = null
+
+    @Volatile private var pendingSystemApps: List<ApplicationInfo>? = null
     private val iconCache = LruCache<String, ImageBitmap>(ICON_CACHE_MAX_ENTRIES)
 
     fun peek(): Snapshot? = snapshot
@@ -40,14 +50,32 @@ object InstalledAppsCache {
 
     fun invalidate() {
         snapshot = null
+        pendingSystemApps = null
         iconCache.evictAll()
     }
 
-    suspend fun load(context: Context): Snapshot = mutex.withLock {
-        snapshot?.let { return it }
-        val result = withContext(Dispatchers.IO) { query(context) }
-        snapshot = result
-        result
+    suspend fun load(context: Context, includeSystemApps: Boolean = true): Snapshot = mutex.withLock {
+        val existing = snapshot
+        if (existing != null && (!includeSystemApps || existing.includesSystemApps)) {
+            return existing
+        }
+
+        val pending = pendingSystemApps
+        if (existing != null && !existing.includesSystemApps && includeSystemApps && pending != null) {
+            val systemApps = withContext(Dispatchers.IO) {
+                resolveAppItems(context.packageManager, pending, isSystem = true)
+            }
+            val mergedApps = (existing.apps + systemApps).sortedBy { it.label.lowercase() }
+            val upgraded = existing.copy(apps = mergedApps, includesSystemApps = true)
+            snapshot = upgraded
+            pendingSystemApps = null
+            return upgraded
+        }
+
+        val result = withContext(Dispatchers.IO) { query(context, includeSystemApps) }
+        snapshot = result.snapshot
+        pendingSystemApps = result.pendingSystemApps
+        result.snapshot
     }
 
     suspend fun loadIcon(context: Context, packageName: String): ImageBitmap? {
@@ -76,15 +104,26 @@ object InstalledAppsCache {
     suspend fun resolvePackages(context: Context, packages: Set<String>): Map<String, AppItem> {
         if (packages.isEmpty()) return emptyMap()
 
-        peek()?.let { warm ->
+        val warm = peek()
+        val cachedHits: Map<String, AppItem>
+        val remaining: Set<String>
+        if (warm != null) {
             val byPackage = warm.apps.associateBy { it.packageName }
-            return packages.mapNotNull { pkg -> byPackage[pkg]?.let { pkg to it } }.toMap()
+            if (warm.includesSystemApps) {
+                return packages.mapNotNull { pkg -> byPackage[pkg]?.let { pkg to it } }.toMap()
+            }
+            cachedHits = packages.mapNotNull { pkg -> byPackage[pkg]?.let { pkg to it } }.toMap()
+            remaining = packages - cachedHits.keys
+            if (remaining.isEmpty()) return cachedHits
+        } else {
+            cachedHits = emptyMap()
+            remaining = packages
         }
 
-        return withContext(Dispatchers.IO) {
+        val resolved = withContext(Dispatchers.IO) {
             val pm = context.packageManager
-            buildMap(packages.size) {
-                for (pkg in packages) {
+            buildMap(remaining.size) {
+                for (pkg in remaining) {
                     try {
                         val info = getApplicationInfoNoMeta(pm, pkg)
                         put(
@@ -105,9 +144,11 @@ object InstalledAppsCache {
                 }
             }
         }
+
+        return if (cachedHits.isEmpty()) resolved else cachedHits + resolved
     }
 
-    private fun query(context: Context): Snapshot {
+    private suspend fun query(context: Context, includeSystemApps: Boolean): QueryResult {
         val pm = context.packageManager
         val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
             .addCategory(Intent.CATEGORY_BROWSABLE)
@@ -115,17 +156,44 @@ object InstalledAppsCache {
             .mapNotNull { it.activityInfo?.packageName }
             .toSet()
 
-        val apps = getInstalledApplicationsNoMeta(pm)
-            .map { info ->
-                AppItem(
-                    packageName = info.packageName,
-                    label = pm.getApplicationLabel(info).toString(),
-                    isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                )
-            }
-            .sortedBy { it.label.lowercase() }
+        val (systemInfos, userInfos) = getInstalledApplicationsNoMeta(pm)
+            .partition { (it.flags and ApplicationInfo.FLAG_SYSTEM) != 0 }
 
-        return Snapshot(apps = apps, browserPackages = browsers)
+        val userApps = resolveAppItems(pm, userInfos, isSystem = false)
+        if (!includeSystemApps) {
+            return QueryResult(
+                snapshot = Snapshot(
+                    apps = userApps.sortedBy { it.label.lowercase() },
+                    browserPackages = browsers,
+                    includesSystemApps = false
+                ),
+                pendingSystemApps = systemInfos
+            )
+        }
+
+        val systemApps = resolveAppItems(pm, systemInfos, isSystem = true)
+        val apps = (userApps + systemApps).sortedBy { it.label.lowercase() }
+        return QueryResult(
+            snapshot = Snapshot(
+                apps = apps,
+                browserPackages = browsers,
+                includesSystemApps = true
+            ),
+            pendingSystemApps = null
+        )
+    }
+
+    private suspend fun resolveAppItems(
+        pm: PackageManager,
+        infos: List<ApplicationInfo>,
+        isSystem: Boolean
+    ): List<AppItem> = infos.map { info ->
+        currentCoroutineContext().ensureActive()
+        AppItem(
+            packageName = info.packageName,
+            label = pm.getApplicationLabel(info).toString(),
+            isSystem = isSystem
+        )
     }
 
     private fun queryIntentActivitiesMatchAll(pm: PackageManager, intent: Intent): List<ResolveInfo> =
