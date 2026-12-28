@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/config"
@@ -22,6 +24,8 @@ func resetCLISeams(t testing.TB) {
 	origCheckSys := checkSystemCertFn
 	origInstallChrome := installChromeCertFn
 	origInstallFirefox := installFirefoxCertFn
+	origEnsureChrome := ensureChromeCertFn
+	origEnsureFirefox := ensureFirefoxCertFn
 	origHasChrome := hasChromeNSSDBFn
 	origHasFirefox := hasFirefoxProfilesFn
 	origInspect := inspectTrustFn
@@ -42,6 +46,8 @@ func resetCLISeams(t testing.TB) {
 		checkSystemCertFn = origCheckSys
 		installChromeCertFn = origInstallChrome
 		installFirefoxCertFn = origInstallFirefox
+		ensureChromeCertFn = origEnsureChrome
+		ensureFirefoxCertFn = origEnsureFirefox
 		hasChromeNSSDBFn = origHasChrome
 		hasFirefoxProfilesFn = origHasFirefox
 		inspectTrustFn = origInspect
@@ -375,6 +381,107 @@ func TestInstallCAAttemptsBrowserNSSUpdates(t *testing.T) {
 	if !firefoxCalled {
 		t.Fatal("expected installCA to attempt Firefox NSS install")
 	}
+}
+
+func TestInstallBrowserNSSCerts_ConcurrentAndModeAware(t *testing.T) {
+	resetCLISeams(t)
+
+	appDir := t.TempDir()
+	if err := os.MkdirAll(certDir(appDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(certPath(appDir), []byte("dummy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("INVOCATION_ID", "")
+	installSystemCertFn = func(string) (bool, error) { return false, nil }
+	forceInstallCertFn = func(string) (bool, error) { return true, nil }
+
+	t.Run("runs Chrome NSS and Firefox concurrently in auto mode via Ensure*", func(t *testing.T) {
+		started := make(chan string, 2)
+		release := make(chan struct{})
+		waitBarrier := func(name string) {
+			started <- name
+			select {
+			case <-release:
+			case <-time.After(2 * time.Second):
+			}
+		}
+
+		var forcedCalled atomic.Bool
+		installChromeCertFn = func(string) error {
+			forcedCalled.Store(true)
+			return nil
+		}
+		installFirefoxCertFn = func(string) error {
+			forcedCalled.Store(true)
+			return nil
+		}
+		ensureChromeCertFn = func(string) error {
+			waitBarrier("chrome")
+			return nil
+		}
+		ensureFirefoxCertFn = func(string) error {
+			waitBarrier("firefox")
+			return nil
+		}
+
+		done := make(chan struct{})
+		go func() {
+			installCA(&config.Config{CAInstall: "auto"}, appDir)
+			close(done)
+		}()
+
+		seen := make(map[string]bool, 2)
+		timeout := time.After(1 * time.Second)
+		for len(seen) < 2 {
+			select {
+			case name := <-started:
+				seen[name] = true
+			case <-timeout:
+				close(release)
+				t.Fatalf("expected Chrome NSS and Firefox updates to run concurrently, only saw %v", seen)
+			}
+		}
+		close(release)
+		<-done
+
+		if forcedCalled.Load() {
+			t.Fatal("auto mode must use Ensure* rather than forced Install* when Ensure* is active")
+		}
+	})
+
+	t.Run("always mode uses forced Install* instead of Ensure*", func(t *testing.T) {
+		var ensureCalled atomic.Bool
+		var chromeForced, firefoxForced atomic.Bool
+
+		ensureChromeCertFn = func(string) error {
+			ensureCalled.Store(true)
+			return nil
+		}
+		ensureFirefoxCertFn = func(string) error {
+			ensureCalled.Store(true)
+			return nil
+		}
+		installChromeCertFn = func(string) error {
+			chromeForced.Store(true)
+			return nil
+		}
+		installFirefoxCertFn = func(string) error {
+			firefoxForced.Store(true)
+			return nil
+		}
+
+		installCA(&config.Config{CAInstall: "always"}, appDir)
+
+		if ensureCalled.Load() {
+			t.Fatal("always mode must not call idempotent Ensure* functions")
+		}
+		if !chromeForced.Load() || !firefoxForced.Load() {
+			t.Fatalf("always mode must call both InstallChromeCert and InstallFirefoxCert (chrome=%v, firefox=%v)", chromeForced.Load(), firefoxForced.Load())
+		}
+	})
 }
 
 func TestCertStatusRendersPerStoreNSSSubStoresAndWindowsForkWarning(t *testing.T) {
