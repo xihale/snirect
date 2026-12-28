@@ -75,6 +75,10 @@ class SettingsBackupCodecTest {
         val preview = parsed.toPreview()
         assertEquals(1, preview.customRuleCount)
         assertEquals(2, preview.excludeDomainCount)
+        assertEquals(ConfigRepository.MODE_PROXY, preview.runMode)
+        assertEquals("0.0.0.0", preview.proxyHost)
+        assertEquals(9090, preview.proxyPort)
+        assertEquals(1, preview.ruleUpdateUrlCount)
 
         assertEquals(snapshot.filterMode, parsed.appFilters.filterMode)
         assertEquals(snapshot.whitelistPackages, parsed.appFilters.whitelistPackages)
@@ -119,6 +123,10 @@ class SettingsBackupCodecTest {
         assertTrue(preview.hasGeneralSettings)
         assertFalse(preview.hasAppFilterLists)
         assertEquals(2, preview.nameserverCount)
+        assertNull(preview.runMode)
+        assertNull(preview.proxyHost)
+        assertNull(preview.proxyPort)
+        assertEquals(0, preview.ruleUpdateUrlCount)
     }
 
     @Test
@@ -143,49 +151,138 @@ class SettingsBackupCodecTest {
     @Test
     fun parseAndValidate_rejectsUnsupportedSchemaVersionAndMalformedJson() {
         val invalidPayloads = listOf(
-            "" to "empty",
-            "not json at all" to "malformed",
-            "{}" to "missing schema_version",
-            """{"schema_version": 0, "shared": {"ipv6": true}}""" to "schema_version 0",
-            """{"schema_version": 2, "shared": {"ipv6": true}}""" to "future schema_version",
-            """{"schema_version": 1}""" to "no recognized settings",
-            """{"schema_version": 1, "shared": {"nameservers": ["http://insecure.example"]}}""" to
+            Triple("", "empty", BackupValidationError.EmptyFile),
+            Triple("not json at all", "malformed", BackupValidationError.InvalidJson),
+            Triple("{}", "missing schema_version", BackupValidationError.MissingSchemaVersion),
+            Triple(
+                """{"schema_version": 0, "shared": {"ipv6": true}}""",
+                "schema_version 0",
+                BackupValidationError.InvalidSchemaVersion(0)
+            ),
+            Triple(
+                """{"schema_version": 2, "shared": {"ipv6": true}}""",
+                "future schema_version",
+                BackupValidationError.UnsupportedSchemaVersion(2, SettingsBackupCodec.CURRENT_SCHEMA_VERSION)
+            ),
+            Triple(
+                """{"schema_version": 1}""",
+                "no recognized settings",
+                BackupValidationError.NoRecognizedSettings
+            ),
+            Triple(
+                """{"schema_version": 1, "shared": {"nameservers": [""]}}""",
+                "empty upstream DNS",
+                BackupValidationError.EmptyUpstreamDnsEntry
+            ),
+            Triple(
+                """{"schema_version": 1, "shared": {"nameservers": ["http://insecure.example"]}}""",
                 "invalid upstream DNS",
-            """{"schema_version": 1, "shared": {"nameservers": ["tls://1.1.1.1", "TLS://1.1.1.1"]}}""" to
+                BackupValidationError.InvalidUpstreamDns
+            ),
+            Triple(
+                """{"schema_version": 1, "shared": {"nameservers": ["tls://1.1.1.1", "TLS://1.1.1.1"]}}""",
                 "duplicate upstream DNS",
-            """{"schema_version": 1, "shared": {"bootstrap_dns": ["https://dns.google/dns-query"]}}""" to
+                BackupValidationError.DuplicateUpstreamDns
+            ),
+            Triple(
+                """{"schema_version": 1, "shared": {"bootstrap_dns": ["https://dns.google/dns-query"]}}""",
                 "non-IP bootstrap DNS",
-            """{"schema_version": 1, "shared": {"log_level": "verbose"}}""" to "invalid log_level",
-            """{"schema_version": 1, "shared": {"check_hostname": "maybe"}}""" to "invalid check_hostname",
-            """{"schema_version": 1, "android": {"mtu": 1000}}""" to "MTU below min",
-            """{"schema_version": 1, "android": {"mtu": 9999}}""" to "MTU above max",
-            """{"schema_version": 1, "android": {"ipv6_mode": 5}}""" to "invalid ipv6_mode",
-            """{"schema_version": 1, "android": {"filter_mode": 9}}""" to "invalid filter_mode",
-            """{"schema_version": 1, "android": {"language": "fr"}}""" to "invalid language",
-            """{"schema_version": 1, "android": {"update_check_interval": 4}}""" to "invalid update interval",
-            """{"schema_version": 1, "android": {"run_mode": "socks5"}}""" to "invalid run_mode",
-            """{"schema_version": 1, "android": {"proxy_host": "example.com"}}""" to "invalid proxy_host",
-            """{"schema_version": 1, "android": {"proxy_port": 0}}""" to "proxy_port below min",
-            """{"schema_version": 1, "android": {"proxy_port": 70000}}""" to "proxy_port above max",
-            """{"schema_version": 1, "android": {"whitelist_packages": ["com.bad,pkg"]}}""" to "comma in package name",
-            """{"schema_version": 1, "android": {"custom_rules_json": "{malformed"}}""" to
+                BackupValidationError.InvalidBootstrapDns
+            ),
+            Triple(
+                """{"schema_version": 1, "shared": {"log_level": "verbose"}}""",
+                "invalid log_level",
+                BackupValidationError.InvalidLogLevel
+            ),
+            Triple(
+                """{"schema_version": 1, "shared": {"check_hostname": "maybe"}}""",
+                "invalid check_hostname",
+                BackupValidationError.InvalidCheckHostname
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"mtu": 1000}}""",
+                "MTU below min",
+                BackupValidationError.InvalidMtu(1280, 9000)
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"mtu": 9999}}""",
+                "MTU above max",
+                BackupValidationError.InvalidMtu(1280, 9000)
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"ipv6_mode": 5}}""",
+                "invalid ipv6_mode",
+                BackupValidationError.InvalidIpv6Mode
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"filter_mode": 9}}""",
+                "invalid filter_mode",
+                BackupValidationError.InvalidFilterMode
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"language": "fr"}}""",
+                "invalid language",
+                BackupValidationError.InvalidLanguage
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"update_check_interval": 4}}""",
+                "invalid update interval",
+                BackupValidationError.InvalidUpdateCheckInterval
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"run_mode": "socks5"}}""",
+                "invalid run_mode",
+                BackupValidationError.InvalidRunMode
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"proxy_host": "example.com"}}""",
+                "invalid proxy_host",
+                BackupValidationError.InvalidProxyHost
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"proxy_port": 0}}""",
+                "proxy_port below min",
+                BackupValidationError.InvalidProxyPort(1, 65535)
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"proxy_port": 70000}}""",
+                "proxy_port above max",
+                BackupValidationError.InvalidProxyPort(1, 65535)
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"whitelist_packages": ["com.bad,pkg"]}}""",
+                "comma in package name",
+                BackupValidationError.InvalidPackageName
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"custom_rules_json": "{malformed"}}""",
                 "malformed custom_rules_json",
-            (
+                BackupValidationError.InvalidCustomRules
+            ),
+            Triple(
                 """{"schema_version": 1, "android": {"custom_rules_json": """ +
-                    """"{\"alter_hostname\":{\"https://bad.com\":\"sni\"}}"}}"""
-                ) to "invalid pattern in custom_rules_json",
-            """{"schema_version": 1, "android": {"exclude_domains": ["a.*.bad.com"]}}""" to
+                    """"{\"alter_hostname\":{\"https://bad.com\":\"sni\"}}"}}""",
+                "invalid pattern in custom_rules_json",
+                BackupValidationError.InvalidCustomRules
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"exclude_domains": ["a.*.bad.com"]}}""",
                 "mid-string wildcard in exclude_domains",
-            """{"schema_version": 1, "android": {"rule_update_urls": ["ftp://unsupported.example/rules.json"]}}""" to
-                "invalid scheme in rule_update_urls"
+                BackupValidationError.InvalidExcludeDomain
+            ),
+            Triple(
+                """{"schema_version": 1, "android": {"rule_update_urls": ["ftp://unsupported.example/rules.json"]}}""",
+                "invalid scheme in rule_update_urls",
+                BackupValidationError.InvalidRuleUpdateUrl
+            )
         )
 
-        for ((payload, label) in invalidPayloads) {
+        for ((payload, label, expectedError) in invalidPayloads) {
             try {
                 SettingsBackupCodec.parseAndValidate(payload)
                 fail("Expected BackupValidationException for $label")
-            } catch (_: BackupValidationException) {
-                // expected
+            } catch (e: BackupValidationException) {
+                assertEquals("Unexpected error for $label", expectedError, e.error)
             }
         }
     }
@@ -198,6 +295,7 @@ class SettingsBackupCodecTest {
             SettingsBackupCodec.parseAndValidate(oversized)
             fail("Expected BackupValidationException for oversized payload")
         } catch (e: BackupValidationException) {
+            assertEquals(BackupValidationError.FileTooLarge, e.error)
             assertTrue(e.message!!.contains("1 MiB"))
         }
     }

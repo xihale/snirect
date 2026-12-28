@@ -1,6 +1,7 @@
 package com.xihale.snirect.ui.screens
 
 import android.content.Context
+import android.content.res.Resources
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -9,10 +10,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -46,8 +49,10 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -66,14 +71,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.navigation.NavController
 import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.BackupImportOptions
 import com.xihale.snirect.data.repository.BackupPreview
+import com.xihale.snirect.data.repository.BackupValidationError
 import com.xihale.snirect.data.repository.BackupValidationException
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.data.repository.SettingsBackupCodec
@@ -94,14 +102,25 @@ import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.CustomRulesOverlayCodec
 import com.xihale.snirect.util.SettingsValidator
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal enum class BackupOperationState {
+    Idle,
+    Exporting,
+    ReadingImport,
+    Restoring,
+    Resetting
+}
 
 @Composable
 fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val resources = LocalResources.current
 
     var mtu by remember { mutableStateOf("1500") }
     var runMode by remember { mutableStateOf(ConfigRepository.MODE_VPN) }
@@ -153,11 +172,14 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     var importGeneralChecked by remember { mutableStateOf(true) }
     var importFiltersChecked by remember { mutableStateOf(true) }
     var importErrorMessage by remember { mutableStateOf<String?>(null) }
+    var backupOpState by remember { mutableStateOf(BackupOperationState.Idle) }
+    val isBackupBusy = backupOpState != BackupOperationState.Idle
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null || backupOpState != BackupOperationState.Idle) return@rememberLauncherForActivityResult
+        backupOpState = BackupOperationState.Exporting
         scope.launch {
             try {
                 val backupJson = repository.exportBackupJson()
@@ -165,20 +187,24 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                     context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
                         out.write(backupJson.toByteArray(Charsets.UTF_8))
                         out.flush()
-                    } ?: throw IllegalStateException("Could not open output stream")
+                    } ?: throw IOException("Could not open output stream")
                 }
                 Toast.makeText(
                     context,
-                    context.getString(R.string.backup_export_success),
+                    resources.getString(R.string.backup_export_success),
                     Toast.LENGTH_SHORT
                 ).show()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLogger.e("settings export failed", e)
                 Toast.makeText(
                     context,
-                    context.getString(R.string.backup_export_failed, e.message ?: e.toString()),
+                    resources.getString(R.string.backup_export_failed),
                     Toast.LENGTH_LONG
                 ).show()
+            } finally {
+                backupOpState = BackupOperationState.Idle
             }
         }
     }
@@ -186,7 +212,8 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null || backupOpState != BackupOperationState.Idle) return@rememberLauncherForActivityResult
+        backupOpState = BackupOperationState.ReadingImport
         scope.launch {
             try {
                 val jsonText = withContext(Dispatchers.IO) {
@@ -197,11 +224,16 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                 pendingImportPreview = preview
                 importGeneralChecked = preview.hasGeneralSettings
                 importFiltersChecked = preview.hasAppFilterLists
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: BackupValidationException) {
-                importErrorMessage = e.message ?: context.getString(R.string.backup_read_failed)
+                AppLogger.w("settings import validation failed: ${e.message}")
+                importErrorMessage = e.error.toLocalizedMessage(resources)
             } catch (e: Exception) {
                 AppLogger.e("settings import read failed", e)
-                importErrorMessage = e.message ?: context.getString(R.string.backup_read_failed)
+                importErrorMessage = resources.getString(R.string.backup_read_failed)
+            } finally {
+                backupOpState = BackupOperationState.Idle
             }
         }
     }
@@ -548,11 +580,35 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
 
             // 7. BACKUP & RESET GROUP
             SettingsGroup(title = stringResource(R.string.group_backup_reset)) {
+                val isExporting = backupOpState == BackupOperationState.Exporting
+                val isImporting = backupOpState == BackupOperationState.ReadingImport ||
+                    backupOpState == BackupOperationState.Restoring
+                val isResetting = backupOpState == BackupOperationState.Resetting
+
                 SettingsTile(
                     icon = Icons.Outlined.UploadFile,
                     title = stringResource(R.string.setting_export_settings),
-                    subtitle = stringResource(R.string.setting_export_settings_desc),
-                    onClick = { exportLauncher.launch(SettingsBackupCodec.DEFAULT_BACKUP_FILENAME) }
+                    subtitle = if (isExporting) {
+                        stringResource(R.string.backup_status_exporting)
+                    } else {
+                        stringResource(R.string.setting_export_settings_desc)
+                    },
+                    modifier = Modifier.alpha(if (isBackupBusy && !isExporting) 0.5f else 1f),
+                    trailing = if (isExporting) {
+                        {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = if (isBackupBusy) {
+                        null
+                    } else {
+                        { exportLauncher.launch(SettingsBackupCodec.DEFAULT_BACKUP_FILENAME) }
+                    }
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
@@ -560,8 +616,27 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                 SettingsTile(
                     icon = Icons.Outlined.Download,
                     title = stringResource(R.string.setting_import_settings),
-                    subtitle = stringResource(R.string.setting_import_settings_desc),
-                    onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
+                    subtitle = when (backupOpState) {
+                        BackupOperationState.ReadingImport -> stringResource(R.string.backup_status_reading)
+                        BackupOperationState.Restoring -> stringResource(R.string.backup_status_restoring)
+                        else -> stringResource(R.string.setting_import_settings_desc)
+                    },
+                    modifier = Modifier.alpha(if (isBackupBusy && !isImporting) 0.5f else 1f),
+                    trailing = if (isImporting) {
+                        {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = if (isBackupBusy) {
+                        null
+                    } else {
+                        { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
+                    }
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
@@ -570,8 +645,28 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                     icon = Icons.Outlined.RestartAlt,
                     iconTint = MaterialTheme.colorScheme.error,
                     title = stringResource(R.string.setting_reset_defaults),
-                    subtitle = stringResource(R.string.setting_reset_defaults_desc),
-                    onClick = { showResetDialog = true }
+                    subtitle = if (isResetting) {
+                        stringResource(R.string.backup_status_resetting)
+                    } else {
+                        stringResource(R.string.setting_reset_defaults_desc)
+                    },
+                    modifier = Modifier.alpha(if (isBackupBusy && !isResetting) 0.5f else 1f),
+                    trailing = if (isResetting) {
+                        {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = if (isBackupBusy) {
+                        null
+                    } else {
+                        { showResetDialog = true }
+                    }
                 )
             }
 
@@ -846,13 +941,25 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     val preview = pendingImportPreview
     val importPayload = pendingImportJson
     if (preview != null && importPayload != null) {
-        val canConfirmImport = (importGeneralChecked && preview.hasGeneralSettings) ||
-            (importFiltersChecked && preview.hasAppFilterLists)
+        val isRestoring = backupOpState == BackupOperationState.Restoring
+        val canConfirmImport = !isRestoring && (
+            (importGeneralChecked && preview.hasGeneralSettings) ||
+                (importFiltersChecked && preview.hasAppFilterLists)
+            )
+        val generalEnabled = preview.hasGeneralSettings && !isRestoring
+        val filtersEnabled = preview.hasAppFilterLists && !isRestoring
+
         AlertDialog(
             onDismissRequest = {
-                pendingImportPreview = null
-                pendingImportJson = null
+                if (!isRestoring) {
+                    pendingImportPreview = null
+                    pendingImportJson = null
+                }
             },
+            properties = DialogProperties(
+                dismissOnBackPress = !isRestoring,
+                dismissOnClickOutside = !isRestoring
+            ),
             title = { Text(stringResource(R.string.backup_import_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -868,38 +975,63 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .alpha(if (preview.hasGeneralSettings) 1f else 0.5f)
-                            .clickable(enabled = preview.hasGeneralSettings) {
+                            .clickable(enabled = generalEnabled) {
                                 importGeneralChecked = !importGeneralChecked
                             },
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Checkbox(
                             checked = importGeneralChecked && preview.hasGeneralSettings,
-                            onCheckedChange = if (preview.hasGeneralSettings) {
+                            onCheckedChange = if (generalEnabled) {
                                 { importGeneralChecked = it }
                             } else {
                                 null
                             },
-                            enabled = preview.hasGeneralSettings
+                            enabled = generalEnabled
                         )
-                        Column {
+                        Column(
+                            modifier = Modifier.padding(top = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             Text(
                                 text = stringResource(R.string.backup_import_section_general),
                                 style = MaterialTheme.typography.bodyLarge
                             )
-                            Text(
-                                text = if (preview.hasGeneralSettings) {
-                                    stringResource(
-                                        R.string.backup_import_section_general_desc,
-                                        preview.nameserverCount
+                            if (preview.hasGeneralSettings) {
+                                val modeSummary = formatPreviewModeLine(preview, resources)
+                                if (modeSummary != null) {
+                                    Text(
+                                        text = modeSummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                } else {
-                                    stringResource(R.string.backup_import_section_unavailable)
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                                }
+                                Text(
+                                    text = stringResource(
+                                        R.string.backup_import_preview_dns,
+                                        preview.nameserverCount
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.backup_import_preview_rules,
+                                        preview.customRuleCount,
+                                        preview.excludeDomainCount,
+                                        preview.ruleUpdateUrlCount
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.backup_import_section_unavailable),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
 
@@ -907,22 +1039,25 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .alpha(if (preview.hasAppFilterLists) 1f else 0.5f)
-                            .clickable(enabled = preview.hasAppFilterLists) {
+                            .clickable(enabled = filtersEnabled) {
                                 importFiltersChecked = !importFiltersChecked
                             },
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Checkbox(
                             checked = importFiltersChecked && preview.hasAppFilterLists,
-                            onCheckedChange = if (preview.hasAppFilterLists) {
+                            onCheckedChange = if (filtersEnabled) {
                                 { importFiltersChecked = it }
                             } else {
                                 null
                             },
-                            enabled = preview.hasAppFilterLists
+                            enabled = filtersEnabled
                         )
-                        Column {
+                        Column(
+                            modifier = Modifier.padding(top = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             Text(
                                 text = stringResource(R.string.backup_import_section_filters),
                                 style = MaterialTheme.typography.bodyLarge
@@ -948,13 +1083,13 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                 Button(
                     enabled = canConfirmImport,
                     onClick = {
+                        if (backupOpState != BackupOperationState.Idle) return@Button
                         val payload = importPayload
                         val options = BackupImportOptions(
                             importGeneralSettings = importGeneralChecked && preview.hasGeneralSettings,
                             importAppFilterLists = importFiltersChecked && preview.hasAppFilterLists
                         )
-                        pendingImportPreview = null
-                        pendingImportJson = null
+                        backupOpState = BackupOperationState.Restoring
                         scope.launch {
                             try {
                                 val result = repository.importBackupJson(payload, options)
@@ -969,23 +1104,47 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                                         AppLogger.w("hot-reload after backup import skipped: ${e.message}")
                                     }
                                 }
+                                pendingImportPreview = null
+                                pendingImportJson = null
                                 Toast.makeText(
                                     context,
-                                    context.getString(R.string.backup_import_success),
+                                    resources.getString(R.string.backup_import_success),
                                     Toast.LENGTH_SHORT
                                 ).show()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: BackupValidationException) {
+                                AppLogger.w("settings import apply validation failed: ${e.message}")
+                                pendingImportPreview = null
+                                pendingImportJson = null
+                                importErrorMessage = e.error.toLocalizedMessage(resources)
                             } catch (e: Exception) {
                                 AppLogger.e("settings import failed", e)
-                                importErrorMessage = e.message ?: context.getString(R.string.backup_read_failed)
+                                pendingImportPreview = null
+                                pendingImportJson = null
+                                importErrorMessage = resources.getString(R.string.backup_import_failed_generic)
+                            } finally {
+                                backupOpState = BackupOperationState.Idle
                             }
                         }
                     }
                 ) {
-                    Text(stringResource(R.string.action_import))
+                    if (isRestoring) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = LocalContentColor.current
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.backup_action_restoring))
+                    } else {
+                        Text(stringResource(R.string.action_import))
+                    }
                 }
             },
             dismissButton = {
                 TextButton(
+                    enabled = !isRestoring,
                     onClick = {
                         pendingImportPreview = null
                         pendingImportJson = null
@@ -1020,8 +1179,15 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
 
     // Reset to Defaults Confirmation Dialog
     if (showResetDialog) {
+        val isResetting = backupOpState == BackupOperationState.Resetting
         AlertDialog(
-            onDismissRequest = { showResetDialog = false },
+            onDismissRequest = {
+                if (!isResetting) showResetDialog = false
+            },
+            properties = DialogProperties(
+                dismissOnBackPress = !isResetting,
+                dismissOnClickOutside = !isResetting
+            ),
             icon = {
                 Icon(
                     Icons.Outlined.WarningAmber,
@@ -1033,33 +1199,66 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
             text = { Text(stringResource(R.string.reset_defaults_msg)) },
             confirmButton = {
                 TextButton(
+                    enabled = !isResetting,
                     onClick = {
-                        showResetDialog = false
+                        if (backupOpState != BackupOperationState.Idle) return@TextButton
+                        backupOpState = BackupOperationState.Resetting
                         scope.launch {
-                            repository.resetToDefaults()
-                            runCatching {
-                                val client = SnirectClient.from(context)
-                                client.reloadRules(customRulesJson = "", excludeDomains = emptyList())
-                                client.resetUpstreamRules()
-                            }.onFailure { e ->
-                                AppLogger.w("rules reset during factory reset skipped: ${e.message}")
+                            try {
+                                repository.resetToDefaults()
+                                runCatching {
+                                    val client = SnirectClient.from(context)
+                                    client.reloadRules(customRulesJson = "", excludeDomains = emptyList())
+                                    client.resetUpstreamRules()
+                                }.onFailure { e ->
+                                    AppLogger.w("rules reset during factory reset skipped: ${e.message}")
+                                }
+                                showResetDialog = false
+                                Toast.makeText(
+                                    context,
+                                    resources.getString(R.string.reset_defaults_success),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                AppLogger.e("settings reset failed", e)
+                                showResetDialog = false
+                                Toast.makeText(
+                                    context,
+                                    resources.getString(R.string.reset_defaults_failed),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } finally {
+                                backupOpState = BackupOperationState.Idle
                             }
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.reset_defaults_success),
-                                Toast.LENGTH_SHORT
-                            ).show()
                         }
                     }
                 ) {
-                    Text(
-                        text = stringResource(R.string.action_reset),
-                        color = MaterialTheme.colorScheme.error
-                    )
+                    if (isResetting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.backup_action_resetting),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.action_reset),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showResetDialog = false }) {
+                TextButton(
+                    enabled = !isResetting,
+                    onClick = { showResetDialog = false }
+                ) {
                     Text(stringResource(R.string.action_cancel))
                 }
             }
@@ -1067,9 +1266,107 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     }
 }
 
+internal fun BackupValidationError.toLocalizedMessage(resources: Resources): String = when (this) {
+    BackupValidationError.FileTooLarge -> resources.getString(R.string.backup_file_too_large)
+
+    BackupValidationError.EmptyFile -> resources.getString(R.string.backup_error_empty_file)
+
+    BackupValidationError.InvalidJson -> resources.getString(R.string.backup_error_invalid_json)
+
+    BackupValidationError.MissingSchemaVersion -> resources.getString(R.string.backup_error_missing_schema_version)
+
+    is BackupValidationError.UnsupportedSchemaVersion -> resources.getString(
+        R.string.backup_error_unsupported_schema_version,
+        version,
+        maxSupported
+    )
+
+    is BackupValidationError.InvalidSchemaVersion -> resources.getString(R.string.backup_error_invalid_schema_version)
+
+    BackupValidationError.NoRecognizedSettings -> resources.getString(R.string.backup_error_no_recognized_settings)
+
+    BackupValidationError.NoSectionsSelected -> resources.getString(R.string.backup_error_no_sections_selected)
+
+    BackupValidationError.SelectedSectionsUnavailable -> resources.getString(R.string.backup_error_sections_unavailable)
+
+    is BackupValidationError.InvalidMtu -> resources.getString(R.string.backup_error_invalid_mtu, min, max)
+
+    BackupValidationError.InvalidIpv6Mode -> resources.getString(R.string.backup_error_invalid_ipv6_mode)
+
+    BackupValidationError.InvalidLanguage -> resources.getString(R.string.backup_error_invalid_language)
+
+    BackupValidationError.InvalidUpdateCheckInterval -> resources.getString(
+        R.string.backup_error_invalid_update_interval
+    )
+
+    BackupValidationError.InvalidFilterMode -> resources.getString(R.string.backup_error_invalid_filter_mode)
+
+    BackupValidationError.InvalidRunMode -> resources.getString(R.string.backup_error_invalid_run_mode)
+
+    BackupValidationError.InvalidProxyHost -> resources.getString(R.string.backup_error_invalid_proxy_host)
+
+    is BackupValidationError.InvalidProxyPort -> resources.getString(R.string.backup_error_invalid_proxy_port, min, max)
+
+    BackupValidationError.EmptyUpstreamDnsEntry -> resources.getString(R.string.backup_error_empty_upstream_dns)
+
+    BackupValidationError.InvalidUpstreamDns -> resources.getString(R.string.backup_error_invalid_upstream_dns)
+
+    BackupValidationError.DuplicateUpstreamDns -> resources.getString(R.string.backup_error_duplicate_upstream_dns)
+
+    BackupValidationError.InvalidBootstrapDns -> resources.getString(R.string.backup_error_invalid_bootstrap_dns)
+
+    BackupValidationError.InvalidLogLevel -> resources.getString(R.string.backup_error_invalid_log_level)
+
+    BackupValidationError.InvalidCheckHostname -> resources.getString(R.string.backup_error_invalid_check_hostname)
+
+    BackupValidationError.InvalidPackageName -> resources.getString(R.string.backup_error_invalid_package_name)
+
+    BackupValidationError.InvalidCustomRules -> resources.getString(R.string.backup_error_invalid_custom_rules)
+
+    BackupValidationError.InvalidExcludeDomain -> resources.getString(R.string.backup_error_invalid_exclude_domain)
+
+    BackupValidationError.InvalidRuleUpdateUrl -> resources.getString(R.string.backup_error_invalid_rule_update_url)
+}
+
+internal fun formatProxyEndpoint(host: String?, port: Int?): String? {
+    val cleanHost = host?.trim()?.takeIf { it.isNotEmpty() }
+    val formattedHost = if (cleanHost != null && cleanHost.contains(':') && !cleanHost.startsWith('[')) {
+        "[$cleanHost]"
+    } else {
+        cleanHost
+    }
+    return when {
+        formattedHost != null && port != null -> "$formattedHost:$port"
+        formattedHost != null -> formattedHost
+        port != null -> ":$port"
+        else -> null
+    }
+}
+
+internal fun formatPreviewModeLine(preview: BackupPreview, resources: Resources): String? {
+    val endpoint = formatProxyEndpoint(preview.proxyHost, preview.proxyPort)
+    return when (preview.runMode) {
+        ConfigRepository.MODE_PROXY -> {
+            val modeLabel = resources.getString(R.string.option_mode_proxy)
+            if (endpoint != null) {
+                resources.getString(R.string.backup_import_preview_mode_proxy_endpoint, modeLabel, endpoint)
+            } else {
+                resources.getString(R.string.backup_import_preview_mode, modeLabel)
+            }
+        }
+
+        ConfigRepository.MODE_VPN -> {
+            val modeLabel = resources.getString(R.string.option_mode_vpn)
+            resources.getString(R.string.backup_import_preview_mode, modeLabel)
+        }
+
+        else -> endpoint?.let { resources.getString(R.string.backup_import_preview_proxy_endpoint, it) }
+    }
+}
+
 private fun readBoundedUtf8Text(context: Context, uri: Uri, maxBytes: Int): String {
     val input = context.contentResolver.openInputStream(uri)
-        ?: throw BackupValidationException(context.getString(R.string.backup_read_failed))
+        ?: throw IOException("Could not open input stream for $uri")
     return try {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
@@ -1079,7 +1376,10 @@ private fun readBoundedUtf8Text(context: Context, uri: Uri, maxBytes: Int): Stri
             if (read <= 0) break
             total += read
             if (total > maxBytes) {
-                throw BackupValidationException(context.getString(R.string.backup_file_too_large))
+                throw BackupValidationException(
+                    error = BackupValidationError.FileTooLarge,
+                    message = "Backup file exceeds the 1 MiB size limit ($total bytes)."
+                )
             }
             out.write(buffer, 0, read)
         }

@@ -331,23 +331,61 @@
     <string name="setting_reset_defaults">Reset to Defaults</string>
     <string name="setting_reset_defaults_desc">Restore factory settings while keeping your CA certificate</string>
     <string name="backup_export_success">Settings exported successfully</string>
-    <string name="backup_export_failed">Failed to export settings: %1$s</string>
+    <string name="backup_export_failed">Could not export settings. Please check storage permissions and try again.</string>
     <string name="backup_import_title">Import Settings</string>
     <string name="backup_import_source">Source: %1$s</string>
     <string name="backup_import_section_general">General &amp; Network Settings</string>
-    <string name="backup_import_section_general_desc">DNS (%1$d upstreams), IPv6, MTU, log level, and app preferences</string>
+    <string name="backup_import_preview_mode">Mode: %1$s</string>
+    <string name="backup_import_preview_mode_proxy_endpoint">Mode: %1$s (%2$s)</string>
+    <string name="backup_import_preview_proxy_endpoint">Proxy: %1$s</string>
+    <string name="backup_import_preview_dns" tools:ignore="PluralsCandidate">DNS: %1$d upstreams · IPv6 · MTU</string>
+    <string name="backup_import_preview_rules" tools:ignore="PluralsCandidate">Rules: %1$d custom rules · %2$d excluded domains · %3$d mirror URLs</string>
     <string name="backup_import_section_filters">App Filter Lists</string>
-    <string name="backup_import_section_filters_desc">Filter mode, %1$d selected apps, %2$d auto-excluded apps</string>
+    <string name="backup_import_section_filters_desc" tools:ignore="PluralsCandidate">Filter mode · %1$d selected apps · %2$d auto-excluded</string>
     <string name="backup_import_section_unavailable">Not included in this backup</string>
     <string name="action_import">Import</string>
+    <string name="backup_action_restoring">Restoring…</string>
+    <string name="backup_action_resetting">Resetting…</string>
+    <string name="backup_status_exporting">Exporting settings…</string>
+    <string name="backup_status_reading">Reading backup file…</string>
+    <string name="backup_status_restoring">Restoring settings…</string>
+    <string name="backup_status_resetting">Resetting to defaults…</string>
     <string name="backup_import_success">Settings restored successfully</string>
     <string name="backup_import_failed_title">Import Failed</string>
+    <string name="backup_import_failed_generic">Could not restore settings from this backup. Please try again.</string>
     <string name="backup_file_too_large">Backup file exceeds the 1 MiB size limit.</string>
     <string name="backup_read_failed">Could not read the selected file.</string>
+    <string name="backup_error_empty_file">The selected backup file is empty.</string>
+    <string name="backup_error_invalid_json">The selected file is not a valid Snirect JSON backup.</string>
+    <string name="backup_error_missing_schema_version">This backup file is missing version information and cannot be imported.</string>
+    <string name="backup_error_unsupported_schema_version">This backup uses a newer format (v%1$d) than this app supports (up to v%2$d). Please update Snirect and try again.</string>
+    <string name="backup_error_invalid_schema_version">This backup file has an invalid format version.</string>
+    <string name="backup_error_no_recognized_settings">This backup file does not contain any settings that can be restored.</string>
+    <string name="backup_error_no_sections_selected">Select at least one section to restore.</string>
+    <string name="backup_error_sections_unavailable">The selected sections are not included in this backup.</string>
+    <string name="backup_error_invalid_mtu" tools:ignore="PluralsCandidate">The backup contains an invalid MTU value (must be between %1$d and %2$d bytes).</string>
+    <string name="backup_error_invalid_ipv6_mode">The backup contains an unsupported IPv6 mode setting.</string>
+    <string name="backup_error_invalid_language">The backup contains an unsupported language setting.</string>
+    <string name="backup_error_invalid_update_interval">The backup contains an unsupported update check interval.</string>
+    <string name="backup_error_invalid_filter_mode">The backup contains an unsupported app filtering mode.</string>
+    <string name="backup_error_invalid_run_mode">The backup contains an unsupported run mode.</string>
+    <string name="backup_error_invalid_proxy_host">The backup contains an invalid proxy address.</string>
+    <string name="backup_error_invalid_proxy_port" tools:ignore="PluralsCandidate">The backup contains an invalid proxy port (must be between %1$d and %2$d).</string>
+    <string name="backup_error_empty_upstream_dns">The backup contains an empty upstream DNS entry.</string>
+    <string name="backup_error_invalid_upstream_dns">The backup contains an invalid upstream DNS server address.</string>
+    <string name="backup_error_duplicate_upstream_dns">The backup contains duplicate upstream DNS server entries.</string>
+    <string name="backup_error_invalid_bootstrap_dns">The backup contains an invalid bootstrap DNS address.</string>
+    <string name="backup_error_invalid_log_level">The backup contains an unsupported log level.</string>
+    <string name="backup_error_invalid_check_hostname">The backup contains an invalid hostname verification setting.</string>
+    <string name="backup_error_invalid_package_name">The backup contains an invalid app package name in the filter list.</string>
+    <string name="backup_error_invalid_custom_rules">The backup contains invalid custom rules data.</string>
+    <string name="backup_error_invalid_exclude_domain">The backup contains an invalid excluded domain pattern.</string>
+    <string name="backup_error_invalid_rule_update_url">The backup contains an invalid rule mirror URL.</string>
     <string name="reset_defaults_title">Reset to Defaults?</string>
     <string name="reset_defaults_msg">All custom DNS servers, network rules, and app filter lists will be restored to factory defaults. Your installed CA certificate will remain untouched.</string>
     <string name="action_reset">Reset</string>
     <string name="reset_defaults_success">Settings restored to defaults</string>
+    <string name="reset_defaults_failed">Could not reset settings. Please try again.</string>
 
     <!-- Proxy Mode -->
     <string name="setting_run_mode">Run Mode</string>
