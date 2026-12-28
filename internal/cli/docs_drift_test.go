@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"html"
 	"os"
 	"path/filepath"
@@ -20,11 +21,14 @@ import (
 )
 
 var (
-	htmlTagPattern     = regexp.MustCompile(`<[^>]+>`)
-	termCardPattern    = regexp.MustCompile(`(?s)<p class="term-bar">([^<]+)</p>\s*<pre>(.*?)</pre>`)
-	fencedCodePattern  = regexp.MustCompile("(?s)```.*?```")
-	backtickPattern    = regexp.MustCompile("`([^`\n]+)`")
-	readmeDocLinkRegex = regexp.MustCompile(`\]\((docs/[^)#\s]+\.md)(?:#[^)\s]*)?\)`)
+	htmlTagPattern            = regexp.MustCompile(`<[^>]+>`)
+	termCardPattern           = regexp.MustCompile(`(?s)<p class="term-bar">([^<]+)</p>\s*<pre>(.*?)</pre>`)
+	fencedCodePattern         = regexp.MustCompile("(?s)```.*?```")
+	backtickPattern           = regexp.MustCompile("`([^`\n]+)`")
+	androidBackupClassPattern = regexp.MustCompile(`data\s+class\s+AndroidSettingsBackup\s*\(`)
+	serialNamePattern         = regexp.MustCompile(`@SerialName\("([^"]+)"\)`)
+	markdownLinkPattern       = regexp.MustCompile(`\[[^\]]*\]\(([^)\n]+)\)`)
+	readmeDocLinkRegex        = regexp.MustCompile(`\]\((docs/[^)#\s]+\.md)(?:#[^)\s]*)?\)`)
 )
 
 func repoRootFromCaller(t *testing.T) string {
@@ -312,5 +316,108 @@ func TestReadmeDocLinksParity(t *testing.T) {
 	sort.Strings(missingInZH)
 	for _, link := range missingInZH {
 		t.Errorf("README.md is missing docs link %q present in README.en.md", link)
+	}
+}
+func extractAndroidSettingsBackupKeys(kotlinSrc string) ([]string, error) {
+	loc := androidBackupClassPattern.FindStringIndex(kotlinSrc)
+	if loc == nil {
+		return nil, fmt.Errorf("AndroidSettingsBackup data class declaration not found")
+	}
+
+	depth := 1
+	end := -1
+	for i := loc[1]; i < len(kotlinSrc); i++ {
+		switch kotlinSrc[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				end = i
+			}
+		}
+		if end != -1 {
+			break
+		}
+	}
+	if end == -1 {
+		return nil, fmt.Errorf("unterminated AndroidSettingsBackup constructor")
+	}
+
+	body := kotlinSrc[loc[1]:end]
+	matches := serialNamePattern.FindAllStringSubmatch(body, -1)
+	keys := make([]string, 0, len(matches))
+	for _, m := range matches {
+		keys = append(keys, m[1])
+	}
+	return keys, nil
+}
+
+func TestAndroidBackupDocsMatchSettingsBackup(t *testing.T) {
+	const backupRelPath = "android/app/src/main/kotlin/com/xihale/snirect/data/repository/SettingsBackup.kt"
+	kotlinSrc := readRepoFile(t, backupRelPath)
+	mobileDoc := readRepoFile(t, "docs/mobile.md")
+
+	keys, err := extractAndroidSettingsBackupKeys(kotlinSrc)
+	if err != nil {
+		t.Fatalf("failed to parse %s: %v", backupRelPath, err)
+	}
+	if len(keys) == 0 {
+		t.Fatalf("no @SerialName keys extracted from AndroidSettingsBackup in %s", backupRelPath)
+	}
+
+	for _, key := range keys {
+		if !strings.Contains(mobileDoc, "`"+key+"`") {
+			t.Errorf("docs/mobile.md is missing Android backup field %q (defined in %s)", key, backupRelPath)
+		}
+	}
+}
+
+func extractInternalMarkdownLinks(md string) []string {
+	stripped := fencedCodePattern.ReplaceAllString(md, "")
+	matches := markdownLinkPattern.FindAllStringSubmatch(stripped, -1)
+	links := make([]string, 0, len(matches))
+	for _, m := range matches {
+		target := strings.TrimSpace(m[1])
+		if target == "" {
+			continue
+		}
+		fields := strings.Fields(target)
+		if len(fields) == 0 {
+			continue
+		}
+		target = strings.Trim(fields[0], "<>")
+		lower := strings.ToLower(target)
+		if strings.HasPrefix(lower, "http://") ||
+			strings.HasPrefix(lower, "https://") ||
+			strings.HasPrefix(lower, "mailto:") ||
+			strings.HasPrefix(target, "#") {
+			continue
+		}
+		if idx := strings.IndexAny(target, "#?"); idx >= 0 {
+			target = target[:idx]
+		}
+		if target == "" {
+			continue
+		}
+		links = append(links, target)
+	}
+	return links
+}
+
+func TestReadmeInternalLinksResolve(t *testing.T) {
+	root := repoRootFromCaller(t)
+	for _, relPath := range []string{"README.md", "README.en.md"} {
+		content := readRepoFile(t, relPath)
+		links := extractInternalMarkdownLinks(content)
+		if len(links) == 0 {
+			t.Fatalf("%s contains no internal markdown links", relPath)
+		}
+		for _, link := range links {
+			targetPath := filepath.Join(root, filepath.FromSlash(link))
+			if _, err := os.Stat(targetPath); err != nil {
+				t.Errorf("%s contains broken internal link %q: %v", relPath, link, err)
+			}
+		}
 	}
 }
