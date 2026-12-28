@@ -103,25 +103,9 @@ func TestDialTLS_DisablesKeepAlive(t *testing.T) {
 	// Disable cert verification for this ephemeral self-signed loopback cert.
 	r.CertVerify["127.0.0.1"] = false
 
-	conn, err := dialTLS(context.Background(), r, ln.Addr().String())
+	conn, err := dialTLS(context.Background(), r, nil, ln.Addr().String())
 	if err != nil {
 		t.Fatalf("dialTLS: %v", err)
-	}
-	defer conn.Close()
-
-	assertSocketKeepAliveDisabled(t, conn)
-}
-
-func TestDialTLSWithDialer_NilDialerDisablesKeepAlive(t *testing.T) {
-	ln := startLoopbackTLSServer(t)
-
-	r := rules.NewRules()
-	// Disable cert verification for this ephemeral self-signed loopback cert.
-	r.CertVerify["127.0.0.1"] = false
-
-	conn, err := dialTLSWithDialer(context.Background(), r, nil, ln.Addr().String())
-	if err != nil {
-		t.Fatalf("dialTLSWithDialer: %v", err)
 	}
 	defer conn.Close()
 

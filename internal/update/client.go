@@ -40,25 +40,25 @@ func New() *Client {
 		APIBase: defaultAPIBase,
 		HTTP: &http.Client{
 			Timeout:       0, // callers bound the whole op with context
-			Transport:     newTransport(r),
+			Transport:     newTransport(r, nil),
 			CheckRedirect: checkHTTPSRedirect,
 		},
 	}
 }
 
-func newTransport(r *rules.Rules) *http.Transport {
+func newTransport(r *rules.Rules, dialer *net.Dialer) *http.Transport {
 	return &http.Transport{
 		Proxy:             nil, // never inherit HTTP_PROXY (loop / chicken-egg)
 		ForceAttemptHTTP2: false,
 		DisableKeepAlives: true,
 		DialContext:       rejectPlaintextDial,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialTLS(ctx, r, addr)
+			return dialTLS(ctx, r, dialer, addr)
 		},
 	}
 }
 
-func dialTLS(ctx context.Context, r *rules.Rules, addr string) (net.Conn, error) {
+func dialTLS(ctx context.Context, r *rules.Rules, dialer *net.Dialer, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -67,7 +67,11 @@ func dialTLS(ctx context.Context, r *rules.Rules, addr string) (net.Conn, error)
 	if mapped, ok := r.GetHost(host); ok && mapped != "" {
 		ip = mapped
 	}
-	raw, err := keepalive.NewNoKeepAliveDialer(30*time.Second).DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
+	d := dialer
+	if d == nil {
+		d = keepalive.NewNoKeepAliveDialer(30 * time.Second)
+	}
+	raw, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
 	if err != nil {
 		return nil, err
 	}

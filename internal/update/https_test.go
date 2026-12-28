@@ -78,8 +78,8 @@ func TestTransports_RejectCleartextDialAndPreserveFlags(t *testing.T) {
 		name string
 		tr   *http.Transport
 	}{
-		{"newTransport", newTransport(loopbackRules())},
-		{"newTransportWithDialer", newTransportWithDialer(loopbackRules(), &net.Dialer{Timeout: 5 * time.Second})},
+		{"newTransport_default", newTransport(loopbackRules(), nil)},
+		{"newTransport_custom_dialer", newTransport(loopbackRules(), &net.Dialer{Timeout: 5 * time.Second})},
 	}
 
 	for _, tc := range transports {
@@ -273,7 +273,7 @@ func TestUpdateClient_EnforcesHTTPSOnDirectURLsAndRedirects(t *testing.T) {
 	newClient := func() *Client {
 		c := New()
 		c.Rules = loopbackRules()
-		c.HTTP.Transport = newTransport(c.Rules)
+		c.HTTP.Transport = newTransport(c.Rules, nil)
 		return c
 	}
 
