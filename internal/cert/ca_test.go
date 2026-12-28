@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -38,10 +39,10 @@ func TestNewCertificateManager_GeneratesNew(t *testing.T) {
 	}
 
 	// Check files exist
-	if _, err := os.Stat(caCertPath); os.IsNotExist(err) {
+	if _, err := os.Stat(caCertPath); errors.Is(err, os.ErrNotExist) {
 		t.Error("CA cert file not created")
 	}
-	if _, err := os.Stat(caKeyPath); os.IsNotExist(err) {
+	if _, err := os.Stat(caKeyPath); errors.Is(err, os.ErrNotExist) {
 		t.Error("CA key file not created")
 	}
 }
@@ -343,7 +344,7 @@ func TestLoadCA_InvalidPEM(t *testing.T) {
 	}
 }
 
-func encodePrivateKeyPEM(key interface{}) []byte {
+func encodePrivateKeyPEM(key any) []byte {
 	var der []byte
 	var typ string
 	switch k := key.(type) {

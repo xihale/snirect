@@ -103,7 +103,7 @@ func TestConfigResetCmd_ConfirmationBackupAndPACPreservation(t *testing.T) {
 			t.Fatalf("config.toml was modified after canceling: got %q", string(got))
 		}
 		backupPath := filepath.Join(appDir, "config.toml.bak.20261223-201530")
-		if _, err := os.Stat(backupPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(backupPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected no backup file on cancel, stat err=%v", err)
 		}
 	})

@@ -186,7 +186,7 @@ func TestReloadSyncAndResetOrchestration(t *testing.T) {
 	if err := ResetUpstreamRulesCache(dir); err != nil {
 		t.Fatalf("second ResetUpstreamRulesCache() error = %v", err)
 	}
-	if _, err := os.Stat(UpstreamCachePath(dir)); !os.IsNotExist(err) {
+	if _, err := os.Stat(UpstreamCachePath(dir)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected upstream cache file to be removed, stat err = %v", err)
 	}
 }

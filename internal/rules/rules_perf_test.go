@@ -1,8 +1,9 @@
 package rules
 
 import (
+	"cmp"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,11 +36,8 @@ func referenceLookup[V any](m map[string]V, host string) (V, bool) {
 	if v, ok := exact[norm]; ok {
 		return v, true
 	}
-	sort.Slice(wildcards, func(i, j int) bool {
-		if len(wildcards[j]) != len(wildcards[i]) {
-			return len(wildcards[j]) < len(wildcards[i])
-		}
-		return wildcards[i] < wildcards[j]
+	slices.SortFunc(wildcards, func(a, b string) int {
+		return cmp.Or(cmp.Compare(len(b), len(a)), cmp.Compare(a, b))
 	})
 	for _, k := range wildcards {
 		if MatchHost(k, norm) {
@@ -146,7 +144,7 @@ func TestRules_PrecedenceAndNormalizationEdgeCases(t *testing.T) {
 	r.AlterHostname["*ba.com"] = "any-ba" // len 7
 	r.AlterHostname["*-a.com"] = "dash-a" // len 7, '-' (45) < '.' (46)
 
-	r.CertVerify["*.example.com"] = []interface{}{"front.example.net", "*.front.example.net"}
+	r.CertVerify["*.example.com"] = []any{"front.example.net", "*.front.example.net"}
 	r.CertVerify["strict.example.com"] = "strict"
 	r.CertVerify["off.example.com"] = false
 

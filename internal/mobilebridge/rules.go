@@ -3,6 +3,7 @@ package mobilebridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -212,7 +213,7 @@ func SyncUpstreamRules(ctx context.Context, in SyncUpstreamRulesInput) (update.R
 // Missing cache files are ignored.
 func ResetUpstreamRulesCache(dataDir string) error {
 	cachePath := UpstreamCachePath(dataDir)
-	if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(cachePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

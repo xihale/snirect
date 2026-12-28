@@ -26,7 +26,7 @@ func BenchmarkRulesReload_Scaled2000(b *testing.B) {
 	custom := &Overlay{
 		AlterHostname: make(map[string]string, 2000),
 		Hosts:         make(map[string]string, 2000),
-		CertVerify:    make(map[string]interface{}, 2000),
+		CertVerify:    make(map[string]any, 2000),
 		IgnoreExpiry:  make(map[string]bool, 2000),
 		Exclude:       make([]string, 0, 200),
 	}

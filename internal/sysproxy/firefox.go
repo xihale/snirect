@@ -823,7 +823,7 @@ func findFirefoxProfiles() ([]string, error) {
 	var profiles []string
 
 	for _, browserDir := range browserDirs {
-		if _, err := os.Stat(browserDir); os.IsNotExist(err) {
+		if _, err := os.Stat(browserDir); errors.Is(err, os.ErrNotExist) {
 			continue // Browser not installed
 		}
 

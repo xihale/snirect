@@ -71,21 +71,6 @@ func formatCertPolicy(pol rules.CertPolicy) string {
 	}
 }
 
-func formatTLSVersion(v uint16) string {
-	switch v {
-	case tls.VersionTLS13:
-		return "TLS 1.3"
-	case tls.VersionTLS12:
-		return "TLS 1.2"
-	case tls.VersionTLS11:
-		return "TLS 1.1"
-	case tls.VersionTLS10:
-		return "TLS 1.0"
-	default:
-		return fmt.Sprintf("0x%04x", v)
-	}
-}
-
 // newResolverFn is overridden in unit tests to observe resolver construction.
 var newResolverFn = coredns.NewResolver
 
@@ -399,7 +384,7 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 	}
 
 	state := tlsConn.ConnectionState()
-	res.TLSVersion = formatTLSVersion(state.Version)
+	res.TLSVersion = tls.VersionName(state.Version)
 	res.ALPN = state.NegotiatedProtocol
 	tlsDetail := fmt.Sprintf("%s, sni=%s", res.TLSVersion, sniDesc)
 	if res.ALPN != "" {

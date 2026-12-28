@@ -17,7 +17,7 @@ func TestNewRules(t *testing.T) {
 func TestParseCertPolicy(t *testing.T) {
 	tests := []struct {
 		name        string
-		input       interface{}
+		input       any
 		wantOK      bool
 		wantEnabled bool
 		wantAllow   int
@@ -26,7 +26,7 @@ func TestParseCertPolicy(t *testing.T) {
 		{name: "disabled skips hostname only", input: false, wantOK: true, wantEnabled: false, wantAllow: 0},
 		{name: "strict", input: "strict", wantOK: true, wantEnabled: true, wantAllow: 0},
 		{name: "string allow", input: "healthdatanexus.ai", wantOK: true, wantEnabled: true, wantAllow: 1},
-		{name: "array allow", input: []interface{}{"a.com", "b.com"}, wantOK: true, wantEnabled: true, wantAllow: 2},
+		{name: "array allow", input: []any{"a.com", "b.com"}, wantOK: true, wantEnabled: true, wantAllow: 2},
 		{name: "invalid", input: 123, wantOK: false, wantEnabled: false, wantAllow: 0},
 	}
 

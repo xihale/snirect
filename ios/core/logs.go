@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -170,7 +171,7 @@ func (s *logSink) writerLoop() {
 				stopTimer()
 				s.closeFileWriter()
 				if s.logPath != "" {
-					if err := os.Truncate(s.logPath, 0); err != nil && !os.IsNotExist(err) {
+					if err := os.Truncate(s.logPath, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 						_ = os.WriteFile(s.logPath, nil, 0o600)
 					}
 				}

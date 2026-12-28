@@ -81,7 +81,7 @@ func levelEnabled(level LogLevel) bool {
 	return level >= currentLogLevel
 }
 
-func logf(level LogLevel, format string, args ...interface{}) {
+func logf(level LogLevel, format string, args ...any) {
 	if !levelEnabled(level) {
 		return
 	}
@@ -136,7 +136,7 @@ func enqueueLog(msg string) {
 	}
 }
 
-func LogDebug(format string, args ...interface{}) { logf(LevelDebug, format, args...) }
-func LogInfo(format string, args ...interface{})  { logf(LevelInfo, format, args...) }
-func LogWarn(format string, args ...interface{})  { logf(LevelWarn, format, args...) }
-func LogError(format string, args ...interface{}) { logf(LevelError, format, args...) }
+func LogDebug(format string, args ...any) { logf(LevelDebug, format, args...) }
+func LogInfo(format string, args ...any)  { logf(LevelInfo, format, args...) }
+func LogWarn(format string, args ...any)  { logf(LevelWarn, format, args...) }
+func LogError(format string, args ...any) { logf(LevelError, format, args...) }

@@ -214,7 +214,7 @@ func TestRulesUpdateCmd_CheckUpdateAndReset(t *testing.T) {
 	if err := runRulesUpdate(cmd, nil); err != nil {
 		t.Fatalf("rules update --check error = %v", err)
 	}
-	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+	if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected --check not to write cache file, stat err=%v", err)
 	}
 	if !strings.Contains(out.String(), "update available") {
@@ -240,7 +240,7 @@ func TestRulesUpdateCmd_CheckUpdateAndReset(t *testing.T) {
 	if err := runRulesUpdate(cmd, nil); err != nil {
 		t.Fatalf("rules update --reset error = %v", err)
 	}
-	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+	if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected cache file to be removed after --reset, stat err=%v", err)
 	}
 }

@@ -2,7 +2,7 @@ package rules
 
 import (
 	"net"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -123,8 +123,8 @@ func (r *Rules) ExportDomains() (suffixes, exacts []string) {
 		}
 	}
 
-	sort.Strings(suffixes)
-	sort.Strings(exacts)
+	slices.Sort(suffixes)
+	slices.Sort(exacts)
 	return suffixes, exacts
 }
 

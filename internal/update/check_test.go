@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -194,7 +195,7 @@ func TestDownloadRejectsBadHash(t *testing.T) {
 	if err := c.Download(context.Background(), info, dest); err == nil {
 		t.Fatal("expected sha256 mismatch")
 	}
-	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("failed download must not leave dest")
 	}
 }

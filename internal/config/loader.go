@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -60,7 +61,7 @@ func LoadConfig(path string) (*Config, error) {
 	cfg := cloneDefaultConfig()
 
 	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return &cfg, nil
 	}
 	if err != nil {
@@ -94,7 +95,7 @@ func LoadConfig(path string) (*Config, error) {
 //	"strict"                  -> kept
 //	bare domain / domain list -> check_hostname_allow
 func normalizeLegacyTOML(data []byte) ([]byte, error) {
-	var doc map[string]interface{}
+	var doc map[string]any
 	if err := toml.Unmarshal(data, &doc); err != nil {
 		return data, err
 	}
@@ -121,7 +122,7 @@ func normalizeLegacyTOML(data []byte) ([]byte, error) {
 			delete(doc, "check_hostname")
 			doc["check_hostname_allow"] = []string{v}
 		}
-	case []interface{}:
+	case []any:
 		allow := make([]string, 0, len(v))
 		for _, item := range v {
 			s, ok := item.(string)
@@ -280,7 +281,7 @@ func handleLegacyPAC(appDir string) {
 }
 
 func ensureFile(path, content string, force bool) error {
-	if _, err := os.Stat(path); os.IsNotExist(err) || force {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) || force {
 		if force {
 			logger.System().Info("overwriting file", "path", path)
 		} else {

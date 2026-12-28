@@ -8,7 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -266,7 +266,7 @@ func runRulesUpdate(cmd *cobra.Command, args []string) error {
 
 	if rulesUpdateReset {
 		if err := os.Remove(cachePath); err != nil {
-			if os.IsNotExist(err) {
+			if errors.Is(err, os.ErrNotExist) {
 				fmt.Fprintln(out, "No cached upstream rules to reset (already using built-in defaults).")
 				return nil
 			}
@@ -451,7 +451,7 @@ func printRulesTo(w io.Writer, r *rules.Rules) {
 		for k := range m {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			v := m[k]
 			if v == "" {
@@ -474,7 +474,7 @@ func printRulesTo(w io.Writer, r *rules.Rules) {
 		for k := range snap.CertVerify {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			fmt.Fprintf(w, "  %s%s%s -> %s%v%s [%s]\n",
 				c(color.Green), k, c(color.Reset),
@@ -490,7 +490,7 @@ func printRulesTo(w io.Writer, r *rules.Rules) {
 		for k := range snap.IgnoreExpiry {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, k := range keys {
 			fmt.Fprintf(w, "  %s%s%s -> %s%v%s [%s]\n",
 				c(color.Green), k, c(color.Reset),
