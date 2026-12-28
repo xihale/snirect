@@ -8,6 +8,7 @@ public enum SnirectConstants {
     public static let widgetsBundleID = "com.xihale.snirect.widgets"
     public static let appGroupID = "group.com.xihale.snirect"
     public static let tunnelLogFilename = "tunnel.log"
+    public static let caCertFilename = "ca.crt"
     public static let tunnelControlWidgetKind = "com.xihale.snirect.control.tunnel"
 }
 
@@ -500,33 +501,74 @@ public struct TunnelRuleIPCResponse: Codable, Equatable, Sendable {
 
 public enum SnirectCoreBridge {
     private static let logger = Logger(subsystem: SnirectConstants.appBundleID, category: "CoreBridge")
+    private static let dataDirLock = NSLock()
+    private static var lastConfiguredDataDir: String?
 
     /// Resolves the shared App Group container directory, falling back to a temporary directory if unavailable.
-    public static func resolveSharedDataDir() -> URL {
+    public static func resolveSharedDataDir(createIfMissing: Bool = false) -> URL {
         let fm = FileManager.default
+        let dir: URL
         if let container = fm.containerURL(forSecurityApplicationGroupIdentifier: SnirectConstants.appGroupID) {
-            let dir = container.appendingPathComponent("snirect", isDirectory: true)
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            return dir
+            dir = container.appendingPathComponent("snirect", isDirectory: true)
+        } else {
+            let fallback = fm.temporaryDirectory.appendingPathComponent("snirect", isDirectory: true)
+            logger.warning("App Group container \(SnirectConstants.appGroupID, privacy: .public) unavailable; falling back to \(fallback.path, privacy: .public)")
+            dir = fallback
         }
-
-        let fallback = fm.temporaryDirectory.appendingPathComponent("snirect", isDirectory: true)
-        logger.warning("App Group container \(SnirectConstants.appGroupID, privacy: .public) unavailable; falling back to \(fallback.path, privacy: .public)")
-        try? fm.createDirectory(at: fallback, withIntermediateDirectories: true)
-        return fallback
+        if createIfMissing {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
     }
 
     /// Configures the Go core data directory using the shared App Group container.
     @discardableResult
     public static func configureSharedDataDir() -> URL {
-        let dir = resolveSharedDataDir()
-        setDataDir(dir.path)
+        let dir = resolveSharedDataDir(createIfMissing: false)
+        configureDataDirIfNeeded(dir)
         return dir
     }
 
+    @discardableResult
+    internal static func configureDataDirIfNeeded(
+        _ dir: URL,
+        createDirectory: (URL) -> Void = { url in
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        },
+        setCoreDataDir: (String) -> Void = { path in
+            withMutableCString(path) { cPath in
+                SnirectSetDataDir(cPath)
+            }
+        }
+    ) -> Bool {
+        let normalizedPath = dir.path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return dataDirLock.withLock {
+            guard lastConfiguredDataDir != normalizedPath else {
+                return false
+            }
+            createDirectory(dir)
+            setCoreDataDir(normalizedPath)
+            lastConfiguredDataDir = normalizedPath
+            return true
+        }
+    }
+
+    internal static func resetConfiguredDataDirCacheForTesting() {
+        dataDirLock.withLock {
+            lastConfiguredDataDir = nil
+        }
+    }
+
     public static func setDataDir(_ path: String) {
-        withMutableCString(path) { cPath in
-            SnirectSetDataDir(cPath)
+        let normalizedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        dataDirLock.withLock {
+            guard lastConfiguredDataDir != normalizedPath else {
+                return
+            }
+            withMutableCString(normalizedPath) { cPath in
+                SnirectSetDataDir(cPath)
+            }
+            lastConfiguredDataDir = normalizedPath
         }
     }
 
