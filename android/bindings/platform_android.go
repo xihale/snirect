@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"syscall"
 	"time"
 
 	"github.com/xihale/snirect/internal/keepalive"
+	"golang.org/x/sys/unix"
 )
 
 // newTunFile wraps a VpnService.establish() file descriptor for the gVisor
@@ -28,14 +28,13 @@ import (
 // StartEngine is never actually invoked off-Android (gomobile bind is the only
 // caller).
 func newTunFile(fd int) (tunFile, error) {
-	nfd, err := syscall.Dup(fd)
+	nfd, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("dup tun fd %d: %w", fd, err)
 	}
-	syscall.CloseOnExec(nfd)
 	f := os.NewFile(uintptr(nfd), "tun-android")
 	if f == nil {
-		_ = syscall.Close(nfd)
+		_ = unix.Close(nfd)
 		return nil, fmt.Errorf("invalid tun fd %d", nfd)
 	}
 	return f, nil
