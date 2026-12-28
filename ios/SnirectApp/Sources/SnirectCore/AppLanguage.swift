@@ -39,17 +39,35 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
 public enum AppLanguagePreference {
     public static let storageKey = "snirect.appLanguage.v1"
 
-    public static func load(from defaults: UserDefaults = .standard) -> AppLanguage {
-        guard let raw = defaults.string(forKey: storageKey),
-              let language = AppLanguage(rawValue: raw)
+    internal static var sharedDefaults: UserDefaults {
+        UserDefaults(suiteName: SnirectConstants.appGroupID) ?? .standard
+    }
+
+    public static func load(from defaults: UserDefaults? = nil) -> AppLanguage {
+        if let defaults {
+            return readLanguage(from: defaults) ?? .system
+        }
+        return load(from: sharedDefaults, legacyDefaults: .standard)
+    }
+
+    internal static func load(from store: UserDefaults, legacyDefaults: UserDefaults) -> AppLanguage {
+        if let language = readLanguage(from: store) {
+            return language
+        }
+
+        guard store !== legacyDefaults,
+              let legacyLanguage = readLanguage(from: legacyDefaults)
         else {
             return .system
         }
-        return language
+
+        store.set(legacyLanguage.rawValue, forKey: storageKey)
+        legacyDefaults.removeObject(forKey: storageKey)
+        return legacyLanguage
     }
 
-    public static func save(_ language: AppLanguage, to defaults: UserDefaults = .standard) {
-        defaults.set(language.rawValue, forKey: storageKey)
+    public static func save(_ language: AppLanguage, to defaults: UserDefaults? = nil) {
+        (defaults ?? sharedDefaults).set(language.rawValue, forKey: storageKey)
     }
 
     public static var current: AppLanguage {
@@ -58,6 +76,13 @@ public enum AppLanguagePreference {
 
     public static var resolvedLocale: Locale {
         current.resolvedLocale
+    }
+
+    private static func readLanguage(from defaults: UserDefaults) -> AppLanguage? {
+        guard let raw = defaults.string(forKey: storageKey) else {
+            return nil
+        }
+        return AppLanguage(rawValue: raw)
     }
 }
 
