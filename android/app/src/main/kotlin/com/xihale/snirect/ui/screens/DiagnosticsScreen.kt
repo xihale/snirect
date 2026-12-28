@@ -57,6 +57,7 @@ import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.data.repository.EngineConfigBuilder
 import com.xihale.snirect.ktlib.DnsProbeSummary
 import com.xihale.snirect.ktlib.HostTestResult
 import com.xihale.snirect.ktlib.SnirectClient
@@ -81,16 +82,16 @@ internal fun buildDiagnosticsEngineConfig(
     customRulesJson: String = "",
     excludeDomains: List<String> = emptyList(),
     ruleUpdateUrls: List<String> = emptyList()
-): SnirectEngineConfig = SnirectEngineConfig(
+): SnirectEngineConfig = EngineConfigBuilder.build(
     nameservers = nameservers,
     bootstrapDns = bootstrapDns,
     checkHostname = checkHostname,
-    mtu = mtu,
-    enableIpv6 = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6,
+    ipv6Mode = ipv6Mode,
     logLevel = logLevel,
     customRulesJson = customRulesJson,
     excludeDomains = excludeDomains,
-    ruleUpdateUrls = ruleUpdateUrls
+    ruleUpdateUrls = ruleUpdateUrls,
+    mtu = mtu
 )
 
 @StringRes
