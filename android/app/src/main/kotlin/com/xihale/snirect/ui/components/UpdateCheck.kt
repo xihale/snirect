@@ -3,7 +3,6 @@ package com.xihale.snirect.ui.components
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -12,6 +11,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.core.net.toUri
 import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.R
 import com.xihale.snirect.ktlib.AppUpdate
@@ -29,7 +29,7 @@ suspend fun checkForUpdate(context: Context): AppUpdate = withContext(Dispatcher
 
 fun openInBrowser(context: Context, url: String) {
     try {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
     } catch (_: ActivityNotFoundException) {
         Toast.makeText(
             context,

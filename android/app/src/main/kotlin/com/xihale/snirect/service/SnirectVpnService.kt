@@ -239,7 +239,12 @@ class SnirectVpnService :
                 serviceScope.launch { autoExcludePackage(pkg) }
             }
         }
-        registerReceiver(receiver, IntentFilter(ACTION_DEBUG_AUTO_EXCLUDE))
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(ACTION_DEBUG_AUTO_EXCLUDE),
+            ContextCompat.RECEIVER_EXPORTED
+        )
         debugReceiver = receiver
     }
 
