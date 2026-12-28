@@ -16,23 +16,15 @@ import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
-import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.data.repository.EngineConfigBuilder
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ktlib.SnirectEngineCallbacks
 import com.xihale.snirect.util.AppLogger
+import com.xihale.snirect.util.EngineLogParser
 import com.xihale.snirect.util.SettingsValidator
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Standalone foreground HTTP/HTTPS proxy service for running Snirect alongside
@@ -59,22 +51,40 @@ class SnirectProxyService :
         private const val STARTUP_TIMEOUT_MS = 15_000L
     }
 
-    @Volatile
-    private var isRunning = false
-
-    @Volatile
-    private var isDestroyed = false
-    private var teardownJob: Job? = null
-    private var startJob: Job? = null
-    private val lifecycleLock = Any()
-    private var deferredStart = false
-
-    @Volatile
-    private var lastStartId = 0
-
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var repository: ConfigRepository
     private lateinit var snirectClient: SnirectClient
+
+    private val lifecycle: EngineServiceLifecycleCoordinator = EngineServiceLifecycleCoordinator(
+        serviceName = "Proxy Service",
+        engineState = { snirectClient.engineState },
+        stopEngine = { snirectClient.stopEngine() },
+        onBeforeStart = {
+            AppLogger.i("Starting Proxy Service...")
+            VpnStatusManager.setActiveMode(ConfigRepository.MODE_PROXY)
+        },
+        onStart = { markRunning -> startProxyEngine(markRunning) },
+        onStartFailed = { e ->
+            AppLogger.e("Proxy Start Failed", e)
+            if (snirectClient.engineState.value !is EngineState.Failed) {
+                VpnStatusManager.onFailed(e.message ?: e.javaClass.simpleName)
+            }
+        },
+        onBeforeStopEngine = {
+            defaultNetworkMonitor.unregister()
+            deviceIdleMonitor.unregister()
+        },
+        onGoingIdle = {
+            VpnStatusManager.onDisconnected()
+            AppLogger.flush()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        },
+        stopSelfWithId = { stopId -> stopSelf(stopId) },
+        onPostStopSelfRestart = {
+            promoteToForeground(getString(R.string.proxy_notification_starting))
+        },
+        onAfterDestroy = { AppLogger.flush() },
+        stopErrorMessage = "Proxy: Stop Core Error"
+    )
 
     private val connectivityManager: ConnectivityManager? by lazy {
         applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -96,8 +106,8 @@ class SnirectProxyService :
             },
             updateUnderlyingNetworks = {},
             notifyNetworkChange = {
-                if (!isDestroyed && isRunning) {
-                    serviceScope.launch {
+                if (!lifecycle.isDestroyed && lifecycle.isRunning) {
+                    lifecycle.serviceScope.launch {
                         runCatching {
                             snirectClient.onNetworkChange()
                         }.onFailure { e ->
@@ -127,8 +137,8 @@ class SnirectProxyService :
                 powerManager?.isDeviceIdleMode == true
             },
             onSleep = {
-                if (!isDestroyed && isRunning) {
-                    serviceScope.launch {
+                if (!lifecycle.isDestroyed && lifecycle.isRunning) {
+                    lifecycle.serviceScope.launch {
                         runCatching {
                             snirectClient.onSleep()
                         }.onFailure { e ->
@@ -138,8 +148,8 @@ class SnirectProxyService :
                 }
             },
             onWake = {
-                if (!isDestroyed && isRunning) {
-                    serviceScope.launch {
+                if (!lifecycle.isDestroyed && lifecycle.isRunning) {
+                    lifecycle.serviceScope.launch {
                         runCatching {
                             snirectClient.onWake()
                         }.onFailure { e ->
@@ -161,34 +171,19 @@ class SnirectProxyService :
         VpnStatusManager.attach(snirectClient)
         AppLogger.init(this)
         ensureNotificationChannel()
-        observeEngineState()
+        lifecycle.observeEngineState()
     }
 
     override fun onDestroy() {
-        isDestroyed = true
-        defaultNetworkMonitor.unregister()
-        deviceIdleMonitor.unregister()
-        val engineAlive = snirectClient.engineState.value.let {
-            it is EngineState.Starting || it is EngineState.Running
+        lifecycle.onDestroy {
+            defaultNetworkMonitor.unregister()
+            deviceIdleMonitor.unregister()
         }
-        if (teardownJob?.isActive != true && startJob?.isActive != true && engineAlive) {
-            serviceScope.launch {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    try {
-                        snirectClient.stopEngine()
-                    } catch (e: Exception) {
-                        AppLogger.e("Proxy: Stop Core Error", e)
-                    }
-                }
-            }
-        }
-        serviceScope.cancel()
-        AppLogger.flush()
         super.onDestroy()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        lastStartId = startId
+        lifecycle.recordStartId(startId)
         val action = intent?.action ?: ACTION_START
         AppLogger.i("Proxy Service: onStartCommand action=$action")
 
@@ -206,17 +201,11 @@ class SnirectProxyService :
             }
 
             ACTION_START -> {
-                AppLogger.i("Proxy Service: Received START action, isRunning=$isRunning")
+                AppLogger.i("Proxy Service: Received START action, isRunning=${lifecycle.isRunning}")
                 promoteToForeground(getString(R.string.proxy_notification_starting))
-                if (isRunning) {
+                if (lifecycle.requestStart() == EngineServiceLifecycleCoordinator.StartRequestResult.ALREADY_RUNNING) {
                     AppLogger.w("Proxy Service: Already running, ignoring START")
                     return START_STICKY
-                }
-                if (teardownJob?.isActive != true) {
-                    startProxy()
-                } else {
-                    synchronized(lifecycleLock) { deferredStart = true }
-                    AppLogger.i("Proxy Service: Teardown in progress, restart deferred")
                 }
             }
 
@@ -225,67 +214,22 @@ class SnirectProxyService :
         return START_STICKY
     }
 
-    private fun observeEngineState() {
-        serviceScope.launch {
-            var first = true
-            snirectClient.engineState.collect { state ->
-                if (isDestroyed) return@collect
-                if (first) {
-                    first = false
-                    when (state) {
-                        is EngineState.Stopped, EngineState.Idle, is EngineState.Failed -> return@collect
-                        else -> Unit
-                    }
-                }
-                when (state) {
-                    is EngineState.Failed -> {
-                        beginTeardown(callStopEngine = false)
-                    }
-
-                    is EngineState.Stopped -> {
-                        if (isRunning || startJob?.isActive == true) {
-                            beginTeardown(callStopEngine = false)
-                        }
-                    }
-
-                    else -> Unit
-                }
-            }
+    private suspend fun startProxyEngine(markRunning: () -> Unit) {
+        val override = setupProxyOverride
+        val endpoint = if (override != null) {
+            override()
+        } else {
+            setupProxy()
         }
-    }
-
-    private fun startProxy() {
-        AppLogger.i("Starting Proxy Service...")
-        VpnStatusManager.setActiveMode(ConfigRepository.MODE_PROXY)
-
-        startJob?.cancel()
-        startJob = serviceScope.launch {
-            try {
-                val override = setupProxyOverride
-                val endpoint = if (override != null) {
-                    override()
-                } else {
-                    setupProxy()
-                }
-                val outcome = snirectClient.awaitStartup(STARTUP_TIMEOUT_MS)
-                if (outcome is EngineState.Running) {
-                    AppLogger.i("Proxy Setup Complete: listening on $endpoint")
-                    isRunning = true
-                    defaultNetworkMonitor.register()
-                    deviceIdleMonitor.register()
-                    updateNotification(getString(R.string.proxy_notification_listening, endpoint))
-                } else {
-                    throw IllegalStateException("proxy engine startup did not complete: $outcome")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.e("Proxy Start Failed", e)
-                if (snirectClient.engineState.value !is EngineState.Failed) {
-                    VpnStatusManager.onFailed(e.message ?: e.javaClass.simpleName)
-                }
-                beginTeardown(callStopEngine = true)
-            }
+        val outcome = snirectClient.awaitStartup(STARTUP_TIMEOUT_MS)
+        if (outcome is EngineState.Running) {
+            AppLogger.i("Proxy Setup Complete: listening on $endpoint")
+            markRunning()
+            defaultNetworkMonitor.register()
+            deviceIdleMonitor.register()
+            updateNotification(getString(R.string.proxy_notification_listening, endpoint))
+        } else {
+            throw IllegalStateException("proxy engine startup did not complete: $outcome")
         }
     }
 
@@ -327,70 +271,13 @@ class SnirectProxyService :
         AppLogger.i("Stopping Proxy Service...")
         VpnStatusManager.clearPendingChanges()
         VpnStatusManager.onStopping()
-        beginTeardown(callStopEngine = true)
+        lifecycle.beginTeardown(callStopEngine = true)
     }
 
     private fun restartProxy() {
         AppLogger.i("Proxy Service: restarting to apply updated configuration")
         VpnStatusManager.clearPendingChanges()
-        synchronized(lifecycleLock) { deferredStart = true }
-        beginTeardown(callStopEngine = true, preserveDeferredStart = true)
-    }
-
-    private fun beginTeardown(callStopEngine: Boolean, preserveDeferredStart: Boolean = false) {
-        synchronized(lifecycleLock) {
-            if (teardownJob?.isActive == true) {
-                if (!preserveDeferredStart) deferredStart = false
-                return
-            }
-            if (!preserveDeferredStart) {
-                deferredStart = false
-            }
-            teardownJob = serviceScope.launch { runTeardown(callStopEngine) }
-        }
-    }
-
-    private suspend fun runTeardown(callStopEngine: Boolean) {
-        isRunning = false
-        defaultNetworkMonitor.unregister()
-        deviceIdleMonitor.unregister()
-        startJob?.cancel()
-        startJob = null
-        if (callStopEngine) {
-            try {
-                snirectClient.stopEngine()
-            } catch (e: Exception) {
-                AppLogger.e("Proxy: Stop Core Error", e)
-            }
-        }
-
-        val (restart, stopId) = synchronized(lifecycleLock) {
-            val wants = deferredStart && !isDestroyed
-            deferredStart = false
-            wants to lastStartId
-        }
-        if (restart) {
-            AppLogger.i("Proxy Service: Restarting (START/RESTART arrived during teardown)")
-            startProxy()
-            return
-        }
-
-        VpnStatusManager.onDisconnected()
-        AppLogger.flush()
-
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(stopId)
-
-        if (synchronized(lifecycleLock) {
-                val r = deferredStart && !isDestroyed
-                deferredStart = false
-                r
-            }
-        ) {
-            AppLogger.i("Proxy Service: START raced teardown tail, restarting")
-            promoteToForeground(getString(R.string.proxy_notification_starting))
-            startProxy()
-        }
+        lifecycle.requestRestart()
     }
 
     private fun ensureNotificationChannel() {
@@ -458,33 +345,13 @@ class SnirectProxyService :
     }
 
     private fun updateNotification(contentText: String) {
-        if (isDestroyed) return
+        if (lifecycle.isDestroyed) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
         manager.notify(NOTIFICATION_ID, buildNotification(contentText))
     }
 
     override fun onStatusChanged(status: String?) {
-        if (isDestroyed) return
-        status?.let { msg ->
-            val level = when {
-                msg.contains("[ERROR]") -> LogLevel.ERROR
-                msg.contains("[WARN]") -> LogLevel.WARN
-                msg.contains("[DEBUG]") -> LogLevel.DEBUG
-                else -> LogLevel.INFO
-            }
-            val cleanMsg = msg
-                .replace("[ERROR]", "")
-                .replace("[WARN]", "")
-                .replace("[DEBUG]", "")
-                .replace("[INFO]", "")
-                .trim()
-            when (level) {
-                LogLevel.ERROR -> AppLogger.e(cleanMsg)
-                LogLevel.WARN -> AppLogger.w(cleanMsg)
-                LogLevel.DEBUG -> AppLogger.d(cleanMsg)
-                LogLevel.INFO -> AppLogger.i(cleanMsg)
-            }
-        }
+        EngineLogParser.logStatus(status, isDestroyed = lifecycle.isDestroyed)
     }
 
     override fun protect(fd: Long): Boolean = true

@@ -15,29 +15,21 @@ import android.system.OsConstants
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.xihale.snirect.BuildConfig
-import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.data.repository.EngineConfigBuilder
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ktlib.SnirectEngineCallbacks
 import com.xihale.snirect.util.AppLogger
+import com.xihale.snirect.util.EngineLogParser
 import java.lang.reflect.Method
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 class SnirectVpnService :
@@ -98,32 +90,64 @@ class SnirectVpnService :
     }
 
     private var vpnInterface: ParcelFileDescriptor? = null
-    private var isRunning = false
-    private var isDestroyed = false
-    private var teardownJob: Job? = null
-    private var startJob: Job? = null
 
     // Per-package timestamps of client certificate rejections (sliding window).
     private val certRejectStrikes = ConcurrentHashMap<String, MutableList<Long>>()
 
-    // A START that arrived while a teardown was still unwinding. Set under
-    // lifecycleLock; cleared by any new teardown (STOP or engine death), so
-    // the user's last intent wins. The teardown coroutine honors it at its
-    // tail — after every slow step — instead of stopSelf-ing.
-    private val lifecycleLock = Any()
-    private var deferredStart = false
     private var showPausedNotificationAfterTeardown = false
+    private var shouldShowPausedOnIdle = false
 
     @Volatile private var isForeground = false
 
-    // Latest delivered startId. stopSelf(id) only stops the service when id
-    // is still the most recent delivery, so a START that arrives anywhere
-    // during the teardown automatically neutralizes our stopSelf — the
-    // service (and its coroutine scope) survives for the restart.
-    @Volatile private var lastStartId = 0
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var repository: ConfigRepository
     private lateinit var snirectClient: SnirectClient
+
+    private val lifecycle: EngineServiceLifecycleCoordinator = EngineServiceLifecycleCoordinator(
+        serviceName = "VPN Service",
+        engineState = { snirectClient.engineState },
+        stopEngine = { snirectClient.stopEngine() },
+        onBeforeStart = {
+            AppLogger.i("Starting VPN Service...")
+            VpnStatusManager.setActiveMode(ConfigRepository.MODE_VPN)
+        },
+        onStart = { markRunning -> startVpnEngine(markRunning) },
+        onStartFailed = { e ->
+            AppLogger.e("VPN Start Failed", e)
+            // Engine-reported failures are already reflected by the state
+            // collector; only local failures (TUN, JNI throw) set it here.
+            if (snirectClient.engineState.value !is EngineState.Failed) {
+                VpnStatusManager.onFailed(e.message ?: e.javaClass.simpleName)
+            }
+        },
+        onBeforeStopEngine = {
+            defaultNetworkMonitor.unregister()
+            deviceIdleMonitor.unregister()
+        },
+        onAfterStopEngine = { closeTun() },
+        onTeardownDecisionLocked = { willRestart ->
+            shouldShowPausedOnIdle =
+                !willRestart && showPausedNotificationAfterTeardown && !lifecycle.isDestroyed
+            showPausedNotificationAfterTeardown = false
+        },
+        onGoingIdle = {
+            // Only publish Disconnected when we are actually going idle. A
+            // deferred START already set Starting; overwriting it here made
+            // the UI look disconnected while the engine was coming back up.
+            VpnStatusManager.onDisconnected()
+            AppLogger.flush()
+
+            demoteFromForeground()
+            if (shouldShowPausedOnIdle) {
+                VpnNotificationHelper.showPausedNotification(this)
+            } else {
+                VpnNotificationHelper.cancelPausedNotification(this)
+            }
+        },
+        stopSelfWithId = { stopId -> stopSelf(stopId) },
+        onPostStopSelfRestart = { promoteToForeground() },
+        onAfterDestroy = { AppLogger.flush() },
+        stopErrorMessage = "Stop Core Error"
+    )
 
     private val defaultNetworkMonitor by lazy {
         DefaultNetworkMonitor(
@@ -139,8 +163,8 @@ class SnirectVpnService :
                 setUnderlyingNetworks(networks)
             },
             notifyNetworkChange = {
-                if (!isDestroyed && isRunning) {
-                    serviceScope.launch {
+                if (!lifecycle.isDestroyed && lifecycle.isRunning) {
+                    lifecycle.serviceScope.launch {
                         runCatching {
                             snirectClient.onNetworkChange()
                         }.onFailure { e ->
@@ -151,7 +175,7 @@ class SnirectVpnService :
             },
             logWarning = { msg -> AppLogger.w(msg) },
             scheduleDebounce = { delayMs, block ->
-                val job = serviceScope.launch {
+                val job = lifecycle.serviceScope.launch {
                     delay(delayMs)
                     block()
                 }
@@ -178,8 +202,8 @@ class SnirectVpnService :
                 powerManager?.isDeviceIdleMode == true
             },
             onSleep = {
-                if (!isDestroyed && isRunning) {
-                    serviceScope.launch {
+                if (!lifecycle.isDestroyed && lifecycle.isRunning) {
+                    lifecycle.serviceScope.launch {
                         runCatching {
                             snirectClient.onSleep()
                         }.onFailure { e ->
@@ -190,8 +214,8 @@ class SnirectVpnService :
             },
             onWake = {
                 defaultNetworkMonitor.cancelPendingNetworkChange()
-                if (!isDestroyed && isRunning) {
-                    serviceScope.launch {
+                if (!lifecycle.isDestroyed && lifecycle.isRunning) {
+                    lifecycle.serviceScope.launch {
                         runCatching {
                             snirectClient.onWake()
                         }.onFailure { e ->
@@ -210,7 +234,7 @@ class SnirectVpnService :
         repository = repositoryProvider(this)
         VpnStatusManager.attach(snirectClient)
         AppLogger.init(this)
-        observeEngineState()
+        lifecycle.observeEngineState()
         registerDebugHook()
     }
 
@@ -232,11 +256,11 @@ class SnirectVpnService :
                 val pkg = intent.getStringExtra("pkg") ?: return
                 if (pkg == "clear") {
                     AppLogger.w("DEBUG hook: clearing auto-excluded set")
-                    serviceScope.launch { repository.setAutoExcludedPackages(emptySet()) }
+                    lifecycle.serviceScope.launch { repository.setAutoExcludedPackages(emptySet()) }
                     return
                 }
                 AppLogger.w("DEBUG hook: auto-excluding $pkg")
-                serviceScope.launch { autoExcludePackage(pkg) }
+                lifecycle.serviceScope.launch { autoExcludePackage(pkg) }
             }
         }
         ContextCompat.registerReceiver(
@@ -249,46 +273,26 @@ class SnirectVpnService :
     }
 
     override fun onDestroy() {
-        isDestroyed = true
-        demoteFromForeground()
-        debugReceiver?.let {
-            try {
-                unregisterReceiver(it)
-            } catch (_: IllegalArgumentException) {
-                // Already unregistered.
-            }
-        }
-        debugReceiver = null
-        defaultNetworkMonitor.unregister()
-        deviceIdleMonitor.unregister()
-        // Close the TUN promptly. The engine stop is best-effort off the main
-        // thread: NonCancellable keeps the blocking call running to completion
-        // on its IO thread even after serviceScope is cancelled below.
-        closeTun()
-        val engineAlive = snirectClient.engineState.value.let {
-            it is EngineState.Starting || it is EngineState.Running
-        }
-        // Never call the process-global stopEngine from onDestroy if a
-        // teardown already owns it — a late stopEngine here can kill a
-        // START that just reused this process.
-        if (teardownJob?.isActive != true && startJob?.isActive != true && engineAlive) {
-            serviceScope.launch {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    try {
-                        snirectClient.stopEngine()
-                    } catch (e: Exception) {
-                        AppLogger.e("Stop Core Error", e)
-                    }
+        lifecycle.onDestroy {
+            demoteFromForeground()
+            debugReceiver?.let {
+                try {
+                    unregisterReceiver(it)
+                } catch (_: IllegalArgumentException) {
+                    // Already unregistered.
                 }
             }
+            debugReceiver = null
+            defaultNetworkMonitor.unregister()
+            deviceIdleMonitor.unregister()
+            // Close the TUN promptly before checking engine state.
+            closeTun()
         }
-        serviceScope.cancel()
-        AppLogger.flush()
         super.onDestroy()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        lastStartId = startId
+        lifecycle.recordStartId(startId)
         val action = intent?.action ?: ACTION_START
         AppLogger.i("VPN Service: onStartCommand called, action=$action")
         // A START_STICKY restart after a system kill delivers a null intent —
@@ -297,7 +301,7 @@ class SnirectVpnService :
             ACTION_STOP -> {
                 AppLogger.i("VPN Service: Received STOP action")
                 ensureForegroundBeforeTeardown()
-                synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = false }
+                lifecycle.withLifecycleLock { showPausedNotificationAfterTeardown = false }
                 VpnNotificationHelper.cancelPausedNotification(this)
                 VpnStatusManager.onStopping()
                 stopVpn()
@@ -306,36 +310,26 @@ class SnirectVpnService :
             ACTION_PAUSE -> {
                 AppLogger.i("VPN Service: Received PAUSE action")
                 ensureForegroundBeforeTeardown()
-                synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = true }
+                lifecycle.withLifecycleLock { showPausedNotificationAfterTeardown = true }
                 VpnStatusManager.onStopping()
                 stopVpn()
             }
 
             ACTION_RESTART -> {
                 AppLogger.i("VPN Service: Received RESTART action")
-                synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = false }
+                lifecycle.withLifecycleLock { showPausedNotificationAfterTeardown = false }
                 promoteToForeground()
                 VpnStatusManager.clearPendingChanges()
                 restartVpn()
             }
 
             ACTION_START -> {
-                AppLogger.i("VPN Service: Received START action, isRunning=$isRunning")
-                synchronized(lifecycleLock) { showPausedNotificationAfterTeardown = false }
+                AppLogger.i("VPN Service: Received START action, isRunning=${lifecycle.isRunning}")
+                lifecycle.withLifecycleLock { showPausedNotificationAfterTeardown = false }
                 promoteToForeground()
-                if (isRunning) {
+                if (lifecycle.requestStart() == EngineServiceLifecycleCoordinator.StartRequestResult.ALREADY_RUNNING) {
                     AppLogger.w("VPN Service: Already running, ignoring START")
                     return START_STICKY
-                }
-                if (teardownJob?.isActive != true) {
-                    startVpn()
-                } else {
-                    // A stop is still unwinding. The teardown honors the flag
-                    // at its tail — this closes the window where a START
-                    // landing between the teardown's decision point and
-                    // stopSelf() was silently dropped.
-                    synchronized(lifecycleLock) { deferredStart = true }
-                    AppLogger.i("VPN Service: Teardown in progress, restart deferred")
                 }
             }
 
@@ -373,89 +367,27 @@ class SnirectVpnService :
         isForeground = false
     }
 
-    /**
-     * Reacts to runtime engine death via ktlib's engine state flow (the
-     * single source of truth, mirrored to the UI by VpnStatusManager).
-     */
-    private fun observeEngineState() {
-        serviceScope.launch {
-            // StateFlow replays the current value to a new collector. A leftover
-            // Stopped/Failed from a previous service instance must not tear
-            // this one down — that raced a fresh START and closed its TUN.
-            var first = true
-            snirectClient.engineState.collect { state ->
-                if (isDestroyed) return@collect
-                if (first) {
-                    first = false
-                    when (state) {
-                        is EngineState.Stopped, EngineState.Idle -> return@collect
-                        is EngineState.Failed -> return@collect
-                        else -> Unit
-                    }
-                }
-                when (state) {
-                    is EngineState.Failed -> {
-                        // Startup failure or runtime death; VpnStatusManager
-                        // already holds the terminal FAILED:<reason>.
-                        // The engine is already dead — tear down the TUN and
-                        // the service, but do NOT call stopEngine again.
-                        beginTeardown(callStopEngine = false)
-                    }
-
-                    is EngineState.Stopped -> {
-                        // Only tear down a session this instance actually
-                        // started. A late Stopped from the previous generation
-                        // (or the StateFlow replay) must not close a new TUN.
-                        if (isRunning || startJob?.isActive == true) {
-                            beginTeardown(callStopEngine = false)
-                        }
-                    }
-
-                    else -> Unit
-                }
-            }
+    private suspend fun startVpnEngine(markRunning: () -> Unit) {
+        val override = setupVpnOverride
+        if (override != null) {
+            override()
+        } else {
+            setupVpn()
         }
-    }
-
-    private fun startVpn() {
-        AppLogger.i("Starting VPN Service...")
-        VpnStatusManager.setActiveMode(ConfigRepository.MODE_VPN)
-
-        startJob?.cancel()
-        startJob = serviceScope.launch {
-            try {
-                val override = setupVpnOverride
-                if (override != null) {
-                    override()
-                } else {
-                    setupVpn()
-                }
-                // startEngine is non-blocking: wait for the actual outcome
-                // (with a startup watchdog) instead of trusting the return.
-                val outcome = snirectClient.awaitStartup(STARTUP_TIMEOUT_MS)
-                if (outcome is EngineState.Running) {
-                    AppLogger.i("VPN Setup Complete: engine running")
-                    isRunning = true
-                    if (!defaultNetworkMonitor.register()) {
-                        AppLogger.e(
-                            "VPN: Default network monitoring unavailable; network handovers will not trigger socket resets"
-                        )
-                    }
-                    deviceIdleMonitor.register()
-                } else {
-                    throw IllegalStateException("engine startup did not complete: $outcome")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.e("VPN Start Failed", e)
-                // Engine-reported failures are already reflected by the state
-                // collector; only local failures (TUN, JNI throw) set it here.
-                if (snirectClient.engineState.value !is EngineState.Failed) {
-                    VpnStatusManager.onFailed(e.message ?: e.javaClass.simpleName)
-                }
-                beginTeardown(callStopEngine = true)
+        // startEngine is non-blocking: wait for the actual outcome
+        // (with a startup watchdog) instead of trusting the return.
+        val outcome = snirectClient.awaitStartup(STARTUP_TIMEOUT_MS)
+        if (outcome is EngineState.Running) {
+            AppLogger.i("VPN Setup Complete: engine running")
+            markRunning()
+            if (!defaultNetworkMonitor.register()) {
+                AppLogger.e(
+                    "VPN: Default network monitoring unavailable; network handovers will not trigger socket resets"
+                )
             }
+            deviceIdleMonitor.register()
+        } else {
+            throw IllegalStateException("engine startup did not complete: $outcome")
         }
     }
 
@@ -463,88 +395,7 @@ class SnirectVpnService :
     private fun stopVpn() {
         AppLogger.i("Stopping VPN Service...")
         VpnStatusManager.clearPendingChanges()
-        beginTeardown(callStopEngine = true)
-    }
-
-    /**
-     * Idempotent teardown: only one teardown job runs at a time. Never call
-     * stopEngine for an engine that already died (the observeEngineState
-     * collector passes [callStopEngine] = false for that case). Any new
-     * teardown clears a deferred START, so the last intent always wins; a
-     * deferred START that survives is honored at the tail of this coroutine.
-     */
-    private fun beginTeardown(callStopEngine: Boolean) {
-        synchronized(lifecycleLock) {
-            // A Stopped/Failed event arriving while a teardown is already
-            // running must NOT wipe a START the user issued in the meantime.
-            if (teardownJob?.isActive == true) return
-            deferredStart = false
-            teardownJob = serviceScope.launch { runTeardown(callStopEngine) }
-        }
-    }
-
-    private suspend fun runTeardown(callStopEngine: Boolean) {
-        isRunning = false
-        defaultNetworkMonitor.unregister()
-        deviceIdleMonitor.unregister()
-        startJob?.cancel()
-        startJob = null
-        if (callStopEngine) {
-            try {
-                snirectClient.stopEngine()
-            } catch (e: Exception) {
-                AppLogger.e("Stop Core Error", e)
-            }
-        }
-        closeTun()
-
-        // Decide LAST, after every slow step, so a START that landed anywhere
-        // during the unwind is seen. Capturing lastStartId inside the same
-        // lock pairs with onStartCommand: any START delivered from here on
-        // has a newer id, which neutralizes stopSelf(id) below — the service
-        // and its scope survive, so the post-stopSelf restart is safe (no
-        // JobCancellationException).
-        val (restart, shouldShowPaused, stopId) = synchronized(lifecycleLock) {
-            val wants = deferredStart && !isDestroyed
-            val showPaused = !wants && showPausedNotificationAfterTeardown && !isDestroyed
-            deferredStart = false
-            showPausedNotificationAfterTeardown = false
-            Triple(wants, showPaused, lastStartId)
-        }
-        if (restart) {
-            AppLogger.i("VPN Service: Restarting (START arrived during teardown)")
-            startVpn()
-            return
-        }
-
-        // Only publish Disconnected when we are actually going idle. A
-        // deferred START already set Starting; overwriting it here made
-        // the UI look disconnected while the engine was coming back up.
-        VpnStatusManager.onDisconnected()
-        AppLogger.flush()
-
-        demoteFromForeground()
-        if (shouldShowPaused) {
-            VpnNotificationHelper.showPausedNotification(this)
-        } else {
-            VpnNotificationHelper.cancelPausedNotification(this)
-        }
-
-        stopSelf(stopId)
-
-        // If a START interleaved between the decision above and stopSelf(),
-        // its newer startId voided the stop, so this scope is alive: a direct
-        // startVpn is safe here.
-        if (synchronized(lifecycleLock) {
-                val r = deferredStart && !isDestroyed
-                deferredStart = false
-                r
-            }
-        ) {
-            AppLogger.i("VPN Service: START raced teardown tail, restarting")
-            promoteToForeground()
-            startVpn()
-        }
+        lifecycle.beginTeardown(callStopEngine = true)
     }
 
     private fun closeTun() {
@@ -756,32 +607,9 @@ class SnirectVpnService :
     }
 
     override fun onStatusChanged(status: String?) {
-        if (isDestroyed) return
-
-        status?.let { msg ->
-            val level = when {
-                msg.contains("[ERROR]") -> LogLevel.ERROR
-                msg.contains("[WARN]") -> LogLevel.WARN
-                msg.contains("[DEBUG]") -> LogLevel.DEBUG
-                else -> LogLevel.INFO
-            }
-
-            val cleanMsg = msg
-                .replace("[ERROR]", "")
-                .replace("[WARN]", "")
-                .replace("[DEBUG]", "")
-                .replace("[INFO]", "")
-                .trim()
-
-            when (level) {
-                LogLevel.ERROR -> AppLogger.e(cleanMsg)
-                LogLevel.WARN -> AppLogger.w(cleanMsg)
-                LogLevel.DEBUG -> AppLogger.d(cleanMsg)
-                LogLevel.INFO -> AppLogger.i(cleanMsg)
-            }
-            // UI state and notifications are driven exclusively by the engine
-            // state flow (observeEngineState) — no log-substring guessing.
-        }
+        // UI state and notifications are driven exclusively by the engine
+        // state flow (observeEngineState) — no log-substring guessing.
+        EngineLogParser.logStatus(status, isDestroyed = lifecycle.isDestroyed)
     }
 
     override fun protect(fd: Long): Boolean {
@@ -862,8 +690,8 @@ class SnirectVpnService :
      * and the VPN restarts to apply the new capture set.
      */
     override fun onCertRejected(payload: String) {
-        if (isDestroyed || payload.isEmpty()) return
-        serviceScope.launch { handleCertRejected(payload) }
+        if (lifecycle.isDestroyed || payload.isEmpty()) return
+        lifecycle.serviceScope.launch { handleCertRejected(payload) }
     }
 
     private suspend fun handleCertRejected(payload: String) {
@@ -928,16 +756,10 @@ class SnirectVpnService :
      */
     private fun restartVpn() {
         AppLogger.i("VPN Service: restarting to apply updated configuration")
+        AppLogger.i("Stopping VPN Service...")
         VpnStatusManager.clearPendingChanges()
         certRejectStrikes.clear()
-        // Set the deferred START in the same lifecycleLock critical section that
-        // launches teardown; otherwise the teardown tail (on Dispatchers.IO) can
-        // read deferredStart=false before this assignment lands, demote foreground,
-        // and drop the restart.
-        synchronized(lifecycleLock) {
-            stopVpn()
-            deferredStart = true
-        }
+        lifecycle.requestRestart()
         try {
             ContextCompat.startForegroundService(
                 this,

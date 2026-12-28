@@ -60,6 +60,7 @@ import com.xihale.snirect.ui.screens.SettingsScreen
 import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectTheme
 import com.xihale.snirect.util.AppLogger
+import com.xihale.snirect.util.EngineLogParser
 import java.util.Collections
 import java.util.EnumMap
 import kotlinx.coroutines.flow.first
@@ -251,21 +252,7 @@ internal class BatchedLogBuffer(
     companion object {
         const val MAX_LOG_ENTRIES = 2000
 
-        internal fun parseRawLog(message: String): Pair<LogLevel, String> {
-            val level = when {
-                message.contains("[ERROR]", true) || message.contains("ERROR:", true) -> LogLevel.ERROR
-                message.contains("[WARN]", true) || message.contains("WARN:", true) -> LogLevel.WARN
-                message.contains("[DEBUG]", true) || message.contains("DEBUG:", true) -> LogLevel.DEBUG
-                else -> LogLevel.INFO
-            }
-            val cleanMessage = message
-                .replace("[ERROR]", "")
-                .replace("[WARN]", "")
-                .replace("[DEBUG]", "")
-                .replace("[INFO]", "")
-                .trim()
-            return level to cleanMessage
-        }
+        internal fun parseRawLog(message: String): Pair<LogLevel, String> = EngineLogParser.parse(message)
     }
 }
 
