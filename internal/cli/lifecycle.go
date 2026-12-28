@@ -106,7 +106,7 @@ func (env *ProxyEnv) watchedRulePaths(cfg *config.Config) []string {
 		cfg = env.Cfg
 	}
 	opts := resolveRulesOptions(cfg, env.AppDir)
-	paths := make([]string, 0, 3)
+	paths := make([]string, 0, 5)
 	if env.ConfigPath != "" {
 		paths = append(paths, env.ConfigPath)
 	}
@@ -115,6 +115,12 @@ func (env *ProxyEnv) watchedRulePaths(cfg *config.Config) []string {
 	}
 	if opts.CustomFilePath != "" {
 		paths = append(paths, opts.CustomFilePath)
+	}
+	if env.AppDir != "" {
+		paths = append(paths,
+			config.CustomPACPath(env.AppDir),
+			filepath.Join(env.AppDir, config.LegacyPACFileName),
+		)
 	}
 	return paths
 }

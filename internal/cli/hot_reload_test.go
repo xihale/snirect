@@ -554,3 +554,136 @@ func TestRunTestCmd_UsesLayeredRulesConsistentlyWithRulesMatch(t *testing.T) {
 		t.Errorf("snirect test(github.com) excluded host stage 1 = %q, want unchanged SNI", got)
 	}
 }
+
+func TestLiveHotReload_CustomPACFileWatcher(t *testing.T) {
+	dir := t.TempDir()
+	config.SetAppDataDirForTest(t, dir)
+
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[rules]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg.Server.Address = "127.0.0.1"
+	cfg.Server.Port = 0
+	cfg.Server.PACHost = "127.0.0.1"
+
+	r, err := loadActiveRules(cfg, dir)
+	if err != nil {
+		t.Fatalf("loadActiveRules: %v", err)
+	}
+
+	resolver := dns.NewResolver(cfg, r)
+	defer resolver.Close()
+	srv := proxy.NewProxyServer(cfg, r, nil, resolver)
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	proxyErr := make(chan error, 1)
+	go func() { proxyErr <- srv.Serve() }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	env := &ProxyEnv{
+		Cfg:        cfg,
+		AppDir:     dir,
+		ConfigPath: cfgPath,
+		resolver:   resolver,
+		Server:     srv,
+	}
+
+	watched := env.watchedRulePaths(cfg)
+	customPACPath := config.CustomPACPath(dir)
+	legacyPACPath := filepath.Join(dir, config.LegacyPACFileName)
+	var hasCustomPAC, hasLegacyPAC bool
+	for _, p := range watched {
+		if p == customPACPath {
+			hasCustomPAC = true
+		}
+		if p == legacyPACPath {
+			hasLegacyPAC = true
+		}
+	}
+	if !hasCustomPAC || !hasLegacyPAC {
+		t.Fatalf("watchedRulePaths(%q) = %v, want both %q and %q", dir, watched, customPACPath, legacyPACPath)
+	}
+
+	watcher, err := newRuleFileWatcher(watched, 80*time.Millisecond)
+	if err != nil {
+		t.Fatalf("newRuleFileWatcher: %v", err)
+	}
+	defer func() { _ = watcher.Close() }()
+
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	loopDone := make(chan error, 1)
+	onReload := func() {
+		if updatedPaths, err := env.ReloadRules(); err == nil {
+			watcher.UpdatePaths(updatedPaths)
+		}
+	}
+	go func() {
+		loopDone <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, watcher.Events(), onReload, nil, 0)
+	}()
+	defer func() {
+		stopSig <- syscall.SIGTERM
+		<-loopDone
+	}()
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", cfg.Server.Port)
+	fetchPACBody := func() string {
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Get("http://" + proxyAddr + "/pac/")
+		if err != nil {
+			t.Fatalf("GET /pac/: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+
+	waitPACContains := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(fetchPACBody(), want) {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for PAC to contain %q, last body:\n%s", want, fetchPACBody())
+	}
+
+	// 1. Initially serves dynamic PAC (warming the PAC cache).
+	initialBody := fetchPACBody()
+	if !strings.Contains(initialBody, "FindProxyForURL") {
+		t.Fatalf("unexpected initial PAC body:\n%s", initialBody)
+	}
+
+	// 2. Creating pac.custom triggers watcher reload and updates /pac/.
+	v1 := `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; /* custom-v1 */ }`
+	if err := os.WriteFile(customPACPath, []byte(v1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitPACContains(fmt.Sprintf(`PROXY 127.0.0.1:%d"; /* custom-v1 */`, cfg.Server.Port))
+
+	// 3. Editing pac.custom triggers watcher reload and updates /pac/.
+	v2 := `function FindProxyForURL(url, host) { return "PROXY {{host}}:{{port}}"; /* custom-v2 */ }`
+	if err := os.WriteFile(customPACPath, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitPACContains(`/* custom-v2 */`)
+
+	// 4. Removing pac.custom triggers watcher reload and falls back to dynamic PAC.
+	if err := os.Remove(customPACPath); err != nil {
+		t.Fatal(err)
+	}
+	waitPACContains(`"bsky.app": 1`)
+}
