@@ -126,7 +126,7 @@ type ProxyServer struct {
 	pacCachedVer     uint64
 	pacCachedHost    string
 	pacCachedPort    int
-	pacCachedBody    string
+	pacCachedBody    []byte
 
 	startTime       atomic.Int64 // UnixNano when the server was created/started
 	activeConns     atomic.Int64
@@ -384,13 +384,15 @@ func (s *ProxyServer) OnNetworkChange() {
 	}
 }
 
-// OnReload resets in-flight outbound dials and flushes resolver caches after a
-// rules hot-reload without closing active hijacked connections.
+// OnReload resets in-flight outbound dials, invalidates the PAC response cache,
+// and flushes resolver caches after a rules hot-reload without closing active
+// hijacked connections.
 func (s *ProxyServer) OnReload() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.invalidatePACCache()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -473,23 +475,27 @@ func (s *ProxyServer) Rules() *rules.Rules {
 	return s.rules.Load()
 }
 
-// SwapRules atomically replaces the active ruleset, invalidates the dynamic PAC
-// cache, and updates the resolver's rules and DNS cache without closing active
-// connections.
-func (s *ProxyServer) SwapRules(newRules *rules.Rules) {
-	if s == nil || newRules == nil {
-		return
-	}
-	s.rules.Store(newRules)
-
+func (s *ProxyServer) invalidatePACCache() {
 	s.pacMu.Lock()
 	s.pacVersion++
 	s.pacDomainsLoaded = false
 	s.pacSuffixes = nil
 	s.pacExacts = nil
 	s.pacCached = false
-	s.pacCachedBody = ""
+	s.pacCachedBody = nil
 	s.pacMu.Unlock()
+}
+
+// SwapRules atomically replaces the active ruleset, invalidates the PAC
+// response cache, and updates the resolver's rules and DNS cache without
+// closing active connections.
+func (s *ProxyServer) SwapRules(newRules *rules.Rules) {
+	if s == nil || newRules == nil {
+		return
+	}
+	s.rules.Store(newRules)
+
+	s.invalidatePACCache()
 
 	if s.Resolver != nil {
 		if sr, ok := s.Resolver.(interface{ SwapRules(*rules.Rules) }); ok {
@@ -686,14 +692,38 @@ func (s *ProxyServer) handlePAC(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	_, _ = w.Write(s.resolvedPAC(host, port))
+}
+
+func (s *ProxyServer) resolvedPAC(host string, port int) []byte {
+	s.pacMu.Lock()
+	ver := s.pacVersion
+	if s.pacCached && s.pacCachedVer == ver && s.pacCachedHost == host && s.pacCachedPort == port {
+		out := s.pacCachedBody
+		s.pacMu.Unlock()
+		return out
+	}
+	s.pacMu.Unlock()
+
+	var body []byte
 	if content, ok := readCustomPACOverride(); ok {
 		sContent := strings.ReplaceAll(string(content), "{{port}}", strconv.Itoa(port))
 		sContent = strings.ReplaceAll(sContent, "{{host}}", host)
-		_, _ = w.Write([]byte(sContent))
-		return
+		body = []byte(sContent)
+	} else {
+		body = []byte(s.dynamicPAC(host, port))
 	}
 
-	_, _ = w.Write([]byte(s.dynamicPAC(host, port)))
+	s.pacMu.Lock()
+	if s.pacVersion == ver {
+		s.pacCached = true
+		s.pacCachedVer = ver
+		s.pacCachedHost = host
+		s.pacCachedPort = port
+		s.pacCachedBody = body
+	}
+	s.pacMu.Unlock()
+	return body
 }
 
 func readCustomPACOverride() ([]byte, bool) {
@@ -715,11 +745,6 @@ func readCustomPACOverride() ([]byte, bool) {
 func (s *ProxyServer) dynamicPAC(host string, port int) string {
 	s.pacMu.Lock()
 	ver := s.pacVersion
-	if s.pacCached && s.pacCachedVer == ver && s.pacCachedHost == host && s.pacCachedPort == port {
-		out := s.pacCachedBody
-		s.pacMu.Unlock()
-		return out
-	}
 	haveDomains := s.pacDomainsLoaded && s.pacDomainsVer == ver
 	var suffixes, exacts []string
 	if haveDomains {
@@ -731,23 +756,16 @@ func (s *ProxyServer) dynamicPAC(host string, port int) string {
 		if r := s.Rules(); r != nil {
 			suffixes, exacts = r.ExportDomains()
 		}
+		s.pacMu.Lock()
+		if s.pacVersion == ver {
+			s.pacDomainsLoaded = true
+			s.pacDomainsVer = ver
+			s.pacSuffixes = suffixes
+			s.pacExacts = exacts
+		}
+		s.pacMu.Unlock()
 	}
-	body := rules.FormatPAC(suffixes, exacts, host, port)
-
-	s.pacMu.Lock()
-	if s.pacVersion == ver {
-		s.pacDomainsLoaded = true
-		s.pacDomainsVer = ver
-		s.pacSuffixes = suffixes
-		s.pacExacts = exacts
-		s.pacCached = true
-		s.pacCachedVer = ver
-		s.pacCachedHost = host
-		s.pacCachedPort = port
-		s.pacCachedBody = body
-	}
-	s.pacMu.Unlock()
-	return body
+	return rules.FormatPAC(suffixes, exacts, host, port)
 }
 
 func (s *ProxyServer) handleCertDownload(w http.ResponseWriter, r *http.Request) {
