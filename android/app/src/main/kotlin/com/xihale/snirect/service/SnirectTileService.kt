@@ -105,11 +105,12 @@ class SnirectTileService : TileService() {
                 // Consent has to run in an activity; after grant, MainActivity
                 // continues the start. The tile itself cannot collect the result.
                 collapseToActivity(
-                    Intent(this, MainActivity::class.java).apply {
-                        action = Intent.ACTION_MAIN
-                        addCategory(Intent.CATEGORY_LAUNCHER)
-                        putExtra(MainActivity.EXTRA_START_FROM_TILE, true)
-                    }
+                    VpnStartHandoff.arm(
+                        Intent(this, MainActivity::class.java).apply {
+                            action = Intent.ACTION_MAIN
+                            addCategory(Intent.CATEGORY_LAUNCHER)
+                        }
+                    )
                 )
                 return
             }
