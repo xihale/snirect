@@ -19,11 +19,25 @@ jobs:
     name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      release_version: ${{ steps.validate_tag.outputs.RELEASE_VERSION }}
+      is_prerelease: ${{ steps.validate_tag.outputs.IS_PRERELEASE }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Validate release tag
+        id: validate_tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$(bash scripts/validate_release_tag.sh cli "$GITHUB_REF_NAME")"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" >> "$GITHUB_ENV"
+          printf '%s\n' "$output" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -39,7 +53,33 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y upx-ucl
 
       - name: Build CLI binaries
-        run: make release-cli UPX=${{ inputs.upx && '1' || '0' }}
+        shell: bash
+        env:
+          UPX_FLAG: ${{ inputs.upx && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            if [ -z "${RELEASE_VERSION:-}" ]; then
+              echo "::error::RELEASE_VERSION is not set for tag build" >&2
+              exit 1
+            fi
+            make release-cli UPX="${UPX_FLAG}" VERSION="${GITHUB_REF_NAME}"
+          else
+            make release-cli UPX="${UPX_FLAG}"
+          fi
+
+      - name: Verify CLI binary version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual_output="$(./dist/snirect-linux-amd64 version)"
+          expected_output="snirect ${GITHUB_REF_NAME}"
+          if [ "$actual_output" != "$expected_output" ]; then
+            echo "::error::CLI binary version mismatch: expected '${expected_output}', got '${actual_output}'" >&2
+            exit 1
+          fi
+          echo "Verified CLI binary version: ${actual_output}"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -63,13 +103,10 @@ jobs:
 
   aur-sync:
     name: Sync AUR packages
-    needs: publish
+    needs: [build, publish]
     if: >-
-      startsWith(github.ref, 'refs/tags/v') &&
-      !contains(github.ref, '-') &&
-      !contains(github.ref, 'alpha') &&
-      !contains(github.ref, 'beta') &&
-      !contains(github.ref, 'rc')
+      github.ref_type == 'tag' &&
+      needs.build.outputs.is_prerelease == 'false'
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334

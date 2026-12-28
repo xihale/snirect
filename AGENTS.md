@@ -48,6 +48,9 @@ make lint-workflows
 # Lint repository shell scripts (scripts/*.sh and .github/actions/**/*.sh) with shellcheck
 make lint-scripts
 
+# Run release tag validator unit tests
+bash scripts/test_validate_release_tag.sh
+
 # Verify ./ios/core has zero gVisor dependencies (required for the 24 MiB iOS memory cap)
 make check-ios-deps
 
@@ -131,7 +134,10 @@ pre-commit run --all-files
   - `ios-unit-tests` (`macos-15`): Go setup with module caching, `make test-ios-go` (Go race tests across `./ios/core` and its repository dependencies), SHA-256-verified SwiftLint (`0.65.1`) running `make lint-ios` in strict mode, and `make test-ios` (builds the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework` and runs `xcodebuild test -scheme SnirectApp-Package` for `SnirectCoreTests` and `SnirectTests`).
 - **`.github/workflows/release-android.yml`** runs on `android-v*` tags and `workflow_dispatch`:
   - Validates Android signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) at the start of the `build` job before SDK/NDK/Gradle setup: `android-v*` tag releases require all four secrets (with valid base64 keystore), partial secret configurations fail on all triggers, and `workflow_dispatch` runs with all four secrets omitted run as unsigned dry-runs (`-unsigned.apk` filenames, skipping `apksigner verify` and `publish`).
+  - On tag runs, validates `GITHUB_REF_NAME` immediately after checkout via `scripts/validate_release_tag.sh android` (emitting `RELEASE_VERSION` and `IS_PRERELEASE`), pins `VERSION_NAME="${RELEASE_VERSION}"` into `make app` (`-PversionName`), and verifies staged APKs with `aapt2 dump badging` so `versionName` matches `RELEASE_VERSION`.
   - Runs Go unit tests (`make test`), invokes `.github/actions/setup-android-sdk` (JDK 17, Gradle caching, SDK licenses, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), and runs `./gradlew spotlessCheck` and `./gradlew lintDebug` before installing the NDK and assembling `arm64` and `x86_64` release APKs (requiring exactly one APK per ABI and rejecting `*-unsigned.apk` when signing is enabled), verifying signed APKs with `apksigner verify` and confirming both ABIs exist in `dist/` before checksums, artifact upload, and publishing via `.github/workflows/reusable-publish-release.yml`.
+- **`.github/workflows/release-cli.yml`** runs on `v*` tags and `workflow_dispatch`:
+  - On tag runs, validates `GITHUB_REF_NAME` immediately after checkout via `scripts/validate_release_tag.sh cli`, pins `VERSION="${GITHUB_REF_NAME}"` into `make release-cli`, verifies `./dist/snirect-linux-amd64 version` matches `snirect ${GITHUB_REF_NAME}` before artifact upload, publishes via `.github/workflows/reusable-publish-release.yml`, and runs `aur-sync` only when `IS_PRERELEASE` is `false`.
 - **`.github/workflows/release-ios.yml`** runs on `ios-v*` tags and `workflow_dispatch`:
   - Runs on `macos-15` with read-only permissions on `build` (`contents: read`): executes `make test-ios-go` (Go race tests across all repository packages linked into `./ios/core`), `make check-ios-deps`, SHA-256-verified SwiftLint (`0.65.1`) via `make lint-ios`, and `make test-ios` before installing `xtool` and packaging the unsigned `arm64` IPA via `./scripts/package_ios_ipa.sh`, then publishes via `.github/workflows/reusable-publish-release.yml`.
 - **Shared workflow building blocks**:

@@ -26,7 +26,12 @@ def getGitVersionCode(project) {
 
 // 动态从 Git Tag 获取版本名。Android 走独立的 android-v* tag 系列 (CLI 用 v*),
 // 展示时剥掉 android- 前缀, versionName 仍是 v0.4.0 样式。
+// 支持通过 -PversionName=<ver> 显式覆盖 (release workflow 钉住 tag 版本)。
 def getGitVersionName(project) {
+    def override = project.findProperty('versionName')?.toString()?.trim()
+    if (override) {
+        return override
+    }
     try {
         def out = project.providers.exec {
             workingDir project.rootProject.projectDir.parentFile
