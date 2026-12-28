@@ -7,9 +7,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -284,5 +287,55 @@ func TestRuleSyncClient_SyncToFileSkipsWriteWhenUnchanged(t *testing.T) {
 	}
 	if string(gotBytes) != validBody {
 		t.Fatalf("cache file content mutated: got %q, want %q", string(gotBytes), validBody)
+	}
+}
+
+func TestRuleSyncClient_CustomDialerUsedForTLS(t *testing.T) {
+	const validBody = `[[["example.com"], "", "1.2.3.4"]]`
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(validBody))
+	}))
+	defer srv.Close()
+
+	var dialCalls atomic.Int32
+	customDialer := &net.Dialer{
+		Timeout: 5 * time.Second,
+		Control: func(network, address string, _ syscall.RawConn) error {
+			dialCalls.Add(1)
+			return nil
+		},
+	}
+
+	c := NewRuleSyncClient(loopbackRules(), customDialer)
+	tr, ok := c.HTTP.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", c.HTTP.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("RuleSyncClient transport with custom dialer must set Proxy = nil")
+	}
+	if tr.ForceAttemptHTTP2 {
+		t.Fatal("RuleSyncClient transport with custom dialer must set ForceAttemptHTTP2 = false")
+	}
+	if !tr.DisableKeepAlives {
+		t.Fatal("RuleSyncClient transport with custom dialer must set DisableKeepAlives = true")
+	}
+	if tr.DialContext == nil {
+		t.Fatal("RuleSyncClient transport with custom dialer must set DialContext to fail closed")
+	}
+
+	payload, ov, src, err := c.Fetch(context.Background(), []string{srv.URL + "/rules.json"})
+	if err != nil {
+		t.Fatalf("Fetch() with custom dialer error = %v", err)
+	}
+	if string(payload) != validBody {
+		t.Fatalf("payload = %q, want %q", string(payload), validBody)
+	}
+	if len(ov.Hosts) != 1 || src != srv.URL+"/rules.json" {
+		t.Fatalf("unexpected Fetch result: hosts=%d src=%q", len(ov.Hosts), src)
+	}
+	if got := dialCalls.Load(); got != 1 {
+		t.Fatalf("custom dialer Control invoked %d times, want 1", got)
 	}
 }
