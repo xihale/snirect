@@ -43,6 +43,11 @@ type dnsCacheKey struct {
 	qType uint16
 }
 
+type sampledCacheEntry interface {
+	expiresAtTime() time.Time
+	lastAccessedNano() int64
+}
+
 type cacheEntry struct {
 	ip           string
 	negative     bool
@@ -51,11 +56,71 @@ type cacheEntry struct {
 	lastAccessed atomic.Int64 // UnixNano, updated lock-free under RLock
 }
 
+func (e *cacheEntry) expiresAtTime() time.Time { return e.expiresAt }
+func (e *cacheEntry) lastAccessedNano() int64  { return e.lastAccessed.Load() }
+
 type msgCacheEntry struct {
 	msg          *dns.Msg
 	cachedAt     time.Time
 	expiresAt    time.Time
 	lastAccessed atomic.Int64 // UnixNano, updated lock-free under RLock
+}
+
+func (e *msgCacheEntry) expiresAtTime() time.Time { return e.expiresAt }
+func (e *msgCacheEntry) lastAccessedNano() int64  { return e.lastAccessed.Load() }
+
+type trackedSingleflight struct {
+	group  singleflight.Group
+	mu     sync.Mutex
+	active map[string]int
+}
+
+func (t *trackedSingleflight) track(key string) {
+	t.mu.Lock()
+	if t.active == nil {
+		t.active = make(map[string]int)
+	}
+	t.active[key]++
+	t.mu.Unlock()
+}
+
+func (t *trackedSingleflight) untrack(key string) {
+	t.mu.Lock()
+	if n := t.active[key]; n <= 1 {
+		delete(t.active, key)
+	} else {
+		t.active[key] = n - 1
+	}
+	t.mu.Unlock()
+}
+
+func (t *trackedSingleflight) doChan(key string, fn func() (any, error)) <-chan singleflight.Result {
+	return t.group.DoChan(key, func() (any, error) {
+		t.track(key)
+		defer t.untrack(key)
+		return fn()
+	})
+}
+
+func (t *trackedSingleflight) forget(key string) {
+	t.group.Forget(key)
+}
+
+func (t *trackedSingleflight) forgetAll() {
+	t.mu.Lock()
+	if len(t.active) == 0 {
+		t.mu.Unlock()
+		return
+	}
+	keys := make([]string, 0, len(t.active))
+	for k := range t.active {
+		keys = append(keys, k)
+	}
+	t.mu.Unlock()
+
+	for _, k := range keys {
+		t.group.Forget(k)
+	}
 }
 
 type ipRecord struct {
@@ -122,11 +187,8 @@ type Resolver struct {
 	cacheMu    sync.RWMutex
 	cacheEpoch atomic.Uint64
 
-	lookupSF       singleflight.Group
-	systemSF       singleflight.Group
-	sfMu           sync.Mutex
-	activeLookupSF map[string]int
-	activeSystemSF map[string]int
+	lookupSF trackedSingleflight
+	systemSF trackedSingleflight
 
 	staticECSOnce sync.Once
 	staticECSNet  *net.IPNet
@@ -395,10 +457,7 @@ func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (stri
 		return "", err
 	}
 
-	ch := r.systemSF.DoChan(target, func() (any, error) {
-		r.trackSystemSF(target)
-		defer r.untrackSystemSF(target)
-
+	ch := r.systemSF.doChan(target, func() (any, error) {
 		epoch := r.cacheEpoch.Load()
 		if ip, neg, ok := r.getCacheEntry(target, 0); ok {
 			if neg {
@@ -728,10 +787,7 @@ func (r *Resolver) ExchangeCached(ctx context.Context, req *dns.Msg) (*dns.Msg, 
 	}
 
 	sfKey := sfMsgLookupKey(target, qType)
-	ch := r.lookupSF.DoChan(sfKey, func() (any, error) {
-		r.trackLookupSF(sfKey)
-		defer r.untrackLookupSF(sfKey)
-
+	ch := r.lookupSF.doChan(sfKey, func() (any, error) {
 		epoch := r.cacheEpoch.Load()
 		if entry, ok := r.getMsgCacheEntry(target, qType); ok {
 			return msgFlightResult{msg: entry.msg, cachedAt: entry.cachedAt}, nil
@@ -888,10 +944,7 @@ func (r *Resolver) lookupTypeEntry(ctx context.Context, target string, qType uin
 	}
 
 	sfKey := sfLookupKey(target, qType)
-	ch := r.lookupSF.DoChan(sfKey, func() (any, error) {
-		r.trackLookupSF(sfKey)
-		defer r.untrackLookupSF(sfKey)
-
+	ch := r.lookupSF.doChan(sfKey, func() (any, error) {
 		epoch := r.cacheEpoch.Load()
 		if ip, ttl, neg, rcode, ok := r.getCacheEntryWithTTL(target, qType); ok {
 			return lookupResult{ip: ip, ttl: ttl, negative: neg, rcode: rcode}, nil
@@ -1130,49 +1183,10 @@ func (r *Resolver) putMsgCacheEntry(key dnsCacheKey, msg *dns.Msg, now time.Time
 
 	limit := r.cacheLimit()
 	if _, exists := r.msgCache[key]; !exists && len(r.msgCache) >= limit {
-		r.evictMsgSampledLocked(now, limit)
+		evictSampledLocked(r.msgCache, now, limit)
 	}
 
 	r.msgCache[key] = entry
-}
-
-// evictMsgSampledLocked performs bounded O(1) sampled LRU eviction on msgCache under cacheMu.Lock.
-func (r *Resolver) evictMsgSampledLocked(now time.Time, limit int) {
-	const sampleLimit = 32
-	const maxIter = 64
-
-	var oldestKey dnsCacheKey
-	var oldestTime int64
-	hasOldest := false
-	sampled := 0
-	iters := 0
-
-	for k, v := range r.msgCache {
-		iters++
-		if !now.Before(v.expiresAt) {
-			delete(r.msgCache, k)
-			if len(r.msgCache) < limit {
-				return
-			}
-			if iters >= maxIter {
-				break
-			}
-			continue
-		}
-		t := v.lastAccessed.Load()
-		if !hasOldest || t < oldestTime {
-			oldestKey = k
-			oldestTime = t
-			hasOldest = true
-		}
-		sampled++
-		if sampled >= sampleLimit || iters >= maxIter {
-			break
-		}
-	}
-	if hasOldest {
-		delete(r.msgCache, oldestKey)
-	}
 }
 
 func (r *Resolver) putCacheEntry(key dnsCacheKey, ip string, negative bool, rcode int, ttl time.Duration) {
@@ -1195,14 +1209,14 @@ func (r *Resolver) putCacheEntry(key dnsCacheKey, ip string, negative bool, rcod
 	limit := r.cacheLimit()
 
 	if _, exists := r.cache[key]; !exists && len(r.cache) >= limit {
-		r.evictSampledLocked(now, limit)
+		evictSampledLocked(r.cache, now, limit)
 	}
 
 	r.cache[key] = entry
 }
 
 // evictSampledLocked performs bounded O(1) sampled LRU eviction under cacheMu.Lock.
-func (r *Resolver) evictSampledLocked(now time.Time, limit int) {
+func evictSampledLocked[V sampledCacheEntry](m map[dnsCacheKey]V, now time.Time, limit int) {
 	const sampleLimit = 32
 	const maxIter = 64
 
@@ -1212,11 +1226,11 @@ func (r *Resolver) evictSampledLocked(now time.Time, limit int) {
 	sampled := 0
 	iters := 0
 
-	for k, v := range r.cache {
+	for k, v := range m {
 		iters++
-		if !now.Before(v.expiresAt) {
-			delete(r.cache, k)
-			if len(r.cache) < limit {
+		if !now.Before(v.expiresAtTime()) {
+			delete(m, k)
+			if len(m) < limit {
 				return
 			}
 			if iters >= maxIter {
@@ -1224,7 +1238,7 @@ func (r *Resolver) evictSampledLocked(now time.Time, limit int) {
 			}
 			continue
 		}
-		t := v.lastAccessed.Load()
+		t := v.lastAccessedNano()
 		if !hasOldest || t < oldestTime {
 			oldestKey = k
 			oldestTime = t
@@ -1236,46 +1250,8 @@ func (r *Resolver) evictSampledLocked(now time.Time, limit int) {
 		}
 	}
 	if hasOldest {
-		delete(r.cache, oldestKey)
+		delete(m, oldestKey)
 	}
-}
-
-func (r *Resolver) trackLookupSF(key string) {
-	r.sfMu.Lock()
-	if r.activeLookupSF == nil {
-		r.activeLookupSF = make(map[string]int)
-	}
-	r.activeLookupSF[key]++
-	r.sfMu.Unlock()
-}
-
-func (r *Resolver) untrackLookupSF(key string) {
-	r.sfMu.Lock()
-	if n := r.activeLookupSF[key]; n <= 1 {
-		delete(r.activeLookupSF, key)
-	} else {
-		r.activeLookupSF[key] = n - 1
-	}
-	r.sfMu.Unlock()
-}
-
-func (r *Resolver) trackSystemSF(key string) {
-	r.sfMu.Lock()
-	if r.activeSystemSF == nil {
-		r.activeSystemSF = make(map[string]int)
-	}
-	r.activeSystemSF[key]++
-	r.sfMu.Unlock()
-}
-
-func (r *Resolver) untrackSystemSF(key string) {
-	r.sfMu.Lock()
-	if n := r.activeSystemSF[key]; n <= 1 {
-		delete(r.activeSystemSF, key)
-	} else {
-		r.activeSystemSF[key] = n - 1
-	}
-	r.sfMu.Unlock()
 }
 
 func (r *Resolver) Invalidate(host string) {
@@ -1285,9 +1261,9 @@ func (r *Resolver) Invalidate(host string) {
 	delete(r.cache, dnsCacheKey{host: host, qType: 0}) // System DNS cache
 	r.cacheMu.Unlock()
 
-	r.lookupSF.Forget(sfLookupKey(host, dns.TypeA))
-	r.lookupSF.Forget(sfLookupKey(host, dns.TypeAAAA))
-	r.systemSF.Forget(host)
+	r.lookupSF.forget(sfLookupKey(host, dns.TypeA))
+	r.lookupSF.forget(sfLookupKey(host, dns.TypeAAAA))
+	r.systemSF.forget(host)
 
 	logger.DNS().Debug("dns cache invalidated", "host", host)
 }
@@ -1300,23 +1276,8 @@ func (r *Resolver) flushDNSCache() {
 	clear(r.msgCache)
 	r.cacheMu.Unlock()
 
-	r.sfMu.Lock()
-	lookupKeys := make([]string, 0, len(r.activeLookupSF))
-	for k := range r.activeLookupSF {
-		lookupKeys = append(lookupKeys, k)
-	}
-	systemKeys := make([]string, 0, len(r.activeSystemSF))
-	for k := range r.activeSystemSF {
-		systemKeys = append(systemKeys, k)
-	}
-	r.sfMu.Unlock()
-
-	for _, k := range lookupKeys {
-		r.lookupSF.Forget(k)
-	}
-	for _, k := range systemKeys {
-		r.systemSF.Forget(k)
-	}
+	r.lookupSF.forgetAll()
+	r.systemSF.forgetAll()
 
 	if f, ok := r.backend.(cacheFlusher); ok {
 		f.FlushCache()

@@ -631,9 +631,7 @@ final class VPNManager: ObservableObject {
 
         if isConnected {
             let command = "reloadRules:\(reloadPayload)"
-            if let data = await sendTunnelCommand(command),
-               let response = try? JSONDecoder().decode(TunnelRuleIPCResponse.self, from: data)
-            {
+            if let response = await sendRuleIPCCommand(command) {
                 if response.ok && !response.requiresReconnect {
                     syncAppliedRuleFields()
                     if let appliedSettings {
@@ -644,18 +642,11 @@ final class VPNManager: ObservableObject {
                     liveReloadNotice = nil
                     return .appliedLive(matchDomainsCount: response.matchDomainsCount)
                 }
-                let detail = response.error?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let message = (detail?.isEmpty == false)
-                    ? detail!
-                    : L10n.string("rules.notice.reconnectRequired")
-                hasPendingConfigChanges = true
-                liveReloadNotice = message
+                let message = recordReconnectRequiredNotice(detail: response.error)
                 return .savedNeedsReconnect(message)
             }
 
-            let fallbackMessage = L10n.string("rules.notice.tunnelUnavailable")
-            hasPendingConfigChanges = true
-            liveReloadNotice = fallbackMessage
+            let fallbackMessage = recordReconnectRequiredNotice(fallbackKey: "rules.notice.tunnelUnavailable")
             return .savedNeedsReconnect(fallbackMessage)
         }
 
@@ -697,9 +688,7 @@ final class VPNManager: ObservableObject {
 
         if isConnected {
             let command = urlsJSON.isEmpty ? "syncRules" : "syncRules:\(urlsJSON)"
-            if let data = await sendTunnelCommand(command),
-               let response = try? JSONDecoder().decode(TunnelRuleIPCResponse.self, from: data)
-            {
+            if let response = await sendRuleIPCCommand(command) {
                 if response.ok || response.requiresReconnect {
                     let metadata = RuleSyncMetadata(
                         lastSyncedAt: Date(),
@@ -711,12 +700,7 @@ final class VPNManager: ObservableObject {
                     ruleSyncMetadata = metadata
 
                     if response.requiresReconnect {
-                        let detail = response.error?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let message = (detail?.isEmpty == false)
-                            ? detail!
-                            : L10n.string("rules.notice.reconnectRequired")
-                        hasPendingConfigChanges = true
-                        liveReloadNotice = message
+                        let message = recordReconnectRequiredNotice(detail: response.error)
                         return .syncedNeedsReconnect(metadata, detail: message)
                     }
                     liveReloadNotice = nil
@@ -727,27 +711,69 @@ final class VPNManager: ObservableObject {
             }
 
             // Fallback to local sync when tunnel IPC is unavailable.
-            let localHandler = localSyncRulesHandler
-            let localResult = await Task.detached(priority: .userInitiated) {
-                localHandler(urls)
-            }.value
-            guard localResult.ok else {
-                return .failed(localResult.error ?? L10n.string("rules.error.syncFailed"))
-            }
-            let metadata = RuleSyncMetadata(
-                lastSyncedAt: Date(),
-                sourceURL: localResult.sourceURL,
-                hostsCount: localResult.hostsCount,
-                alterCount: localResult.alterCount
-            )
-            metadata.save(to: settingsDefaults)
-            ruleSyncMetadata = metadata
-            let notice = L10n.string("rules.notice.tunnelUnavailable")
-            hasPendingConfigChanges = true
-            liveReloadNotice = notice
-            return .syncedNeedsReconnect(metadata, detail: notice)
+            return await syncUpstreamRulesLocally(urls: urls, requiresReconnectNotice: true)
         }
 
+        return await syncUpstreamRulesLocally(urls: urls, requiresReconnectNotice: false)
+    }
+
+    /// Removes the cached upstream ruleset and reloads layered rules (live when connected,
+    /// locally when disconnected).
+    @discardableResult
+    func resetUpstreamRules() async -> RuleOperationOutcome {
+        guard !isRuleOperationInProgress else {
+            return .failed(L10n.string("rules.error.busy"))
+        }
+        isRuleOperationInProgress = true
+        defer { isRuleOperationInProgress = false }
+
+        if isConnected {
+            if let response = await sendRuleIPCCommand("resetUpstreamRules") {
+                if response.ok && !response.requiresReconnect {
+                    RuleSyncMetadata.clear(in: settingsDefaults)
+                    ruleSyncMetadata = nil
+                    liveReloadNotice = nil
+                    return .appliedLive(matchDomainsCount: response.matchDomainsCount)
+                }
+                if response.requiresReconnect {
+                    RuleSyncMetadata.clear(in: settingsDefaults)
+                    ruleSyncMetadata = nil
+                    let message = recordReconnectRequiredNotice(detail: response.error)
+                    return .savedNeedsReconnect(message)
+                }
+                return .failed(response.error ?? L10n.string("rules.error.resetFailed"))
+            }
+
+            return await resetUpstreamRulesLocally(requiresReconnectNotice: true)
+        }
+
+        return await resetUpstreamRulesLocally(requiresReconnectNotice: false)
+    }
+
+    private func sendRuleIPCCommand(_ command: String) async -> TunnelRuleIPCResponse? {
+        guard let data = await sendTunnelCommand(command) else { return nil }
+        return try? JSONDecoder().decode(TunnelRuleIPCResponse.self, from: data)
+    }
+
+    private func recordReconnectRequiredNotice(
+        detail: String? = nil,
+        fallbackKey: String = "rules.notice.reconnectRequired"
+    ) -> String {
+        let message: String
+        if let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            message = trimmed
+        } else {
+            message = L10n.string(fallbackKey)
+        }
+        hasPendingConfigChanges = true
+        liveReloadNotice = message
+        return message
+    }
+
+    private func syncUpstreamRulesLocally(
+        urls: [String],
+        requiresReconnectNotice: Bool
+    ) async -> RuleSyncOutcome {
         let localHandler = localSyncRulesHandler
         let localResult = await Task.detached(priority: .userInitiated) {
             localHandler(urls)
@@ -763,59 +789,17 @@ final class VPNManager: ObservableObject {
         )
         metadata.save(to: settingsDefaults)
         ruleSyncMetadata = metadata
+        if requiresReconnectNotice {
+            let notice = recordReconnectRequiredNotice(fallbackKey: "rules.notice.tunnelUnavailable")
+            return .syncedNeedsReconnect(metadata, detail: notice)
+        }
         liveReloadNotice = nil
         return .syncedOffline(metadata, changed: localResult.changed)
     }
 
-    /// Removes the cached upstream ruleset and reloads layered rules (live when connected,
-    /// locally when disconnected).
-    @discardableResult
-    func resetUpstreamRules() async -> RuleOperationOutcome {
-        guard !isRuleOperationInProgress else {
-            return .failed(L10n.string("rules.error.busy"))
-        }
-        isRuleOperationInProgress = true
-        defer { isRuleOperationInProgress = false }
-
-        if isConnected {
-            if let data = await sendTunnelCommand("resetUpstreamRules"),
-               let response = try? JSONDecoder().decode(TunnelRuleIPCResponse.self, from: data)
-            {
-                if response.ok && !response.requiresReconnect {
-                    RuleSyncMetadata.clear(in: settingsDefaults)
-                    ruleSyncMetadata = nil
-                    liveReloadNotice = nil
-                    return .appliedLive(matchDomainsCount: response.matchDomainsCount)
-                }
-                if response.requiresReconnect {
-                    RuleSyncMetadata.clear(in: settingsDefaults)
-                    ruleSyncMetadata = nil
-                    let detail = response.error?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let message = (detail?.isEmpty == false)
-                        ? detail!
-                        : L10n.string("rules.notice.reconnectRequired")
-                    hasPendingConfigChanges = true
-                    liveReloadNotice = message
-                    return .savedNeedsReconnect(message)
-                }
-                return .failed(response.error ?? L10n.string("rules.error.resetFailed"))
-            }
-
-            let localHandler = localResetUpstreamRulesHandler
-            let localResult = await Task.detached(priority: .userInitiated) {
-                localHandler()
-            }.value
-            guard localResult.ok else {
-                return .failed(localResult.error ?? L10n.string("rules.error.resetFailed"))
-            }
-            RuleSyncMetadata.clear(in: settingsDefaults)
-            ruleSyncMetadata = nil
-            let notice = L10n.string("rules.notice.tunnelUnavailable")
-            hasPendingConfigChanges = true
-            liveReloadNotice = notice
-            return .savedNeedsReconnect(notice)
-        }
-
+    private func resetUpstreamRulesLocally(
+        requiresReconnectNotice: Bool
+    ) async -> RuleOperationOutcome {
         let localHandler = localResetUpstreamRulesHandler
         let localResult = await Task.detached(priority: .userInitiated) {
             localHandler()
@@ -825,6 +809,10 @@ final class VPNManager: ObservableObject {
         }
         RuleSyncMetadata.clear(in: settingsDefaults)
         ruleSyncMetadata = nil
+        if requiresReconnectNotice {
+            let notice = recordReconnectRequiredNotice(fallbackKey: "rules.notice.tunnelUnavailable")
+            return .savedNeedsReconnect(notice)
+        }
         liveReloadNotice = nil
         return .savedOffline
     }

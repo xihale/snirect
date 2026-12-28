@@ -3,15 +3,26 @@ import SnirectCore
 
 @MainActor
 final class AppLanguageManager: ObservableObject {
+    typealias ControlReloader = () -> Void
+
+    private let defaults: UserDefaults?
+    private let controlReloader: ControlReloader
+
     @Published var language: AppLanguage {
         didSet {
             guard language != oldValue else { return }
-            AppLanguagePreference.save(language)
+            AppLanguagePreference.save(language, to: defaults)
+            controlReloader()
         }
     }
 
-    init() {
-        self.language = AppLanguagePreference.load()
+    init(
+        defaults: UserDefaults? = nil,
+        controlReloader: @escaping ControlReloader = { TunnelControlReloader.reloadTunnelControl() }
+    ) {
+        self.defaults = defaults
+        self.controlReloader = controlReloader
+        self.language = AppLanguagePreference.load(from: defaults)
     }
 
     var locale: Locale {

@@ -6,7 +6,7 @@
 - **macOS**：`~/Library/Application Support/snirect/`
 - **Windows**：`%APPDATA%\snirect\`
 
-`[rules]` 及关联规则文件 / `pac.custom` 修改后会自动热重载，无需重启；其余配置（如服务器地址/端口、DNS、日志、超时、限流、证书校验、系统代理等）修改后需重启进程或服务生效。未填写或被注释的字段使用编译期默认值，可通过 `snirect config show` 查看当前生效配置，或 `snirect config reset` 恢复默认。
+规则相关配置（`config.toml` 中的 `[rules]` 字段、上游规则缓存文件、本地自定义规则文件及 `pac.custom` 自定义 PAC 文件）在进程运行时会被自动监听并经防抖后原子热重载，无需重启，也可通过 `snirect service reload`（发送 `SIGHUP`）手动触发规则重载；其余配置（如监听地址/端口、上游代理、DNS、日志、超时、连接限制、证书校验、系统代理等）修改后仍需重启进程或服务生效。未填写或被注释的字段使用编译期默认值，可通过 `snirect config show` 查看当前生效配置，或 `snirect config reset` 恢复默认。
 
 ## `config.toml`
 
