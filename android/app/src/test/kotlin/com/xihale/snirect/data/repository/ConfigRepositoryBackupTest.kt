@@ -231,4 +231,57 @@ class ConfigRepositoryBackupTest {
         assertEquals(listOf("*.pinned.test", "excluded.example.com"), repository.excludeDomains.first())
         assertEquals(listOf("https://mirror.example.com/rules.json"), repository.ruleUpdateUrls.first())
     }
+
+    @Test
+    fun previewBackupJson_exposesRunModeProxyAndRuleCounts() = runTest {
+        repository.setRunMode(ConfigRepository.MODE_PROXY)
+        repository.setProxyHost("127.0.0.1")
+        repository.setProxyPort(7890)
+        repository.setCustomRulesJson(
+            """{"alter_hostname":{"*.example.com":"front.example.com"}}"""
+        )
+        repository.setExcludeDomains(listOf("a.example.com", "b.example.com"))
+        repository.setRuleUpdateUrls(listOf("https://mirror.example.com/rules.json"))
+
+        val preview = repository.previewBackupJson(repository.exportBackupJson())
+        assertEquals(ConfigRepository.MODE_PROXY, preview.runMode)
+        assertEquals("127.0.0.1", preview.proxyHost)
+        assertEquals(7890, preview.proxyPort)
+        assertEquals(1, preview.customRuleCount)
+        assertEquals(2, preview.excludeDomainCount)
+        assertEquals(1, preview.ruleUpdateUrlCount)
+    }
+
+    @Test
+    fun importBackupJson_throwsTypedErrorsForEmptyOrUnavailableSections() = runTest {
+        val generalOnlyBackup = """
+            {
+              "schema_version": 1,
+              "platform": "ios",
+              "shared": {
+                "nameservers": ["tls://1.1.1.1"]
+              }
+            }
+        """.trimIndent()
+
+        try {
+            repository.importBackupJson(
+                generalOnlyBackup,
+                BackupImportOptions(importGeneralSettings = false, importAppFilterLists = false)
+            )
+            fail("Expected BackupValidationException for no sections selected")
+        } catch (e: BackupValidationException) {
+            assertEquals(BackupValidationError.NoSectionsSelected, e.error)
+        }
+
+        try {
+            repository.importBackupJson(
+                generalOnlyBackup,
+                BackupImportOptions(importGeneralSettings = false, importAppFilterLists = true)
+            )
+            fail("Expected BackupValidationException for unavailable selected sections")
+        } catch (e: BackupValidationException) {
+            assertEquals(BackupValidationError.SelectedSectionsUnavailable, e.error)
+        }
+    }
 }

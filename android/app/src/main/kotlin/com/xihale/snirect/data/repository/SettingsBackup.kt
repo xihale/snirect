@@ -32,7 +32,11 @@ data class BackupPreview(
     val whitelistPackageCount: Int,
     val autoExcludedPackageCount: Int,
     val customRuleCount: Int = 0,
-    val excludeDomainCount: Int = 0
+    val excludeDomainCount: Int = 0,
+    val runMode: String? = null,
+    val proxyHost: String? = null,
+    val proxyPort: Int? = null,
+    val ruleUpdateUrlCount: Int = 0
 )
 
 /**
@@ -46,9 +50,47 @@ data class BackupImportResult(
 )
 
 /**
+ * Typed, UI-agnostic validation failure reasons for backup parsing and import.
+ * Mapped to localized user-facing messages in the Android UI layer.
+ */
+sealed interface BackupValidationError {
+    data object FileTooLarge : BackupValidationError
+    data object EmptyFile : BackupValidationError
+    data object InvalidJson : BackupValidationError
+    data object MissingSchemaVersion : BackupValidationError
+    data class UnsupportedSchemaVersion(val version: Int, val maxSupported: Int) : BackupValidationError
+    data class InvalidSchemaVersion(val version: Int) : BackupValidationError
+    data object NoRecognizedSettings : BackupValidationError
+    data object NoSectionsSelected : BackupValidationError
+    data object SelectedSectionsUnavailable : BackupValidationError
+    data class InvalidMtu(val min: Int, val max: Int) : BackupValidationError
+    data object InvalidIpv6Mode : BackupValidationError
+    data object InvalidLanguage : BackupValidationError
+    data object InvalidUpdateCheckInterval : BackupValidationError
+    data object InvalidFilterMode : BackupValidationError
+    data object InvalidRunMode : BackupValidationError
+    data object InvalidProxyHost : BackupValidationError
+    data class InvalidProxyPort(val min: Int, val max: Int) : BackupValidationError
+    data object EmptyUpstreamDnsEntry : BackupValidationError
+    data object InvalidUpstreamDns : BackupValidationError
+    data object DuplicateUpstreamDns : BackupValidationError
+    data object InvalidBootstrapDns : BackupValidationError
+    data object InvalidLogLevel : BackupValidationError
+    data object InvalidCheckHostname : BackupValidationError
+    data object InvalidPackageName : BackupValidationError
+    data object InvalidCustomRules : BackupValidationError
+    data object InvalidExcludeDomain : BackupValidationError
+    data object InvalidRuleUpdateUrl : BackupValidationError
+}
+
+/**
  * Typed validation error thrown before any preference is modified.
  */
-class BackupValidationException(message: String, cause: Throwable? = null) : Exception(message, cause)
+class BackupValidationException(
+    val error: BackupValidationError,
+    message: String = error.toString(),
+    cause: Throwable? = null
+) : Exception(message, cause)
 
 @Serializable
 internal data class SettingsBackupDocument(
@@ -168,7 +210,11 @@ internal data class ValidatedAndroidBackup(
             whitelistPackageCount = appFilters.whitelistPackages?.size ?: 0,
             autoExcludedPackageCount = appFilters.autoExcludedPackages?.size ?: 0,
             customRuleCount = customRuleCount,
-            excludeDomainCount = general.excludeDomains?.size ?: 0
+            excludeDomainCount = general.excludeDomains?.size ?: 0,
+            runMode = general.runMode,
+            proxyHost = general.proxyHost,
+            proxyPort = general.proxyPort,
+            ruleUpdateUrlCount = general.ruleUpdateUrls?.size ?: 0
         )
     }
 }
@@ -277,30 +323,53 @@ object SettingsBackupCodec {
         val byteSize = jsonText.toByteArray(Charsets.UTF_8).size
         if (byteSize > MAX_BACKUP_BYTES) {
             throw BackupValidationException(
-                "Backup file exceeds the 1 MiB size limit ($byteSize bytes)."
+                error = BackupValidationError.FileTooLarge,
+                message = "Backup file exceeds the 1 MiB size limit ($byteSize bytes)."
             )
         }
         if (jsonText.isBlank()) {
-            throw BackupValidationException("Backup file is empty.")
+            throw BackupValidationException(
+                error = BackupValidationError.EmptyFile,
+                message = "Backup file is empty."
+            )
         }
 
         val doc = try {
             json.decodeFromString<SettingsBackupDocument>(jsonText)
         } catch (e: SerializationException) {
-            throw BackupValidationException("Invalid JSON backup format: ${e.message ?: "malformed JSON"}", e)
+            throw BackupValidationException(
+                error = BackupValidationError.InvalidJson,
+                message = "Invalid JSON backup format: ${e.message ?: "malformed JSON"}",
+                cause = e
+            )
         } catch (e: IllegalArgumentException) {
-            throw BackupValidationException("Invalid JSON backup format: ${e.message ?: "malformed JSON"}", e)
+            throw BackupValidationException(
+                error = BackupValidationError.InvalidJson,
+                message = "Invalid JSON backup format: ${e.message ?: "malformed JSON"}",
+                cause = e
+            )
         }
 
         val schemaVersion = doc.schemaVersion
-            ?: throw BackupValidationException("Missing required field 'schema_version'.")
+            ?: throw BackupValidationException(
+                error = BackupValidationError.MissingSchemaVersion,
+                message = "Missing required field 'schema_version'."
+            )
         if (schemaVersion > CURRENT_SCHEMA_VERSION) {
             throw BackupValidationException(
-                "Unsupported backup schema_version $schemaVersion (maximum supported is $CURRENT_SCHEMA_VERSION)."
+                error = BackupValidationError.UnsupportedSchemaVersion(
+                    version = schemaVersion,
+                    maxSupported = CURRENT_SCHEMA_VERSION
+                ),
+                message = "Unsupported backup schema_version $schemaVersion " +
+                    "(maximum supported is $CURRENT_SCHEMA_VERSION)."
             )
         }
         if (schemaVersion < 1) {
-            throw BackupValidationException("Invalid backup schema_version: $schemaVersion.")
+            throw BackupValidationException(
+                error = BackupValidationError.InvalidSchemaVersion(version = schemaVersion),
+                message = "Invalid backup schema_version: $schemaVersion."
+            )
         }
 
         val shared = doc.shared
@@ -317,7 +386,12 @@ object SettingsBackupCodec {
 
                 SettingsValidator.MtuValidationResult.OutOfRange ->
                     throw BackupValidationException(
-                        "Invalid MTU '$mtu': must be between ${SettingsValidator.MIN_MTU} and ${SettingsValidator.MAX_MTU}."
+                        error = BackupValidationError.InvalidMtu(
+                            min = SettingsValidator.MIN_MTU,
+                            max = SettingsValidator.MAX_MTU
+                        ),
+                        message = "Invalid MTU '$mtu': must be between " +
+                            "${SettingsValidator.MIN_MTU} and ${SettingsValidator.MAX_MTU}."
                     )
             }
         }
@@ -325,7 +399,10 @@ object SettingsBackupCodec {
         val validatedIpv6Mode = when {
             android?.ipv6Mode != null -> {
                 if (android.ipv6Mode !in VALID_IPV6_MODES) {
-                    throw BackupValidationException("Invalid ipv6_mode '${android.ipv6Mode}'.")
+                    throw BackupValidationException(
+                        error = BackupValidationError.InvalidIpv6Mode,
+                        message = "Invalid ipv6_mode '${android.ipv6Mode}'."
+                    )
                 }
                 android.ipv6Mode
             }
@@ -339,21 +416,30 @@ object SettingsBackupCodec {
 
         val validatedLanguage = android?.language?.let { lang ->
             if (lang !in VALID_LANGUAGES) {
-                throw BackupValidationException("Invalid language '$lang'.")
+                throw BackupValidationException(
+                    error = BackupValidationError.InvalidLanguage,
+                    message = "Invalid language '$lang'."
+                )
             }
             lang
         }
 
         val validatedUpdateInterval = android?.updateCheckInterval?.let { interval ->
             if (interval !in VALID_UPDATE_INTERVALS) {
-                throw BackupValidationException("Invalid update_check_interval '$interval'.")
+                throw BackupValidationException(
+                    error = BackupValidationError.InvalidUpdateCheckInterval,
+                    message = "Invalid update_check_interval '$interval'."
+                )
             }
             interval
         }
 
         val validatedFilterMode = android?.filterMode?.let { mode ->
             if (mode !in VALID_FILTER_MODES) {
-                throw BackupValidationException("Invalid filter_mode '$mode'.")
+                throw BackupValidationException(
+                    error = BackupValidationError.InvalidFilterMode,
+                    message = "Invalid filter_mode '$mode'."
+                )
             }
             mode
         }
@@ -377,7 +463,10 @@ object SettingsBackupCodec {
         val validatedRunMode = android?.runMode?.let { mode ->
             val normalized = mode.trim().lowercase()
             if (normalized !in VALID_RUN_MODES) {
-                throw BackupValidationException("Invalid run_mode '$mode': expected vpn or proxy.")
+                throw BackupValidationException(
+                    error = BackupValidationError.InvalidRunMode,
+                    message = "Invalid run_mode '$mode': expected vpn or proxy."
+                )
             }
             normalized
         }
@@ -387,7 +476,10 @@ object SettingsBackupCodec {
                 is SettingsValidator.ProxyHostValidationResult.Valid -> result.normalized
 
                 SettingsValidator.ProxyHostValidationResult.Invalid ->
-                    throw BackupValidationException("Invalid proxy_host '$host'.")
+                    throw BackupValidationException(
+                        error = BackupValidationError.InvalidProxyHost,
+                        message = "Invalid proxy_host '$host'."
+                    )
             }
         }
 
@@ -397,7 +489,12 @@ object SettingsBackupCodec {
 
                 SettingsValidator.ProxyPortValidationResult.OutOfRange ->
                     throw BackupValidationException(
-                        "Invalid proxy_port '$port': must be between ${SettingsValidator.MIN_PROXY_PORT} and ${SettingsValidator.MAX_PROXY_PORT}."
+                        error = BackupValidationError.InvalidProxyPort(
+                            min = SettingsValidator.MIN_PROXY_PORT,
+                            max = SettingsValidator.MAX_PROXY_PORT
+                        ),
+                        message = "Invalid proxy_port '$port': must be between " +
+                            "${SettingsValidator.MIN_PROXY_PORT} and ${SettingsValidator.MAX_PROXY_PORT}."
                     )
             }
         }
@@ -432,7 +529,10 @@ object SettingsBackupCodec {
         )
 
         if (general.isEmpty && appFilters.isEmpty) {
-            throw BackupValidationException("Backup file contains no recognized settings to restore.")
+            throw BackupValidationException(
+                error = BackupValidationError.NoRecognizedSettings,
+                message = "Backup file contains no recognized settings to restore."
+            )
         }
 
         return ValidatedAndroidBackup(
@@ -450,13 +550,22 @@ object SettingsBackupCodec {
                 is SettingsValidator.UpstreamDnsValidationResult.Valid -> validated.add(result.normalized)
 
                 SettingsValidator.UpstreamDnsValidationResult.Blank ->
-                    throw BackupValidationException("Upstream DNS list contains an empty entry.")
+                    throw BackupValidationException(
+                        error = BackupValidationError.EmptyUpstreamDnsEntry,
+                        message = "Upstream DNS list contains an empty entry."
+                    )
 
                 SettingsValidator.UpstreamDnsValidationResult.InvalidFormat ->
-                    throw BackupValidationException("Invalid upstream DNS entry: '$raw'.")
+                    throw BackupValidationException(
+                        error = BackupValidationError.InvalidUpstreamDns,
+                        message = "Invalid upstream DNS entry: '$raw'."
+                    )
 
                 SettingsValidator.UpstreamDnsValidationResult.Duplicate ->
-                    throw BackupValidationException("Duplicate upstream DNS entry: '$raw'.")
+                    throw BackupValidationException(
+                        error = BackupValidationError.DuplicateUpstreamDns,
+                        message = "Duplicate upstream DNS entry: '$raw'."
+                    )
             }
         }
         return validated
@@ -467,18 +576,27 @@ object SettingsBackupCodec {
         for (raw in entries) {
             val trimmed = raw.trim()
             if (trimmed.isEmpty() || trimmed.contains(',')) {
-                throw BackupValidationException("Invalid bootstrap DNS entry: '$raw'.")
+                throw BackupValidationException(
+                    error = BackupValidationError.InvalidBootstrapDns,
+                    message = "Invalid bootstrap DNS entry: '$raw'."
+                )
             }
             when (val result = SettingsValidator.validateBootstrapDns(trimmed)) {
                 is SettingsValidator.BootstrapDnsValidationResult.Valid -> {
                     if (result.entries.size != 1) {
-                        throw BackupValidationException("Invalid bootstrap DNS entry: '$raw'.")
+                        throw BackupValidationException(
+                            error = BackupValidationError.InvalidBootstrapDns,
+                            message = "Invalid bootstrap DNS entry: '$raw'."
+                        )
                     }
                     cleaned.add(result.entries.first())
                 }
 
                 is SettingsValidator.BootstrapDnsValidationResult.Invalid ->
-                    throw BackupValidationException("Invalid bootstrap DNS entry: '${result.invalidEntry}'.")
+                    throw BackupValidationException(
+                        error = BackupValidationError.InvalidBootstrapDns,
+                        message = "Invalid bootstrap DNS entry: '${result.invalidEntry}'."
+                    )
             }
         }
         return cleaned
@@ -487,17 +605,26 @@ object SettingsBackupCodec {
     private fun validateLogLevel(raw: String): String {
         val normalized = raw.trim().lowercase()
         if (normalized !in VALID_LOG_LEVELS) {
-            throw BackupValidationException("Invalid log_level '$raw': expected debug, info, warn, or error.")
+            throw BackupValidationException(
+                error = BackupValidationError.InvalidLogLevel,
+                message = "Invalid log_level '$raw': expected debug, info, warn, or error."
+            )
         }
         return normalized
     }
 
     private fun parseCheckHostname(element: JsonElement): Boolean {
         val primitive = element as? JsonPrimitive
-            ?: throw BackupValidationException("Invalid check_hostname value: expected boolean or string.")
+            ?: throw BackupValidationException(
+                error = BackupValidationError.InvalidCheckHostname,
+                message = "Invalid check_hostname value: expected boolean or string."
+            )
         if (!primitive.isString) {
             return primitive.booleanOrNull
-                ?: throw BackupValidationException("Invalid check_hostname value: '${primitive.content}'.")
+                ?: throw BackupValidationException(
+                    error = BackupValidationError.InvalidCheckHostname,
+                    message = "Invalid check_hostname value: '${primitive.content}'."
+                )
         }
         return when (primitive.content.trim().lowercase()) {
             "strict", "loose" -> true
@@ -505,7 +632,9 @@ object SettingsBackupCodec {
             "off" -> false
 
             else -> throw BackupValidationException(
-                "Invalid check_hostname value '${primitive.content}': expected strict, loose, off, or boolean."
+                error = BackupValidationError.InvalidCheckHostname,
+                message = "Invalid check_hostname value '${primitive.content}': " +
+                    "expected strict, loose, off, or boolean."
             )
         }
     }
@@ -515,7 +644,10 @@ object SettingsBackupCodec {
         for (raw in entries) {
             val trimmed = raw.trim()
             if (trimmed.isEmpty() || trimmed.contains(',') || trimmed.any { it.isWhitespace() }) {
-                throw BackupValidationException("Invalid package name '$raw' in '$fieldName'.")
+                throw BackupValidationException(
+                    error = BackupValidationError.InvalidPackageName,
+                    message = "Invalid package name '$raw' in '$fieldName'."
+                )
             }
             result.add(trimmed)
         }
@@ -528,7 +660,11 @@ object SettingsBackupCodec {
         val parsed = try {
             CustomRulesOverlayCodec.parse(trimmed)
         } catch (e: OverlayParseException) {
-            throw BackupValidationException(e.message ?: "Invalid custom_rules_json.", e)
+            throw BackupValidationException(
+                error = BackupValidationError.InvalidCustomRules,
+                message = e.message ?: "Invalid custom_rules_json.",
+                cause = e
+            )
         }
         return CustomRulesOverlayCodec.encode(parsed)
     }
@@ -538,7 +674,10 @@ object SettingsBackupCodec {
         for (raw in entries) {
             val err = RuleValidator.validatePattern(raw)
             if (err != null) {
-                throw BackupValidationException("Invalid exclude_domains entry '$raw': $err")
+                throw BackupValidationException(
+                    error = BackupValidationError.InvalidExcludeDomain,
+                    message = "Invalid exclude_domains entry '$raw': $err"
+                )
             }
             result.add(RuleValidator.normalizeHost(raw))
         }
@@ -558,7 +697,10 @@ object SettingsBackupCodec {
                     ) ||
                 trimmed.any { it.isWhitespace() }
             ) {
-                throw BackupValidationException("Invalid rule_update_urls entry '$raw'.")
+                throw BackupValidationException(
+                    error = BackupValidationError.InvalidRuleUpdateUrl,
+                    message = "Invalid rule_update_urls entry '$raw'."
+                )
             }
             result.add(trimmed)
         }

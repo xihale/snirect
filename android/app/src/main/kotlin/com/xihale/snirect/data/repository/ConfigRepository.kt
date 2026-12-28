@@ -416,13 +416,19 @@ class ConfigRepository internal constructor(
     ): BackupImportResult {
         val validated = SettingsBackupCodec.parseAndValidate(jsonText)
         if (!options.importGeneralSettings && !options.importAppFilterLists) {
-            throw BackupValidationException("Select at least one section to restore.")
+            throw BackupValidationException(
+                error = BackupValidationError.NoSectionsSelected,
+                message = "Select at least one section to restore."
+            )
         }
 
         val applyGeneral = options.importGeneralSettings && !validated.general.isEmpty
         val applyAppFilters = options.importAppFilterLists && !validated.appFilters.isEmpty
         if (!applyGeneral && !applyAppFilters) {
-            throw BackupValidationException("The selected sections are not present in this backup.")
+            throw BackupValidationException(
+                error = BackupValidationError.SelectedSectionsUnavailable,
+                message = "The selected sections are not present in this backup."
+            )
         }
 
         var vpnChanged = false
