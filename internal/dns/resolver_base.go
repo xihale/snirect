@@ -244,53 +244,53 @@ func (r *Resolver) initAutoECS() {
 	wg.Wait()
 }
 
+const (
+	autoECSProbeTimeout = 5 * time.Second
+	autoECSMaxBodyBytes = 256
+)
+
 func (r *Resolver) detectPublicIP(family int, services []string, wg *sync.WaitGroup) {
 	defer wg.Done()
-	ctx := r.ctx
-	if ctx == nil {
-		ctx = context.Background()
+	parentCtx := r.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
+	if parentCtx.Err() != nil {
+		return
+	}
+
+	probeCtx, cancel := context.WithTimeout(parentCtx, autoECSProbeTimeout)
+	defer cancel()
+
 	client := &http.Client{
 		Transport: r.autoECSTransport,
-		Timeout:   5 * time.Second,
+	}
+
+	resultCh := make(chan net.IP, 1)
+	var probeWg sync.WaitGroup
+	for _, svc := range services {
+		probeWg.Add(1)
+		go func(url string) {
+			defer probeWg.Done()
+			if ip := fetchPublicIP(probeCtx, client, url, family); ip != nil {
+				select {
+				case resultCh <- ip:
+					cancel()
+				default:
+				}
+			}
+		}(svc)
+	}
+	probeWg.Wait()
+
+	if parentCtx.Err() != nil {
+		return
 	}
 
 	var detectedIP net.IP
-	for _, svc := range services {
-		if ctx.Err() != nil {
-			return
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, svc, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			continue
-		}
-		data, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			continue
-		}
-
-		ip := net.ParseIP(strings.TrimSpace(string(data)))
-		if ip != nil {
-			if (family == 4 && ip.To4() != nil) || (family == 6 && ip.To4() == nil) {
-				detectedIP = ip
-				break
-			}
-		}
-	}
-
-	if ctx.Err() != nil {
-		return
+	select {
+	case detectedIP = <-resultCh:
+	default:
 	}
 
 	if detectedIP == nil {
@@ -299,14 +299,45 @@ func (r *Resolver) detectPublicIP(family int, services []string, wg *sync.WaitGr
 	}
 
 	r.autoECSNetMu.Lock()
-	defer r.autoECSNetMu.Unlock()
-
 	if family == 4 {
 		r.autoECSNet4 = &net.IPNet{IP: detectedIP.Mask(net.CIDRMask(24, 32)), Mask: net.CIDRMask(24, 32)}
 	} else {
 		r.autoECSNet6 = &net.IPNet{IP: detectedIP.Mask(net.CIDRMask(48, 128)), Mask: net.CIDRMask(48, 128)}
 	}
+	r.autoECSNetMu.Unlock()
+
+	r.flushDNSCache()
 	logger.DNS().Info("dns auto ECS initialized", "family", family)
+}
+
+func fetchPublicIP(ctx context.Context, client *http.Client, url string, family int) net.IP {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, autoECSMaxBodyBytes))
+	if err != nil {
+		return nil
+	}
+
+	ip := net.ParseIP(strings.TrimSpace(string(data)))
+	if ip == nil {
+		return nil
+	}
+	if (family == 4 && ip.To4() != nil) || (family == 6 && ip.To4() == nil) {
+		return ip
+	}
+	return nil
 }
 
 // Resolve resolves a hostname to an IP address, utilizing rules, cache, and upstreams.
@@ -1261,23 +1292,13 @@ func (r *Resolver) Invalidate(host string) {
 	logger.DNS().Debug("dns cache invalidated", "host", host)
 }
 
-// FlushCache clears all cached positive, negative, system, and auto-ECS entries
-// and forgets active singleflight keys.
-func (r *Resolver) FlushCache() {
-	if r == nil {
-		return
-	}
+func (r *Resolver) flushDNSCache() {
 	r.cacheEpoch.Add(1)
 
 	r.cacheMu.Lock()
 	clear(r.cache)
 	clear(r.msgCache)
 	r.cacheMu.Unlock()
-
-	r.autoECSNetMu.Lock()
-	r.autoECSNet4 = nil
-	r.autoECSNet6 = nil
-	r.autoECSNetMu.Unlock()
 
 	r.sfMu.Lock()
 	lookupKeys := make([]string, 0, len(r.activeLookupSF))
@@ -1300,6 +1321,20 @@ func (r *Resolver) FlushCache() {
 	if f, ok := r.backend.(cacheFlusher); ok {
 		f.FlushCache()
 	}
+}
+
+// FlushCache clears all cached positive, negative, system, and auto-ECS entries
+// and forgets active singleflight keys.
+func (r *Resolver) FlushCache() {
+	if r == nil {
+		return
+	}
+	r.autoECSNetMu.Lock()
+	r.autoECSNet4 = nil
+	r.autoECSNet6 = nil
+	r.autoECSNetMu.Unlock()
+
+	r.flushDNSCache()
 
 	logger.DNS().Debug("dns cache flushed")
 }

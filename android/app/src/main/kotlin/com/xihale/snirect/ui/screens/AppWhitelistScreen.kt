@@ -145,13 +145,13 @@ fun AppWhitelistScreen(navController: NavController, repository: ConfigRepositor
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(canQueryPackages) {
+    LaunchedEffect(canQueryPackages, showSystemApps) {
         if (!canQueryPackages) {
             allApps = emptyList()
             isLoading = false
             return@LaunchedEffect
         }
-        val snap = InstalledAppsCache.load(context)
+        val snap = InstalledAppsCache.load(context, includeSystemApps = showSystemApps)
         allApps = snap.apps
         browserPackages = snap.browserPackages
         isLoading = false

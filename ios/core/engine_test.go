@@ -645,6 +645,165 @@ func TestLogSinkBufferedFlushOnIdleFlushAndClose(t *testing.T) {
 	}
 }
 
+func TestLogSinkSetDataDirIdempotentPreservesOpenHandleAndSkipsMkdir(t *testing.T) {
+	dir := t.TempDir()
+	var mkdirCalls atomic.Int32
+
+	sink := newLogSink()
+	sink.flushDelay = 10 * time.Second
+	sink.mkdirAll = func(path string, perm os.FileMode) error {
+		mkdirCalls.Add(1)
+		return os.MkdirAll(path, perm)
+	}
+	defer sink.close()
+
+	sink.setDataDir(dir)
+	if got := mkdirCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 mkdirAll call after initial setDataDir, got %d", got)
+	}
+
+	// Open the backing log file handle and capture its pointer after synchronizing via flush.
+	sink.appendLine("initial-line")
+	sink.flush()
+	origFile := sink.file
+	if origFile == nil {
+		t.Fatal("expected open log file handle after flush")
+	}
+
+	// Queue a small line that stays buffered because flushDelay is 10s.
+	sink.appendLine("buffered-unflushed-marker")
+
+	// Wait briefly until writerLoop has drained writeCh so the line is sitting in bufWriter.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(sink.writeCh) > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Calling setDataDir again with the same path (including trailing slash / whitespace)
+	// must be a no-op: no flush, no close, no mkdirAll.
+	sink.setDataDir(dir)
+	sink.setDataDir("  " + dir + string(os.PathSeparator) + "  ")
+
+	if got := mkdirCalls.Load(); got != 1 {
+		t.Fatalf("expected mkdirAll count to remain 1 on repeated setDataDir, got %d", got)
+	}
+
+	mirrorPath := filepath.Join(dir, "tunnel.log")
+	data, err := os.ReadFile(mirrorPath)
+	if err != nil {
+		t.Fatalf("read tunnel.log: %v", err)
+	}
+	if strings.Contains(string(data), "buffered-unflushed-marker") {
+		t.Fatalf("repeated setDataDir with unchanged path unexpectedly flushed buffered log line: %q", string(data))
+	}
+
+	// Flushing now should still be using the exact same open *os.File handle and write the buffered line.
+	sink.flush()
+	if sink.file != origFile {
+		t.Fatalf("expected open log file handle to remain intact across unchanged setDataDir calls")
+	}
+	data, err = os.ReadFile(mirrorPath)
+	if err != nil {
+		t.Fatalf("read tunnel.log after flush: %v", err)
+	}
+	if !strings.Contains(string(data), "buffered-unflushed-marker") {
+		t.Fatalf("expected buffered line after explicit flush, got %q", string(data))
+	}
+}
+
+func TestLogSinkSetDataDirSwitchesAndResetsCleanly(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	var mkdirCalls atomic.Int32
+
+	sink := newLogSink()
+	sink.flushDelay = 10 * time.Second
+	sink.mkdirAll = func(path string, perm os.FileMode) error {
+		mkdirCalls.Add(1)
+		return os.MkdirAll(path, perm)
+	}
+	defer sink.close()
+
+	sink.setDataDir(dir1)
+	sink.appendLine("dir1-buffered-marker")
+
+	// Switching to a different directory must flush dir1, close the old handle, and switch to dir2.
+	sink.setDataDir(dir2)
+	if got := mkdirCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 mkdirAll calls after switching dirs, got %d", got)
+	}
+
+	data1, err := os.ReadFile(filepath.Join(dir1, "tunnel.log"))
+	if err != nil {
+		t.Fatalf("read dir1 tunnel.log after switch: %v", err)
+	}
+	if !strings.Contains(string(data1), "dir1-buffered-marker") {
+		t.Fatalf("expected dir1 buffered line to be flushed before switching, got %q", string(data1))
+	}
+
+	sink.appendLine("dir2-buffered-marker")
+
+	// Resetting to empty string must flush dir2, close the handle, and disable mirroring.
+	sink.setDataDir("")
+	if sink.file != nil {
+		t.Fatal("expected log file handle to be closed after setDataDir(\"\")")
+	}
+	data2, err := os.ReadFile(filepath.Join(dir2, "tunnel.log"))
+	if err != nil {
+		t.Fatalf("read dir2 tunnel.log after reset: %v", err)
+	}
+	if !strings.Contains(string(data2), "dir2-buffered-marker") {
+		t.Fatalf("expected dir2 buffered line to be flushed on reset to empty dir, got %q", string(data2))
+	}
+
+	// Appending after reset must not recreate or write to dir2/tunnel.log.
+	sink.appendLine("after-reset-marker")
+	sink.flush()
+	data2After, err := os.ReadFile(filepath.Join(dir2, "tunnel.log"))
+	if err != nil {
+		t.Fatalf("re-read dir2 tunnel.log: %v", err)
+	}
+	if strings.Contains(string(data2After), "after-reset-marker") {
+		t.Fatalf("expected mirroring to be disabled after setDataDir(\"\"), got %q", string(data2After))
+	}
+}
+
+func TestCoreEngineSetDataDirIdempotent(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+
+	eng := &coreEngine{}
+	t.Cleanup(func() {
+		eng.setDataDir("")
+	})
+
+	eng.setDataDir(dir1)
+	eng.mu.Lock()
+	got1 := eng.dataDir
+	eng.mu.Unlock()
+	if got1 != dir1 {
+		t.Fatalf("engine dataDir = %q, want %q", got1, dir1)
+	}
+
+	// Calling again with equivalent path is a no-op.
+	eng.setDataDir(" " + dir1 + string(os.PathSeparator) + " ")
+	eng.mu.Lock()
+	got1Again := eng.dataDir
+	eng.mu.Unlock()
+	if got1Again != dir1 {
+		t.Fatalf("engine dataDir changed unexpectedly to %q", got1Again)
+	}
+
+	// Switching to dir2 updates engine dataDir and globalLogSink.
+	eng.setDataDir(dir2)
+	eng.mu.Lock()
+	got2 := eng.dataDir
+	eng.mu.Unlock()
+	if got2 != dir2 {
+		t.Fatalf("engine dataDir = %q, want %q", got2, dir2)
+	}
+}
+
 func TestLogSinkGetLogsSinceDeltasEvictionAndClear(t *testing.T) {
 	sink := newLogSink()
 
@@ -1228,4 +1387,75 @@ func BenchmarkBuildMatchDomains(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkLogSinkSetDataDirIdempotent(b *testing.B) {
+	dir := b.TempDir()
+	sink := newLogSink()
+	sink.setDataDir(dir)
+	defer sink.close()
+
+	// Open the backing log file handle so repeated setDataDir exercises the live-file path.
+	sink.appendLine("warmup")
+	sink.flush()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sink.setDataDir(dir)
+	}
+	b.StopTimer()
+}
+
+func BenchmarkCoreEngineSetDataDirIdempotent(b *testing.B) {
+	dir := b.TempDir()
+	eng := &coreEngine{}
+	eng.setDataDir(dir)
+	b.Cleanup(func() {
+		eng.setDataDir("")
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		eng.setDataDir(dir)
+	}
+	b.StopTimer()
+}
+
+func BenchmarkDirectCACertReadVsLoadCACertPEM(b *testing.B) {
+	dir := b.TempDir()
+	eng := &coreEngine{}
+	eng.setDataDir(dir)
+	b.Cleanup(func() {
+		eng.setDataDir("")
+	})
+
+	// Provision ca.crt and ca.key once on disk.
+	if pemStr := eng.getCACertPEM(); pemStr == "" {
+		b.Fatal("expected initial CA PEM generation to succeed")
+	}
+	certPath := filepath.Join(dir, "ca.crt")
+
+	b.Run("direct_read_ca_crt", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			data, err := os.ReadFile(certPath)
+			if err != nil || len(data) == 0 {
+				b.Fatalf("direct read ca.crt failed: err=%v len=%d", err, len(data))
+			}
+		}
+	})
+
+	b.Run("go_loadCACertPEM_with_key_parse", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			data, err := eng.loadCACertPEM()
+			if err != nil || len(data) == 0 {
+				b.Fatalf("loadCACertPEM failed: err=%v len=%d", err, len(data))
+			}
+		}
+	})
 }

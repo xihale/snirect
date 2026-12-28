@@ -8,7 +8,9 @@ struct SnirectApp: App {
     @StateObject private var languageManager = AppLanguageManager()
 
     init() {
-        SnirectCoreBridge.configureSharedDataDir()
+        Task.detached(priority: .utility) {
+            SnirectCoreBridge.configureSharedDataDir()
+        }
     }
 
     var body: some Scene {

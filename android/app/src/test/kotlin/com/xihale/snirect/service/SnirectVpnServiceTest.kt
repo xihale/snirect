@@ -13,6 +13,9 @@ import android.net.Network
 import android.os.PowerManager
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
+import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.data.repository.CountingDataStore
+import com.xihale.snirect.data.repository.dataStore
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -666,6 +669,31 @@ class SnirectVpnServiceTest {
         assertTrue(waitUntil { shadowService.isForegroundStopped })
         assertNull(shadowNm.getNotification(VpnNotificationHelper.PAUSED_NOTIFICATION_ID))
         controller.destroy()
+    }
+
+    @Test
+    fun setupVpn_performsSingleAtomicDataStoreRead() {
+        val countingStore = CountingDataStore(app.dataStore)
+        val previousProvider = SnirectVpnService.repositoryProvider
+        SnirectVpnService.repositoryProvider = { ConfigRepository(countingStore) }
+        val controller = Robolectric.buildService(SnirectVpnService::class.java).create()
+        try {
+            val service = controller.get()
+            countingStore.readCount.set(0)
+            runBlocking {
+                // In Robolectric, VpnService.Builder.addAddress / establish may throw after config loading;
+                // we only care that setupVpn() performed exactly one atomic DataStore read.
+                try {
+                    service.setupVpn()
+                } catch (_: Throwable) {
+                    // Expected under Robolectric without a real TUN fd.
+                }
+            }
+            assertEquals(1, countingStore.readCount.get())
+        } finally {
+            controller.destroy()
+            SnirectVpnService.repositoryProvider = previousProvider
+        }
     }
 
     private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean): Boolean {

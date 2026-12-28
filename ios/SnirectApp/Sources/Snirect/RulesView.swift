@@ -44,15 +44,15 @@ struct RulesSettingsView: View {
     @State private var showNotice = false
 
     private var overlay: CustomRulesOverlay {
-        vpn.settings.parsedCustomRulesOverlay()
+        vpn.customRulesSnapshot.overlay
     }
 
-    private var sortedSNIEntries: [(pattern: String, sni: String)] {
-        overlay.alterHostname.keys.sorted().map { ($0, overlay.alterHostname[$0] ?? "") }
+    private var sortedSNIEntries: [CustomRulesSnapshot.SNIEntry] {
+        vpn.customRulesSnapshot.sortedSNIEntries
     }
 
-    private var sortedHostEntries: [(pattern: String, target: String)] {
-        overlay.hosts.keys.sorted().map { ($0, overlay.hosts[$0] ?? "") }
+    private var sortedHostEntries: [CustomRulesSnapshot.HostEntry] {
+        vpn.customRulesSnapshot.sortedHostEntries
     }
 
     var body: some View {
