@@ -44,6 +44,7 @@ import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.service.SnirectServiceController
+import com.xihale.snirect.service.VpnStartHandoff
 import com.xihale.snirect.service.VpnStatusManager
 import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ui.screens.AppWhitelistScreen
@@ -267,7 +268,7 @@ class MainViewModel(
     init {
         // ktlib's EngineState flow (via VpnStatusManager) is the single source
         // of truth; the ViewModel only republishes it for Compose.
-        VpnStatusManager.attach(SnirectClient.from(appContext))
+        VpnStatusManager.attach(MainActivity.clientProvider(appContext))
         viewModelScope.launch {
             VpnStatusManager.uiState.collect { vpnUiState = it }
         }
@@ -287,7 +288,7 @@ class MainViewModel(
     /** Walks AndroidCAStore and publishes the result. Used by Help after install. */
     suspend fun scanCertStatus(): Boolean {
         val installed = runCatching {
-            SnirectClient.from(appContext).isCaCertificateInstalled()
+            MainActivity.clientProvider(appContext).isCaCertificateInstalled()
         }.getOrElse { e ->
             AppLogger.e("CA cert check failed", e)
             false
@@ -320,6 +321,21 @@ class MainViewModel(
                 // keep the ViewModel itself idempotent.
                 return
             }
+
+            VpnUiState.Disconnected,
+            is VpnUiState.Failed -> startVpnIfDisconnected(context)
+        }
+    }
+
+    /**
+     * Start-only entry point used by internal VPN-consent handoffs. Never tears
+     * down an active or transitioning session.
+     */
+    fun startVpnIfDisconnected(context: Context) {
+        when (VpnStatusManager.uiState.value) {
+            VpnUiState.Starting,
+            VpnUiState.Running,
+            VpnUiState.Stopping -> return
 
             VpnUiState.Disconnected,
             is VpnUiState.Failed -> {
@@ -355,7 +371,7 @@ class MainViewModel(
     }
 
     private fun prepareVpn(context: Context) {
-        val intent = VpnService.prepare(context)
+        val intent = MainActivity.vpnPrepareProvider(context)
         if (intent != null) {
             permissionGateway.launchVpnConsent(intent)
         } else {
@@ -451,8 +467,10 @@ class MainViewModel(
 
 class MainActivity : AppCompatActivity() {
     companion object {
-        const val EXTRA_START_FROM_TILE = "com.xihale.snirect.START_FROM_TILE"
         private const val LOG_FLUSH_INTERVAL_MS = 100L
+
+        internal var clientProvider: (Context) -> SnirectClient = { SnirectClient.from(it) }
+        internal var vpnPrepareProvider: (Context) -> Intent? = { VpnService.prepare(it) }
 
         private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
         private val flushRunnable: Runnable = Runnable { logBuffer.flushNow() }
@@ -513,7 +531,7 @@ class MainActivity : AppCompatActivity() {
         AppLogger.i("App Starting...")
         AppLogger.init(applicationContext)
 
-        SnirectClient.from(this)
+        VpnStatusManager.attach(clientProvider(this))
 
         val repository = ConfigRepository(applicationContext)
         val gateway = object : PermissionGateway {
@@ -636,8 +654,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleTileIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_START_FROM_TILE, false) != true) return
-        intent.removeExtra(EXTRA_START_FROM_TILE)
-        viewModel.toggleVpn(this)
+        if (!VpnStartHandoff.consume(intent)) return
+        viewModel.startVpnIfDisconnected(this)
     }
 }
