@@ -56,17 +56,20 @@ public struct SettingsBackupImportPreview: Equatable, Sendable {
     public let sourcePlatform: String?
     public let settings: SnirectSettings
     public let restoredFields: [String]
+    public let clearedFields: [String]
 
     public init(
         schemaVersion: Int,
         sourcePlatform: String?,
         settings: SnirectSettings,
-        restoredFields: [String]
+        restoredFields: [String],
+        clearedFields: [String] = []
     ) {
         self.schemaVersion = schemaVersion
         self.sourcePlatform = sourcePlatform
         self.settings = settings
         self.restoredFields = restoredFields
+        self.clearedFields = clearedFields
     }
 }
 
@@ -231,6 +234,7 @@ public enum SettingsBackupCodec {
 
         var next = base
         var restoredFields: [String] = []
+        var clearedFields: [String] = []
         let genericFormatError = CoreL10n.string("validator.dns.genericFormatError", locale: locale)
 
         if let shared = payload.shared {
@@ -263,6 +267,14 @@ public enum SettingsBackupCodec {
                     ? "backup.field.upstreamDNS.one"
                     : "backup.field.upstreamDNS.other"
                 restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
+                if validated.isEmpty && !base.nameservers.isEmpty {
+                    let clearedKey = base.nameservers.count == 1
+                        ? "backup.cleared.upstreamDNS.one"
+                        : "backup.cleared.upstreamDNS.other"
+                    clearedFields.append(
+                        CoreL10n.format(clearedKey, locale: locale, Int64(base.nameservers.count))
+                    )
+                }
             }
 
             if let bootstrapDNS = shared.bootstrapDNS {
@@ -292,6 +304,14 @@ public enum SettingsBackupCodec {
                     ? "backup.field.bootstrapDNS.one"
                     : "backup.field.bootstrapDNS.other"
                 restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
+                if validated.isEmpty && !base.bootstrapDNS.isEmpty {
+                    let clearedKey = base.bootstrapDNS.count == 1
+                        ? "backup.cleared.bootstrapDNS.one"
+                        : "backup.cleared.bootstrapDNS.other"
+                    clearedFields.append(
+                        CoreL10n.format(clearedKey, locale: locale, Int64(base.bootstrapDNS.count))
+                    )
+                }
             }
 
             if let rawLogLevel = shared.logLevel {
@@ -337,12 +357,15 @@ public enum SettingsBackupCodec {
 
             if let rawCustomRulesJSON = shared.customRulesJSON {
                 let trimmed = rawCustomRulesJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+                let incomingIsEmpty: Bool
                 if trimmed.isEmpty {
                     next.customRulesJSON = ""
+                    incomingIsEmpty = true
                 } else {
                     let rawData = Data(trimmed.utf8)
+                    let parsed: CustomRulesImportResult
                     do {
-                        _ = try CustomRulesCodec.parseAndValidate(data: rawData, locale: locale)
+                        parsed = try CustomRulesCodec.parseAndValidate(data: rawData, locale: locale)
                     } catch {
                         let detail = (error as? CustomRulesError)?.localizedDescription(locale: locale)
                             ?? error.localizedDescription
@@ -351,6 +374,22 @@ public enum SettingsBackupCodec {
                         )
                     }
                     next.customRulesJSON = trimmed
+                    incomingIsEmpty = parsed.overlay.isEmpty
+                }
+
+                if incomingIsEmpty {
+                    restoredFields.append(CoreL10n.string("backup.field.customRulesCleared", locale: locale))
+                    let baseTrimmed = base.customRulesJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let baseRuleCount = base.parsedCustomRulesOverlay().totalRuleCount
+                    if baseRuleCount > 0 {
+                        let clearedKey = baseRuleCount == 1
+                            ? "backup.cleared.customRules.one"
+                            : "backup.cleared.customRules.other"
+                        clearedFields.append(CoreL10n.format(clearedKey, locale: locale, Int64(baseRuleCount)))
+                    } else if !baseTrimmed.isEmpty {
+                        clearedFields.append(CoreL10n.string("backup.cleared.customRules.generic", locale: locale))
+                    }
+                } else {
                     restoredFields.append(CoreL10n.string("backup.field.customRules", locale: locale))
                 }
             }
@@ -375,11 +414,17 @@ public enum SettingsBackupCodec {
                     }
                 }
                 next.excludeDomains = validated
-                if !validated.isEmpty {
-                    let countKey = validated.count == 1
-                        ? "backup.field.excludeDomains.one"
-                        : "backup.field.excludeDomains.other"
-                    restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
+                let countKey = validated.count == 1
+                    ? "backup.field.excludeDomains.one"
+                    : "backup.field.excludeDomains.other"
+                restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
+                if validated.isEmpty && !base.excludeDomains.isEmpty {
+                    let clearedKey = base.excludeDomains.count == 1
+                        ? "backup.cleared.excludeDomains.one"
+                        : "backup.cleared.excludeDomains.other"
+                    clearedFields.append(
+                        CoreL10n.format(clearedKey, locale: locale, Int64(base.excludeDomains.count))
+                    )
                 }
             }
 
@@ -403,11 +448,17 @@ public enum SettingsBackupCodec {
                     }
                 }
                 next.ruleUpdateURLs = validated
-                if !validated.isEmpty {
-                    let countKey = validated.count == 1
-                        ? "backup.field.ruleUpdateURLs.one"
-                        : "backup.field.ruleUpdateURLs.other"
-                    restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
+                let countKey = validated.count == 1
+                    ? "backup.field.ruleUpdateURLs.one"
+                    : "backup.field.ruleUpdateURLs.other"
+                restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
+                if validated.isEmpty && !base.ruleUpdateURLs.isEmpty {
+                    let clearedKey = base.ruleUpdateURLs.count == 1
+                        ? "backup.cleared.ruleUpdateURLs.one"
+                        : "backup.cleared.ruleUpdateURLs.other"
+                    clearedFields.append(
+                        CoreL10n.format(clearedKey, locale: locale, Int64(base.ruleUpdateURLs.count))
+                    )
                 }
             }
         }
@@ -459,6 +510,14 @@ public enum SettingsBackupCodec {
                     ? "backup.field.bypassDomains.one"
                     : "backup.field.bypassDomains.other"
                 restoredFields.append(CoreL10n.format(fieldKey, locale: locale, Int64(validated.count)))
+                if validated.isEmpty && !base.bypassDomains.isEmpty {
+                    let clearedKey = base.bypassDomains.count == 1
+                        ? "backup.cleared.bypassDomains.one"
+                        : "backup.cleared.bypassDomains.other"
+                    clearedFields.append(
+                        CoreL10n.format(clearedKey, locale: locale, Int64(base.bypassDomains.count))
+                    )
+                }
             }
 
             if let bypassLAN = ios.bypassLAN {
@@ -527,6 +586,14 @@ public enum SettingsBackupCodec {
                     ? "backup.field.onDemandSSIDs.one"
                     : "backup.field.onDemandSSIDs.other"
                 restoredFields.append(CoreL10n.format(countKey, locale: locale, Int64(validated.count)))
+                if validated.isEmpty && !base.onDemandSSIDs.isEmpty {
+                    let clearedKey = base.onDemandSSIDs.count == 1
+                        ? "backup.cleared.onDemandSSIDs.one"
+                        : "backup.cleared.onDemandSSIDs.other"
+                    clearedFields.append(
+                        CoreL10n.format(clearedKey, locale: locale, Int64(base.onDemandSSIDs.count))
+                    )
+                }
             }
         }
 
@@ -543,7 +610,8 @@ public enum SettingsBackupCodec {
             schemaVersion: version,
             sourcePlatform: sourcePlatform,
             settings: next,
-            restoredFields: restoredFields
+            restoredFields: restoredFields,
+            clearedFields: clearedFields
         )
     }
 }

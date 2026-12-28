@@ -562,8 +562,121 @@ final class SettingsBackupTests: XCTestCase {
             bypassLAN: false
         )
         let payload = #"{"schema_version": 1, "ios": {"bypass_domains": []}}"#
-        let preview = try SnirectSettings.previewBackup(from: Data(payload.utf8), mergingInto: base)
+        let preview = try SnirectSettings.previewBackup(
+            from: Data(payload.utf8),
+            mergingInto: base,
+            locale: Locale(identifier: "en")
+        )
         XCTAssertEqual(preview.settings.bypassDomains, [])
         XCTAssertFalse(preview.settings.bypassLAN)
+        XCTAssertEqual(preview.restoredFields, ["Bypass Rules (0 rules)"])
+        XCTAssertEqual(preview.clearedFields, ["1 bypass rule"])
+    }
+
+    func testPreviewBackupReportsEmptyRuleFieldsAndClearedFields() throws {
+        let en = Locale(identifier: "en")
+        let zh = Locale(identifier: "zh-Hans")
+
+        let baseCustomJSON = try CustomRulesCodec.encodeForSettings(
+            alterHostname: [
+                "a.example.org": "sni.a.example.org",
+                "b.example.org": "",
+            ],
+            hosts: [
+                "a.example.org": "1.2.3.4",
+                "c.example.org": "5.6.7.8",
+            ],
+            locale: en
+        )
+        let base = SnirectSettings(
+            bypassDomains: ["bank.example.com", "*.corp.local"],
+            onDemandSSIDs: ["Home Wi-Fi"],
+            customRulesJSON: baseCustomJSON,
+            excludeDomains: ["skip1.example.org", "skip2.example.org"],
+            ruleUpdateURLs: ["https://rules.example.org/custom.json"]
+        )
+
+        let cleanBackupData = try SnirectSettings().exportBackupData(
+            exportedAt: Date(timeIntervalSince1970: 1_766_361_600)
+        )
+
+        let previewEN = try SnirectSettings.previewBackup(from: cleanBackupData, mergingInto: base, locale: en)
+        XCTAssertEqual(previewEN.settings.customRulesJSON, "")
+        XCTAssertEqual(previewEN.settings.excludeDomains, [])
+        XCTAssertEqual(previewEN.settings.ruleUpdateURLs, [])
+        XCTAssertEqual(previewEN.settings.bypassDomains, [])
+        XCTAssertEqual(previewEN.settings.onDemandSSIDs, [])
+        XCTAssertTrue(previewEN.restoredFields.contains("Custom Rules (Cleared)"))
+        XCTAssertTrue(previewEN.restoredFields.contains("Excluded Domains (0 items)"))
+        XCTAssertTrue(previewEN.restoredFields.contains("Rule Update Sources (0 items)"))
+        XCTAssertTrue(previewEN.restoredFields.contains("Bypass Rules (0 rules)"))
+        XCTAssertTrue(previewEN.restoredFields.contains("Connect On Demand Wi-Fi SSIDs (0 items)"))
+        XCTAssertEqual(previewEN.clearedFields, [
+            "4 custom rules",
+            "2 excluded domains",
+            "1 rule update URL",
+            "2 bypass rules",
+            "1 Connect On Demand Wi-Fi SSID",
+        ])
+        for field in previewEN.restoredFields + previewEN.clearedFields {
+            XCTAssertFalse(containsCJK(field), "English field should not contain CJK: \(field)")
+        }
+
+        let previewZH = try SnirectSettings.previewBackup(from: cleanBackupData, mergingInto: base, locale: zh)
+        XCTAssertTrue(previewZH.restoredFields.contains("自定义规则（已清空）"))
+        XCTAssertTrue(previewZH.restoredFields.contains("排除域名（0 项）"))
+        XCTAssertTrue(previewZH.restoredFields.contains("规则更新源（0 项）"))
+        XCTAssertEqual(previewZH.clearedFields, [
+            "4 条自定义规则",
+            "2 个排除域名",
+            "1 个规则更新源",
+            "2 条绕过规则",
+            "1 个按需连接 Wi-Fi SSID",
+        ])
+    }
+
+    func testPreviewBackupEmptyRuleFieldsOverEmptyBaseHasNoClearedFields() throws {
+        let en = Locale(identifier: "en")
+        let payload = """
+        {
+          "schema_version": 1,
+          "platform": "ios",
+          "shared": {
+            "custom_rules_json": "",
+            "exclude_domains": [],
+            "rule_update_urls": []
+          }
+        }
+        """
+        let preview = try SnirectSettings.previewBackup(
+            from: Data(payload.utf8),
+            mergingInto: SnirectSettings(),
+            locale: en
+        )
+        XCTAssertEqual(preview.restoredFields, [
+            "Custom Rules (Cleared)",
+            "Excluded Domains (0 items)",
+            "Rule Update Sources (0 items)",
+        ])
+        XCTAssertTrue(preview.clearedFields.isEmpty)
+    }
+
+    func testPreviewBackupEmptyCustomRulesObjectClearsBaseCustomRules() throws {
+        let en = Locale(identifier: "en")
+        let baseCustomJSON = try CustomRulesCodec.encodeForSettings(
+            alterHostname: ["example.org": ""],
+            hosts: [:],
+            locale: en
+        )
+        let base = SnirectSettings(customRulesJSON: baseCustomJSON)
+        let payload = #"{"schema_version": 1, "shared": {"custom_rules_json": "{}"}}"#
+
+        let preview = try SnirectSettings.previewBackup(
+            from: Data(payload.utf8),
+            mergingInto: base,
+            locale: en
+        )
+        XCTAssertEqual(preview.restoredFields, ["Custom Rules (Cleared)"])
+        XCTAssertEqual(preview.clearedFields, ["1 custom rule"])
     }
 }

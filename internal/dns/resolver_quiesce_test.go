@@ -376,3 +376,174 @@ func TestResolver_ConcurrentFlushCacheAndCloseIdleConnections(t *testing.T) {
 		t.Fatalf("Resolve after concurrent quiesce failed: ip=%q err=%v", ip, err)
 	}
 }
+
+func TestResolver_PutMsgCacheEntry_EvictsExpiredAndOldest(t *testing.T) {
+	makeMsg := func(name string) *miekgdns.Msg {
+		m := new(miekgdns.Msg)
+		m.SetQuestion(miekgdns.Fqdn(name), miekgdns.TypeA)
+		return m
+	}
+
+	t.Run("EvictsExpiredFirst", func(t *testing.T) {
+		r := &Resolver{
+			Config: &config.Config{
+				Limit: config.LimitConfig{DNSCacheSize: 2},
+			},
+		}
+		base := time.Now()
+		expiredKey := dnsCacheKey{host: "expired.example.com", qType: miekgdns.TypeA}
+		liveKey := dnsCacheKey{host: "live.example.com", qType: miekgdns.TypeA}
+		freshKey := dnsCacheKey{host: "fresh.example.com", qType: miekgdns.TypeA}
+
+		r.putMsgCacheEntry(expiredKey, makeMsg(expiredKey.host), base, 5*time.Second)
+		r.putMsgCacheEntry(liveKey, makeMsg(liveKey.host), base.Add(time.Second), time.Minute)
+		r.putMsgCacheEntry(freshKey, makeMsg(freshKey.host), base.Add(10*time.Second), time.Minute)
+
+		r.cacheMu.RLock()
+		defer r.cacheMu.RUnlock()
+		if len(r.msgCache) != 2 {
+			t.Fatalf("expected 2 entries in msgCache, got %d", len(r.msgCache))
+		}
+		if _, ok := r.msgCache[expiredKey]; ok {
+			t.Fatal("expected expired entry to be evicted")
+		}
+		if _, ok := r.msgCache[liveKey]; !ok {
+			t.Fatal("expected live entry to be retained")
+		}
+		if _, ok := r.msgCache[freshKey]; !ok {
+			t.Fatal("expected fresh entry to be present")
+		}
+	})
+
+	t.Run("EvictsOldestAccessed", func(t *testing.T) {
+		r := &Resolver{
+			Config: &config.Config{
+				Limit: config.LimitConfig{DNSCacheSize: 2},
+			},
+		}
+		base := time.Now()
+		oldestKey := dnsCacheKey{host: "oldest.example.com", qType: miekgdns.TypeA}
+		newerKey := dnsCacheKey{host: "newer.example.com", qType: miekgdns.TypeA}
+		newestKey := dnsCacheKey{host: "newest.example.com", qType: miekgdns.TypeA}
+		fourthKey := dnsCacheKey{host: "fourth.example.com", qType: miekgdns.TypeA}
+
+		r.putMsgCacheEntry(oldestKey, makeMsg(oldestKey.host), base, time.Minute)
+		r.putMsgCacheEntry(newerKey, makeMsg(newerKey.host), base.Add(2*time.Second), time.Minute)
+		r.putMsgCacheEntry(newestKey, makeMsg(newestKey.host), base.Add(4*time.Second), time.Minute)
+
+		r.cacheMu.RLock()
+		if len(r.msgCache) != 2 {
+			r.cacheMu.RUnlock()
+			t.Fatalf("expected 2 entries in msgCache, got %d", len(r.msgCache))
+		}
+		if _, ok := r.msgCache[oldestKey]; ok {
+			r.cacheMu.RUnlock()
+			t.Fatal("expected oldest entry to be evicted")
+		}
+		if entry, ok := r.msgCache[newerKey]; !ok {
+			r.cacheMu.RUnlock()
+			t.Fatal("expected newer entry to be retained")
+		} else {
+			// Touch newerKey so newestKey becomes the least recently accessed entry.
+			entry.lastAccessed.Store(base.Add(5 * time.Second).UnixNano())
+		}
+		r.cacheMu.RUnlock()
+
+		r.putMsgCacheEntry(fourthKey, makeMsg(fourthKey.host), base.Add(6*time.Second), time.Minute)
+
+		r.cacheMu.RLock()
+		defer r.cacheMu.RUnlock()
+		if len(r.msgCache) != 2 {
+			t.Fatalf("expected 2 entries in msgCache after second eviction, got %d", len(r.msgCache))
+		}
+		if _, ok := r.msgCache[newestKey]; ok {
+			t.Fatal("expected least recently accessed entry to be evicted")
+		}
+		if _, ok := r.msgCache[newerKey]; !ok {
+			t.Fatal("expected recently accessed entry to be retained")
+		}
+		if _, ok := r.msgCache[fourthKey]; !ok {
+			t.Fatal("expected fourth entry to be present")
+		}
+	})
+}
+
+func TestTrackedSingleflight_ForgetAllAndRefcountCleanup(t *testing.T) {
+	var sf trackedSingleflight
+
+	// Zero-value forgetAll must be a safe no-op.
+	sf.forgetAll()
+
+	started1 := make(chan struct{})
+	release1 := make(chan struct{})
+	ch1 := sf.doChan("example.com", func() (any, error) {
+		close(started1)
+		<-release1
+		return "v1", nil
+	})
+	<-started1
+
+	sf.mu.Lock()
+	if got := sf.active["example.com"]; got != 1 {
+		sf.mu.Unlock()
+		t.Fatalf("expected active refcount 1, got %d", got)
+	}
+	sf.mu.Unlock()
+
+	// forgetAll must snapshot and release mu before calling Forget so a second
+	// flight for the same key starts immediately without blocking on flight 1.
+	sf.forgetAll()
+
+	started2 := make(chan struct{})
+	release2 := make(chan struct{})
+	ch2 := sf.doChan("example.com", func() (any, error) {
+		close(started2)
+		<-release2
+		return "v2", nil
+	})
+
+	select {
+	case <-started2:
+	case <-time.After(2 * time.Second):
+		close(release1)
+		close(release2)
+		t.Fatal("second flight did not start after forgetAll")
+	}
+
+	sf.mu.Lock()
+	if got := sf.active["example.com"]; got != 2 {
+		sf.mu.Unlock()
+		close(release1)
+		close(release2)
+		t.Fatalf("expected overlapping active refcount 2, got %d", got)
+	}
+	sf.mu.Unlock()
+
+	close(release1)
+	res1 := <-ch1
+	if res1.Err != nil || res1.Val != "v1" {
+		close(release2)
+		t.Fatalf("unexpected flight 1 result: val=%v err=%v", res1.Val, res1.Err)
+	}
+
+	sf.mu.Lock()
+	if got := sf.active["example.com"]; got != 1 {
+		sf.mu.Unlock()
+		close(release2)
+		t.Fatalf("expected active refcount 1 after flight 1 completed, got %d", got)
+	}
+	sf.mu.Unlock()
+
+	close(release2)
+	res2 := <-ch2
+	if res2.Err != nil || res2.Val != "v2" {
+		t.Fatalf("unexpected flight 2 result: val=%v err=%v", res2.Val, res2.Err)
+	}
+
+	sf.mu.Lock()
+	remaining := len(sf.active)
+	sf.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected active map to be empty after all flights finished, got %d entries", remaining)
+	}
+}
