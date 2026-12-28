@@ -347,6 +347,84 @@ class SnirectProxyServiceTest {
         }
     }
 
+    @Test
+    fun deferredStartDuringTeardown_survivesEngineStoppedEventAndRestarts() {
+        val engineState = MutableStateFlow<EngineState>(EngineState.Idle)
+        `when`(mockClient.engineState).thenReturn(engineState)
+
+        val stopEntered = CompletableDeferred<Unit>()
+        val stopGate = CompletableDeferred<Unit>()
+        val startupCalls = AtomicInteger(0)
+        runBlocking {
+            doAnswer {
+                startupCalls.incrementAndGet()
+                engineState.value = EngineState.Running
+                EngineState.Running
+            }.`when`(mockClient).awaitStartup(anyLong())
+            doAnswer {
+                stopEntered.complete(Unit)
+                runBlocking { stopGate.await() }
+                Unit
+            }.`when`(mockClient).stopEngine()
+        }
+
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+            assertTrue(waitUntil { startupCalls.get() == 1 && service.defaultNetworkMonitor.isRegistered })
+
+            // Begin teardown via ACTION_STOP and wait until stopEngine() is in flight.
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_STOP),
+                0,
+                2
+            )
+            assertTrue(waitUntil { stopEntered.isCompleted })
+
+            // Queue a deferred START while teardown is active.
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                3
+            )
+
+            // Engine emits Stopped while teardown is still unwinding; must NOT clear deferredStart.
+            engineState.value = EngineState.Stopped("user stop")
+            Thread.sleep(50L)
+
+            // Unblock stopEngine() and confirm the deferred START executes.
+            stopGate.complete(Unit)
+            assertTrue(waitUntil { startupCalls.get() == 2 && service.defaultNetworkMonitor.isRegistered })
+            assertFalse(Shadows.shadowOf(service).isForegroundStopped)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun onDestroy_stopsLiveEngineWhenNoTeardownIsActive() {
+        val engineState = MutableStateFlow<EngineState>(EngineState.Running)
+        `when`(mockClient.engineState).thenReturn(engineState)
+
+        val stopCalls = AtomicInteger(0)
+        runBlocking {
+            doAnswer {
+                stopCalls.incrementAndGet()
+                Unit
+            }.`when`(mockClient).stopEngine()
+        }
+
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        controller.destroy()
+
+        assertTrue(waitUntil { stopCalls.get() == 1 })
+    }
+
     private fun findDeviceIdleReceiver(): BroadcastReceiver? = Shadows.shadowOf(app).registeredReceivers
         .firstOrNull { wrapper ->
             wrapper.intentFilter?.hasAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) == true
