@@ -22,7 +22,7 @@ var firefoxInstallCmd = &cobra.Command{
 	Use:   "install",
 	Short: "Install CA to Firefox profiles",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		_, appDir, err := loadAppConfig()
+		_, appDir, err := loadAppConfigOrFallback(cmd.ErrOrStderr())
 		if err != nil {
 			return err
 		}

@@ -7,11 +7,13 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.PowerManager
+import androidx.datastore.preferences.core.edit
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.data.repository.CountingDataStore
 import com.xihale.snirect.data.repository.dataStore
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
+import com.xihale.snirect.ktlib.SnirectEngineConfig
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +30,7 @@ import org.junit.runner.RunWith
 import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.mockingDetails
 import org.mockito.Mockito.`when`
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -346,6 +349,112 @@ class SnirectProxyServiceTest {
             SnirectProxyService.repositoryProvider = previousProvider
         }
     }
+
+    @Test
+    fun setupProxy_forwardsCustomRulesExcludeDomainsAndRuleUpdateUrls() {
+        val customRules = """{"alter_hostname":{"github.com":"fast.github.example"}}"""
+        val excludedDomains = listOf("intranet.example", "local.test")
+        val ruleUpdateUrls = listOf(
+            "https://rules.example.com/rules.toml",
+            "https://mirror.example.com/rules.toml"
+        )
+        val repository = ConfigRepository(app)
+        runBlocking {
+            app.dataStore.edit { it.clear() }
+            repository.setNameservers(listOf("https://dns.example.com/dns-query"))
+            repository.setBootstrapDns(listOf("tls://9.9.9.9"))
+            repository.setCheckHostname(false)
+            repository.setIpv6Mode(ConfigRepository.IPV6_MODE_FULL_V6)
+            repository.setLogLevel("debug")
+            repository.setProxyHost(" 127.0.0.1 ")
+            repository.setProxyPort(9090)
+            repository.setCustomRulesJson(customRules)
+            repository.setExcludeDomains(excludedDomains)
+            repository.setRuleUpdateUrls(ruleUpdateUrls)
+        }
+
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        try {
+            val service = controller.get()
+            val endpoint = runBlocking { service.setupProxy() }
+
+            assertEquals("127.0.0.1:9090", endpoint)
+            val config = capturedProxyConfigs().single()
+            assertEquals(listOf("https://dns.example.com/dns-query"), config.nameservers)
+            assertEquals(listOf("tls://9.9.9.9"), config.bootstrapDns)
+            assertFalse(config.checkHostname)
+            assertTrue(config.enableIpv6)
+            assertEquals("debug", config.logLevel)
+            assertEquals("127.0.0.1", config.proxyAddress)
+            assertEquals(9090, config.proxyPort)
+            assertEquals(customRules, config.customRulesJson)
+            assertEquals(excludedDomains, config.excludeDomains)
+            assertEquals(ruleUpdateUrls, config.ruleUpdateUrls)
+        } finally {
+            controller.destroy()
+            runBlocking { app.dataStore.edit { it.clear() } }
+        }
+    }
+
+    @Test
+    fun startAndRestartProxy_withoutOverride_forwardsRulesThroughRealSetupProxy() {
+        SnirectProxyService.setupProxyOverride = null
+        val initialRules = """{"hosts":{"a.example":"1.2.3.4"}}"""
+        val updatedRules = """{"hosts":{"b.example":"5.6.7.8"}}"""
+        val initialExcluded = listOf("skip-a.example")
+        val updatedExcluded = listOf("skip-b.example")
+        val initialUrls = listOf("https://rules.example.com/v1.toml")
+        val updatedUrls = listOf("https://rules.example.com/v2.toml")
+
+        val repository = ConfigRepository(app)
+        runBlocking {
+            app.dataStore.edit { it.clear() }
+            repository.setCustomRulesJson(initialRules)
+            repository.setExcludeDomains(initialExcluded)
+            repository.setRuleUpdateUrls(initialUrls)
+        }
+
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+            assertTrue(waitUntil { capturedProxyConfigs().size == 1 && service.defaultNetworkMonitor.isRegistered })
+
+            val firstConfig = capturedProxyConfigs()[0]
+            assertEquals(initialRules, firstConfig.customRulesJson)
+            assertEquals(initialExcluded, firstConfig.excludeDomains)
+            assertEquals(initialUrls, firstConfig.ruleUpdateUrls)
+
+            runBlocking {
+                repository.setCustomRulesJson(updatedRules)
+                repository.setExcludeDomains(updatedExcluded)
+                repository.setRuleUpdateUrls(updatedUrls)
+            }
+
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_RESTART),
+                0,
+                2
+            )
+            assertTrue(waitUntil { capturedProxyConfigs().size == 2 && service.defaultNetworkMonitor.isRegistered })
+
+            val restartedConfig = capturedProxyConfigs()[1]
+            assertEquals(updatedRules, restartedConfig.customRulesJson)
+            assertEquals(updatedExcluded, restartedConfig.excludeDomains)
+            assertEquals(updatedUrls, restartedConfig.ruleUpdateUrls)
+        } finally {
+            controller.destroy()
+            runBlocking { app.dataStore.edit { it.clear() } }
+        }
+    }
+
+    private fun capturedProxyConfigs(): List<SnirectEngineConfig> = mockingDetails(mockClient).invocations
+        .filter { it.method.name == "startProxyEngine" }
+        .map { it.getArgument(0) }
 
     private fun findDeviceIdleReceiver(): BroadcastReceiver? = Shadows.shadowOf(app).registeredReceivers
         .firstOrNull { wrapper ->

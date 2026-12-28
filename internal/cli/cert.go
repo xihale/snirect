@@ -116,7 +116,7 @@ Platform details:
 			return fmt.Errorf("initialize CA failed: %w", err)
 		}
 
-		_, appDir, err := loadAppConfigFn()
+		_, appDir, err := loadAppConfigOrFallback(cmd.ErrOrStderr())
 		if err != nil {
 			return err
 		}
@@ -172,7 +172,7 @@ var certRemoveCmd = &cobra.Command{
 	Aliases: []string{"remove"},
 	Short:   "Remove root CA from system trust store",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		_, _, err := loadAppConfigFn()
+		_, _, err := loadAppConfigOrFallback(cmd.ErrOrStderr())
 		if err != nil {
 			return err
 		}
@@ -197,7 +197,7 @@ var certStatusCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		out := cmd.OutOrStdout()
 
-		_, appDir, err := loadAppConfigFn()
+		_, appDir, err := loadAppConfigOrFallback(cmd.ErrOrStderr())
 		if err != nil {
 			return err
 		}

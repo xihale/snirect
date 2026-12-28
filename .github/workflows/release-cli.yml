@@ -68,6 +68,9 @@ jobs:
             make release-cli UPX="${UPX_FLAG}"
           fi
 
+      - name: Verify CLI static linkage
+        run: make check-cli-static
+
       - name: Verify CLI binary version
         if: github.ref_type == 'tag'
         shell: bash

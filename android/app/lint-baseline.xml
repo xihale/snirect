@@ -101,17 +101,6 @@
     </issue>
 
     <issue
-        id="UnspecifiedRegisterReceiverFlag"
-        message="`receiver` is missing `RECEIVER_EXPORTED` or `RECEIVER_NOT_EXPORTED` flag for unprotected broadcasts registered for com.xihale.snirect.debug.AUTO_EXCLUDE"
-        errorLine1="        registerReceiver(receiver, IntentFilter(ACTION_DEBUG_AUTO_EXCLUDE))"
-        errorLine2="        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/service/SnirectVpnService.kt"
-            line="176"
-            column="9"/>
-    </issue>
-
-    <issue
         id="LocalContextGetResourceValueCall"
         message="Querying resource values using LocalContext.current"
         errorLine1="                    context.getString(R.string.auto_exclude_added, app.label),"
@@ -354,17 +343,6 @@
     </issue>
 
     <issue
-        id="DataExtractionRules"
-        message="The attribute `android:allowBackup` is deprecated from Android 12 and higher and may be removed in future versions. Consider adding the attribute `android:dataExtractionRules` specifying an `@xml` resource which configures cloud backups and device transfers on Android 12 and higher."
-        errorLine1="        android:allowBackup=&quot;false&quot;"
-        errorLine2="                             ~~~~~">
-        <location
-            file="src/main/AndroidManifest.xml"
-            line="23"
-            column="30"/>
-    </issue>
-
-    <issue
         id="QueryAllPackagesPermission"
         message="A `&lt;queries>` declaration should generally be used instead of QUERY_ALL_PACKAGES; see https://g.co/dev/packagevisibility for details"
         errorLine1="    &lt;uses-permission android:name=&quot;android.permission.QUERY_ALL_PACKAGES&quot; />"
@@ -373,24 +351,6 @@
             file="src/main/AndroidManifest.xml"
             line="9"
             column="22"/>
-    </issue>
-
-    <issue
-        id="ObsoleteSdkInt"
-        message="This folder configuration (`v26`) is unnecessary; `minSdkVersion` is 26. Merge all the resources in this folder into `mipmap-anydpi`.">
-        <location
-            file="src/main/res/mipmap-anydpi-v26"/>
-    </issue>
-
-    <issue
-        id="AutoboxingStateCreation"
-        message="Prefer `mutableIntStateOf` instead of `mutableStateOf`"
-        errorLine1="    var autoExcludedCount by remember { mutableStateOf(0) }"
-        errorLine2="                                        ~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/RiskSettingsScreen.kt"
-            line="36"
-            column="41"/>
     </issue>
 
     <issue
@@ -530,28 +490,6 @@
             file="src/main/res/values/strings.xml"
             line="160"
             column="44"/>
-    </issue>
-
-    <issue
-        id="UseKtx"
-        message="Use the KTX extension function `String.toUri` instead?"
-        errorLine1="        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(&quot;https://example.com&quot;))"
-        errorLine2="                                                       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/InstalledAppsCache.kt"
-            line="117"
-            column="56"/>
-    </issue>
-
-    <issue
-        id="UseKtx"
-        message="Use the KTX extension function `String.toUri` instead?"
-        errorLine1="    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))"
-        errorLine2="                                                     ~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/components/UpdateCheck.kt"
-            line="29"
-            column="54"/>
     </issue>
 
 </issues>

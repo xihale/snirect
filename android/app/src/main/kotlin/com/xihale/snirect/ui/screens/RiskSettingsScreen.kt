@@ -18,6 +18,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -44,7 +45,7 @@ fun RiskSettingsScreen(navController: NavController, repository: ConfigRepositor
     var skipCertCheck by remember { mutableStateOf(false) }
     var checkHostname by remember { mutableStateOf(true) }
     var autoBlacklistEnabled by remember { mutableStateOf(false) }
-    var autoExcludedCount by remember { mutableStateOf(0) }
+    var autoExcludedCount by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(Unit) { repository.skipCertCheck.collect { skipCertCheck = it } }
     LaunchedEffect(Unit) { repository.checkHostname.collect { checkHostname = it } }

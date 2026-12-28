@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -13,10 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
-	"github.com/xihale/snirect/internal/keepalive"
-	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
 )
 
@@ -70,74 +66,15 @@ func NewRuleSyncClient(r *rules.Rules, dialer *net.Dialer) *RuleSyncClient {
 			r = loaded
 		}
 	}
-	var transport *http.Transport
-	if dialer == nil {
-		transport = newTransport(r)
-	} else {
-		transport = newTransportWithDialer(r, dialer)
-	}
 	return &RuleSyncClient{
 		Rules: r,
 		HTTP: &http.Client{
 			Timeout:       0, // callers bound operations with context
-			Transport:     transport,
+			Transport:     newTransport(r, dialer),
 			CheckRedirect: checkHTTPSRedirect,
 		},
 		MaxBytes: MaxRulesPayloadBytes,
 	}
-}
-
-func newTransportWithDialer(r *rules.Rules, dialer *net.Dialer) *http.Transport {
-	return &http.Transport{
-		Proxy:             nil, // never inherit HTTP_PROXY (loop / chicken-egg)
-		ForceAttemptHTTP2: false,
-		DisableKeepAlives: true,
-		DialContext:       rejectPlaintextDial,
-		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialTLSWithDialer(ctx, r, dialer, addr)
-		},
-	}
-}
-
-func dialTLSWithDialer(ctx context.Context, r *rules.Rules, dialer *net.Dialer, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	ip := host
-	if mapped, ok := r.GetHost(host); ok && mapped != "" {
-		ip = mapped
-	}
-	d := dialer
-	if d == nil {
-		d = keepalive.NewNoKeepAliveDialer(30 * time.Second)
-	}
-	raw, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, port))
-	if err != nil {
-		return nil, err
-	}
-	sni := host
-	if alt, ok := r.GetAlterHostname(host); ok {
-		sni = alt
-	}
-	tc := tls.Client(raw, &tls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"http/1.1"},
-	})
-	if err := tc.HandshakeContext(ctx); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	policy, ok := r.GetCertVerify(host)
-	if !ok {
-		policy, _ = rules.ParseCertPolicy(true)
-	}
-	if !proxy.VerifyCert(tc, host, sni, policy, r.GetIgnoreExpiry(host)) {
-		tc.Close()
-		return nil, fmt.Errorf("certificate rejected for %s", host)
-	}
-	return tc, nil
 }
 
 // CloseIdleConnections closes any idle connections held by the underlying HTTP

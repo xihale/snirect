@@ -18,10 +18,10 @@ import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
 import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.data.repository.EngineConfigBuilder
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ktlib.SnirectEngineCallbacks
-import com.xihale.snirect.ktlib.SnirectEngineConfig
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.SettingsValidator
 import kotlinx.coroutines.CancellationException
@@ -293,14 +293,8 @@ class SnirectProxyService :
         VpnStatusManager.clearPendingChanges()
         AppLogger.i("Proxy Setup: Loading configuration...")
         val snapshot = repository.readConfigSnapshot()
-        val nameservers = snapshot.nameservers
-        val bootstrapDns = snapshot.bootstrapDns
-        val checkHostname = snapshot.checkHostname
-        val ipv6Mode = snapshot.ipv6Mode
-        val logLvl = snapshot.logLevel
         val rawHost = snapshot.proxyHost
         val proxyPort = snapshot.proxyPort
-        val ipv6Enabled = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6
 
         val hostResult = SettingsValidator.validateProxyHost(rawHost)
         if (hostResult !is SettingsValidator.ProxyHostValidationResult.Valid) {
@@ -314,19 +308,15 @@ class SnirectProxyService :
         val endpoint = SettingsValidator.formatProxyEndpoint(proxyHost, proxyPort)
         updateNotification(getString(R.string.proxy_notification_starting))
 
-        AppLogger.i(
-            "Proxy Setup: Config loaded - Endpoint=$endpoint, IPv6=$ipv6Enabled, LogLevel=$logLvl, Nameservers=$nameservers"
+        val config = EngineConfigBuilder.fromSnapshot(
+            snapshot = snapshot,
+            proxyAddress = proxyHost,
+            proxyPort = proxyPort
         )
 
-        val config = SnirectEngineConfig.Builder()
-            .nameservers(nameservers)
-            .bootstrapDns(bootstrapDns)
-            .checkHostname(checkHostname)
-            .enableIpv6(ipv6Enabled)
-            .logLevel(logLvl)
-            .proxyAddress(proxyHost)
-            .proxyPort(proxyPort)
-            .build()
+        AppLogger.i(
+            "Proxy Setup: Config loaded - Endpoint=$endpoint, IPv6=${config.enableIpv6}, LogLevel=${config.logLevel}, Nameservers=${config.nameservers}"
+        )
 
         snirectClient.startProxyEngine(config, this)
         AppLogger.i("Proxy Setup: SnirectClient.startProxyEngine() request submitted")

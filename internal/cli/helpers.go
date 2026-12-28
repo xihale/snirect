@@ -2,13 +2,33 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/logger"
 )
+
+var (
+	reCLIURLCreds      = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)([^/\s"'<>@]+)@`)
+	reCLISnirectToken  = regexp.MustCompile(`(?i)(x-snirect-token\s*[:=]\s*["']?)([^\s"',;}\]]+)(["']?)`)
+	reCLIPEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+)
+
+// redactErrorSecrets strips embedded URL credentials, X-Snirect-Token values,
+// and PEM private keys from CLI error strings and stderr warnings.
+func redactErrorSecrets(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := reCLIPEMPrivateKey.ReplaceAllString(s, "[REDACTED PRIVATE KEY]")
+	out = reCLISnirectToken.ReplaceAllString(out, "${1}[REDACTED]${3}")
+	out = reCLIURLCreds.ReplaceAllString(out, "${1}***@")
+	return out
+}
 
 // resolveConfigPath returns configFile when explicitly set, or the default
 // config.toml inside appDir otherwise.
@@ -21,11 +41,10 @@ func resolveConfigPath(appDir string) string {
 
 // loadAppConfig ensures the app dir exists and loads config.toml (or configFile if specified).
 //
-// config.LoadConfig is intentionally lenient: on a parse error it returns a
-// non-nil config (the defaults overlaid with whatever decoded before the
-// failure) together with the error. We must NOT silently swallow that error —
-// operating on a half-parsed config is how subtle misbehavior sneaks in. So we
-// fall back to the (possibly partial) config but log a clear warning first.
+// config.LoadConfig returns a non-nil fallback config (defaults overlaid with
+// whatever decoded before the failure) alongside parse or validation errors.
+// This helper propagates the raw error to callers so each command can enforce
+// strict failure or explicit degraded fallback according to its role.
 func loadAppConfig() (*config.Config, string, error) {
 	if _, err := config.EnsureConfig(false); err != nil {
 		return nil, "", fmt.Errorf("failed to initialize configuration: %w", err)
@@ -39,15 +58,26 @@ func loadAppConfig() (*config.Config, string, error) {
 	targetConfig := resolveConfigPath(appDir)
 
 	cfg, err := loadConfigFn(targetConfig)
+	return cfg, appDir, err
+}
+
+// loadAppConfigOrFallback loads the application configuration and, when
+// config.toml fails to parse or validate but a usable fallback config is
+// available, writes a warning to errOut and proceeds with the fallback defaults.
+// Fatal initialization errors where cfg is nil are still returned.
+func loadAppConfigOrFallback(errOut io.Writer) (*config.Config, string, error) {
+	cfg, appDir, err := loadAppConfigFn()
 	if err != nil {
-		// cfg may still be non-nil (defaults + partial parse); surface the error
-		// loudly and proceed with the degraded config rather than crashing.
-		fmt.Fprintf(os.Stderr, "WARNING: config parse error in %s, using defaults: %v\n",
-			targetConfig, err)
-		logger.Control().Error("config parse error, falling back to defaults", "error", err)
 		if cfg == nil {
-			return nil, appDir, fmt.Errorf("config is nil: %w", err)
+			return nil, appDir, err
 		}
+		targetConfig := resolveConfigPath(appDir)
+		safeErr := redactErrorSecrets(err.Error())
+		if errOut == nil {
+			errOut = os.Stderr
+		}
+		fmt.Fprintf(errOut, "WARNING: config error in %s, using defaults: %s\n", targetConfig, safeErr)
+		logger.Control().Error("config error, falling back to defaults", "error", safeErr)
 	}
 	return cfg, appDir, nil
 }

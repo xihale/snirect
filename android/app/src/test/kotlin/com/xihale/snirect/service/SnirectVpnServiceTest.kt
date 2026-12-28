@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.PowerManager
+import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
@@ -669,6 +670,20 @@ class SnirectVpnServiceTest {
         assertTrue(waitUntil { shadowService.isForegroundStopped })
         assertNull(shadowNm.getNotification(VpnNotificationHelper.PAUSED_NOTIFICATION_ID))
         controller.destroy()
+    }
+
+    @Test
+    fun onCreate_debugBuildRegistersDebugReceiverWithoutSecurityException() {
+        assertTrue(BuildConfig.DEBUG)
+        val controller = Robolectric.buildService(SnirectVpnService::class.java).create()
+        try {
+            val debugWrapper = Shadows.shadowOf(app).registeredReceivers.firstOrNull { wrapper ->
+                wrapper.intentFilter.hasAction("com.xihale.snirect.debug.AUTO_EXCLUDE")
+            }
+            assertNotNull("Expected debug AUTO_EXCLUDE receiver to be registered", debugWrapper)
+        } finally {
+            controller.destroy()
+        }
     }
 
     @Test

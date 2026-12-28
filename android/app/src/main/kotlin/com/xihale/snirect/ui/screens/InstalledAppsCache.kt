@@ -5,12 +5,12 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
-import android.net.Uri
 import android.os.Build
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.graphics.drawable.toBitmap
+import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -150,7 +150,7 @@ object InstalledAppsCache {
 
     private suspend fun query(context: Context, includeSystemApps: Boolean): QueryResult {
         val pm = context.packageManager
-        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+        val browserIntent = Intent(Intent.ACTION_VIEW, "https://example.com".toUri())
             .addCategory(Intent.CATEGORY_BROWSABLE)
         val browsers = queryIntentActivitiesMatchAll(pm, browserIntent)
             .mapNotNull { it.activityInfo?.packageName }

@@ -95,7 +95,7 @@ func loadActiveRulesForCLI(cmd *cobra.Command) (*rules.Rules, error) {
 		if fbErr != nil {
 			return nil, fmt.Errorf("failed to load rules: %w", fbErr)
 		}
-		fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to load config, using built-in rules: %v\n", err)
+		fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to load config, using built-in rules: %s\n", redactErrorSecrets(err.Error()))
 		return r, nil
 	}
 	r, err := loadActiveRules(cfg, appDir)
