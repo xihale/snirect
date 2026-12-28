@@ -20,7 +20,3 @@ type ProxyStatus struct {
 func SystemProxyStatus() ProxyStatus {
 	return systemProxyStatus()
 }
-
-func IsSystemProxySet() bool {
-	return SystemProxyStatus().Enabled
-}

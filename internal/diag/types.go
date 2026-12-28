@@ -28,7 +28,6 @@ const (
 	CategoryCertUntrusted     = "cert_untrusted"
 	CategoryCertMismatch      = "cert_mismatch"
 	CategoryCertMissing       = "cert_missing"
-	CategoryCertError         = "cert_error"
 	CategoryInvalidInput      = "invalid_input"
 )
 

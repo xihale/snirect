@@ -261,7 +261,8 @@ func TestReload_ConcurrentRaceFreeAndPreservesOnError(t *testing.T) {
 	}
 
 	// Malformed reload must fail and preserve active rules.
-	if err := r.ReloadFromOptions(LoadOptions{CustomJSON: `{"hosts":{"bad://host":"1.2.3.4"}}`}); err == nil {
+	if next, err := LoadLayered(LoadOptions{CustomJSON: `{"hosts":{"bad://host":"1.2.3.4"}}`}); err == nil {
+		r.Reload(next)
 		t.Fatal("expected error for malformed custom JSON")
 	}
 	if ip, ok := r.GetHost("live.example"); !ok || ip != "10.0.0.1" {
@@ -297,11 +298,13 @@ func TestReload_ConcurrentRaceFreeAndPreservesOnError(t *testing.T) {
 		} else {
 			payload = `{"hosts":{"live.example":"10.0.0.3"},"alter_hostname":{"live.example":"sni3.example"},"exclude":["blocked.example"]}`
 		}
-		if err := r.ReloadFromOptions(LoadOptions{CustomJSON: payload}); err != nil {
+		next, err := LoadLayered(LoadOptions{CustomJSON: payload})
+		if err != nil {
 			close(stop)
 			wg.Wait()
-			t.Fatalf("ReloadFromOptions iter %d failed: %v", i, err)
+			t.Fatalf("LoadLayered iter %d failed: %v", i, err)
 		}
+		r.Reload(next)
 	}
 
 	close(stop)

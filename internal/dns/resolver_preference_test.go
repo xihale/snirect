@@ -600,8 +600,7 @@ func TestNewBackend_Parsing(t *testing.T) {
 		},
 		Timeout: config.TimeoutConfig{DNS: 5},
 	}
-	wrappedRules := ruleslib.NewRules()
-	b := newBackend(cfg, wrappedRules, nil)
+	b := newBackend(cfg, nil)
 	if b == nil {
 		t.Fatalf("expected non-nil backend")
 	}
@@ -641,7 +640,7 @@ func TestNewBackend_Parsing(t *testing.T) {
 		DNS:     config.DNSConfig{Nameserver: []string{}},
 		Timeout: config.TimeoutConfig{DNS: 5},
 	}
-	b2 := newBackend(cfg2, ruleslib.NewRules(), nil)
+	b2 := newBackend(cfg2, nil)
 	if b2 != nil {
 		t.Errorf("expected nil backend for empty nameserver list")
 	}

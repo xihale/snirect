@@ -243,10 +243,6 @@ func runDoctorCmd(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func buildDoctorReport(ctx context.Context, v statusView, cfg *config.Config, recentLogs []string, opts diag.Options) diag.DiagnosticReport {
-	return buildDoctorReportWithRulesAndDNS(ctx, v, cfg, nil, recentLogs, nil, opts)
-}
-
 func buildDoctorReportWithRulesAndDNS(ctx context.Context, v statusView, cfg *config.Config, ruleMeta *diag.RuleLayerSummary, recentLogs []string, dnsProbes *diag.DNSProbeSummary, opts diag.Options) diag.DiagnosticReport {
 	trust := diag.TrustSummary{
 		CertExists: v.trustReport.CertExists,

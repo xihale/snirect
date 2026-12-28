@@ -563,21 +563,6 @@ func HasChromeNSSDB() bool {
 	return err == nil && len(stores) > 0
 }
 
-// CheckChromeCert checks if the CA is installed across all detected Linux Chrome/Steam NSS databases.
-func CheckChromeCert() (bool, error) {
-	if currentGOOS() != "linux" {
-		return false, nil
-	}
-	trusted, total, _, err := inspectLinuxNSSStores()
-	if err != nil {
-		return false, err
-	}
-	if total == 0 {
-		return false, nil
-	}
-	return trusted == total, nil
-}
-
 func inspectLinuxNSSStores() (trusted, total int, subStores []StoreTrust, err error) {
 	stores, err := findLinuxNSSStores()
 	if err != nil {

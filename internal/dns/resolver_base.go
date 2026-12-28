@@ -252,7 +252,7 @@ func NewResolver(cfg *config.Config, ruleSet *rules.Rules, opts ...ResolverOptio
 	}
 
 	r.initStaticECS()
-	r.backend = newBackend(cfg, ruleSet, r.dialer)
+	r.backend = newBackend(cfg, r.dialer)
 
 	if cfg != nil && cfg.ECS == "auto" && !r.disableAutoECS {
 		r.autoECSWg.Add(1)

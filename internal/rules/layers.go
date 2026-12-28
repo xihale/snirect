@@ -18,7 +18,6 @@ import (
 type RuleLayer string
 
 const (
-	LayerNone     RuleLayer = ""
 	LayerBuiltin  RuleLayer = "built-in"
 	LayerUpstream RuleLayer = "upstream"
 	LayerCustom   RuleLayer = "custom"
@@ -671,17 +670,6 @@ func (r *Rules) Reload(next *Rules) {
 	r.hasExcludes = idx.hasExcludes
 	r.initialized = true
 	r.mu.Unlock()
-}
-
-// ReloadFromOptions loads, validates, and composes a fresh ruleset from opts,
-// then atomically swaps it into r. If loading or validation fails, r is left untouched.
-func (r *Rules) ReloadFromOptions(opts LoadOptions) error {
-	next, err := LoadLayered(opts)
-	if err != nil {
-		return err
-	}
-	r.Reload(next)
-	return nil
 }
 
 // Snapshot returns a deep-enough copy of the active rule maps and layer provenance

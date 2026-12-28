@@ -91,8 +91,8 @@ func TestTailLogFileLastNLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		if err := tailLogFile(context.Background(), p, 2, false, &out); err != nil {
-			t.Fatalf("tailLogFile error: %v", err)
+		if err := tailLogFileFiltered(context.Background(), p, 2, false, logFilter{}, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered error: %v", err)
 		}
 		if got, want := out.String(), "line4\nline5\n"; got != want {
 			t.Fatalf("got %q, want %q", got, want)
@@ -105,8 +105,8 @@ func TestTailLogFileLastNLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		if err := tailLogFile(context.Background(), p, 2, false, &out); err != nil {
-			t.Fatalf("tailLogFile error: %v", err)
+		if err := tailLogFileFiltered(context.Background(), p, 2, false, logFilter{}, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered error: %v", err)
 		}
 		if got, want := out.String(), "line2\nline3"; got != want {
 			t.Fatalf("got %q, want %q", got, want)
@@ -120,8 +120,8 @@ func TestTailLogFileLastNLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		if err := tailLogFile(context.Background(), p, 100, false, &out); err != nil {
-			t.Fatalf("tailLogFile error: %v", err)
+		if err := tailLogFileFiltered(context.Background(), p, 100, false, logFilter{}, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered error: %v", err)
 		}
 		if out.String() != content {
 			t.Fatalf("got %q, want %q", out.String(), content)
@@ -134,8 +134,8 @@ func TestTailLogFileLastNLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		if err := tailLogFile(context.Background(), p, 10, false, &out); err != nil {
-			t.Fatalf("tailLogFile error: %v", err)
+		if err := tailLogFileFiltered(context.Background(), p, 10, false, logFilter{}, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered error: %v", err)
 		}
 		if out.Len() != 0 {
 			t.Fatalf("expected empty output, got %q", out.String())
@@ -146,8 +146,8 @@ func TestTailLogFileLastNLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		out.Reset()
-		if err := tailLogFile(context.Background(), p2, 0, false, &out); err != nil {
-			t.Fatalf("tailLogFile error: %v", err)
+		if err := tailLogFileFiltered(context.Background(), p2, 0, false, logFilter{}, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered error: %v", err)
 		}
 		if out.Len() != 0 {
 			t.Fatalf("expected empty output for lines=0, got %q", out.String())
@@ -164,8 +164,8 @@ func TestTailLogFileLastNLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		if err := tailLogFile(context.Background(), p, 3, false, &out); err != nil {
-			t.Fatalf("tailLogFile error: %v", err)
+		if err := tailLogFileFiltered(context.Background(), p, 3, false, logFilter{}, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered error: %v", err)
 		}
 		lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
 		if len(lines) != 3 {
@@ -192,7 +192,7 @@ func TestTailLogFileFollowAppends(t *testing.T) {
 	var out syncBuffer
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- tailLogFile(ctx, p, 1, true, &out)
+		errCh <- tailLogFileFiltered(ctx, p, 1, true, logFilter{}, &out)
 	}()
 
 	waitFor := func(substr string) {
@@ -226,7 +226,7 @@ func TestTailLogFileFollowAppends(t *testing.T) {
 	cancel()
 
 	if err := <-errCh; err != nil {
-		t.Fatalf("tailLogFile follow returned error on cancel: %v", err)
+		t.Fatalf("tailLogFileFiltered follow returned error on cancel: %v", err)
 	}
 	if got, want := out.String(), "line2\nline3\nline4\n"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
@@ -251,8 +251,8 @@ func TestRunLogsResolutionAndFallbacks(t *testing.T) {
 		}
 
 		var out, errOut bytes.Buffer
-		if err := runLogs(context.Background(), &out, &errOut, 2, false); err != nil {
-			t.Fatalf("runLogs error: %v", err)
+		if err := runLogsWithFilter(context.Background(), &out, &errOut, 2, false, logFilter{}); err != nil {
+			t.Fatalf("runLogsWithFilter error: %v", err)
 		}
 		if got, want := out.String(), "b\nc\n"; got != want {
 			t.Fatalf("got %q, want %q", got, want)
@@ -277,8 +277,8 @@ func TestRunLogsResolutionAndFallbacks(t *testing.T) {
 		}
 
 		var out, errOut bytes.Buffer
-		if err := runLogs(context.Background(), &out, &errOut, 50, true); err != nil {
-			t.Fatalf("runLogs error: %v", err)
+		if err := runLogsWithFilter(context.Background(), &out, &errOut, 50, true, logFilter{}); err != nil {
+			t.Fatalf("runLogsWithFilter error: %v", err)
 		}
 		if gotLines != 50 || !gotFollow {
 			t.Fatalf("journalctl called with lines=%d follow=%v, want 50, true", gotLines, gotFollow)
@@ -303,8 +303,8 @@ func TestRunLogsResolutionAndFallbacks(t *testing.T) {
 		defaultServiceLogPathFn = func() (string, error) { return svcLog, nil }
 
 		var out, errOut bytes.Buffer
-		if err := runLogs(context.Background(), &out, &errOut, 1, false); err != nil {
-			t.Fatalf("runLogs error: %v", err)
+		if err := runLogsWithFilter(context.Background(), &out, &errOut, 1, false, logFilter{}); err != nil {
+			t.Fatalf("runLogsWithFilter error: %v", err)
 		}
 		if got, want := out.String(), "svc2\n"; got != want {
 			t.Fatalf("got %q, want %q", got, want)
@@ -323,7 +323,7 @@ func TestRunLogsResolutionAndFallbacks(t *testing.T) {
 		defaultServiceLogPathFn = func() (string, error) { return missing, nil }
 
 		var out, errOut bytes.Buffer
-		err := runLogs(context.Background(), &out, &errOut, 100, false)
+		err := runLogsWithFilter(context.Background(), &out, &errOut, 100, false, logFilter{})
 		if err == nil {
 			t.Fatal("expected error for missing service log file")
 		}

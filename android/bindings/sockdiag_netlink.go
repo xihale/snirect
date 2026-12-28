@@ -148,15 +148,10 @@ func sockDiagSocketLocked() (int, error) {
 	return fd, nil
 }
 
-// buildInetDiagRequest serializes nlmsghdr + inet_diag_req_v2 with an exact
+// buildInetDiagRequestInto serializes nlmsghdr + inet_diag_req_v2 with an exact
 // inet_diag_sockid match. Ports go on the wire in network byte order; the
 // 16-byte address slots hold the v4 address in the first 4 bytes (kernel
 // inet_diag_msg_common_fill layout), v6 addresses verbatim.
-func buildInetDiagRequest(family uint8, src net.IP, srcPort uint16, dst net.IP, dstPort uint16) []byte {
-	msg := make([]byte, sockDiagReqTotalLen)
-	return buildInetDiagRequestInto(msg, family, src, srcPort, dst, dstPort)
-}
-
 func buildInetDiagRequestInto(msg []byte, family uint8, src net.IP, srcPort uint16, dst net.IP, dstPort uint16) []byte {
 	msg = msg[:sockDiagReqTotalLen]
 	binary.LittleEndian.PutUint32(msg[0:4], sockDiagReqTotalLen)

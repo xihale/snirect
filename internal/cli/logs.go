@@ -237,10 +237,6 @@ func (f logFilter) match(line string) bool {
 	return true
 }
 
-func runLogs(ctx context.Context, out, errOut io.Writer, lines int, follow bool) error {
-	return runLogsWithFilter(ctx, out, errOut, lines, follow, logFilter{})
-}
-
 func runLogsWithFilter(ctx context.Context, out, errOut io.Writer, lines int, follow bool, filter logFilter) error {
 	if lines < 0 {
 		return fmt.Errorf("--lines must be >= 0, got %d", lines)
@@ -364,10 +360,6 @@ func filterLogStream(r io.Reader, w io.Writer, filter logFilter) error {
 			return err
 		}
 	}
-}
-
-func tailLogFile(ctx context.Context, path string, lines int, follow bool, out io.Writer) error {
-	return tailLogFileFiltered(ctx, path, lines, follow, logFilter{}, out)
 }
 
 func tailLogFileFiltered(ctx context.Context, path string, lines int, follow bool, filter logFilter, out io.Writer) error {

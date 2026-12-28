@@ -88,13 +88,13 @@ func TestLinuxKDE_Plasma6AndPlasma5_SetStatusClear(t *testing.T) {
 			t.Setenv("DESKTOP_SESSION", "plasma")
 			t.Setenv("PATH", binDir)
 
-			if IsSystemProxySet() {
+			if SystemProxyStatus().Enabled {
 				t.Fatal("expected proxy disabled initially")
 			}
 			if err := SetPAC("http://127.0.0.1:7654/pac/?t=1"); err != nil {
 				t.Fatalf("SetPAC failed: %v", err)
 			}
-			if !IsSystemProxySet() {
+			if !SystemProxyStatus().Enabled {
 				t.Fatal("expected proxy enabled after SetPAC")
 			}
 			if st := SystemProxyStatus(); !st.Enabled || st.Mode != ProxyModePAC {
@@ -161,13 +161,13 @@ func TestLinuxGlobalProxy_GNOME_SetStatusClearAndGuardrail(t *testing.T) {
 	t.Setenv("DESKTOP_SESSION", "gnome")
 	t.Setenv("PATH", binDir)
 
-	if IsSystemProxySet() {
+	if SystemProxyStatus().Enabled {
 		t.Fatal("expected proxy disabled initially")
 	}
 	if err := SetGlobalProxy("127.0.0.1", 7654); err != nil {
 		t.Fatalf("SetGlobalProxy failed: %v", err)
 	}
-	if !IsSystemProxySet() {
+	if !SystemProxyStatus().Enabled {
 		t.Fatal("expected proxy enabled after SetGlobalProxy")
 	}
 	if st := SystemProxyStatus(); !st.Enabled || st.Mode != ProxyModeGlobal {
@@ -176,7 +176,7 @@ func TestLinuxGlobalProxy_GNOME_SetStatusClearAndGuardrail(t *testing.T) {
 	if err := ClearGlobalProxy(); err != nil {
 		t.Fatalf("ClearGlobalProxy failed: %v", err)
 	}
-	if IsSystemProxySet() {
+	if SystemProxyStatus().Enabled {
 		t.Fatal("expected proxy disabled after ClearGlobalProxy")
 	}
 
@@ -186,7 +186,7 @@ func TestLinuxGlobalProxy_GNOME_SetStatusClearAndGuardrail(t *testing.T) {
 	if err := ClearGlobalProxy(); err != nil {
 		t.Fatalf("ClearGlobalProxy failed on corporate proxy: %v", err)
 	}
-	if !IsSystemProxySet() {
+	if !SystemProxyStatus().Enabled {
 		t.Fatal("ClearGlobalProxy must not clear non-loopback corporate proxy")
 	}
 }
@@ -230,13 +230,13 @@ func TestLinuxGlobalProxy_KDE_SetStatusClearAndGuardrail(t *testing.T) {
 	t.Setenv("DESKTOP_SESSION", "plasma")
 	t.Setenv("PATH", binDir)
 
-	if IsSystemProxySet() {
+	if SystemProxyStatus().Enabled {
 		t.Fatal("expected proxy disabled initially")
 	}
 	if err := SetGlobalProxy("127.0.0.1", 7654); err != nil {
 		t.Fatalf("SetGlobalProxy failed: %v", err)
 	}
-	if !IsSystemProxySet() {
+	if !SystemProxyStatus().Enabled {
 		t.Fatal("expected proxy enabled after SetGlobalProxy")
 	}
 	if st := SystemProxyStatus(); !st.Enabled || st.Mode != ProxyModeGlobal {
@@ -245,7 +245,7 @@ func TestLinuxGlobalProxy_KDE_SetStatusClearAndGuardrail(t *testing.T) {
 	if err := ClearGlobalProxy(); err != nil {
 		t.Fatalf("ClearGlobalProxy failed: %v", err)
 	}
-	if IsSystemProxySet() {
+	if SystemProxyStatus().Enabled {
 		t.Fatal("expected proxy disabled after ClearGlobalProxy")
 	}
 
@@ -255,7 +255,7 @@ func TestLinuxGlobalProxy_KDE_SetStatusClearAndGuardrail(t *testing.T) {
 	if err := ClearGlobalProxy(); err != nil {
 		t.Fatalf("ClearGlobalProxy failed on corporate proxy: %v", err)
 	}
-	if !IsSystemProxySet() {
+	if !SystemProxyStatus().Enabled {
 		t.Fatal("ClearGlobalProxy must not clear non-loopback KDE corporate proxy")
 	}
 }
