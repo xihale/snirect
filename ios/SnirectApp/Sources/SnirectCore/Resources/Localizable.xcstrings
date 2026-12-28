@@ -2992,6 +2992,159 @@
           }
         }
       }
+    },
+    "validator.rule.entry.excludedDomain": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Excluded domain \"%@\": %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "排除域名「%@」：%@"
+          }
+        }
+      }
+    },
+    "validator.rule.entry.expectedTuple": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Each entry must contain [domains, SNI, IP]."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每条规则必须包含 [域名列表, SNI, IP] 三项。"
+          }
+        }
+      }
+    },
+    "validator.rule.entry.hostMapping": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Host mapping \"%@\": %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主机映射「%@」：%@"
+          }
+        }
+      }
+    },
+    "validator.rule.entry.invalidDomains": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The domain list must be an array of strings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "域名列表必须为字符串数组。"
+          }
+        }
+      }
+    },
+    "validator.rule.entry.invalidIPField": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The target IP or hostname must be a string or null."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标 IP 或主机名必须为字符串或 null。"
+          }
+        }
+      }
+    },
+    "validator.rule.entry.invalidSNIField": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The SNI target must be a string or null."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SNI 目标必须为字符串或 null。"
+          }
+        }
+      }
+    },
+    "validator.rule.entry.invalidValue": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invalid value."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无效的值。"
+          }
+        }
+      }
+    },
+    "validator.rule.entry.listItem": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rule entry #%lld: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %lld 条规则：%@"
+          }
+        }
+      }
+    },
+    "validator.rule.entry.sni": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SNI override \"%@\": %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SNI 覆写「%@」：%@"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
