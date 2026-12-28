@@ -1,7 +1,5 @@
 package com.xihale.snirect.ui.screens
 
-import android.Manifest
-import android.content.pm.PackageManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
@@ -11,7 +9,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -43,42 +40,34 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.toString
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ui.components.AppEmptyState
+import com.xihale.snirect.ui.components.AppIcon
 import com.xihale.snirect.ui.components.AppScreenScaffold
 import com.xihale.snirect.ui.components.AppSearchField
 import com.xihale.snirect.ui.components.AppTopBarStyle
 import com.xihale.snirect.ui.components.InlineWarningBanner
 import com.xihale.snirect.ui.components.PendingVpnRestartBanner
+import com.xihale.snirect.ui.components.rememberInstalledAppsState
 import com.xihale.snirect.ui.theme.SnirectMotion
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import kotlinx.coroutines.launch
@@ -91,7 +80,6 @@ private enum class AppCategoryFilter { All, Browsers, Selected }
 
 @Composable
 fun AppWhitelistScreen(navController: NavController, repository: ConfigRepository) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var searchQuery by remember { mutableStateOf("") }
@@ -101,10 +89,6 @@ fun AppWhitelistScreen(navController: NavController, repository: ConfigRepositor
     var filterMode by remember { mutableIntStateOf(ConfigRepository.FILTER_MODE_NONE) }
     var whitelistPackages by remember { mutableStateOf(setOf<String>()) }
     var autoExcludedPackages by remember { mutableStateOf(setOf<String>()) }
-    val cached = InstalledAppsCache.peek()
-    var allApps by remember { mutableStateOf(cached?.apps ?: emptyList()) }
-    var browserPackages by remember { mutableStateOf(cached?.browserPackages ?: emptySet()) }
-    var isLoading by remember { mutableStateOf(cached == null) }
 
     LaunchedEffect(Unit) {
         repository.filterMode.collect { filterMode = it }
@@ -116,46 +100,7 @@ fun AppWhitelistScreen(navController: NavController, repository: ConfigRepositor
         repository.autoExcludedPackages.collect { autoExcludedPackages = it }
     }
 
-    // Permission first, list second: QUERY_ALL_PACKAGES is an install-time
-    // (normal) permission — no runtime dialog exists for it. If it is somehow
-    // missing we show a notice instead of silently loading a partial list.
-    var canQueryPackages by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.QUERY_ALL_PACKAGES
-            ) == PackageManager.PERMISSION_GRANTED
-        )
-    }
-
-    // Re-check on every ON_RESUME: some ROMs expose QUERY_ALL_PACKAGES as a
-    // toggle in system settings. Without this the screen would keep showing
-    // the no-permission state after the user grants it there, until they
-    // manually left and re-entered this screen.
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event != Lifecycle.Event.ON_RESUME) return@LifecycleEventObserver
-            canQueryPackages = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.QUERY_ALL_PACKAGES
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    LaunchedEffect(canQueryPackages, showSystemApps) {
-        if (!canQueryPackages) {
-            allApps = emptyList()
-            isLoading = false
-            return@LaunchedEffect
-        }
-        val snap = InstalledAppsCache.load(context, includeSystemApps = showSystemApps)
-        allApps = snap.apps
-        browserPackages = snap.browserPackages
-        isLoading = false
-    }
+    val appsState = rememberInstalledAppsState(includeSystemApps = showSystemApps)
 
     val filteredApps =
         remember(
@@ -163,15 +108,15 @@ fun AppWhitelistScreen(navController: NavController, repository: ConfigRepositor
             showSystemApps,
             sortBySelectedFirst,
             categoryFilter,
-            browserPackages,
-            allApps,
+            appsState.browserPackages,
+            appsState.allApps,
             whitelistPackages
         ) {
-            val list = allApps.asSequence()
+            val list = appsState.allApps.asSequence()
                 .filter { if (!showSystemApps) !it.isSystem else true }
                 .filter {
                     when (categoryFilter) {
-                        AppCategoryFilter.Browsers -> it.packageName in browserPackages
+                        AppCategoryFilter.Browsers -> it.packageName in appsState.browserPackages
                         AppCategoryFilter.Selected -> it.packageName in whitelistPackages
                         AppCategoryFilter.All -> true
                     }
@@ -412,8 +357,8 @@ fun AppWhitelistScreen(navController: NavController, repository: ConfigRepositor
         }
     ) { padding ->
         val listState = when {
-            isLoading -> AppListState.Loading
-            !canQueryPackages -> AppListState.NoPermission
+            appsState.isLoading -> AppListState.Loading
+            !appsState.canQueryPackages -> AppListState.NoPermission
             else -> AppListState.Ready
         }
 
@@ -544,16 +489,6 @@ private fun AppSelectionItem(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
-    val icon by produceState<ImageBitmap?>(
-        initialValue = InstalledAppsCache.peekIcon(app.packageName),
-        key1 = app.packageName
-    ) {
-        if (value == null) {
-            value = InstalledAppsCache.loadIcon(context, app.packageName)
-        }
-    }
-
     // Row tint is the only custom bit; the check itself is the platform Checkbox.
     val rowColor by animateColorAsState(
         targetValue = if (isChecked) {
@@ -582,29 +517,10 @@ private fun AppSelectionItem(
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // App Icon Container
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.size(44.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    val resolvedIcon = icon
-                    if (resolvedIcon != null) {
-                        Image(
-                            bitmap = resolvedIcon,
-                            contentDescription = app.label,
-                            modifier = Modifier.size(32.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Outlined.Apps,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                }
-            }
+            AppIcon(
+                packageName = app.packageName,
+                contentDescription = app.label
+            )
 
             // Labels
             Column(
