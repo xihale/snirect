@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pelletier/go-toml/v2"
 	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
 )
 
@@ -187,4 +189,58 @@ func TestConfigResetCmd_ConfirmationBackupAndPACPreservation(t *testing.T) {
 			t.Fatalf("expected isTerminalReader(%s) to be false", os.DevNull)
 		}
 	})
+}
+
+func TestPrintConfigTo_NonTTYProducesValidPlainTOML(t *testing.T) {
+	origTermOut := isTerminalOutputFn
+	t.Cleanup(func() {
+		isTerminalOutputFn = origTermOut
+		color.SetMode(color.ModeAuto)
+	})
+
+	isTerminalOutputFn = func(io.Writer) bool { return false }
+	color.SetMode(color.ModeNever)
+
+	cfg := config.PreparsedDefaultConfig
+	var buf bytes.Buffer
+	printConfigTo(&buf, &cfg)
+
+	out := buf.String()
+	if strings.Contains(out, "=== Configuration ===") {
+		t.Fatalf("non-TTY config show output must omit decorative banner:\n%s", out)
+	}
+	if strings.Contains(out, "\x1b[") {
+		t.Fatalf("non-TTY config show output must not contain ANSI escapes:\n%q", out)
+	}
+
+	var parsed config.Config
+	if err := toml.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("non-TTY config show output is not valid TOML: %v\noutput:\n%s", err, out)
+	}
+	if parsed.Server.Port != cfg.Server.Port {
+		t.Fatalf("parsed Server.Port = %d, want %d", parsed.Server.Port, cfg.Server.Port)
+	}
+}
+
+func TestPrintConfigTo_TTYIncludesBanner(t *testing.T) {
+	origTermOut := isTerminalOutputFn
+	t.Cleanup(func() {
+		isTerminalOutputFn = origTermOut
+		color.SetMode(color.ModeAuto)
+	})
+
+	isTerminalOutputFn = func(io.Writer) bool { return true }
+	color.SetMode(color.ModeAlways)
+
+	cfg := config.PreparsedDefaultConfig
+	var buf bytes.Buffer
+	printConfigTo(&buf, &cfg)
+
+	out := buf.String()
+	if !strings.Contains(out, "=== Configuration ===") {
+		t.Fatalf("TTY config show output should include banner:\n%s", out)
+	}
+	if !strings.Contains(out, "\x1b[") {
+		t.Fatalf("TTY config show output with ModeAlways should include ANSI escapes:\n%q", out)
+	}
 }

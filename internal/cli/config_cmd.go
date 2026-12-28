@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,13 +13,23 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/logger"
 )
 
 var (
 	configResetYes       bool
 	isInteractiveInputFn = isTerminalReader
+	isTerminalOutputFn   = isTerminalWriter
 	configResetNowFn     = time.Now
 )
+
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	return color.IsTerminal(f)
+}
 
 var configCmd = &cobra.Command{
 	Use:   "config",
@@ -29,11 +40,16 @@ var configShowCmd = &cobra.Command{
 	Use:   "show",
 	Short: "Print effective TOML configuration",
 	RunE: func(cmd *cobra.Command, args []string) error {
+		out := cmd.OutOrStdout()
+		if !isTerminalOutputFn(out) {
+			logger.SetConsoleEnabled(false)
+			defer logger.SetConsoleEnabled(true)
+		}
 		cfg, _, err := loadAppConfig()
 		if err != nil {
 			return err
 		}
-		printConfig(cfg)
+		printConfigTo(out, cfg)
 		return nil
 	},
 }
@@ -141,8 +157,14 @@ func backupConfigFile(cfgPath string, now time.Time) (string, bool, error) {
 }
 
 func printConfig(cfg *config.Config) {
+	printConfigTo(os.Stdout, cfg)
+}
+
+func printConfigTo(w io.Writer, cfg *config.Config) {
 	c := color.If
-	fmt.Printf("%s=== Configuration ===%s\n", c(color.Bold)+c(color.Cyan), c(color.Reset))
+	if isTerminalOutputFn(w) {
+		fmt.Fprintf(w, "%s=== Configuration ===%s\n", c(color.Bold)+c(color.Cyan), c(color.Reset))
+	}
 
 	safeCfg := *cfg
 	if safeCfg.Server.Upstream.Enabled() {
@@ -156,22 +178,22 @@ func printConfig(cfg *config.Config) {
 
 	data, err := toml.Marshal(&safeCfg)
 	if err != nil {
-		fmt.Printf("(marshal error: %v)\n", err)
+		fmt.Fprintf(w, "(marshal error: %v)\n", err)
 		return
 	}
 
 	for _, line := range strings.Split(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
-			fmt.Println()
+			fmt.Fprintln(w)
 			continue
 		}
 		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			fmt.Printf("%s%s%s\n", c(color.Yellow), line, c(color.Reset))
+			fmt.Fprintf(w, "%s%s%s\n", c(color.Yellow), line, c(color.Reset))
 		} else if idx := strings.Index(line, "="); idx > 0 {
-			fmt.Printf("%s%s%s=%s%s%s\n", c(color.Green), line[:idx], c(color.Reset), c(color.Cyan), line[idx+1:], c(color.Reset))
+			fmt.Fprintf(w, "%s%s%s=%s%s%s\n", c(color.Green), line[:idx], c(color.Reset), c(color.Cyan), line[idx+1:], c(color.Reset))
 		} else {
-			fmt.Println(line)
+			fmt.Fprintln(w, line)
 		}
 	}
 }

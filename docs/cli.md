@@ -18,6 +18,7 @@ snirect update --check      # 检查新版本
 - `-s, --set-proxy`：启动时自动设置系统代理（模式由 `server.proxy_mode` 决定）
 - `-p, --port PORT`：临时覆盖监听端口（`0` 表示使用配置文件中的端口）
 - `-c, --config FILE`：指定自定义 `config.toml` 路径
+- `--color MODE`：控制终端彩色输出（`auto` / `always` / `never`，默认 `auto`；在管道、重定向或 `NO_COLOR` 下自动关闭，可用 `always` 或 `FORCE_COLOR` 强制开启）
 - `-l, --log-level LEVEL`：设置日志级别（`debug` / `info` / `warn` / `error`）
 - `-v, --verbose`：详细输出（等价于 `--log-level debug`）
 - `--version`：打印版本号
