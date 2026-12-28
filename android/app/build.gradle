@@ -160,7 +160,7 @@ spotless {
     kotlin {
         target 'src/**/*.kt'
         targetExclude '**/build/**/*.kt'
-        ktlint().setEditorConfigPath(rootProject.file('.editorconfig'))
+        ktlint('1.8.0').setEditorConfigPath(rootProject.file('.editorconfig'))
     }
 }
 

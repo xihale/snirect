@@ -63,7 +63,7 @@ repos:
         description: Check Android Kotlin formatting with Spotless (ktlint)
         entry: bash -c 'cd android && ./gradlew spotlessCheck'
         language: system
-        files: ^android/.*\.kt$
+        files: ^android/(.*\.kt|\.editorconfig|build\.gradle|app/build\.gradle)$
         pass_filenames: false
 
       - id: check-merge-conflict

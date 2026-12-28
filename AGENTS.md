@@ -109,7 +109,7 @@ GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
 
 ## Pre-commit Hooks
 
-This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `go-vet-cross`, `golangci-lint`, `actionlint`, `shellcheck`, `test-validate-release-tag`, `android-spotless`, and `check-merge-conflict`) that run automatically on Go, GitHub Actions workflow, shell script, Android Kotlin (`^android/.*\.kt$`), and tracked text file changes without network fetches on each commit.
+This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `go-vet-cross`, `golangci-lint`, `actionlint`, `shellcheck`, `test-validate-release-tag`, `android-spotless`, and `check-merge-conflict`) that run automatically on Go, GitHub Actions workflow, shell script, Android Kotlin and formatting/Gradle config (`android/**/*.kt`, `android/.editorconfig`, `android/build.gradle`, `android/app/build.gradle`), and tracked text file changes without network fetches on each commit.
 
 ### Prerequisites
 
@@ -117,7 +117,7 @@ This repository provides a lightweight `.pre-commit-config.yaml` with local syst
 - `golangci-lint` v2 (CI uses `v2.12.2`)
 - `actionlint` (CI uses `v1.7.12`)
 - `shellcheck` (CI uses `v0.12.0`, also required by `actionlint` for inline `run:` blocks)
-- JDK 17+ (for `android-spotless`, which runs `./gradlew spotlessCheck` in `android/` when Kotlin files change)
+- JDK 17+ (for `android-spotless`, which runs `./gradlew spotlessCheck` in `android/` when Android Kotlin files, `android/.editorconfig`, `android/build.gradle`, or `android/app/build.gradle` change)
 - `pre-commit`
 
 ### Setup & Usage
