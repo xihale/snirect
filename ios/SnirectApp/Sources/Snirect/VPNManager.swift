@@ -10,6 +10,46 @@ struct DiagnosticSnapshot: Equatable, Sendable {
     let recentLogs: [String]
 }
 
+struct CustomRulesSnapshot: Equatable, Sendable {
+    struct SNIEntry: Equatable, Sendable {
+        let pattern: String
+        let sni: String
+    }
+
+    struct HostEntry: Equatable, Sendable {
+        let pattern: String
+        let target: String
+    }
+
+    let overlay: CustomRulesOverlay
+    let sortedSNIEntries: [SNIEntry]
+    let sortedHostEntries: [HostEntry]
+    let totalCount: Int
+
+    init(
+        overlay: CustomRulesOverlay,
+        sortedSNIEntries: [SNIEntry],
+        sortedHostEntries: [HostEntry],
+        totalCount: Int
+    ) {
+        self.overlay = overlay
+        self.sortedSNIEntries = sortedSNIEntries
+        self.sortedHostEntries = sortedHostEntries
+        self.totalCount = totalCount
+    }
+
+    init(overlay: CustomRulesOverlay, excludeDomainsCount: Int) {
+        self.overlay = overlay
+        self.sortedSNIEntries = overlay.alterHostname.keys.sorted().map { pattern in
+            SNIEntry(pattern: pattern, sni: overlay.alterHostname[pattern] ?? "")
+        }
+        self.sortedHostEntries = overlay.hosts.keys.sorted().map { pattern in
+            HostEntry(pattern: pattern, target: overlay.hosts[pattern] ?? "")
+        }
+        self.totalCount = overlay.alterHostname.count + overlay.hosts.count + excludeDomainsCount
+    }
+}
+
 struct TunnelHealthIssue: Equatable {
     let title: String
     let detail: String
@@ -163,6 +203,7 @@ final class VPNManager: ObservableObject {
     typealias LocalResetUpstreamRulesHandler = @Sendable () -> RuleReloadResult
     typealias FallbackLogReader = @Sendable (_ maxLines: Int) -> String
     typealias WirelessProbeExecutor = @Sendable (_ request: URLRequest) async throws -> Void
+    typealias CustomRulesOverlayDecoder = @MainActor (_ rawJSON: String) -> CustomRulesOverlay
 
     @Published private(set) var caTrustStatus: CATrustStatus = .unknown
     @Published private(set) var isCheckingCATrust: Bool = false
@@ -175,6 +216,8 @@ final class VPNManager: ObservableObject {
     @Published private(set) var ruleSyncMetadata: RuleSyncMetadata? = RuleSyncMetadata.load()
     @Published private(set) var isRuleOperationInProgress: Bool = false
     @Published private(set) var liveReloadNotice: String?
+
+    private(set) var customRulesSnapshot: CustomRulesSnapshot
 
     private let caTrustEvaluator: CATrustEvaluator
     private let tunnelStartHandler: TunnelStartHandler?
@@ -189,6 +232,7 @@ final class VPNManager: ObservableObject {
     private let fallbackLogReader: FallbackLogReader
     private let cellularDataStateProvider: CellularDataStateProviding
     private let wirelessProbeExecutor: WirelessProbeExecutor
+    private let customRulesOverlayDecoder: CustomRulesOverlayDecoder
     private let settingsDefaults: UserDefaults?
     private var appliedSettings: SnirectSettings?
     private var manager: NETunnelProviderManager?
@@ -273,6 +317,9 @@ final class VPNManager: ObservableObject {
         cellularDataStateProvider: CellularDataStateProviding? = nil,
         wirelessProbeExecutor: @escaping WirelessProbeExecutor = { request in
             _ = try await URLSession.shared.data(for: request)
+        },
+        customRulesOverlayDecoder: @escaping CustomRulesOverlayDecoder = { rawJSON in
+            CustomRulesCodec.decodeStoredOverlay(rawJSON)
         }
     ) {
         self.caTrustStatus = initialCATrustStatus
@@ -290,12 +337,19 @@ final class VPNManager: ObservableObject {
         self.fallbackLogReader = fallbackLogReader
         self.cellularDataStateProvider = cellularDataStateProvider ?? SystemCellularDataStateProvider()
         self.wirelessProbeExecutor = wirelessProbeExecutor
+        self.customRulesOverlayDecoder = customRulesOverlayDecoder
         self.vpnStatus = initialVPNStatus
+        let loadedSettings: SnirectSettings
         if let initialSettings {
-            self.settings = initialSettings
+            loadedSettings = initialSettings
         } else {
-            self.settings = SnirectSettings.load(from: settingsDefaults)
+            loadedSettings = SnirectSettings.load(from: settingsDefaults)
         }
+        self.settings = loadedSettings
+        self.customRulesSnapshot = CustomRulesSnapshot(
+            overlay: customRulesOverlayDecoder(loadedSettings.customRulesJSON),
+            excludeDomainsCount: loadedSettings.excludeDomains.count
+        )
         if let settingsDefaults {
             self.ruleSyncMetadata = RuleSyncMetadata.load(from: settingsDefaults)
         }
@@ -451,11 +505,39 @@ final class VPNManager: ObservableObject {
 
     // MARK: - Settings
 
+    func rulesSummary(locale: Locale = AppLanguagePreference.resolvedLocale) -> String {
+        SnirectSettings.rulesSummary(customRulesCount: customRulesSnapshot.totalCount, locale: locale)
+    }
+
+    private func refreshCustomRulesSnapshot(for next: SnirectSettings, previous: SnirectSettings) {
+        let jsonChanged = next.customRulesJSON != previous.customRulesJSON
+        let excludesChanged = next.excludeDomains != previous.excludeDomains
+        guard jsonChanged || excludesChanged else { return }
+
+        if jsonChanged {
+            let overlay = customRulesOverlayDecoder(next.customRulesJSON)
+            customRulesSnapshot = CustomRulesSnapshot(
+                overlay: overlay,
+                excludeDomainsCount: next.excludeDomains.count
+            )
+        } else {
+            customRulesSnapshot = CustomRulesSnapshot(
+                overlay: customRulesSnapshot.overlay,
+                sortedSNIEntries: customRulesSnapshot.sortedSNIEntries,
+                sortedHostEntries: customRulesSnapshot.sortedHostEntries,
+                totalCount: customRulesSnapshot.overlay.alterHostname.count
+                    + customRulesSnapshot.overlay.hosts.count
+                    + next.excludeDomains.count
+            )
+        }
+    }
+
     func updateSettings(_ mutate: (inout SnirectSettings) -> Void) {
         let previous = settings
         var next = settings
         mutate(&next)
         guard next != previous else { return }
+        refreshCustomRulesSnapshot(for: next, previous: previous)
         settings = next
         settings.save(to: settingsDefaults)
         if isConnected, let appliedSettings {
@@ -527,8 +609,10 @@ final class VPNManager: ObservableObject {
     /// (without setting `hasPendingConfigChanges` unless live tunnel refresh fails).
     @discardableResult
     func saveRuleSettingsAndReload(_ mutate: (inout SnirectSettings) -> Void) async -> RuleOperationOutcome {
+        let previous = settings
         var next = settings
         mutate(&next)
+        refreshCustomRulesSnapshot(for: next, previous: previous)
         settings = next
         settings.save(to: settingsDefaults)
 
