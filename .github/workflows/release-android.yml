@@ -99,6 +99,17 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Validate release tag
+        id: validate_tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$(bash scripts/validate_release_tag.sh android "$GITHUB_REF_NAME")"
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" >> "$GITHUB_ENV"
+          printf '%s\n' "$output" >> "$GITHUB_OUTPUT"
+
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -168,8 +179,16 @@ jobs:
           # 本线不跑 make release-cli, dist/ 不会自动创建；每次清理确保无残留产物。
           rm -rf dist
           mkdir -p dist
-          version="${GITHUB_REF_NAME#android-}"
-          version="${version//\//-}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            if [ -z "${RELEASE_VERSION:-}" ]; then
+              echo "::error::RELEASE_VERSION is not set for tag build" >&2
+              exit 1
+            fi
+            version="${RELEASE_VERSION}"
+          else
+            version="${GITHUB_REF_NAME#android-}"
+            version="${version//\//-}"
+          fi
           apk_dir="android/app/build/outputs/apk/release"
 
           # 依次产出 arm64 与 x86_64 (模拟器) 两个 release 包。
@@ -182,7 +201,11 @@ jobs:
             local name="$3"  # release asset 文件名段 (update.AssetName 依赖)
             ( cd android && ./gradlew clean >/dev/null )
             make core ARCH="android/${arch}"
-            make app BUILD_TYPE=Release ABI="${abi}"
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              make app BUILD_TYPE=Release ABI="${abi}" VERSION_NAME="${RELEASE_VERSION}"
+            else
+              make app BUILD_TYPE=Release ABI="${abi}"
+            fi
 
             if [ ! -d "$apk_dir" ]; then
               echo "::error::APK output directory missing for ${name} (${abi}): ${apk_dir}" >&2
@@ -228,8 +251,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#android-}"
-          version="${version//\//-}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            if [ -z "${RELEASE_VERSION:-}" ]; then
+              echo "::error::RELEASE_VERSION is not set for tag verification" >&2
+              exit 1
+            fi
+            version="${RELEASE_VERSION}"
+          else
+            version="${GITHUB_REF_NAME#android-}"
+            version="${version//\//-}"
+          fi
           if [ "${SIGNING_ENABLED:-false}" = "true" ]; then
             suffix=""
           else
@@ -247,6 +278,28 @@ jobs:
               exit 1
             fi
           done
+
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            if [ -z "${ANDROID_HOME:-}" ] || [ ! -d "${ANDROID_HOME}/build-tools" ]; then
+              echo "::error::Android SDK build-tools directory missing under ANDROID_HOME=${ANDROID_HOME:-unset}" >&2
+              exit 1
+            fi
+            aapt2="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 \( -type f -o -type l \) -name aapt2 2>/dev/null | sort -V | tail -n1)"
+            if [ -z "$aapt2" ] || [ ! -x "$aapt2" ]; then
+              echo "::error::aapt2 not found under ${ANDROID_HOME}/build-tools" >&2
+              exit 1
+            fi
+            echo "Using aapt2: ${aapt2}"
+            for apk in "${expected_apks[@]}"; do
+              badging="$("$aapt2" dump badging "$apk")"
+              actual_version="$(awk '/^package:/ && match($0, /versionName='\''[^'\'']*'\''/) { print substr($0, RSTART + 13, RLENGTH - 14) }' <<< "$badging")"
+              if [ "$actual_version" != "${RELEASE_VERSION}" ]; then
+                echo "::error::APK ${apk} versionName mismatch: expected '${RELEASE_VERSION}', got '${actual_version}'" >&2
+                exit 1
+              fi
+              echo "Verified APK versionName (${actual_version}): ${apk}"
+            done
+          fi
 
           if [ "${SIGNING_ENABLED:-false}" = "true" ]; then
             if [ -z "${ANDROID_HOME:-}" ] || [ ! -d "${ANDROID_HOME}/build-tools" ]; then

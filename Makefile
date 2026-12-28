@@ -224,8 +224,8 @@ core:
 	@ls -lh $(CORE_AAR)
 
 app:
-	@echo ">>> 正在构建 Android 应用 [$(BUILD_TYPE)]$(if $(ABI), ABI=$(ABI),)..."
-	@cd $(ANDROID_DIR) && $(GRADLE) assemble$(BUILD_TYPE) $(if $(ABI),-Pabi=$(ABI))
+	@echo ">>> 正在构建 Android 应用 [$(BUILD_TYPE)]$(if $(ABI), ABI=$(ABI),)$(if $(VERSION_NAME), VERSION_NAME=$(VERSION_NAME),)..."
+	@cd $(ANDROID_DIR) && $(GRADLE) assemble$(BUILD_TYPE) $(if $(ABI),-Pabi=$(ABI)) $(if $(VERSION_NAME),-PversionName=$(VERSION_NAME))
 	@echo ">>> APK 路径:"
 	@find $(ANDROID_DIR)/app/build/outputs/apk -name "*.apk" 2>/dev/null | xargs ls -lh 2>/dev/null || true
 
