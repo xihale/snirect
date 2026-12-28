@@ -534,12 +534,7 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repository.language.collect { lang ->
-                val appLocale: LocaleListCompat = if (lang == ConfigRepository.LANGUAGE_SYSTEM) {
-                    LocaleListCompat.getEmptyLocaleList()
-                } else {
-                    LocaleListCompat.forLanguageTags(lang)
-                }
-                AppCompatDelegate.setApplicationLocales(appLocale)
+                applyApplicationLocalesIfChanged(lang)
             }
         }
         // The log-level setting also gates the in-app logger, so changing it
@@ -640,4 +635,21 @@ class MainActivity : AppCompatActivity() {
         intent.removeExtra(EXTRA_START_FROM_TILE)
         viewModel.toggleVpn(this)
     }
+}
+
+internal fun applyApplicationLocalesIfChanged(
+    lang: String,
+    getCurrentLocales: () -> LocaleListCompat = { AppCompatDelegate.getApplicationLocales() },
+    setLocales: (LocaleListCompat) -> Unit = { AppCompatDelegate.setApplicationLocales(it) }
+): Boolean {
+    val appLocale: LocaleListCompat = if (lang == ConfigRepository.LANGUAGE_SYSTEM) {
+        LocaleListCompat.getEmptyLocaleList()
+    } else {
+        LocaleListCompat.forLanguageTags(lang)
+    }
+    if (getCurrentLocales() != appLocale) {
+        setLocales(appLocale)
+        return true
+    }
+    return false
 }
