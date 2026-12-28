@@ -52,6 +52,19 @@ private final class ReloadCounter: @unchecked Sendable {
     }
 }
 
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    var value: Bool {
+        lock.withLock { flag }
+    }
+
+    func setTrue() {
+        lock.withLock { flag = true }
+    }
+}
+
 final class TunnelControllerTests: XCTestCase {
     func testStartBlocksWhenCANotGenerated() async {
         let client = MockTunnelManagerClient(status: .disconnected)
@@ -95,6 +108,71 @@ final class TunnelControllerTests: XCTestCase {
 
         XCTAssertEqual(client.startCount, 0)
         XCTAssertEqual(reloads.count, 1)
+    }
+
+    func testStartOffloadsCATrustEvaluationOffCooperativeThreadPool() async throws {
+        let client = MockTunnelManagerClient(status: .disconnected)
+        let reloads = ReloadCounter()
+        let queueCheck = ReloadCounter()
+        let onDedicatedQueue = LockedFlag()
+
+        let controller = TunnelController(
+            client: client,
+            caTrustEvaluator: {
+                queueCheck.increment()
+                if DispatchQueue.getSpecific(key: TunnelController.caTrustQueueSpecificKey) == true {
+                    onDedicatedQueue.setTrue()
+                }
+                return .trusted
+            },
+            controlReloader: { reloads.increment() }
+        )
+
+        let state = try await controller.start()
+        XCTAssertEqual(state, .connecting)
+        XCTAssertEqual(queueCheck.count, 1)
+        XCTAssertTrue(onDedicatedQueue.value)
+        XCTAssertEqual(client.startCount, 1)
+        XCTAssertEqual(reloads.count, 1)
+
+        // Verify .caNotGenerated and .caUntrusted still propagate from the offloaded queue.
+        let notGeneratedOnQueue = LockedFlag()
+        let notGeneratedController = TunnelController(
+            client: MockTunnelManagerClient(status: .disconnected),
+            caTrustEvaluator: {
+                if DispatchQueue.getSpecific(key: TunnelController.caTrustQueueSpecificKey) == true {
+                    notGeneratedOnQueue.setTrue()
+                }
+                return .notGenerated
+            },
+            controlReloader: {}
+        )
+        do {
+            _ = try await notGeneratedController.start()
+            XCTFail("Expected caNotGenerated error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .caNotGenerated)
+        }
+        XCTAssertTrue(notGeneratedOnQueue.value)
+
+        let untrustedOnQueue = LockedFlag()
+        let untrustedController = TunnelController(
+            client: MockTunnelManagerClient(status: .disconnected),
+            caTrustEvaluator: {
+                if DispatchQueue.getSpecific(key: TunnelController.caTrustQueueSpecificKey) == true {
+                    untrustedOnQueue.setTrue()
+                }
+                return .untrusted
+            },
+            controlReloader: {}
+        )
+        do {
+            _ = try await untrustedController.start()
+            XCTFail("Expected caUntrusted error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .caUntrusted)
+        }
+        XCTAssertTrue(untrustedOnQueue.value)
     }
 
     func testStartFailsWhenVPNProfileNotConfigured() async {

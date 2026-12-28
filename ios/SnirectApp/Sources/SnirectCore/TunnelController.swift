@@ -375,6 +375,17 @@ public final class TunnelController: Sendable {
 
     public static let shared = TunnelController()
 
+    internal static let caTrustQueueSpecificKey = DispatchSpecificKey<Bool>()
+
+    private static let caTrustQueue: DispatchQueue = {
+        let queue = DispatchQueue(
+            label: "\(SnirectConstants.appBundleID).ca-trust",
+            qos: .userInitiated
+        )
+        queue.setSpecific(key: caTrustQueueSpecificKey, value: true)
+        return queue
+    }()
+
     private let client: TunnelManagerClient
     private let caTrustEvaluator: CATrustEvaluator
     private let settingsLoader: SettingsLoader
@@ -415,7 +426,7 @@ public final class TunnelController: Sendable {
             return existing
         }
 
-        try verifyCATrustBeforeStart()
+        try await verifyCATrustBeforeStart()
         let settings = settingsLoader()
         return try await client.startTunnel(settings: settings)
     }
@@ -453,8 +464,13 @@ public final class TunnelController: Sendable {
         }
     }
 
-    private func verifyCATrustBeforeStart() throws {
-        let trustStatus = caTrustEvaluator()
+    private func verifyCATrustBeforeStart() async throws {
+        let evaluator = caTrustEvaluator
+        let trustStatus = await withCheckedContinuation { (continuation: CheckedContinuation<CATrustStatus, Never>) in
+            Self.caTrustQueue.async {
+                continuation.resume(returning: evaluator())
+            }
+        }
         switch trustStatus {
         case .trusted:
             return
