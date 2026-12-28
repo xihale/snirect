@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/logger"
 )
 
@@ -12,6 +13,7 @@ var (
 	setProxy    bool
 	portFlag    int
 	configFile  string
+	colorFlag   string
 	logLevel    string
 	verboseFlag bool
 )
@@ -25,6 +27,14 @@ var rootCmd = &cobra.Command{
 Supports: Linux, macOS, Windows`,
 	SilenceUsage:  true,
 	SilenceErrors: true,
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		mode, err := color.ParseMode(colorFlag)
+		if err != nil {
+			return fmt.Errorf("invalid --color %q: must be one of auto, always, never", colorFlag)
+		}
+		color.SetMode(mode)
+		return nil
+	},
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return RunProxy(cmd, RunOptions{
 			OnReady: func(port int) {
@@ -64,6 +74,7 @@ func init() {
 	rootCmd.Version = Version
 
 	rootCmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "Custom config.toml path")
+	rootCmd.PersistentFlags().StringVar(&colorFlag, "color", string(color.ModeAuto), "Color output mode (auto, always, never)")
 
 	registerRunFlags(rootCmd)
 	registerRunFlags(runCmd)

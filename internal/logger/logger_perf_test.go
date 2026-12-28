@@ -6,10 +6,13 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xihale/snirect/internal/color"
 )
 
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;]*m`)
@@ -93,6 +96,33 @@ func TestConsoleHandler_Formatting(t *testing.T) {
 	want := "[09:08:07] [INFO] [upstream] [curl] example.com connected conn.ip=\"1.2.3.4\" conn.port=443 conn.tls=true conn.rtt=15ms conn.meta.id=7 conn.meta.ratio=1.5\n"
 	if got != want {
 		t.Fatalf("formatted output:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestConsoleHandler_RespectsColorPolicy(t *testing.T) {
+	t.Cleanup(func() { color.SetMode(color.ModeAuto) })
+
+	rec := slog.NewRecord(time.Date(2026, 11, 21, 9, 8, 7, 0, time.UTC), slog.LevelInfo, "ready", 0)
+	rec.AddAttrs(slog.String("side", "control"), slog.String("target", "example.com"))
+
+	color.SetMode(color.ModeNever)
+	var plain bytes.Buffer
+	chPlain := &consoleHandler{w: &plain, wMu: &sync.Mutex{}}
+	if err := chPlain.Handle(context.Background(), rec); err != nil {
+		t.Fatalf("Handle(ModeNever) error = %v", err)
+	}
+	if strings.Contains(plain.String(), "\x1b[") {
+		t.Fatalf("ModeNever output should not contain ANSI escapes: %q", plain.String())
+	}
+
+	color.SetMode(color.ModeAlways)
+	var colored bytes.Buffer
+	chColored := &consoleHandler{w: &colored, wMu: &sync.Mutex{}}
+	if err := chColored.Handle(context.Background(), rec); err != nil {
+		t.Fatalf("Handle(ModeAlways) error = %v", err)
+	}
+	if !strings.Contains(colored.String(), "\x1b[") {
+		t.Fatalf("ModeAlways output should contain ANSI escapes: %q", colored.String())
 	}
 }
 

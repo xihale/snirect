@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	"github.com/xihale/snirect/internal/color"
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
 	"github.com/xihale/snirect/internal/sysproxy"
@@ -20,6 +21,7 @@ func resetCLIState(t *testing.T) {
 	origSetProxy := setProxy
 	origPortFlag := portFlag
 	origConfigFile := configFile
+	origColorFlag := colorFlag
 	origLogLevel := logLevel
 	origVerboseFlag := verboseFlag
 	origTestPortFlag := testPortFlag
@@ -35,6 +37,7 @@ func resetCLIState(t *testing.T) {
 		setProxy = origSetProxy
 		portFlag = origPortFlag
 		configFile = origConfigFile
+		colorFlag = origColorFlag
 		logLevel = origLogLevel
 		verboseFlag = origVerboseFlag
 		testPortFlag = origTestPortFlag
@@ -45,6 +48,7 @@ func resetCLIState(t *testing.T) {
 		doctorOutput = origDoctorOutput
 		doctorTimeout = origDoctorTimeout
 		configResetYes = origConfigResetYes
+		color.SetMode(color.ModeAuto)
 
 		rootCmd.SetArgs(nil)
 		rootCmd.SetOut(os.Stdout)
@@ -110,6 +114,9 @@ func TestGlobalFlags_OnlyConfigOnUnrelatedSubcommands(t *testing.T) {
 
 			if !strings.Contains(globalSection, "-c, --config") {
 				t.Errorf("Global Flags missing -c, --config:\n%s", globalSection)
+			}
+			if !strings.Contains(globalSection, "--color") {
+				t.Errorf("Global Flags missing --color:\n%s", globalSection)
 			}
 			for _, flag := range forbiddenGlobal {
 				if strings.Contains(globalSection, flag) {
@@ -349,4 +356,64 @@ func TestConfigFlag_ResetTargetsCustomPathOnly(t *testing.T) {
 	if string(gotDefault) != defaultBody {
 		t.Errorf("default config.toml was modified: got %q, want %q", string(gotDefault), defaultBody)
 	}
+}
+
+func TestColorFlag_AppliesPolicyAndRejectsInvalidValues(t *testing.T) {
+	resetCLIState(t)
+
+	appDir := filepath.Join(t.TempDir(), "snirect")
+	config.SetAppDataDirForTest(t, appDir)
+
+	t.Run("always enables ANSI output even when redirected", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		rootCmd.SetOut(&out)
+		rootCmd.SetErr(&errBuf)
+		rootCmd.SetArgs([]string{"config", "show", "--color=always"})
+
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("config show --color=always failed: %v", err)
+		}
+		if !color.Enabled() {
+			t.Fatal("color.Enabled() = false after --color=always, want true")
+		}
+		if !strings.Contains(out.String(), "\x1b[") {
+			t.Fatalf("expected ANSI escape sequences with --color=always:\n%q", out.String())
+		}
+	})
+
+	t.Run("never suppresses ANSI output even with FORCE_COLOR", func(t *testing.T) {
+		t.Setenv("FORCE_COLOR", "1")
+
+		var out, errBuf bytes.Buffer
+		rootCmd.SetOut(&out)
+		rootCmd.SetErr(&errBuf)
+		rootCmd.SetArgs([]string{"config", "show", "--color=never"})
+
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("config show --color=never failed: %v", err)
+		}
+		if color.Enabled() {
+			t.Fatal("color.Enabled() = true after --color=never, want false")
+		}
+		if strings.Contains(out.String(), "\x1b[") {
+			t.Fatalf("unexpected ANSI escape sequences with --color=never:\n%q", out.String())
+		}
+	})
+
+	t.Run("invalid value returns clear error naming allowed values", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		rootCmd.SetOut(&out)
+		rootCmd.SetErr(&errBuf)
+		rootCmd.SetArgs([]string{"config", "show", "--color=rainbow"})
+
+		err := rootCmd.Execute()
+		if err == nil {
+			t.Fatal("expected error for invalid --color value, got nil")
+		}
+		for _, want := range []string{"auto", "always", "never"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q should mention allowed value %q", err.Error(), want)
+			}
+		}
+	})
 }
