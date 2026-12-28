@@ -1,7 +1,8 @@
 package rules
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -83,7 +84,7 @@ type Rules struct {
 	AlterHostname map[string]string
 
 	// Certificate verification rules: pattern -> policy
-	CertVerify map[string]interface{}
+	CertVerify map[string]any
 
 	// Static hosts mapping: pattern -> IP
 	Hosts map[string]string
@@ -204,7 +205,7 @@ func buildRuleIndex[V any, T any](m map[string]V, transform func(V) T) ruleIndex
 	for k := range m {
 		rawKeys = append(rawKeys, k)
 	}
-	sort.Strings(rawKeys)
+	slices.Sort(rawKeys)
 
 	exact := make(map[string]T)
 	var wildcards []wildcardItem[T]
@@ -221,11 +222,8 @@ func buildRuleIndex[V any, T any](m map[string]V, transform func(V) T) ruleIndex
 		}
 	}
 
-	sort.Slice(wildcards, func(i, j int) bool {
-		if len(wildcards[i].pattern) != len(wildcards[j].pattern) {
-			return len(wildcards[j].pattern) < len(wildcards[i].pattern)
-		}
-		return wildcards[i].pattern < wildcards[j].pattern
+	slices.SortFunc(wildcards, func(a, b wildcardItem[T]) int {
+		return cmp.Or(cmp.Compare(len(b.pattern), len(a.pattern)), cmp.Compare(a.pattern, b.pattern))
 	})
 
 	idx := ruleIndex[T]{
@@ -321,7 +319,7 @@ func (idx *ruleIndex[T]) lookupWithPattern(host string) (T, string, bool) {
 func NewRules() *Rules {
 	return &Rules{
 		AlterHostname: make(map[string]string),
-		CertVerify:    make(map[string]interface{}),
+		CertVerify:    make(map[string]any),
 		Hosts:         make(map[string]string),
 		IgnoreExpiry:  make(map[string]bool),
 	}
@@ -345,15 +343,15 @@ type compiledIndexes struct {
 
 func normalizeRuleMaps(
 	alter map[string]string,
-	cert map[string]interface{},
+	cert map[string]any,
 	hosts map[string]string,
 	ignore map[string]bool,
-) (map[string]string, map[string]interface{}, map[string]string, map[string]bool) {
+) (map[string]string, map[string]any, map[string]string, map[string]bool) {
 	if alter == nil {
 		alter = make(map[string]string)
 	}
 	if cert == nil {
-		cert = make(map[string]interface{})
+		cert = make(map[string]any)
 	}
 	if hosts == nil {
 		hosts = make(map[string]string)
@@ -366,14 +364,14 @@ func normalizeRuleMaps(
 
 func buildRuleIndexes(
 	alter map[string]string,
-	cert map[string]interface{},
+	cert map[string]any,
 	hosts map[string]string,
 	ignore map[string]bool,
 	exclude []string,
 ) compiledIndexes {
 	idStr := func(v string) string { return v }
 	idBool := func(v bool) bool { return v }
-	parseCert := func(v interface{}) CertPolicy {
+	parseCert := func(v any) CertPolicy {
 		p, _ := ParseCertPolicy(v)
 		return p
 	}
@@ -436,7 +434,7 @@ func identityValue[T any](v T) T {
 	return v
 }
 
-func parseCertPolicyValue(v interface{}) CertPolicy {
+func parseCertPolicyValue(v any) CertPolicy {
 	p, _ := ParseCertPolicy(v)
 	return p
 }

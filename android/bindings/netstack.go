@@ -602,7 +602,7 @@ func (b *netstackBridge) Run() error {
 // mean the engine cannot continue (the TUN is gone or rejects our packets), so
 // the reason must reach the UI — the old code logged at DEBUG and returned nil
 // from Run, i.e. an engine that died with the notification still ACTIVE.
-func (b *netstackBridge) fatal(format string, args ...interface{}) {
+func (b *netstackBridge) fatal(format string, args ...any) {
 	reason := fmt.Sprintf(format, args...)
 	LogError("netstack: fatal: %s", reason)
 	b.mu.Lock()

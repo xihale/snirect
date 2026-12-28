@@ -328,71 +328,71 @@ var builtinRules = &Rules{
 		"www.ok.ru":              "",
 		"zrh-storage.proton.me":  "",
 	},
-	CertVerify: map[string]interface{}{
-		"*.objects-origin.githubusercontent.com": []interface{}{"*.actions.githubusercontent.com", "actions.githubusercontent.com"},
+	CertVerify: map[string]any{
+		"*.objects-origin.githubusercontent.com": []any{"*.actions.githubusercontent.com", "actions.githubusercontent.com"},
 		// Live leaf (SNI-stripped Proton hosts) presents *.proton.me / *.pr.tn —
 		// the old protonmail.com allowlist rejected every proton.me subdomain.
-		"*.proton.me":    []interface{}{"*.proton.me", "proton.me", "*.pr.tn", "pr.tn", "*.storage.proton.me", "*.pm.me", "*.protonmail.ch", "*.protonmail.com", "protonmail.com"},
-		"*ggpht.com":     []interface{}{"*.google.cn", "google.cn"},
+		"*.proton.me":    []any{"*.proton.me", "proton.me", "*.pr.tn", "pr.tn", "*.storage.proton.me", "*.pm.me", "*.protonmail.ch", "*.protonmail.com", "protonmail.com"},
+		"*ggpht.com":     []any{"*.google.cn", "google.cn"},
 		"*google.com":    "g.cn",
 		"*google.com.hk": "g.cn",
 		"*gstatic.com":   "g.cn",
-		"*youtube.com":   []interface{}{"*.google.cn", "google.cn"},
-		"*ytimg.com":     []interface{}{"*.google.cn", "google.cn"},
+		"*youtube.com":   []any{"*.google.cn", "google.cn"},
+		"*ytimg.com":     []any{"*.google.cn", "google.cn"},
 		// android/blogger/youtu.be share the g.cn front with youtube — the old
 		// healthdatanexus.ai allowlist is a dead front and rejects the real cert.
-		"*android.com":   []interface{}{"*.google.cn", "google.cn", "g.cn", "*.g.cn"},
-		"*audiomack.com": []interface{}{"*.cloudfront.net", "cloudfront.net"},
-		"*bbc.co.uk":     []interface{}{"*.cdn.cyberarena.at", "cdn.cyberarena.at"},
-		"*bbci.co.uk":    []interface{}{"*.cdn.cyberarena.at", "cdn.cyberarena.at"},
+		"*android.com":   []any{"*.google.cn", "google.cn", "g.cn", "*.g.cn"},
+		"*audiomack.com": []any{"*.cloudfront.net", "cloudfront.net"},
+		"*bbc.co.uk":     []any{"*.cdn.cyberarena.at", "cdn.cyberarena.at"},
+		"*bbci.co.uk":    []any{"*.cdn.cyberarena.at", "cdn.cyberarena.at"},
 		// 1.1.4.57 bsky.app family: the wild pin serves CN=bsky.app, api
 		// serves *.bsky.app, public/web-cdn ride bunny's shared *.b-cdn.net
 		// leaf, and status sits behind Vercel's no-SNI leaf (same class as the
 		// huggingface status entry).
-		"*bsky.app": []interface{}{"bsky.app", "*.bsky.app", "*.b-cdn.net", "b-cdn.net", "no-sni.vercel-infra.com"},
+		"*bsky.app": []any{"bsky.app", "*.bsky.app", "*.b-cdn.net", "b-cdn.net", "no-sni.vercel-infra.com"},
 		// CDN hosts present their own *.cdn-telegram.org leaf (not *.telegram.org).
-		"*cdn-telegram.org": []interface{}{"*.cdn-telegram.org", "cdn-telegram.org", "*.telegram.org", "telegram.org"},
-		"*ig.me":            []interface{}{"*.instagram.com", "*.cdninstagram.com", "*.igsonar.com", "cdninstagram.com", "igsonar.com", "instagram.com"},
-		"*instagr.am":       []interface{}{"*.instagram.com", "*.cdninstagram.com", "*.igsonar.com", "cdninstagram.com", "igsonar.com", "instagram.com"},
-		"*mega.io":          []interface{}{"*.static.mega.co.nz", "static.mega.co.nz"},
-		"*nicovideo.jp":     []interface{}{"*.cloudfront.net", "cloudfront.net"},
-		"*ok.ru":            []interface{}{"*.ok.ru", "ok.ru"},
-		"*t.me":             []interface{}{"*.telegram.org", "telegram.org"},
+		"*cdn-telegram.org": []any{"*.cdn-telegram.org", "cdn-telegram.org", "*.telegram.org", "telegram.org"},
+		"*ig.me":            []any{"*.instagram.com", "*.cdninstagram.com", "*.igsonar.com", "cdninstagram.com", "igsonar.com", "instagram.com"},
+		"*instagr.am":       []any{"*.instagram.com", "*.cdninstagram.com", "*.igsonar.com", "cdninstagram.com", "igsonar.com", "instagram.com"},
+		"*mega.io":          []any{"*.static.mega.co.nz", "static.mega.co.nz"},
+		"*nicovideo.jp":     []any{"*.cloudfront.net", "cloudfront.net"},
+		"*ok.ru":            []any{"*.ok.ru", "ok.ru"},
+		"*t.me":             []any{"*.telegram.org", "telegram.org"},
 		// Live leaf at the Fastly IP is *.twitch.tv; assets.* still sits on
 		// CloudFront — keep both so either front cert passes.
-		"*twitch.tv": []interface{}{"*.twitch.tv", "twitch.tv", "*.cloudfront.net", "cloudfront.net"},
+		"*twitch.tv": []any{"*.twitch.tv", "twitch.tv", "*.cloudfront.net", "cloudfront.net"},
 		// 1.1.4.57 urbandictionary: the wild pin's front presents bunny's
 		// shared *.b-cdn.net leaf; my. presents the api. leaf directly.
-		"*urbandictionary.com":  []interface{}{"*.b-cdn.net", "b-cdn.net", "api.urbandictionary.com"},
-		"*z-lib.help":           []interface{}{"*.go-to-library.sk", "go-to-library.sk"},
-		"*z-library.sk":         []interface{}{"*.go-to-library.sk", "go-to-library.sk"},
-		"ask.vrchat.com":        []interface{}{"*.discourse.org"},
-		"hello.vrchat.com":      []interface{}{"*.squarespace.com", "squarespace.com"},
-		"*blogger.com":          []interface{}{"*.google.cn", "google.cn", "g.cn", "*.g.cn"},
-		"business.whatsapp.com": []interface{}{"*.facebook.com", "*.facebook.net", "*.fbcdn.net", "*.fbsbx.com", "*.m.facebook.com", "*.messenger.com", "*.xx.fbcdn.net", "*.xy.fbcdn.net", "*.xz.fbcdn.net", "facebook.com", "messenger.com"},
-		"docs.github.com":       []interface{}{"*.githubassets.com", "githubassets.com"},
+		"*urbandictionary.com":  []any{"*.b-cdn.net", "b-cdn.net", "api.urbandictionary.com"},
+		"*z-lib.help":           []any{"*.go-to-library.sk", "go-to-library.sk"},
+		"*z-library.sk":         []any{"*.go-to-library.sk", "go-to-library.sk"},
+		"ask.vrchat.com":        []any{"*.discourse.org"},
+		"hello.vrchat.com":      []any{"*.squarespace.com", "squarespace.com"},
+		"*blogger.com":          []any{"*.google.cn", "google.cn", "g.cn", "*.g.cn"},
+		"business.whatsapp.com": []any{"*.facebook.com", "*.facebook.net", "*.fbcdn.net", "*.fbsbx.com", "*.m.facebook.com", "*.messenger.com", "*.xx.fbcdn.net", "*.xy.fbcdn.net", "*.xz.fbcdn.net", "facebook.com", "messenger.com"},
+		"docs.github.com":       []any{"*.githubassets.com", "githubassets.com"},
 		// 1.1.4.55 Hugging Face splits: status is served by Better Uptime under
 		// the singpass leaf; discuss is SNI-stripped at the Discourse host,
 		// whose empty-SNI vhost answer depends on the resolved edge — live
 		// probes saw both *.hosted-by-discourse.com and *.discourse.org
 		// (2026-10-29), so both Discourse leaves are allowed.
-		"status.huggingface.co":  []interface{}{"status.singpass.gov.sg"},
-		"discuss.huggingface.co": []interface{}{"*.hosted-by-discourse.com", "hosted-by-discourse.com", "*.discourse.org", "discourse.org"},
+		"status.huggingface.co":  []any{"status.singpass.gov.sg"},
+		"discuss.huggingface.co": []any{"*.hosted-by-discourse.com", "hosted-by-discourse.com", "*.discourse.org", "discourse.org"},
 		"gemini.google.com":      false,
 		"gemini.gstatic.com":     "g.cn",
 		// 1.1.4.55 moved identity.flickr.com to 34.192.66.226, whose empty-SNI
 		// default vhost presents Flickr's own Amazon-issued leaf
 		// (CN=flickr.com, SANs flickr.com / *.flickr.com / flic.kr) instead of
 		// the old *.bridgify.com tenant cert.
-		"identity.flickr.com": []interface{}{"flickr.com", "*.flickr.com", "flic.kr"},
-		"ig.me":               []interface{}{"*.instagram.com", "*.cdninstagram.com", "*.igsonar.com", "cdninstagram.com", "igsonar.com", "instagram.com"},
-		"instagr.am":          []interface{}{"*.instagram.com", "*.cdninstagram.com", "*.igsonar.com", "cdninstagram.com", "igsonar.com", "instagram.com"},
+		"identity.flickr.com": []any{"flickr.com", "*.flickr.com", "flic.kr"},
+		"ig.me":               []any{"*.instagram.com", "*.cdninstagram.com", "*.igsonar.com", "cdninstagram.com", "igsonar.com", "instagram.com"},
+		"instagr.am":          []any{"*.instagram.com", "*.cdninstagram.com", "*.igsonar.com", "cdninstagram.com", "igsonar.com", "instagram.com"},
 		// 1.1.4.57 moved irc-ws to Twitch's IRC edge; the live leaf is
 		// websocket-N.<region>.prod.twitchircedge.twitch.a2z.com (probed
 		// 2026-10-30), so the suffix pattern stays rotation-safe.
-		"irc-ws.chat.twitch.tv": []interface{}{"*.twitchircedge.twitch.a2z.com"},
-		"mega.io":               []interface{}{"*.static.mega.co.nz", "static.mega.co.nz"},
-		"*scratch.mit.edu":      []interface{}{"d.sni-645-default.ssl.fastly.net"},
+		"irc-ws.chat.twitch.tv": []any{"*.twitchircedge.twitch.a2z.com"},
+		"mega.io":               []any{"*.static.mega.co.nz", "static.mega.co.nz"},
+		"*scratch.mit.edu":      []any{"d.sni-645-default.ssl.fastly.net"},
 		"*sukebei.nyaa.si":      false,
 		// These SNI-stripped fronts currently return empty-SAN / honeypot leaves
 		// (CN=fallback.wgcz.net, please-go-away, bare IP). Disable verify so the
@@ -405,21 +405,21 @@ var builtinRules = &Rules{
 		"*xvideos.red":     false,
 		// The CloudFront distribution name is only rewritten into the SNI; the
 		// leaf it serves is Amazon's shared CN=*.cloudfront.net.
-		"graphql.api.dailymotion.com": []interface{}{"*.cloudfront.net", "cloudfront.net"},
+		"graphql.api.dailymotion.com": []any{"*.cloudfront.net", "cloudfront.net"},
 		// Cealing-Host 1.1.4.53 strips SNI on *.googlevideo.com, but Google's
 		// empty-SNI default vhost answers "invalid2.invalid" (CN=No SNI
 		// provided, probed 2026-10-28), so upstream's rule as-is would fail
 		// verification on every video request. Disable verify to keep the
 		// tunnel open, same class as the honeypot fronts above.
 		"*.googlevideo.com":     false,
-		"t.me":                  []interface{}{"*.telegram.org", "telegram.org"},
-		"telegram.me":           []interface{}{"*.telegram.org", "telegram.org"},
-		"*telesco.pe":           []interface{}{"*.telegram.org", "telegram.org"},
-		"*tg.dev":               []interface{}{"*.telegram.org", "telegram.org"},
+		"t.me":                  []any{"*.telegram.org", "telegram.org"},
+		"telegram.me":           []any{"*.telegram.org", "telegram.org"},
+		"*telesco.pe":           []any{"*.telegram.org", "telegram.org"},
+		"*tg.dev":               []any{"*.telegram.org", "telegram.org"},
 		"www.google.com":        "g.cn",
 		"www.gstatic.com":       "g.cn",
-		"*youtu.be":             []interface{}{"*.google.cn", "google.cn", "g.cn", "*.g.cn"},
-		"*youtube-nocookie.com": []interface{}{"*.google.cn", "google.cn", "g.cn", "*.g.cn"},
+		"*youtu.be":             []any{"*.google.cn", "google.cn", "g.cn", "*.g.cn"},
+		"*youtube-nocookie.com": []any{"*.google.cn", "google.cn", "g.cn", "*.g.cn"},
 	},
 	Hosts: map[string]string{
 		"*.ggpht.com":          "64.233.160.142",

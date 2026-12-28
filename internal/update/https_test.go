@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -333,7 +334,7 @@ func TestUpdateClient_EnforcesHTTPSOnDirectURLsAndRedirects(t *testing.T) {
 			if err == nil {
 				t.Fatalf("Download(%s) succeeded, want error", tc.name)
 			}
-			if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+			if _, statErr := os.Stat(dest); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("Download(%s) created destination file on error", tc.name)
 			}
 		})

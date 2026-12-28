@@ -61,7 +61,7 @@ func (cm *CertificateManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.C
 		cm.deleteCert(host)
 	}
 
-	v, err, _ := cm.sf.Do(host, func() (interface{}, error) {
+	v, err, _ := cm.sf.Do(host, func() (any, error) {
 		if cached, ok := cm.certCache.Load(host); ok {
 			entry := cached.(*cachedCert)
 			if isValidCachedCert(entry.cert, time.Now()) {

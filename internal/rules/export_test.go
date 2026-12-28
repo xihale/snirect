@@ -16,7 +16,7 @@ func TestExportDomains(t *testing.T) {
 		"*nyaa.si":         "", // suffix
 		"*sukebei.nyaa.si": "", // suffix nested under *nyaa.si
 	}
-	r.CertVerify = map[string]interface{}{
+	r.CertVerify = map[string]any{
 		"gemini.gstatic.com": false, // union across maps: covered by *gstatic.com below
 	}
 	r.Hosts = map[string]string{

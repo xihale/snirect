@@ -126,7 +126,7 @@ func TestCompose_FourLayerPrecedenceAndExclusions(t *testing.T) {
 			"upstream-only.example": "2.2.2.2",
 			"custom.example":        "3.3.3.3",
 		},
-		CertVerify: map[string]interface{}{
+		CertVerify: map[string]any{
 			"custom.example": []string{"*.custom-front.example"},
 		},
 		IgnoreExpiry: map[string]bool{
@@ -320,7 +320,7 @@ func TestReload_PreinitializedAndUninitialized(t *testing.T) {
 	active, err := Compose(nil, &Overlay{
 		AlterHostname: map[string]string{"*.first.test": "sni-first.test"},
 		Hosts:         map[string]string{"*.first.test": "10.1.0.1"},
-		CertVerify:    map[string]interface{}{"*.first.test": false},
+		CertVerify:    map[string]any{"*.first.test": false},
 		IgnoreExpiry:  map[string]bool{"*.first.test": true},
 		Exclude:       []string{"*.skip-first.test"},
 	}, nil)
@@ -337,7 +337,7 @@ func TestReload_PreinitializedAndUninitialized(t *testing.T) {
 	nextComposed, err := Compose(nil, &Overlay{
 		AlterHostname: map[string]string{"*.second.test": "sni-second.test"},
 		Hosts:         map[string]string{"*.second.test": "10.2.0.2"},
-		CertVerify:    map[string]interface{}{"*.second.test": "strict"},
+		CertVerify:    map[string]any{"*.second.test": "strict"},
 		IgnoreExpiry:  map[string]bool{"*.second.test": true},
 	}, nil)
 	if err != nil {
@@ -381,7 +381,7 @@ func TestReload_PreinitializedAndUninitialized(t *testing.T) {
 	uninitPopulated := &Rules{
 		AlterHostname: map[string]string{"*.manual.test": "sni-manual.test"},
 		Hosts:         map[string]string{"*.manual.test": "10.3.0.3", "exact.manual.org": "10.3.0.4"},
-		CertVerify:    map[string]interface{}{"*.manual.test": false},
+		CertVerify:    map[string]any{"*.manual.test": false},
 		IgnoreExpiry:  map[string]bool{"*.manual.test": true},
 		Exclude:       []string{"blocked.manual.test"},
 	}
@@ -434,7 +434,7 @@ func TestReload_ReusesPrebuiltTriesWithoutRebuild(t *testing.T) {
 	custom := &Overlay{
 		AlterHostname: make(map[string]string, 2000),
 		Hosts:         make(map[string]string, 2000),
-		CertVerify:    make(map[string]interface{}, 2000),
+		CertVerify:    make(map[string]any, 2000),
 		IgnoreExpiry:  make(map[string]bool, 2000),
 		Exclude:       make([]string, 0, 100),
 	}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -131,7 +132,7 @@ var configResetCmd = &cobra.Command{
 
 func backupConfigFile(cfgPath string, now time.Time) (string, bool, error) {
 	data, err := os.ReadFile(cfgPath)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return "", false, nil
 	}
 	if err != nil {
@@ -143,7 +144,7 @@ func backupConfigFile(cfgPath string, now time.Time) (string, bool, error) {
 	if _, err := os.Stat(backupPath); err == nil {
 		for i := 1; ; i++ {
 			candidate := fmt.Sprintf("%s.%d", backupPath, i)
-			if _, statErr := os.Stat(candidate); os.IsNotExist(statErr) {
+			if _, statErr := os.Stat(candidate); errors.Is(statErr, os.ErrNotExist) {
 				backupPath = candidate
 				break
 			}

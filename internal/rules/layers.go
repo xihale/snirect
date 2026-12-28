@@ -8,7 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -27,11 +27,11 @@ const (
 
 // Overlay represents a layer of routing overrides (upstream cache or local custom rules).
 type Overlay struct {
-	AlterHostname map[string]string      `json:"alter_hostname,omitempty" toml:"alter_hostname,omitempty"`
-	Hosts         map[string]string      `json:"hosts,omitempty" toml:"hosts,omitempty"`
-	CertVerify    map[string]interface{} `json:"cert_verify,omitempty" toml:"cert_verify,omitempty"`
-	IgnoreExpiry  map[string]bool        `json:"ignore_expiry,omitempty" toml:"ignore_expiry,omitempty"`
-	Exclude       []string               `json:"exclude,omitempty" toml:"exclude,omitempty"`
+	AlterHostname map[string]string `json:"alter_hostname,omitempty" toml:"alter_hostname,omitempty"`
+	Hosts         map[string]string `json:"hosts,omitempty" toml:"hosts,omitempty"`
+	CertVerify    map[string]any    `json:"cert_verify,omitempty" toml:"cert_verify,omitempty"`
+	IgnoreExpiry  map[string]bool   `json:"ignore_expiry,omitempty" toml:"ignore_expiry,omitempty"`
+	Exclude       []string          `json:"exclude,omitempty" toml:"exclude,omitempty"`
 }
 
 // LoadOptions configures layered rule composition.
@@ -70,7 +70,7 @@ type MatchResult struct {
 type RulesSnapshot struct {
 	AlterHostname map[string]string
 	Hosts         map[string]string
-	CertVerify    map[string]interface{}
+	CertVerify    map[string]any
 	IgnoreExpiry  map[string]bool
 	Exclude       []string
 	AlterLayers   map[string]RuleLayer
@@ -187,7 +187,7 @@ func (o *Overlay) Validate() error {
 		if err := ValidatePattern(k); err != nil {
 			return fmt.Errorf("cert_verify[%q]: %w", k, err)
 		}
-		if arr, ok := v.([]interface{}); ok {
+		if arr, ok := v.([]any); ok {
 			for i, item := range arr {
 				s, ok := item.(string)
 				if !ok || strings.TrimSpace(s) == "" {
@@ -499,7 +499,7 @@ func Compose(upstream, custom *Overlay, extraExcludes []string) (*Rules, error) 
 		for p := range excludeSet {
 			r.Exclude = append(r.Exclude, p)
 		}
-		sort.Strings(r.Exclude)
+		slices.Sort(r.Exclude)
 		r.activeLayers = append(r.activeLayers, LayerExcluded)
 	}
 
@@ -507,14 +507,14 @@ func Compose(upstream, custom *Overlay, extraExcludes []string) (*Rules, error) 
 	return r, nil
 }
 
-func cloneCertValue(v interface{}) interface{} {
+func cloneCertValue(v any) any {
 	switch s := v.(type) {
 	case []string:
 		cp := make([]string, len(s))
 		copy(cp, s)
 		return cp
-	case []interface{}:
-		cp := make([]interface{}, len(s))
+	case []any:
+		cp := make([]any, len(s))
 		copy(cp, s)
 		return cp
 	default:
@@ -530,7 +530,7 @@ func LoadLayered(opts LoadOptions) (*Rules, error) {
 	if p := strings.TrimSpace(opts.UpstreamCachePath); p != "" {
 		data, err := os.ReadFile(p)
 		if err != nil {
-			if !os.IsNotExist(err) {
+			if !errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("read upstream rules cache %s: %w", p, err)
 			}
 		} else if len(bytes.TrimSpace(data)) > 0 {
@@ -545,7 +545,7 @@ func LoadLayered(opts LoadOptions) (*Rules, error) {
 	if p := strings.TrimSpace(opts.CustomFilePath); p != "" {
 		data, err := os.ReadFile(p)
 		if err != nil {
-			if !os.IsNotExist(err) {
+			if !errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("read custom rules file %s: %w", p, err)
 			}
 		} else if len(bytes.TrimSpace(data)) > 0 {
@@ -577,7 +577,7 @@ func mergeOverlays(base, top *Overlay) *Overlay {
 	out := &Overlay{
 		AlterHostname: make(map[string]string, len(base.AlterHostname)+len(top.AlterHostname)),
 		Hosts:         make(map[string]string, len(base.Hosts)+len(top.Hosts)),
-		CertVerify:    make(map[string]interface{}, len(base.CertVerify)+len(top.CertVerify)),
+		CertVerify:    make(map[string]any, len(base.CertVerify)+len(top.CertVerify)),
 		IgnoreExpiry:  make(map[string]bool, len(base.IgnoreExpiry)+len(top.IgnoreExpiry)),
 		Exclude:       append(append([]string(nil), base.Exclude...), top.Exclude...),
 	}
@@ -696,7 +696,7 @@ func (r *Rules) Snapshot() RulesSnapshot {
 	snap := RulesSnapshot{
 		AlterHostname: make(map[string]string, len(r.AlterHostname)),
 		Hosts:         make(map[string]string, len(r.Hosts)),
-		CertVerify:    make(map[string]interface{}, len(r.CertVerify)),
+		CertVerify:    make(map[string]any, len(r.CertVerify)),
 		IgnoreExpiry:  make(map[string]bool, len(r.IgnoreExpiry)),
 		Exclude:       append([]string(nil), r.Exclude...),
 		AlterLayers:   make(map[string]RuleLayer, len(r.alterLayers)),

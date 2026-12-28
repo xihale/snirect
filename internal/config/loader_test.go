@@ -619,10 +619,10 @@ func TestEnsureConfig_NoDefaultPACWritten(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(appDir, "config.toml")); err != nil {
 		t.Fatalf("expected config.toml to exist: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(appDir, LegacyPACFileName)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(appDir, LegacyPACFileName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no legacy pac file to be created, got err=%v", err)
 	}
-	if _, err := os.Stat(CustomPACPath(appDir)); !os.IsNotExist(err) {
+	if _, err := os.Stat(CustomPACPath(appDir)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no pac.custom file to be created, got err=%v", err)
 	}
 }
@@ -641,7 +641,7 @@ func TestEnsureConfig_IgnoresUntouchedLegacyPAC(t *testing.T) {
 	if _, err := EnsureConfig(false); err != nil {
 		t.Fatalf("EnsureConfig(false): %v", err)
 	}
-	if _, err := os.Stat(CustomPACPath(appDir)); !os.IsNotExist(err) {
+	if _, err := os.Stat(CustomPACPath(appDir)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("untouched legacy pac must not be migrated to pac.custom, err=%v", err)
 	}
 }
@@ -669,7 +669,7 @@ func TestEnsureConfig_MigratesUserModifiedLegacyPAC(t *testing.T) {
 	if string(migrated) != customContent {
 		t.Fatalf("migrated content = %q, want %q", string(migrated), customContent)
 	}
-	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected legacy pac to be moved to pac.custom, err=%v", err)
 	}
 

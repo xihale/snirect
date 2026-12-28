@@ -3,7 +3,7 @@ package proxy
 import (
 	"context"
 	"net"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -53,7 +53,7 @@ func HookDomains() []string {
 	for d := range seen {
 		out = append(out, d)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

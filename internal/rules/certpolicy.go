@@ -10,7 +10,7 @@ type CertPolicy struct {
 }
 
 // ParseCertPolicy converts a raw configuration value into a CertPolicy.
-func ParseCertPolicy(data interface{}) (CertPolicy, error) {
+func ParseCertPolicy(data any) (CertPolicy, error) {
 	var p CertPolicy
 	switch v := data.(type) {
 	case bool:
@@ -28,7 +28,7 @@ func ParseCertPolicy(data interface{}) (CertPolicy, error) {
 			p.Enabled = true
 			p.Allowed = []string{v}
 		}
-	case []interface{}:
+	case []any:
 		p.Enabled = true
 		p.Allowed = make([]string, 0, len(v))
 		for _, item := range v {

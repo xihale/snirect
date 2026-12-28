@@ -33,7 +33,7 @@ type cachedCert struct {
 // CertificateManager manages the Root CA and signs leaf certificates for proxying.
 type CertificateManager struct {
 	RootCert     *x509.Certificate
-	RootKey      interface{}
+	RootKey      any
 	certCache    sync.Map // map[string]*cachedCert
 	sf           singleflight.Group
 	cacheMu      sync.Mutex
@@ -91,7 +91,7 @@ func (cm *CertificateManager) LoadCA(certPEM, keyPEM []byte) error {
 		return errors.New("failed to parse key PEM")
 	}
 
-	var key interface{}
+	var key any
 	switch block.Type {
 	case "RSA PRIVATE KEY":
 		key, err = x509.ParsePKCS1PrivateKey(block.Bytes)
@@ -114,7 +114,7 @@ func (cm *CertificateManager) LoadCA(certPEM, keyPEM []byte) error {
 	return nil
 }
 
-func verifyKey(cert *x509.Certificate, key interface{}) error {
+func verifyKey(cert *x509.Certificate, key any) error {
 	switch k := key.(type) {
 	case *rsa.PrivateKey:
 		if cert.PublicKeyAlgorithm != x509.RSA {
@@ -217,7 +217,7 @@ func (cm *CertificateManager) saveCA(certPath, keyPath string) error {
 }
 
 // SignLeafCert signs a new leaf certificate for the given hosts.
-func (cm *CertificateManager) SignLeafCert(hosts []string) ([]byte, interface{}, error) {
+func (cm *CertificateManager) SignLeafCert(hosts []string) ([]byte, any, error) {
 	// Generate leaf key (ECDSA is faster)
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
