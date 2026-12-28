@@ -23,7 +23,7 @@ ANDROID_API ?= 26
 BUILD_TYPE ?= Debug
 PKG := com.xihale.snirect$(if $(filter Debug,$(BUILD_TYPE)),.debug)
 MAIN := com.xihale.snirect.MainActivity
-GRADLE := $(shell cd $(ANDROID_DIR) 2>/dev/null && ./gradlew --version >/dev/null 2>&1 && echo "./gradlew" || echo "gradle")
+GRADLE ?= $(if $(wildcard $(ANDROID_DIR)/gradlew),./gradlew,gradle)
 
 # Target platforms for cross-compilation
 CROSS_TARGETS := \
