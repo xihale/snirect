@@ -161,4 +161,117 @@ final class VPNManagerLiveRulesTests: XCTestCase {
         XCTAssertNil(manager.ruleSyncMetadata)
         XCTAssertNil(RuleSyncMetadata.load(from: defaults))
     }
+
+    func testConnectedIPCUnavailableFallbacksSetTunnelUnavailableNotice() async throws {
+        let suiteName = "com.xihale.snirect.tests.connected.fallback.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let expectedNotice = L10n.string("rules.notice.tunnelUnavailable")
+        let manager = VPNManager(
+            initialCATrustStatus: .trusted,
+            autoInitialize: false,
+            initialVPNStatus: .connected,
+            initialSettings: SnirectSettings(),
+            settingsDefaults: defaults,
+            providerMessageSender: { _ in nil },
+            localSyncRulesHandler: { _ in
+                RuleSyncResult(
+                    ok: true,
+                    sourceURL: "https://fallback.example.com/rules.json",
+                    hostsCount: 18,
+                    alterCount: 24,
+                    changed: true,
+                    matchDomains: ["example.com"]
+                )
+            },
+            localResetUpstreamRulesHandler: {
+                RuleReloadResult(ok: true, matchDomains: ["example.com"])
+            }
+        )
+
+        let saveOutcome = await manager.saveRuleSettingsAndReload { s in
+            s.excludeDomains = ["fallback.example.com"]
+        }
+        XCTAssertEqual(saveOutcome, .savedNeedsReconnect(expectedNotice))
+        XCTAssertTrue(manager.hasPendingConfigChanges)
+        XCTAssertEqual(manager.liveReloadNotice, expectedNotice)
+
+        manager.dismissLiveReloadNotice()
+        let syncOutcome = await manager.syncUpstreamRules()
+        guard case let .syncedNeedsReconnect(meta, detail) = syncOutcome else {
+            return XCTFail("Expected .syncedNeedsReconnect, got \(syncOutcome)")
+        }
+        XCTAssertEqual(detail, expectedNotice)
+        XCTAssertEqual(meta.sourceURL, "https://fallback.example.com/rules.json")
+        XCTAssertEqual(meta.hostsCount, 18)
+        XCTAssertEqual(meta.alterCount, 24)
+        XCTAssertTrue(manager.hasPendingConfigChanges)
+        XCTAssertEqual(manager.liveReloadNotice, expectedNotice)
+        XCTAssertEqual(RuleSyncMetadata.load(from: defaults)?.hostsCount, 18)
+
+        manager.dismissLiveReloadNotice()
+        let resetOutcome = await manager.resetUpstreamRules()
+        XCTAssertEqual(resetOutcome, .savedNeedsReconnect(expectedNotice))
+        XCTAssertTrue(manager.hasPendingConfigChanges)
+        XCTAssertEqual(manager.liveReloadNotice, expectedNotice)
+        XCTAssertNil(manager.ruleSyncMetadata)
+        XCTAssertNil(RuleSyncMetadata.load(from: defaults))
+    }
+
+    func testWhitespaceOnlyIPCErrorFallsBackToReconnectRequiredNotice() async throws {
+        let suiteName = "com.xihale.snirect.tests.whitespace.error.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let expectedNotice = L10n.string("rules.notice.reconnectRequired")
+        let manager = VPNManager(
+            initialCATrustStatus: .trusted,
+            autoInitialize: false,
+            initialVPNStatus: .connected,
+            initialSettings: SnirectSettings(),
+            settingsDefaults: defaults,
+            providerMessageSender: { _ in
+                let response = TunnelRuleIPCResponse(
+                    ok: false,
+                    error: "   \n\t  ",
+                    matchDomainsCount: 40,
+                    networkSettingsUpdated: false,
+                    requiresReconnect: true,
+                    sourceURL: "https://mirror.example.com/rules.json",
+                    hostsCount: 12,
+                    alterCount: 34,
+                    changed: true
+                )
+                return try? JSONEncoder().encode(response)
+            }
+        )
+
+        let saveOutcome = await manager.saveRuleSettingsAndReload { s in
+            s.excludeDomains = ["whitespace.example.com"]
+        }
+        XCTAssertEqual(saveOutcome, .savedNeedsReconnect(expectedNotice))
+        XCTAssertTrue(manager.hasPendingConfigChanges)
+        XCTAssertEqual(manager.liveReloadNotice, expectedNotice)
+
+        manager.dismissLiveReloadNotice()
+        let syncOutcome = await manager.syncUpstreamRules()
+        guard case let .syncedNeedsReconnect(meta, detail) = syncOutcome else {
+            return XCTFail("Expected .syncedNeedsReconnect, got \(syncOutcome)")
+        }
+        XCTAssertEqual(detail, expectedNotice)
+        XCTAssertEqual(meta.hostsCount, 12)
+        XCTAssertEqual(meta.alterCount, 34)
+        XCTAssertTrue(manager.hasPendingConfigChanges)
+        XCTAssertEqual(manager.liveReloadNotice, expectedNotice)
+        XCTAssertEqual(RuleSyncMetadata.load(from: defaults)?.alterCount, 34)
+
+        manager.dismissLiveReloadNotice()
+        let resetOutcome = await manager.resetUpstreamRules()
+        XCTAssertEqual(resetOutcome, .savedNeedsReconnect(expectedNotice))
+        XCTAssertTrue(manager.hasPendingConfigChanges)
+        XCTAssertEqual(manager.liveReloadNotice, expectedNotice)
+        XCTAssertNil(manager.ruleSyncMetadata)
+        XCTAssertNil(RuleSyncMetadata.load(from: defaults))
+    }
 }

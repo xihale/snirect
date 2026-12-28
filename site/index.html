@@ -279,7 +279,7 @@
         <ol class="install-steps">
           <li>1. 下载 <code>snirect-android-arm64-*.apk</code>（模拟器用 <code>x86_64</code>）并安装</li>
           <li>2. 应用内导出根证书并在系统设置中安装为 CA 证书（Android 7+ 用户证书限制见下方文档）</li>
-          <li>3. 开启本地 VPN（<code>VpnService</code>）通道即可生效，证书固定应用将自动排除直连</li>
+          <li>3. 开启本地 VPN（<code>VpnService</code>）通道即可生效，证书固定应用将自动排除直连；如需与其他 VPN 并存，可在设置中切换为独立 HTTP/HTTPS 代理模式（默认 <code>127.0.0.1:8080</code>）</li>
         </ol>
       </div>
       <div class="install-actions">

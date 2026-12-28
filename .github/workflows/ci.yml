@@ -40,10 +40,34 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
+        id: setup-go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
-          cache: true
+          cache: false
+
+      - name: Resolve Go cache paths
+        id: go-env
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go module cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.go-env.outputs.gomodcache }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go-${{ steps.setup-go.outputs.go-version }}-
+
+      - name: Cache Go build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: gocache-${{ runner.os }}-${{ runner.arch }}-lint-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ hashFiles('**/*.go') }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ runner.arch }}-lint-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            gocache-${{ runner.os }}-${{ runner.arch }}-lint-go-${{ steps.setup-go.outputs.go-version }}-
 
       - name: Lint
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
@@ -52,6 +76,9 @@ jobs:
 
       - name: Cross-OS go vet
         run: make vet-cross
+
+      - name: Check documentation drift
+        run: make check-docs
 
       - name: Cache actionlint and shellcheck
         id: lint-tools-cache
@@ -105,16 +132,43 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
+        id: setup-go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
-          cache: true
+          cache: false
+
+      - name: Resolve Go cache paths
+        id: go-env
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go module cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.go-env.outputs.gomodcache }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go-${{ steps.setup-go.outputs.go-version }}-
+
+      - name: Cache Go build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: gocache-${{ runner.os }}-${{ runner.arch }}-test-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ hashFiles('**/*.go') }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ runner.arch }}-test-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            gocache-${{ runner.os }}-${{ runner.arch }}-test-go-${{ steps.setup-go.outputs.go-version }}-
 
       - name: Install dependencies
         run: go mod download
 
       - name: Test
         run: make test
+
+      - name: Test shell scripts
+        run: make test-scripts
 
   build:
     name: Build
@@ -125,10 +179,34 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
+        id: setup-go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
-          cache: true
+          cache: false
+
+      - name: Resolve Go cache paths
+        id: go-env
+        run: |
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go module cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.go-env.outputs.gomodcache }}
+          key: gomod-${{ runner.os }}-${{ runner.arch }}-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            gomod-${{ runner.os }}-${{ runner.arch }}-go-${{ steps.setup-go.outputs.go-version }}-
+
+      - name: Cache Go build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: gocache-${{ runner.os }}-${{ runner.arch }}-build-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ hashFiles('**/*.go') }}
+          restore-keys: |
+            gocache-${{ runner.os }}-${{ runner.arch }}-build-go-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            gocache-${{ runner.os }}-${{ runner.arch }}-build-go-${{ steps.setup-go.outputs.go-version }}-
 
       - name: Install dependencies
         run: go mod download

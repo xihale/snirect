@@ -37,7 +37,7 @@ CROSS_TARGETS := \
 CLI_STATIC_CHECK_BINS ?= $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli check-cli-static \
-        test test-android test-ios test-ios-go lint vet-cross lint-workflows lint-scripts check-merge-conflict lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
+        test test-scripts test-android test-ios test-ios-go lint vet-cross lint-workflows lint-scripts check-merge-conflict check-docs lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -57,7 +57,9 @@ help:
 	@echo "  make vet-cross            - 运行跨平台 go vet (android/arm64, windows/amd64, darwin/arm64)"
 	@echo "  make lint-workflows       - 运行 actionlint + shellcheck 检查 GitHub Actions workflow"
 	@echo "  make lint-scripts         - 运行 shellcheck 检查 scripts/ 与 .github/actions/ 下的 .sh 脚本"
+	@echo "  make test-scripts         - 运行发布标签校验脚本单元测试 (scripts/test_validate_release_tag.sh)"
 	@echo "  make check-merge-conflict - 检查已跟踪文件中的 Git 合并冲突标记"
+	@echo "  make check-docs           - 检查文档与 CLI 命令、Android 备份字段及 README 内部链接的一致性"
 	@echo "  make check-ios-deps       - 检查 ./ios/core 是否意外引入 gVisor 依赖"
 	@echo ""
 	@echo "Android 指令:"
@@ -213,6 +215,10 @@ lint-scripts:
 	@command -v shellcheck >/dev/null 2>&1 || { echo "ERROR: shellcheck not found in PATH" >&2; exit 1; }
 	find scripts .github/actions -type f -name '*.sh' -exec shellcheck {} +
 
+test-scripts:
+	@echo ">>> 运行发布标签校验脚本单元测试..."
+	bash scripts/test_validate_release_tag.sh
+
 check-merge-conflict:
 	@echo ">>> 检查已跟踪文件中的 Git 合并冲突标记..."
 	@./scripts/check_merge_conflicts.sh
@@ -234,6 +240,10 @@ check-cli-static:
 		fi; \
 		echo "Verified static ELF linkage: $$bin"; \
 	done
+
+check-docs:
+	@echo ">>> 检查文档漂移（CLI 命令、Android 备份字段、README 链接、站点卡片）..."
+	go test -count=1 ./internal/cli -run 'Test(CLIDocsMatchRegisteredCommands|AndroidBackupDocsMatchSettingsBackup|ReadmeInternalLinksResolve|SiteTerminalCardsMatchCLIOutput|RuleSyncPrivacyWordingConsistent)'
 
 check-ios-deps:
 	@echo ">>> 检查 $(IOS_CORE_PKG) zero-gVisor 依赖约束..."

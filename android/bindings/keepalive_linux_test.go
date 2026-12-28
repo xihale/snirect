@@ -6,11 +6,11 @@ import (
 	"context"
 	"net"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/xihale/snirect/internal/keepalive"
+	"golang.org/x/sys/unix"
 )
 
 type fakeEngineCallbacks struct {
@@ -50,19 +50,19 @@ func readAndroidKeepAliveOpts(t *testing.T, conn net.Conn) androidKeepAliveOpts 
 	var opts androidKeepAliveOpts
 	var sockErr error
 	if err := raw.Control(func(fd uintptr) {
-		opts.enabled, sockErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE)
+		opts.enabled, sockErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_KEEPALIVE)
 		if sockErr != nil {
 			return
 		}
-		opts.idle, sockErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_KEEPIDLE)
+		opts.idle, sockErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_KEEPIDLE)
 		if sockErr != nil {
 			return
 		}
-		opts.interval, sockErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_KEEPINTVL)
+		opts.interval, sockErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_KEEPINTVL)
 		if sockErr != nil {
 			return
 		}
-		opts.count, sockErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_KEEPCNT)
+		opts.count, sockErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_KEEPCNT)
 	}); err != nil {
 		t.Fatalf("raw.Control: %v", err)
 	}
