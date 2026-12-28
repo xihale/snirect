@@ -19,7 +19,7 @@
 
 Snirect is a local HTTP/HTTPS proxy that rewrites or strips the TLS ClientHello SNI according to built-in rules, relaying matched hosts through a local root CA while passing all unmatched TLS traffic through untouched. Built-in rules are adapted from [Cealing-Host](https://github.com/SpaceTimee/Cealing-Host) and compiled into the binary at build time with no runtime network fetches.
 
-Supports Linux, macOS, and Windows desktop CLI, Android (via `VpnService` + gVisor netstack), and iOS (Beta, iOS 17+, via `NEPacketTunnelProvider` + Go core).
+Supports Linux, macOS, and Windows desktop CLI, Android (supporting both `VpnService` + gVisor netstack local VPN mode and standalone HTTP/HTTPS Proxy mode), and iOS (Beta, iOS 17+, via `NEPacketTunnelProvider` + Go core).
 
 ## Installation & Quick Start
 
@@ -48,6 +48,7 @@ snirect status
 - [Configuration & PAC](docs/config.md)
 - [Certificate Trust (Steam / Firefox / Dev Tools / Android / iOS)](docs/cert.md)
 - [Built-in Rules & Export (dae / clash)](docs/rules.md)
+- [Mobile Guide (Android VPN / Proxy Mode, Rules, iOS Automation & Settings Backup)](docs/mobile.md)
 
 ### Developer Docs
 

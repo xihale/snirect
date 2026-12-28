@@ -6,7 +6,7 @@
 - **macOS**：`~/Library/Application Support/snirect/`
 - **Windows**：`%APPDATA%\snirect\`
 
-修改后需重启进程或服务。未填写或被注释的字段使用编译期默认值，可通过 `snirect config show` 查看当前生效配置，或 `snirect config reset` 恢复默认。
+规则相关配置（`config.toml` 中的 `[rules]` 字段、上游规则缓存文件、本地自定义规则文件及自定义 PAC 文件）在进程运行时会被自动监听并经防抖后原子热重载，也可通过 `snirect service reload`（发送 `SIGHUP`）手动触发规则重载；修改监听地址/端口、上游代理、DNS、日志、连接限制等服务端配置后仍需重启进程或服务。未填写或被注释的字段使用编译期默认值，可通过 `snirect config show` 查看当前生效配置，或 `snirect config reset` 恢复默认。
 
 ## `config.toml`
 

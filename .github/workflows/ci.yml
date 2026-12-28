@@ -53,6 +53,9 @@ jobs:
       - name: Cross-OS go vet
         run: make vet-cross
 
+      - name: Check documentation drift
+        run: make check-docs
+
       - name: Cache actionlint and shellcheck
         id: lint-tools-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
