@@ -55,7 +55,7 @@ make lint-scripts
 make check-merge-conflict
 
 # Run release tag validator unit tests
-bash scripts/test_validate_release_tag.sh
+make test-scripts
 
 # Verify ./ios/core has zero gVisor dependencies (required for the 24 MiB iOS memory cap)
 make check-ios-deps
@@ -109,7 +109,7 @@ GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
 
 ## Pre-commit Hooks
 
-This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `go-vet-cross`, `golangci-lint`, `actionlint`, `shellcheck`, `android-spotless`, and `check-merge-conflict`) that run automatically on Go, GitHub Actions workflow, shell script, Android Kotlin (`^android/.*\.kt$`), and tracked text file changes without network fetches on each commit.
+This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `go-vet-cross`, `golangci-lint`, `actionlint`, `shellcheck`, `test-validate-release-tag`, `android-spotless`, and `check-merge-conflict`) that run automatically on Go, GitHub Actions workflow, shell script, Android Kotlin and formatting/Gradle config (`android/**/*.kt`, `android/.editorconfig`, `android/build.gradle`, `android/app/build.gradle`), and tracked text file changes without network fetches on each commit.
 
 ### Prerequisites
 
@@ -117,7 +117,7 @@ This repository provides a lightweight `.pre-commit-config.yaml` with local syst
 - `golangci-lint` v2 (CI uses `v2.12.2`)
 - `actionlint` (CI uses `v1.7.12`)
 - `shellcheck` (CI uses `v0.12.0`, also required by `actionlint` for inline `run:` blocks)
-- JDK 17+ (for `android-spotless`, which runs `./gradlew spotlessCheck` in `android/` when Kotlin files change)
+- JDK 17+ (for `android-spotless`, which runs `./gradlew spotlessCheck` in `android/` when Android Kotlin files, `android/.editorconfig`, `android/build.gradle`, or `android/app/build.gradle` change)
 - `pre-commit`
 
 ### Setup & Usage
@@ -134,7 +134,7 @@ pre-commit run --all-files
 
 - **`.github/workflows/ci.yml`** runs on `ubuntu-latest` for pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags and `**/*.md`, `docs/**`, `LICENSE*`, `ios/**` paths), pull requests targeting `main` (ignoring `**/*.md`, `docs/**`, `LICENSE*`, `ios/**` paths), and `workflow_dispatch`, using concurrency group `ci-${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}`:
   - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`), cross-OS `go vet` via `make vet-cross` (`android/arm64` on `./android/bindings/...`, `windows/amd64` on `./...`, and `darwin/arm64` on `./...`), `actionlint` (`v1.7.12` with `shellcheck` integration via `make lint-workflows`), and `shellcheck` (`v0.12.0` via `make lint-scripts`).
-  - `test` (`ubuntu-latest`): `make test`.
+  - `test` (`ubuntu-latest`): `make test` and `make test-scripts`.
   - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
   - `changes` (`ubuntu-latest`): detects changed files against the base commit and sets `outputs.android=true` when edits touch `android/`, `go.mod`, `go.sum`, `.github/workflows/ci.yml`, `.github/actions/setup-android-sdk/`, or `scripts/git_version.sh` (defaulting to `android=true` on `workflow_dispatch`, force pushes, or unavailable base commits).
   - `android-unit-tests` (`ubuntu-latest`): runs when `needs.changes.outputs.android == 'true'`; uses `.github/actions/setup-android-sdk` (Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), followed by `./gradlew spotlessCheck` and `./gradlew lintDebug` in `android/` (uploading lint reports on Android Lint failure).

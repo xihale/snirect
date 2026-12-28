@@ -25,6 +25,11 @@ struct RulesSettingsView: View {
         let initialPattern: String
     }
 
+    private struct ImportReviewRequest: Identifiable {
+        let id = UUID()
+        let imported: CustomRulesImportResult
+    }
+
     @EnvironmentObject private var vpn: VPNManager
     @Environment(\.locale) private var locale
 
@@ -36,8 +41,7 @@ struct RulesSettingsView: View {
     @State private var showExporter = false
     @State private var exportDocument = CustomRulesDocument()
     @State private var showImporter = false
-    @State private var pendingImport: CustomRulesImportResult?
-    @State private var showImportConfirm = false
+    @State private var importReviewRequest: ImportReviewRequest?
 
     @State private var noticeTitle = ""
     @State private var noticeMessage = ""
@@ -53,6 +57,10 @@ struct RulesSettingsView: View {
 
     private var sortedHostEntries: [CustomRulesSnapshot.HostEntry] {
         vpn.customRulesSnapshot.sortedHostEntries
+    }
+
+    private var hasCustomRules: Bool {
+        !sortedSNIEntries.isEmpty || !sortedHostEntries.isEmpty || !vpn.settings.excludeDomains.isEmpty
     }
 
     var body: some View {
@@ -85,6 +93,11 @@ struct RulesSettingsView: View {
         .background(Theme.background)
         .navigationTitle(L10n.string("settings.rules", locale: locale))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if hasCustomRules {
+                EditButton()
+            }
+        }
         .sheet(item: $sniEditorRequest) { request in
             SNIRuleEditorSheet(
                 title: L10n.string(
@@ -97,7 +110,7 @@ struct RulesSettingsView: View {
             ) { pattern, sni in
                 saveSNIEntry(originalPattern: request.originalPattern, pattern: pattern, sni: sni)
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         }
         .sheet(item: $hostEditorRequest) { request in
             HostRuleEditorSheet(
@@ -111,7 +124,7 @@ struct RulesSettingsView: View {
             ) { pattern, target in
                 saveHostEntry(originalPattern: request.originalPattern, pattern: pattern, target: target)
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         }
         .sheet(item: $excludeEditorRequest) { request in
             ExcludeDomainEditorSheet(
@@ -163,20 +176,17 @@ struct RulesSettingsView: View {
         ) { result in
             handleImportSelection(result)
         }
-        .alert(
-            L10n.string("rules.import.confirm.title", locale: locale),
-            isPresented: $showImportConfirm,
-            presenting: pendingImport
-        ) { imported in
-            Button(L10n.string("rules.import.action.replace", locale: locale)) {
-                Task { await applyImportedRules(imported) }
-                pendingImport = nil
+        .sheet(item: $importReviewRequest) { request in
+            ImportRulesReviewSheet(
+                imported: request.imported,
+                currentSNICount: sortedSNIEntries.count,
+                currentHostCount: sortedHostEntries.count,
+                currentExcludeCount: vpn.settings.excludeDomains.count
+            ) { mode in
+                Task { await applyImportedRules(request.imported, mode: mode) }
             }
-            Button(L10n.string("action.cancel", locale: locale), role: .cancel) {
-                pendingImport = nil
-            }
-        } message: { imported in
-            Text(importPreviewMessage(imported))
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .alert(noticeTitle, isPresented: $showNotice) {
             Button(L10n.string("action.ok", locale: locale), role: .cancel) {}
@@ -552,7 +562,7 @@ struct RulesSettingsView: View {
         } catch {
             presentNotice(
                 title: L10n.string("rules.error.saveFailed.title", locale: locale),
-                message: error.localizedDescription
+                message: localizedRulesError(error)
             )
         }
     }
@@ -626,7 +636,7 @@ struct RulesSettingsView: View {
         } catch {
             presentNotice(
                 title: L10n.string("rules.export.failed.title", locale: locale),
-                message: error.localizedDescription
+                message: localizedRulesError(error)
             )
         }
     }
@@ -652,28 +662,27 @@ struct RulesSettingsView: View {
 
             let data = try Data(contentsOf: url)
             let parsed = try CustomRulesCodec.parseAndValidate(data: data, locale: locale)
-            pendingImport = parsed
-            showImportConfirm = true
+            importReviewRequest = ImportReviewRequest(imported: parsed)
         } catch {
             presentNotice(
                 title: L10n.string("rules.import.failed.title", locale: locale),
-                message: error.localizedDescription
+                message: localizedRulesError(error)
             )
         }
     }
 
-    private func applyImportedRules(_ imported: CustomRulesImportResult) async {
+    private func applyImportedRules(_ imported: CustomRulesImportResult, mode: CustomRulesImportMode) async {
         do {
-            let encoded = try CustomRulesCodec.encodeForSettings(
-                alterHostname: imported.overlay.alterHostname,
-                hosts: imported.overlay.hosts,
+            let application = try CustomRulesCodec.applyImport(
+                existingCustomRulesJSON: vpn.settings.customRulesJSON,
+                existingExcludeDomains: vpn.settings.excludeDomains,
+                imported: imported.overlay,
+                mode: mode,
                 locale: locale
             )
             let outcome = await vpn.saveRuleSettingsAndReload { s in
-                s.customRulesJSON = encoded
-                if !imported.overlay.exclude.isEmpty {
-                    s.excludeDomains = imported.overlay.exclude
-                }
+                s.customRulesJSON = application.customRulesJSON
+                s.excludeDomains = application.excludeDomains
             }
             switch outcome {
             case .appliedLive, .savedOffline:
@@ -692,9 +701,16 @@ struct RulesSettingsView: View {
         } catch {
             presentNotice(
                 title: L10n.string("rules.import.failed.title", locale: locale),
-                message: error.localizedDescription
+                message: localizedRulesError(error)
             )
         }
+    }
+
+    private func localizedRulesError(_ error: Error) -> String {
+        if let rulesError = error as? CustomRulesError {
+            return rulesError.localizedDescription(locale: locale)
+        }
+        return error.localizedDescription
     }
 
     private func importPreviewMessage(_ imported: CustomRulesImportResult) -> String {
@@ -790,9 +806,28 @@ struct RuleUpdateURLsView: View {
     @EnvironmentObject private var vpn: VPNManager
     @Environment(\.locale) private var locale
     @State private var editorRequest: EditorRequest?
+    @State private var errorMessage: String?
 
     var body: some View {
         List {
+            if vpn.hasPendingConfigChanges && vpn.isConnected {
+                PendingBanner()
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+
+            if let notice = vpn.liveReloadNotice {
+                LiveReloadNoticeBanner(
+                    message: notice,
+                    isConnected: vpn.isConnected,
+                    isBusy: vpn.isBusy,
+                    onReconnect: { vpn.reconnect() },
+                    onDismiss: { vpn.dismissLiveReloadNotice() }
+                )
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            }
+
             Section {
                 if vpn.settings.ruleUpdateURLs.isEmpty {
                     Text(L10n.string("rules.upstream.urls.empty", locale: locale))
@@ -818,6 +853,7 @@ struct RuleUpdateURLsView: View {
                 } label: {
                     Label(L10n.string("rules.upstream.urls.action.add", locale: locale), systemImage: "plus")
                 }
+                .disabled(vpn.isRuleOperationInProgress)
             } header: {
                 SectionTitle(L10n.string("rules.upstream.urls.section.custom", locale: locale))
             } footer: {
@@ -856,16 +892,30 @@ struct RuleUpdateURLsView: View {
                 existingURLs: existingURLs(excluding: request.index)
             ) { url in
                 Task {
-                    await vpn.saveRuleSettingsAndReload { s in
+                    let outcome = await vpn.saveRuleSettingsAndReload { s in
                         if let i = request.index, i < s.ruleUpdateURLs.count {
                             s.ruleUpdateURLs[i] = url
                         } else {
                             s.ruleUpdateURLs.append(url)
                         }
                     }
+                    handleOperationOutcome(outcome)
                 }
             }
             .presentationDetents([.medium])
+        }
+        .alert(
+            L10n.string("rules.error.saveFailed.title", locale: locale),
+            isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )
+        ) {
+            Button(L10n.string("action.ok", locale: locale), role: .cancel) {
+                errorMessage = nil
+            }
+        } message: {
+            Text(errorMessage ?? "")
         }
     }
 
@@ -879,21 +929,148 @@ struct RuleUpdateURLsView: View {
 
     private func deleteURLs(at offsets: IndexSet) {
         Task {
-            await vpn.saveRuleSettingsAndReload { s in
+            let outcome = await vpn.saveRuleSettingsAndReload { s in
                 for i in offsets.sorted(by: >) where i < s.ruleUpdateURLs.count {
                     s.ruleUpdateURLs.remove(at: i)
                 }
             }
+            handleOperationOutcome(outcome)
         }
+    }
+
+    private func handleOperationOutcome(_ outcome: RuleOperationOutcome) {
+        if case let .failed(message) = outcome {
+            errorMessage = message
+        }
+    }
+}
+
+// MARK: - Import Rules Review Sheet
+
+private struct ImportRulesReviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
+    @State private var selectedMode: CustomRulesImportMode = .replaceAll
+
+    let imported: CustomRulesImportResult
+    let currentSNICount: Int
+    let currentHostCount: Int
+    let currentExcludeCount: Int
+    let onApply: (CustomRulesImportMode) -> Void
+
+    private var formatName: String {
+        L10n.string(
+            imported.format == .cealingHost ? "rules.import.format.cealing" : "rules.import.format.snirect",
+            locale: locale
+        )
+    }
+
+    private var modeFooterText: String {
+        switch selectedMode {
+        case .replaceAll:
+            if imported.overlay.exclude.isEmpty && currentExcludeCount > 0 {
+                return L10n.string("rules.import.mode.replaceAll.footerClearsExclude", locale: locale)
+            }
+            return L10n.string("rules.import.mode.replaceAll.footer", locale: locale)
+        case .merge:
+            if imported.overlay.exclude.isEmpty {
+                return L10n.string("rules.import.mode.merge.footerKeepsExclude", locale: locale)
+            }
+            return L10n.string("rules.import.mode.merge.footer", locale: locale)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker(
+                        L10n.string("rules.import.mode.section", locale: locale),
+                        selection: $selectedMode
+                    ) {
+                        Text(L10n.string("rules.import.mode.replaceAll", locale: locale))
+                            .tag(CustomRulesImportMode.replaceAll)
+                        Text(L10n.string("rules.import.mode.merge", locale: locale))
+                            .tag(CustomRulesImportMode.merge)
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                } header: {
+                    SectionTitle(L10n.string("rules.import.mode.section", locale: locale))
+                } footer: {
+                    Text(modeFooterText)
+                        .foregroundStyle(Theme.secondary)
+                }
+
+                Section {
+                    LabeledContent(L10n.string("rules.import.summary.format", locale: locale)) {
+                        Text(formatName)
+                            .foregroundStyle(Theme.secondary)
+                    }
+                    LabeledContent(L10n.string("rules.import.summary.sni", locale: locale)) {
+                        Text(countSummary(incoming: imported.overlay.alterHostname.count, current: currentSNICount))
+                            .foregroundStyle(Theme.secondary)
+                            .monospacedDigit()
+                    }
+                    LabeledContent(L10n.string("rules.import.summary.hosts", locale: locale)) {
+                        Text(countSummary(incoming: imported.overlay.hosts.count, current: currentHostCount))
+                            .foregroundStyle(Theme.secondary)
+                            .monospacedDigit()
+                    }
+                    LabeledContent(L10n.string("rules.import.summary.exclude", locale: locale)) {
+                        Text(countSummary(incoming: imported.overlay.exclude.count, current: currentExcludeCount))
+                            .foregroundStyle(Theme.secondary)
+                            .monospacedDigit()
+                    }
+                } header: {
+                    SectionTitle(L10n.string("rules.import.summary.section", locale: locale))
+                } footer: {
+                    Text(L10n.string("rules.import.summary.footer", locale: locale))
+                        .foregroundStyle(Theme.secondary)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle(L10n.string("rules.import.confirm.title", locale: locale))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.string("rules.import.action.replace", locale: locale)) {
+                        let mode = selectedMode
+                        dismiss()
+                        onApply(mode)
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private func countSummary(incoming: Int, current: Int) -> String {
+        L10n.format(
+            "rules.import.summary.count",
+            locale: locale,
+            Int64(incoming),
+            Int64(current)
+        )
     }
 }
 
 // MARK: - Modal Editor Sheets
 
 private struct SNIRuleEditorSheet: View {
+    private enum Field: Hashable {
+        case pattern
+        case sni
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
-    @FocusState private var isPatternFocused: Bool
+    @FocusState private var focusedField: Field?
 
     @State private var patternDraft: String
     @State private var sniDraft: String
@@ -958,7 +1135,9 @@ private struct SNIRuleEditorSheet: View {
                         .font(.body.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($isPatternFocused)
+                        .focused($focusedField, equals: .pattern)
+                        .submitLabel(.next)
+                        .onSubmit { focusedField = .sni }
 
                     if let patternError {
                         Text(patternError)
@@ -974,6 +1153,9 @@ private struct SNIRuleEditorSheet: View {
                         .font(.body.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($focusedField, equals: .sni)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
 
                     if let sniError {
                         Text(sniError)
@@ -987,6 +1169,8 @@ private struct SNIRuleEditorSheet: View {
                         .foregroundStyle(Theme.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -994,27 +1178,34 @@ private struct SNIRuleEditorSheet: View {
                     Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.string("action.save", locale: locale)) {
-                        guard let pattern = patternValidation.normalized,
-                              let sni = sniValidation.normalized,
-                              !isDuplicate
-                        else { return }
-                        onSave(pattern, sni)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
+                    Button(L10n.string("action.save", locale: locale), action: commit)
+                        .fontWeight(.semibold)
+                        .disabled(!canSave)
                 }
             }
-            .onAppear { isPatternFocused = true }
+            .onAppear { focusedField = .pattern }
         }
+    }
+
+    private func commit() {
+        guard let pattern = patternValidation.normalized,
+              let sni = sniValidation.normalized,
+              !isDuplicate
+        else { return }
+        onSave(pattern, sni)
+        dismiss()
     }
 }
 
 private struct HostRuleEditorSheet: View {
+    private enum Field: Hashable {
+        case pattern
+        case target
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
-    @FocusState private var isPatternFocused: Bool
+    @FocusState private var focusedField: Field?
 
     @State private var patternDraft: String
     @State private var targetDraft: String
@@ -1079,7 +1270,9 @@ private struct HostRuleEditorSheet: View {
                         .font(.body.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .focused($isPatternFocused)
+                        .focused($focusedField, equals: .pattern)
+                        .submitLabel(.next)
+                        .onSubmit { focusedField = .target }
 
                     if let patternError {
                         Text(patternError)
@@ -1095,6 +1288,9 @@ private struct HostRuleEditorSheet: View {
                         .font(.body.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($focusedField, equals: .target)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
 
                     if let targetError {
                         Text(targetError)
@@ -1108,6 +1304,8 @@ private struct HostRuleEditorSheet: View {
                         .foregroundStyle(Theme.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1115,20 +1313,22 @@ private struct HostRuleEditorSheet: View {
                     Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.string("action.save", locale: locale)) {
-                        guard let pattern = patternValidation.normalized,
-                              let target = targetValidation.normalized,
-                              !isDuplicate
-                        else { return }
-                        onSave(pattern, target)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
+                    Button(L10n.string("action.save", locale: locale), action: commit)
+                        .fontWeight(.semibold)
+                        .disabled(!canSave)
                 }
             }
-            .onAppear { isPatternFocused = true }
+            .onAppear { focusedField = .pattern }
         }
+    }
+
+    private func commit() {
+        guard let pattern = patternValidation.normalized,
+              let target = targetValidation.normalized,
+              !isDuplicate
+        else { return }
+        onSave(pattern, target)
+        dismiss()
     }
 }
 
@@ -1186,6 +1386,8 @@ private struct ExcludeDomainEditorSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
 
                     if let inlineError {
                         Text(inlineError)
@@ -1199,6 +1401,8 @@ private struct ExcludeDomainEditorSheet: View {
                         .foregroundStyle(Theme.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1206,17 +1410,19 @@ private struct ExcludeDomainEditorSheet: View {
                     Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.string("action.save", locale: locale)) {
-                        guard let pattern = validation.normalized, !isDuplicate else { return }
-                        onSave(pattern)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
+                    Button(L10n.string("action.save", locale: locale), action: commit)
+                        .fontWeight(.semibold)
+                        .disabled(!canSave)
                 }
             }
             .onAppear { isFocused = true }
         }
+    }
+
+    private func commit() {
+        guard let pattern = validation.normalized, !isDuplicate else { return }
+        onSave(pattern)
+        dismiss()
     }
 }
 
@@ -1275,6 +1481,8 @@ private struct RuleUpdateURLEditorSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit(commit)
 
                     if let inlineError {
                         Text(inlineError)
@@ -1288,6 +1496,8 @@ private struct RuleUpdateURLEditorSheet: View {
                         .foregroundStyle(Theme.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1295,17 +1505,19 @@ private struct RuleUpdateURLEditorSheet: View {
                     Button(L10n.string("action.cancel", locale: locale)) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.string("action.save", locale: locale)) {
-                        guard let url = validation.normalized, !isDuplicate else { return }
-                        onSave(url)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!canSave)
+                    Button(L10n.string("action.save", locale: locale), action: commit)
+                        .fontWeight(.semibold)
+                        .disabled(!canSave)
                 }
             }
             .onAppear { isFocused = true }
         }
+    }
+
+    private func commit() {
+        guard let url = validation.normalized, !isDuplicate else { return }
+        onSave(url)
+        dismiss()
     }
 }
 
