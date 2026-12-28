@@ -27,6 +27,60 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 # producing a silently wrong checksum (curl exit code is checked by set -e).
 fetch() { curl -fsSL --retry 3 --retry-all-errors "$1" -o "$2"; }
 
+# Extract the two Linux binary entries from checksums.txt (supporting both
+# standard two-space and leading '*' binary markers) and verify the downloaded
+# files in ${work} before touching PKGBUILD.
+verify_release_binaries() {
+  local checksums_file="$1"
+  local subset_file="${work}/linux-checksums.txt"
+  local bin matches match_count
+
+  : > "$subset_file"
+  for bin in snirect-linux-amd64 snirect-linux-arm64; do
+    matches="$(awk -v target="$bin" '
+      {
+        sub(/\r$/, "")
+        if (NF == 2) {
+          f = $2
+          sub(/^\*/, "", f)
+          if (f == target) print $0
+        }
+      }
+    ' "$checksums_file")"
+    if [ -z "$matches" ]; then
+      echo "error: checksums.txt is missing entry for ${bin}" >&2
+      exit 1
+    fi
+    match_count="$(printf '%s\n' "$matches" | wc -l)"
+    if [ "$match_count" -ne 1 ]; then
+      echo "error: checksums.txt has ${match_count} entries for ${bin} (expected 1)" >&2
+      exit 1
+    fi
+    printf '%s\n' "$matches" >> "$subset_file"
+  done
+
+  if ! (cd "$work" && sha256sum -c "$subset_file"); then
+    echo "error: downloaded Linux binaries failed checksum verification against checksums.txt" >&2
+    exit 1
+  fi
+}
+
+# Update a single-line assignment in PKGBUILD and verify the exact expected line
+# is present so silent sed mismatches abort before .SRCINFO or git commit.
+set_pkgbuild_field() {
+  local field="$1"
+  local pattern="$2"
+  local replacement="$3"
+  local count
+
+  sed -i "s|${pattern}|${replacement}|" PKGBUILD
+  count="$(grep -Fxc -- "$replacement" PKGBUILD || true)"
+  if [ "$count" -ne 1 ]; then
+    echo "error: aur/${repo}: failed to update ${field} in PKGBUILD (expected 1 exact match for: ${replacement}, found ${count})" >&2
+    exit 1
+  fi
+}
+
 work="$(mktemp -d)"
 chmod 755 "$work" # traversable for the unprivileged makepkg run under CI root
 trap 'rm -rf "$work"' EXIT
@@ -37,19 +91,22 @@ for repo in "$@"; do
   git -C "${work}/${repo}" remote set-url --push origin "ssh://aur@aur.archlinux.org/${repo}.git"
   cd "${work}/${repo}"
 
-  sed -i "s/^pkgver=.*/pkgver=${ver}/" PKGBUILD
-  sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
-
   if [ "$repo" = "snirect" ]; then
     fetch "${base}/archive/refs/tags/v${ver}.tar.gz" "${work}/src.tar.gz"
-    sed -i "s/^sha256sums=('.*')/sha256sums=('$(sha "${work}/src.tar.gz")')/" PKGBUILD
+    set_pkgbuild_field pkgver '^pkgver=.*$' "pkgver=${ver}"
+    set_pkgbuild_field pkgrel '^pkgrel=.*$' "pkgrel=1"
+    set_pkgbuild_field sha256sums "^sha256sums=('.*')\$" "sha256sums=('$(sha "${work}/src.tar.gz")')"
   else
     fetch "https://raw.githubusercontent.com/${repo_slug}/v${ver}/LICENSE" "${work}/LICENSE"
-    fetch "${base}/releases/download/v${ver}/snirect-linux-amd64" "${work}/amd64"
-    fetch "${base}/releases/download/v${ver}/snirect-linux-arm64" "${work}/arm64"
-    sed -i "s/^sha256sums=('.*')/sha256sums=('$(sha "${work}/LICENSE")')/" PKGBUILD
-    sed -i "s/^sha256sums_x86_64=('.*')/sha256sums_x86_64=('$(sha "${work}/amd64")')/" PKGBUILD
-    sed -i "s/^sha256sums_aarch64=('.*')/sha256sums_aarch64=('$(sha "${work}/arm64")')/" PKGBUILD
+    fetch "${base}/releases/download/v${ver}/checksums.txt" "${work}/checksums.txt"
+    fetch "${base}/releases/download/v${ver}/snirect-linux-amd64" "${work}/snirect-linux-amd64"
+    fetch "${base}/releases/download/v${ver}/snirect-linux-arm64" "${work}/snirect-linux-arm64"
+    verify_release_binaries "${work}/checksums.txt"
+    set_pkgbuild_field pkgver '^pkgver=.*$' "pkgver=${ver}"
+    set_pkgbuild_field pkgrel '^pkgrel=.*$' "pkgrel=1"
+    set_pkgbuild_field sha256sums "^sha256sums=('.*')\$" "sha256sums=('$(sha "${work}/LICENSE")')"
+    set_pkgbuild_field sha256sums_x86_64 "^sha256sums_x86_64=('.*')\$" "sha256sums_x86_64=('$(sha "${work}/snirect-linux-amd64")')"
+    set_pkgbuild_field sha256sums_aarch64 "^sha256sums_aarch64=('.*')\$" "sha256sums_aarch64=('$(sha "${work}/snirect-linux-arm64")')"
   fi
 
   # makepkg refuses to run as root (CI container). Hand the tree to an
