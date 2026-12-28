@@ -2,12 +2,14 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -438,39 +440,92 @@ func installCA(cfg *config.Config, appDir string) {
 		}
 	}
 
-	installBrowserNSSCerts(p)
+	installBrowserNSSCerts(p, cfg.CAInstall == "always")
 }
 
-func installBrowserNSSCerts(p string) {
+func installBrowserNSSCerts(p string, force bool) {
 	if _, err := os.Stat(p); err != nil {
 		return
 	}
 
-	if hasChromeNSSDBFn() {
-		if hasToolFn("certutil") || hasNSSCertutilFn() {
-			if err := installChromeCertFn(p); err != nil {
-				logger.Control().Warn("Chrome NSS CA install failed", "error", err, "hint", "snirect cert install")
-			} else {
-				logger.Control().Info("CA installed to Chrome NSS")
-			}
-		} else {
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		if hasChromeNSSDBFn != nil && !hasChromeNSSDBFn() {
+			return
+		}
+		if checked, avail := callHasCertutilOverride(); checked && !avail {
 			logger.Control().Warn("Chrome NSS store detected but certutil is unavailable; skipping Chrome NSS CA install",
 				"error", sysproxy.CertutilNotFoundError(), "hint", "snirect cert install")
+			return
 		}
-	}
 
-	if hasFirefoxProfilesFn() {
-		if cliGOOS() == "windows" || hasToolFn("certutil") || hasNSSCertutilFn() {
-			if err := installFirefoxCertFn(p); err != nil {
-				logger.Control().Warn("Firefox NSS CA install failed", "error", err, "hint", "snirect cert install --firefox")
-			} else {
-				logger.Control().Info("CA installed to Firefox profiles")
-			}
-		} else {
-			logger.Control().Warn("Firefox profiles detected but certutil is unavailable; skipping Firefox CA install",
-				"error", sysproxy.CertutilNotFoundError(), "hint", "snirect cert install --firefox")
+		var err error
+		switch {
+		case !force && ensureChromeCertFn != nil:
+			err = ensureChromeCertFn(p)
+		case installChromeCertFn != nil:
+			err = installChromeCertFn(p)
+		case force:
+			err = sysproxy.InstallChromeCert(p)
+		default:
+			err = sysproxy.EnsureChromeCert(p)
 		}
-	}
+
+		switch {
+		case err == nil:
+			logger.Control().Info("CA installed to Chrome NSS")
+		case errors.Is(err, sysproxy.ErrChromeNSSNotFound):
+			return
+		case errors.Is(err, sysproxy.ErrCertutilNotFound):
+			logger.Control().Warn("Chrome NSS store detected but certutil is unavailable; skipping Chrome NSS CA install",
+				"error", err, "hint", "snirect cert install")
+		default:
+			logger.Control().Warn("Chrome NSS CA install failed", "error", err, "hint", "snirect cert install")
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		if hasFirefoxProfilesFn != nil && !hasFirefoxProfilesFn() {
+			return
+		}
+		if cliGOOS() != "windows" {
+			if checked, avail := callHasCertutilOverride(); checked && !avail {
+				logger.Control().Warn("Firefox profiles detected but certutil is unavailable; skipping Firefox CA install",
+					"error", sysproxy.CertutilNotFoundError(), "hint", "snirect cert install --firefox")
+				return
+			}
+		}
+
+		var err error
+		switch {
+		case !force && ensureFirefoxCertFn != nil:
+			err = ensureFirefoxCertFn(p)
+		case installFirefoxCertFn != nil:
+			err = installFirefoxCertFn(p)
+		case force:
+			err = sysproxy.InstallFirefoxCert(p)
+		default:
+			err = sysproxy.EnsureFirefoxCert(p)
+		}
+
+		switch {
+		case err == nil:
+			logger.Control().Info("CA installed to Firefox profiles")
+		case errors.Is(err, sysproxy.ErrNoFirefoxProfiles):
+			return
+		case errors.Is(err, sysproxy.ErrCertutilNotFound):
+			logger.Control().Warn("Firefox profiles detected but certutil is unavailable; skipping Firefox CA install",
+				"error", err, "hint", "snirect cert install --firefox")
+		default:
+			logger.Control().Warn("Firefox NSS CA install failed", "error", err, "hint", "snirect cert install --firefox")
+		}
+	}()
+
+	wg.Wait()
 }
 
 // skipPrivilegedCAInstall is true for a systemd unit that is not root.
