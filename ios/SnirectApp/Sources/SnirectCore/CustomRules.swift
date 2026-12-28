@@ -99,6 +99,29 @@ public enum CustomRulesImportFormat: String, Equatable, Sendable {
     case cealingHost
 }
 
+public enum CustomRulesImportMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case replaceAll
+    case merge
+
+    public var id: String { rawValue }
+}
+
+public struct CustomRulesImportApplication: Equatable, Sendable {
+    public let customRulesJSON: String
+    public let excludeDomains: [String]
+    public let overlay: CustomRulesOverlay
+
+    public init(
+        customRulesJSON: String,
+        excludeDomains: [String],
+        overlay: CustomRulesOverlay
+    ) {
+        self.customRulesJSON = customRulesJSON
+        self.excludeDomains = excludeDomains
+        self.overlay = overlay
+    }
+}
+
 public struct CustomRulesImportResult: Equatable, Sendable {
     public let format: CustomRulesImportFormat
     public let overlay: CustomRulesOverlay
@@ -214,23 +237,97 @@ public enum CustomRulesCodec {
         return data
     }
 
+    /// Computes the resulting `customRulesJSON` and `excludeDomains` for a rule import under the selected mode.
+    /// - `.replaceAll`: overwrites both `customRulesJSON` and `excludeDomains` (clearing `excludeDomains` when the import has none).
+    /// - `.merge`: upserts `alterHostname` and `hosts` into existing rules and appends deduplicated `exclude` entries.
+    public static func applyImport(
+        existingCustomRulesJSON: String,
+        existingExcludeDomains: [String],
+        imported: CustomRulesOverlay,
+        mode: CustomRulesImportMode,
+        locale: Locale = AppLanguagePreference.resolvedLocale
+    ) throws -> CustomRulesImportApplication {
+        let nextAlter: [String: String]
+        let nextHosts: [String: String]
+        let nextExclude: [String]
+
+        switch mode {
+        case .replaceAll:
+            nextAlter = imported.alterHostname
+            nextHosts = imported.hosts
+            var deduplicated: [String] = []
+            var seen: Set<String> = []
+            for pattern in imported.exclude where seen.insert(pattern.lowercased()).inserted {
+                deduplicated.append(pattern)
+            }
+            nextExclude = deduplicated
+
+        case .merge:
+            let existing = decodeStoredOverlay(existingCustomRulesJSON)
+            var mergedAlter = existing.alterHostname
+            for (pattern, sni) in imported.alterHostname {
+                mergedAlter[pattern] = sni
+            }
+            var mergedHosts = existing.hosts
+            for (pattern, target) in imported.hosts {
+                mergedHosts[pattern] = target
+            }
+            var mergedExclude = existingExcludeDomains
+            var seen = Set(existingExcludeDomains.map { $0.lowercased() })
+            for pattern in imported.exclude where seen.insert(pattern.lowercased()).inserted {
+                mergedExclude.append(pattern)
+            }
+            nextAlter = mergedAlter
+            nextHosts = mergedHosts
+            nextExclude = mergedExclude
+        }
+
+        let encoded = try encodeForSettings(
+            alterHostname: nextAlter,
+            hosts: nextHosts,
+            locale: locale
+        )
+        let resultingOverlay = CustomRulesOverlay(
+            alterHostname: nextAlter,
+            hosts: nextHosts,
+            exclude: nextExclude
+        )
+        return CustomRulesImportApplication(
+            customRulesJSON: encoded,
+            excludeDomains: nextExclude,
+            overlay: resultingOverlay
+        )
+    }
+
     // MARK: - Validation & Parsing Helpers
 
     public static func validateOverlay(
         _ overlay: CustomRulesOverlay,
         locale: Locale = AppLanguagePreference.resolvedLocale
     ) throws {
+        let fallbackInvalid = CoreL10n.string("validator.rule.entry.invalidValue", locale: locale)
+
         for (pattern, sni) in overlay.alterHostname {
             let pRes = SettingsValidator.validateRuleHostPattern(pattern, locale: locale)
             guard pRes.isValid else {
                 throw CustomRulesError.invalidEntry(
-                    "alter_hostname[\"\(pattern)\"]: \(pRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.sni",
+                        locale: locale,
+                        pattern,
+                        pRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
             let sRes = SettingsValidator.validateSNITarget(sni, locale: locale)
             guard sRes.isValid else {
                 throw CustomRulesError.invalidEntry(
-                    "alter_hostname[\"\(pattern)\"]: \(sRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.sni",
+                        locale: locale,
+                        pattern,
+                        sRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
         }
@@ -238,13 +335,23 @@ public enum CustomRulesCodec {
             let pRes = SettingsValidator.validateRuleHostPattern(pattern, locale: locale)
             guard pRes.isValid else {
                 throw CustomRulesError.invalidEntry(
-                    "hosts[\"\(pattern)\"]: \(pRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.hostMapping",
+                        locale: locale,
+                        pattern,
+                        pRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
             let hRes = SettingsValidator.validateHostTarget(hostTarget, locale: locale)
             guard hRes.isValid else {
                 throw CustomRulesError.invalidEntry(
-                    "hosts[\"\(pattern)\"]: \(hRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.hostMapping",
+                        locale: locale,
+                        pattern,
+                        hRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
         }
@@ -252,7 +359,12 @@ public enum CustomRulesCodec {
             let pRes = SettingsValidator.validateRuleHostPattern(pattern, locale: locale)
             guard pRes.isValid else {
                 throw CustomRulesError.invalidEntry(
-                    "exclude[\"\(pattern)\"]: \(pRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.excludedDomain",
+                        locale: locale,
+                        pattern,
+                        pRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
         }
@@ -266,18 +378,30 @@ public enum CustomRulesCodec {
             throw CustomRulesError.malformedJSON(error.localizedDescription)
         }
 
+        let fallbackInvalid = CoreL10n.string("validator.rule.entry.invalidValue", locale: locale)
+
         var normalizedAlter: [String: String] = [:]
         for (rawPattern, rawSNI) in decoded.alterHostname {
             let pRes = SettingsValidator.validateRuleHostPattern(rawPattern, locale: locale)
             guard pRes.isValid, let pattern = pRes.normalized else {
                 throw CustomRulesError.invalidEntry(
-                    "alter_hostname[\"\(rawPattern)\"]: \(pRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.sni",
+                        locale: locale,
+                        rawPattern,
+                        pRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
             let sRes = SettingsValidator.validateSNITarget(rawSNI, locale: locale)
             guard sRes.isValid, let sni = sRes.normalized else {
                 throw CustomRulesError.invalidEntry(
-                    "alter_hostname[\"\(rawPattern)\"]: \(sRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.sni",
+                        locale: locale,
+                        rawPattern,
+                        sRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
             normalizedAlter[pattern] = sni
@@ -288,13 +412,23 @@ public enum CustomRulesCodec {
             let pRes = SettingsValidator.validateRuleHostPattern(rawPattern, locale: locale)
             guard pRes.isValid, let pattern = pRes.normalized else {
                 throw CustomRulesError.invalidEntry(
-                    "hosts[\"\(rawPattern)\"]: \(pRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.hostMapping",
+                        locale: locale,
+                        rawPattern,
+                        pRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
             let hRes = SettingsValidator.validateHostTarget(rawTarget, locale: locale)
             guard hRes.isValid, let target = hRes.normalized else {
                 throw CustomRulesError.invalidEntry(
-                    "hosts[\"\(rawPattern)\"]: \(hRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.hostMapping",
+                        locale: locale,
+                        rawPattern,
+                        hRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
             normalizedHosts[pattern] = target
@@ -306,7 +440,12 @@ public enum CustomRulesCodec {
             let pRes = SettingsValidator.validateRuleHostPattern(rawPattern, locale: locale)
             guard pRes.isValid, let pattern = pRes.normalized else {
                 throw CustomRulesError.invalidEntry(
-                    "exclude[\"\(rawPattern)\"]: \(pRes.errorMessage ?? "invalid")"
+                    CoreL10n.format(
+                        "validator.rule.entry.excludedDomain",
+                        locale: locale,
+                        rawPattern,
+                        pRes.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
             if seenExclude.insert(pattern).inserted {
@@ -344,16 +483,32 @@ public enum CustomRulesCodec {
             throw CustomRulesError.emptyPayload
         }
 
+        let fallbackInvalid = CoreL10n.string("validator.rule.entry.invalidValue", locale: locale)
         var alterHostname: [String: String] = [:]
         var hosts: [String: String] = [:]
         var validRules = 0
 
         for (index, rawEntry) in rawEntries.enumerated() {
+            let entryNumber = Int64(index + 1)
             guard let tuple = rawEntry as? [Any], tuple.count == 3 else {
-                throw CustomRulesError.invalidEntry("Cealing-Host[\(index)]: expected [domains, sni, ip]")
+                throw CustomRulesError.invalidEntry(
+                    CoreL10n.format(
+                        "validator.rule.entry.listItem",
+                        locale: locale,
+                        entryNumber,
+                        CoreL10n.string("validator.rule.entry.expectedTuple", locale: locale)
+                    )
+                )
             }
             guard let domains = tuple[0] as? [String] else {
-                throw CustomRulesError.invalidEntry("Cealing-Host[\(index)]: invalid domains list")
+                throw CustomRulesError.invalidEntry(
+                    CoreL10n.format(
+                        "validator.rule.entry.listItem",
+                        locale: locale,
+                        entryNumber,
+                        CoreL10n.string("validator.rule.entry.invalidDomains", locale: locale)
+                    )
+                )
             }
 
             let sniRaw: String
@@ -362,12 +517,24 @@ public enum CustomRulesCodec {
             } else if let s = tuple[1] as? String {
                 sniRaw = s.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
-                throw CustomRulesError.invalidEntry("Cealing-Host[\(index)]: invalid sni field")
+                throw CustomRulesError.invalidEntry(
+                    CoreL10n.format(
+                        "validator.rule.entry.listItem",
+                        locale: locale,
+                        entryNumber,
+                        CoreL10n.string("validator.rule.entry.invalidSNIField", locale: locale)
+                    )
+                )
             }
             let sniResult = SettingsValidator.validateSNITarget(sniRaw, locale: locale)
             guard sniResult.isValid, let normalizedSNI = sniResult.normalized else {
                 throw CustomRulesError.invalidEntry(
-                    "Cealing-Host[\(index)]: \(sniResult.errorMessage ?? "invalid sni")"
+                    CoreL10n.format(
+                        "validator.rule.entry.listItem",
+                        locale: locale,
+                        entryNumber,
+                        sniResult.errorMessage ?? fallbackInvalid
+                    )
                 )
             }
 
@@ -377,7 +544,14 @@ public enum CustomRulesCodec {
             } else if let ip = tuple[2] as? String {
                 ipRaw = ip.trimmingCharacters(in: .whitespacesAndNewlines)
             } else {
-                throw CustomRulesError.invalidEntry("Cealing-Host[\(index)]: invalid ip field")
+                throw CustomRulesError.invalidEntry(
+                    CoreL10n.format(
+                        "validator.rule.entry.listItem",
+                        locale: locale,
+                        entryNumber,
+                        CoreL10n.string("validator.rule.entry.invalidIPField", locale: locale)
+                    )
+                )
             }
 
             var keepHost = false
@@ -386,7 +560,12 @@ public enum CustomRulesCodec {
                 let hostResult = SettingsValidator.validateHostTarget(ipRaw, locale: locale)
                 guard hostResult.isValid, let normalized = hostResult.normalized else {
                     throw CustomRulesError.invalidEntry(
-                        "Cealing-Host[\(index)]: \(hostResult.errorMessage ?? "invalid host target")"
+                        CoreL10n.format(
+                            "validator.rule.entry.listItem",
+                            locale: locale,
+                            entryNumber,
+                            hostResult.errorMessage ?? fallbackInvalid
+                        )
                     )
                 }
                 // Drop IPv6-only hosts from hosts while keeping alter_hostname.
