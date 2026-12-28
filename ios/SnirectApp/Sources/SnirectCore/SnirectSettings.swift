@@ -416,7 +416,10 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
     }
 
     public func rulesSummary(locale: Locale) -> String {
-        let count = customRulesCount
+        Self.rulesSummary(customRulesCount: customRulesCount, locale: locale)
+    }
+
+    public static func rulesSummary(customRulesCount count: Int, locale: Locale) -> String {
         if count == 0 {
             return CoreL10n.string("rules.summary.builtin", locale: locale)
         }
