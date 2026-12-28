@@ -34,7 +34,9 @@ CROSS_TARGETS := \
 	windows/amd64 \
 	windows/arm64
 
-.PHONY: all build snirect cross crossAll upx checksum release-cli \
+CLI_STATIC_CHECK_BINS ?= $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64
+
+.PHONY: all build snirect cross crossAll upx checksum release-cli check-cli-static \
         test test-android test-ios test-ios-go lint vet-cross lint-workflows lint-scripts check-merge-conflict lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
 
 # Default target
@@ -49,6 +51,7 @@ help:
 	@echo "  make upx             - 使用 UPX 压缩 $(BUILD_DIR)/ 下的二进制"
 	@echo "  make checksum        - 生成 $(BUILD_DIR)/checksums.txt SHA256 校验和"
 	@echo "  make release-cli     - 完整发布流程: 清理 -> 交叉编译 -> 生成校验和 (UPX=1 才压缩)"
+	@echo "  make check-cli-static - 使用 readelf 检查 Linux CLI 二进制是否为静态链接 (无 DYNAMIC/INTERP)"
 	@echo "  make test            - 运行全部 Go 单元测试"
 	@echo "  make lint            - 运行 golangci-lint 代码检查"
 	@echo "  make vet-cross            - 运行跨平台 go vet (android/arm64, windows/amd64, darwin/arm64)"
@@ -83,7 +86,7 @@ build: snirect
 snirect:
 	@echo ">>> 正在构建 $(BINARY_NAME) [$(VERSION)]..."
 	@mkdir -p $(BUILD_DIR)
-	go build -trimpath -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME) $(CMD_PATH)
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME) $(CMD_PATH)
 	@echo "构建完成: $(BUILD_DIR)/$(BINARY_NAME)"
 
 cross: crossAll
@@ -98,7 +101,7 @@ crossAll:
 		if [ "$$os" = "windows" ]; then ext=".exe"; fi; \
 		output="$(BUILD_DIR)/$(BINARY_NAME)-$$os-$$arch$$ext"; \
 		echo "Building for $$os/$$arch -> $$output..."; \
-		GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags="$(LDFLAGS)" -o "$$output" $(CMD_PATH) || exit 1; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags="$(LDFLAGS)" -o "$$output" $(CMD_PATH) || exit 1; \
 	done
 	@echo "交叉编译完成."
 
@@ -213,6 +216,24 @@ lint-scripts:
 check-merge-conflict:
 	@echo ">>> 检查已跟踪文件中的 Git 合并冲突标记..."
 	@./scripts/check_merge_conflicts.sh
+
+check-cli-static:
+	@echo ">>> 检查 Linux CLI 二进制静态链接..."
+	@command -v readelf >/dev/null 2>&1 || { echo "ERROR: readelf not found in PATH" >&2; exit 1; }
+	@for bin in $(CLI_STATIC_CHECK_BINS); do \
+		if [ ! -s "$$bin" ]; then \
+			echo "ERROR: CLI binary missing or empty: $$bin" >&2; \
+			exit 1; \
+		fi; \
+		phdrs=$$(readelf -lW "$$bin") || { echo "ERROR: readelf failed on $$bin" >&2; exit 1; }; \
+		matches=$$(printf '%s\n' "$$phdrs" | awk '$$1 == "DYNAMIC" || $$1 == "INTERP"'); \
+		if [ -n "$$matches" ]; then \
+			echo "ERROR: $$bin is dynamically linked (unexpected ELF program headers):" >&2; \
+			printf '%s\n' "$$matches" >&2; \
+			exit 1; \
+		fi; \
+		echo "Verified static ELF linkage: $$bin"; \
+	done
 
 check-ios-deps:
 	@echo ">>> 检查 $(IOS_CORE_PKG) zero-gVisor 依赖约束..."

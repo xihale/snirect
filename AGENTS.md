@@ -60,14 +60,17 @@ bash scripts/test_validate_release_tag.sh
 # Verify ./ios/core has zero gVisor dependencies (required for the 24 MiB iOS memory cap)
 make check-ios-deps
 
-# Cross-compile the desktop CLI for all supported targets
+# Cross-compile the desktop CLI for all supported targets (CGO_ENABLED=0)
 make crossAll
+
+# Verify Linux CLI binaries are statically linked (no ELF DYNAMIC/INTERP headers)
+make check-cli-static
 
 # Compile-check Android mobile bindings
 GOOS=android GOARCH=arm64 go build ./android/bindings/...
 ```
 
-- `make crossAll` cross-compiles all 6 desktop CLI targets (`linux`/`darwin`/`windows` × `amd64`/`arm64`) into `dist/`. Run `make clean-dist` afterwards if you do not want to leave build artifacts in `dist/`.
+- `make snirect` and `make crossAll` compile desktop CLI binaries with `CGO_ENABLED=0` so Linux binaries have no dynamic `libc.so.6`/glibc dependency. `make crossAll` outputs all 6 desktop CLI targets (`linux`/`darwin`/`windows` × `amd64`/`arm64`) into `dist/`; run `make check-cli-static` (requires `readelf`) to verify `dist/snirect-linux-amd64` and `dist/snirect-linux-arm64` are statically linked, and run `make clean-dist` afterwards if you do not want to leave build artifacts in `dist/`.
 - The `build` job also runs `make check-ios-deps` (iOS zero-gVisor dependency check) and the Android bindings compile check above.
 
 For iOS-focused changes, run the iOS Go race tests (`make test-ios-go`), zero-gVisor check (`make check-ios-deps`), SwiftLint check, and Swift unit tests executed by `.github/workflows/release-ios.yml` (`make check-ios-deps` also runs in `.github/workflows/ci.yml`'s `build` job):
@@ -135,7 +138,7 @@ pre-commit run --all-files
 - **`.github/workflows/ci.yml`** runs on `ubuntu-latest` for pushes to `main` (ignoring `v*`, `android-v*`, `ios-v*` tags and `**/*.md`, `docs/**`, `LICENSE*`, `ios/**` paths), pull requests targeting `main` (ignoring `**/*.md`, `docs/**`, `LICENSE*`, `ios/**` paths), and `workflow_dispatch`, using concurrency group `ci-${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}`:
   - `lint` (`ubuntu-latest`): `golangci-lint` (`v2.12.2`), cross-OS `go vet` via `make vet-cross` (`android/arm64` on `./android/bindings/...`, `windows/amd64` on `./...`, and `darwin/arm64` on `./...`), `actionlint` (`v1.7.12` with `shellcheck` integration via `make lint-workflows`), and `shellcheck` (`v0.12.0` via `make lint-scripts`).
   - `test` (`ubuntu-latest`): `make test`.
-  - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
+  - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, `make check-cli-static`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
   - `changes` (`ubuntu-latest`): detects changed files against the base commit and sets `outputs.android=true` when edits touch `android/`, `go.mod`, `go.sum`, `.github/workflows/ci.yml`, `.github/actions/setup-android-sdk/`, or `scripts/git_version.sh` (defaulting to `android=true` on `workflow_dispatch`, force pushes, or unavailable base commits).
   - `android-unit-tests` (`ubuntu-latest`): runs when `needs.changes.outputs.android == 'true'`; uses `.github/actions/setup-android-sdk` (Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), followed by `./gradlew spotlessCheck` and `./gradlew lintDebug` in `android/` (uploading lint reports on Android Lint failure).
   - `ios-unit-tests` (`macos-15`): Go setup with module caching, `make test-ios-go` (Go race tests across `./ios/core` and its repository dependencies), SHA-256-verified SwiftLint (`0.65.1`) running `make lint-ios` in strict mode, and `make test-ios` (builds the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework` and runs `xcodebuild test -scheme SnirectApp-Package` for `SnirectCoreTests` and `SnirectTests`).
@@ -146,12 +149,12 @@ pre-commit run --all-files
   - On tag runs, validates `GITHUB_REF_NAME` immediately after checkout via `scripts/validate_release_tag.sh android` (emitting `RELEASE_VERSION` and `IS_PRERELEASE`), pins `VERSION_NAME="${RELEASE_VERSION}"` into `make app` (`-PversionName`), and verifies staged APKs with `aapt2 dump badging` so `versionName` matches `RELEASE_VERSION`.
   - Runs Go unit tests (`make test`), invokes `.github/actions/setup-android-sdk` (JDK 17, Gradle caching, SDK licenses, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), and runs `./gradlew spotlessCheck` and `./gradlew lintDebug` before installing the NDK and assembling `arm64` and `x86_64` release APKs (requiring exactly one APK per ABI and rejecting `*-unsigned.apk` when signing is enabled), verifying signed APKs with `apksigner verify` and confirming both ABIs exist in `dist/` before checksums, artifact upload, and publishing via `.github/workflows/reusable-publish-release.yml`.
 - **`.github/workflows/release-cli.yml`** runs on `v*` tags and `workflow_dispatch`:
-  - On tag runs, validates `GITHUB_REF_NAME` immediately after checkout via `scripts/validate_release_tag.sh cli`, pins `VERSION="${GITHUB_REF_NAME}"` into `make release-cli`, verifies `./dist/snirect-linux-amd64 version` matches `snirect ${GITHUB_REF_NAME}` before artifact upload, publishes via `.github/workflows/reusable-publish-release.yml`, and runs `aur-sync` only when `IS_PRERELEASE` is `false`.
+  - On tag runs, validates `GITHUB_REF_NAME` immediately after checkout via `scripts/validate_release_tag.sh cli`, pins `VERSION="${GITHUB_REF_NAME}"` into `make release-cli`, verifies Linux CLI static ELF linkage via `make check-cli-static` and `./dist/snirect-linux-amd64 version` matches `snirect ${GITHUB_REF_NAME}` before artifact upload, publishes via `.github/workflows/reusable-publish-release.yml`, and runs `aur-sync` only when `IS_PRERELEASE` is `false`.
 - **`.github/workflows/release-ios.yml`** runs on `ios-v*` tags and `workflow_dispatch`:
   - Runs on `macos-15` with read-only permissions on `build` (`contents: read`): executes `make test-ios-go` (Go race tests across all repository packages linked into `./ios/core`), `make check-ios-deps`, SHA-256-verified SwiftLint (`0.65.1`) via `make lint-ios`, and `make test-ios` before installing `xtool` and packaging the unsigned `arm64` IPA via `./scripts/package_ios_ipa.sh`, then publishes via `.github/workflows/reusable-publish-release.yml`.
 - **Shared workflow building blocks**:
   - `.github/actions/setup-android-sdk/action.yml`: composite action shared by `ci.yml` and `release-android.yml` to configure Temurin JDK 17, Gradle, Android SDK licenses (via `accept_licenses.sh`, exporting `ANDROID_HOME` and `sdkmanager`), and optionally run `./gradlew testDebugUnitTest`.
-  - `.github/workflows/reusable-publish-release.yml`: reusable `workflow_call` workflow shared by `release-cli.yml`, `release-android.yml`, and `release-ios.yml` to download build artifacts, verify expected release files and `checksums.txt` SHA256 digests/manifest membership (`verify-cli-artifacts`, `verify-android-artifacts`, `verify-ios-artifacts`), attest build provenance (`actions/attest-build-provenance`), and publish GitHub Releases with unified `-alpha`/`-beta`/`-rc` prerelease matching.
+  - `.github/workflows/reusable-publish-release.yml`: reusable `workflow_call` workflow shared by `release-cli.yml`, `release-android.yml`, and `release-ios.yml` to download build artifacts, verify expected release files, `checksums.txt` SHA256 digests/manifest membership, and Linux CLI static ELF linkage (`verify-cli-artifacts`, `verify-android-artifacts`, `verify-ios-artifacts`), attest build provenance (`actions/attest-build-provenance`), and publish GitHub Releases with unified `-alpha`/`-beta`/`-rc` prerelease matching.
 
 ## Guardrails
 
