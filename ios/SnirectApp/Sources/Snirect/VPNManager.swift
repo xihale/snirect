@@ -571,7 +571,6 @@ final class VPNManager: ObservableObject {
         guard let controller else { return }
 
         let rules = Self.makeOnDemandRules(for: settings)
-        controller.onDemandRules = rules
 
         let shouldEnable: Bool
         if !settings.onDemandEnabled || caTrustStatus != .trusted || rules.isEmpty {
@@ -583,7 +582,16 @@ final class VPNManager: ObservableObject {
             shouldEnable = false
         }
 
-        controller.isOnDemandEnabled = shouldEnable
+        let rulesChanged = !OnDemandRules.rulesEqual(controller.onDemandRules, rules)
+        let enabledChanged = controller.isOnDemandEnabled != shouldEnable
+        guard rulesChanged || enabledChanged else { return }
+
+        if rulesChanged {
+            controller.onDemandRules = rules
+        }
+        if enabledChanged {
+            controller.isOnDemandEnabled = shouldEnable
+        }
 
         do {
             try await controller.savePreferences()
@@ -1008,10 +1016,12 @@ final class VPNManager: ObservableObject {
                     return
                 }
 
-                // Suspend On Demand before stopping so iOS does not immediately restart the tunnel.
-                controller.isOnDemandEnabled = false
-                try await controller.savePreferences()
-                try await controller.loadPreferences()
+                if controller.isOnDemandEnabled {
+                    // Suspend On Demand before stopping so iOS does not immediately restart the tunnel.
+                    controller.isOnDemandEnabled = false
+                    try await controller.savePreferences()
+                    try await controller.loadPreferences()
+                }
 
                 switch controller.connectionStatus {
                 case .connected, .connecting, .reasserting:
@@ -1072,9 +1082,10 @@ final class VPNManager: ObservableObject {
             }
 
             // Restore On Demand rules and enabled state from saved settings before starting.
-            applyOnDemandConfiguration(to: controller, enabled: settings.onDemandEnabled)
-            try await controller.savePreferences()
-            try await controller.loadPreferences()
+            if applyOnDemandConfiguration(to: controller, enabled: settings.onDemandEnabled) {
+                try await controller.savePreferences()
+                try await controller.loadPreferences()
+            }
 
             try await startTunnel(on: controller)
         } catch {
@@ -1611,22 +1622,87 @@ final class VPNManager: ObservableObject {
         }
     }
 
+    private static let tunnelServerAddress = "198.18.0.2"
+    private static let tunnelLocalizedDescription = "Snirect"
+
+    private func desiredOnDemandConfiguration(enabled: Bool) -> (isEnabled: Bool, rules: [NEOnDemandRule]) {
+        let rules = Self.makeOnDemandRules(for: settings)
+        let isEnabled = enabled && settings.onDemandEnabled && caTrustStatus == .trusted && !rules.isEmpty
+        return (isEnabled, rules)
+    }
+
+    @discardableResult
     private func applyOnDemandConfiguration(
         to controller: TunnelManagerControlling,
         enabled: Bool
-    ) {
-        let rules = Self.makeOnDemandRules(for: settings)
-        controller.onDemandRules = rules
-        controller.isOnDemandEnabled = enabled && settings.onDemandEnabled && caTrustStatus == .trusted && !rules.isEmpty
+    ) -> Bool {
+        let desired = desiredOnDemandConfiguration(enabled: enabled)
+        let rulesChanged = !OnDemandRules.rulesEqual(controller.onDemandRules, desired.rules)
+        let enabledChanged = controller.isOnDemandEnabled != desired.isEnabled
+        guard rulesChanged || enabledChanged else {
+            return false
+        }
+        if rulesChanged {
+            controller.onDemandRules = desired.rules
+        }
+        if enabledChanged {
+            controller.isOnDemandEnabled = desired.isEnabled
+        }
+        return true
+    }
+
+    @discardableResult
+    static func applyProfileConfiguration(
+        to target: NETunnelProviderManager,
+        isNewProfile: Bool,
+        onDemandEnabled: Bool,
+        onDemandRules: [NEOnDemandRule]
+    ) -> Bool {
+        var needsSave = isNewProfile
+
+        let existingProto = target.protocolConfiguration as? NETunnelProviderProtocol
+        if isNewProfile
+            || existingProto?.providerBundleIdentifier != SnirectConstants.tunnelBundleID
+            || existingProto?.serverAddress != tunnelServerAddress
+        {
+            let proto = NETunnelProviderProtocol()
+            proto.providerBundleIdentifier = SnirectConstants.tunnelBundleID
+            proto.serverAddress = tunnelServerAddress
+            target.protocolConfiguration = proto
+            needsSave = true
+        }
+
+        if target.localizedDescription != tunnelLocalizedDescription {
+            target.localizedDescription = tunnelLocalizedDescription
+            needsSave = true
+        }
+
+        if !target.isEnabled {
+            target.isEnabled = true
+            needsSave = true
+        }
+
+        if isNewProfile || !OnDemandRules.rulesEqual(target.onDemandRules, onDemandRules) {
+            target.onDemandRules = onDemandRules
+            needsSave = true
+        }
+
+        if isNewProfile || target.isOnDemandEnabled != onDemandEnabled {
+            target.isOnDemandEnabled = onDemandEnabled
+            needsSave = true
+        }
+
+        return needsSave
     }
 
     private func resolveTunnelManager(onDemandEnabled: Bool) async throws -> TunnelManagerControlling {
         if let tunnelManagerProvider {
             let controller = try await tunnelManagerProvider()
             injectedTunnelManager = controller
-            applyOnDemandConfiguration(to: controller, enabled: onDemandEnabled)
-            try await controller.savePreferences()
-            try await controller.loadPreferences()
+            if applyOnDemandConfiguration(to: controller, enabled: onDemandEnabled) {
+                try await controller.savePreferences()
+                try await controller.loadPreferences()
+            }
             return controller
         }
         let target = try await ensureManager(onDemandEnabled: onDemandEnabled)
@@ -1654,28 +1730,23 @@ final class VPNManager: ObservableObject {
 
     private func ensureManager(onDemandEnabled: Bool) async throws -> NETunnelProviderManager {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        let target: NETunnelProviderManager
-        if let existing = managers.first(where: {
+        let existing = managers.first(where: {
             ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == SnirectConstants.tunnelBundleID
-        }) {
-            target = existing
-        } else {
-            target = NETunnelProviderManager()
+        })
+        let target = existing ?? NETunnelProviderManager()
+        let desiredOnDemand = desiredOnDemandConfiguration(enabled: onDemandEnabled)
+
+        let needsSave = Self.applyProfileConfiguration(
+            to: target,
+            isNewProfile: existing == nil,
+            onDemandEnabled: desiredOnDemand.isEnabled,
+            onDemandRules: desiredOnDemand.rules
+        )
+
+        if needsSave {
+            try await target.saveToPreferences()
+            try await target.loadFromPreferences()
         }
-
-        let proto = NETunnelProviderProtocol()
-        proto.providerBundleIdentifier = SnirectConstants.tunnelBundleID
-        proto.serverAddress = "198.18.0.2"
-
-        target.protocolConfiguration = proto
-        target.localizedDescription = "Snirect"
-        target.isEnabled = true
-
-        let controller = SystemTunnelManagerController(target)
-        applyOnDemandConfiguration(to: controller, enabled: onDemandEnabled)
-
-        try await target.saveToPreferences()
-        try await target.loadFromPreferences()
 
         manager = target
         handleStatusChange(target.connection.status, connection: target.connection)
