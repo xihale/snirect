@@ -1281,6 +1281,10 @@ struct OnDemandSettingsView: View {
         showsSSIDSection && vpn.settings.onDemandSSIDMode != .any
     }
 
+    private var showsEmptyAllowlistBanner: Bool {
+        showsSSIDList && vpn.settings.isOnDemandPausedForMissingSSIDs
+    }
+
     var body: some View {
         List {
             Section {
@@ -1349,10 +1353,24 @@ struct OnDemandSettingsView: View {
                     .tint(Theme.secondary)
 
                     if showsSSIDList {
+                        if showsEmptyAllowlistBanner {
+                            OnDemandPausedBanner(
+                                onAddSSID: {
+                                    editorRequest = EditorRequest(index: nil, initialValue: "")
+                                },
+                                onUseAnySSID: {
+                                    vpn.updateSettings { $0.onDemandSSIDMode = .any }
+                                }
+                            )
+                            .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
+                        }
+
                         if vpn.settings.onDemandSSIDs.isEmpty {
-                            Text(L10n.string("onDemand.ssids.empty", locale: locale))
-                                .font(.subheadline)
-                                .foregroundStyle(Theme.secondary)
+                            if !showsEmptyAllowlistBanner {
+                                Text(L10n.string("onDemand.ssids.empty", locale: locale))
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.secondary)
+                            }
                         } else {
                             ForEach(Array(vpn.settings.onDemandSSIDs.enumerated()), id: \.offset) { index, ssid in
                                 Button {
@@ -1373,10 +1391,12 @@ struct OnDemandSettingsView: View {
                             .onDelete(perform: handleDeleteSSIDs)
                         }
 
-                        Button {
-                            editorRequest = EditorRequest(index: nil, initialValue: "")
-                        } label: {
-                            Label(L10n.string("onDemand.action.addSSID", locale: locale), systemImage: "plus")
+                        if !showsEmptyAllowlistBanner || !vpn.settings.onDemandSSIDs.isEmpty {
+                            Button {
+                                editorRequest = EditorRequest(index: nil, initialValue: "")
+                            } label: {
+                                Label(L10n.string("onDemand.action.addSSID", locale: locale), systemImage: "plus")
+                            }
                         }
                     }
                 } header: {
@@ -1454,5 +1474,80 @@ struct OnDemandSettingsView: View {
         vpn.updateSettings { s in
             s.onDemandSSIDs.removeSafely(at: offsets)
         }
+    }
+}
+
+private struct OnDemandPausedBanner: View {
+    @Environment(\.locale) private var locale
+    let onAddSSID: () -> Void
+    let onUseAnySSID: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.subheadline)
+                .foregroundStyle(Theme.warning)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.string("onDemand.paused.title", locale: locale))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+
+                Text(L10n.string("onDemand.paused.message", locale: locale))
+                    .font(.footnote)
+                    .foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        addSSIDButton
+                        useAnySSIDButton
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        addSSIDButton
+                        useAnySSIDButton
+                    }
+                }
+                .padding(.top, 4)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .fill(Theme.card)
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                        .fill(Theme.warning.opacity(0.08))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
+                .strokeBorder(Theme.warning.opacity(0.4), lineWidth: 1)
+        )
+    }
+
+    private var addSSIDButton: some View {
+        Button(action: onAddSSID) {
+            Label(L10n.string("onDemand.action.addSSID", locale: locale), systemImage: "plus")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Theme.buttonText)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Theme.buttonFill, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var useAnySSIDButton: some View {
+        Button(action: onUseAnySSID) {
+            Text(L10n.string("onDemand.action.useAnySSID", locale: locale))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Theme.accent)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 8)
+        }
+        .buttonStyle(.plain)
     }
 }

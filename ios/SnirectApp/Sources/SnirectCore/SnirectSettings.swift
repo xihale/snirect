@@ -353,6 +353,13 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         return CoreL10n.format(key, locale: locale, Int64(bypassDomains.count))
     }
 
+    public var isOnDemandPausedForMissingSSIDs: Bool {
+        onDemandEnabled
+            && onDemandInterface != .cellularOnly
+            && onDemandSSIDMode == .onlySpecific
+            && SettingsValidator.normalizeSSIDs(onDemandSSIDs).isEmpty
+    }
+
     public var onDemandSummary: String {
         onDemandSummary(locale: AppLanguagePreference.resolvedLocale)
     }
@@ -371,6 +378,9 @@ public struct SnirectSettings: Codable, Equatable, Sendable {
         case .any:
             return interfaceLabel
         case .onlySpecific:
+            if count == 0 {
+                return CoreL10n.format("onDemand.summary.needsSSID", locale: locale, interfaceLabel)
+            }
             key = count == 1 ? "onDemand.summary.onlySSID.one" : "onDemand.summary.onlySSID.other"
         case .exceptSpecific:
             key = count == 1 ? "onDemand.summary.exceptSSID.one" : "onDemand.summary.exceptSSID.other"

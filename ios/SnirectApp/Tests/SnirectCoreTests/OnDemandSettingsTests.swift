@@ -176,5 +176,45 @@ final class OnDemandSettingsTests: XCTestCase {
         )
         XCTAssertEqual(exceptHome.onDemandSummary(locale: Locale(identifier: "en")), "Wi-Fi Only · Except 1")
         XCTAssertEqual(exceptHome.onDemandSummary(locale: Locale(identifier: "zh-Hans")), "仅 Wi-Fi · 排除 1 个")
+
+        let wifiOnlyNeedsSSID = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: []
+        )
+        XCTAssertTrue(wifiOnlyNeedsSSID.isOnDemandPausedForMissingSSIDs)
+        XCTAssertEqual(wifiOnlyNeedsSSID.onDemandSummary(locale: Locale(identifier: "en")), "Wi-Fi Only · Needs SSID")
+        XCTAssertEqual(wifiOnlyNeedsSSID.onDemandSummary(locale: Locale(identifier: "zh-Hans")), "仅 Wi-Fi · 需添加 Wi-Fi")
+
+        let anyNeedsSSID = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: ["   "]
+        )
+        XCTAssertTrue(anyNeedsSSID.isOnDemandPausedForMissingSSIDs)
+        XCTAssertEqual(anyNeedsSSID.onDemandSummary(locale: Locale(identifier: "en")), "Any Network · Needs SSID")
+        XCTAssertEqual(anyNeedsSSID.onDemandSummary(locale: Locale(identifier: "zh-Hans")), "任意网络 · 需添加 Wi-Fi")
+
+        let onlyOne = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: ["Office"]
+        )
+        XCTAssertFalse(onlyOne.isOnDemandPausedForMissingSSIDs)
+        XCTAssertEqual(onlyOne.onDemandSummary(locale: Locale(identifier: "en")), "Wi-Fi Only · 1 SSID")
+        XCTAssertEqual(onlyOne.onDemandSummary(locale: Locale(identifier: "zh-Hans")), "仅 Wi-Fi · 仅 1 个 Wi-Fi")
+
+        let cellularOnlySpecific = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .cellularOnly,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: []
+        )
+        XCTAssertFalse(cellularOnlySpecific.isOnDemandPausedForMissingSSIDs)
+        XCTAssertEqual(cellularOnlySpecific.onDemandSummary(locale: Locale(identifier: "en")), "Cellular Only")
+        XCTAssertEqual(cellularOnlySpecific.onDemandSummary(locale: Locale(identifier: "zh-Hans")), "仅蜂窝网络")
     }
 }

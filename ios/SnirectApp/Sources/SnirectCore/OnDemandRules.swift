@@ -41,9 +41,8 @@ public enum OnDemandRules {
             case .any:
                 rules.append(connectRule(interface: .wiFi))
             case .onlySpecific:
-                if !ssids.isEmpty {
-                    rules.append(connectRule(interface: .wiFi, ssids: ssids))
-                }
+                guard !ssids.isEmpty else { return [] }
+                rules.append(connectRule(interface: .wiFi, ssids: ssids))
                 rules.append(disconnectRule(interface: .wiFi))
             case .exceptSpecific:
                 if !ssids.isEmpty {
@@ -59,13 +58,12 @@ public enum OnDemandRules {
             case .any:
                 return [connectRule(interface: .any)]
             case .onlySpecific:
-                var rules: [NEOnDemandRule] = []
-                if !ssids.isEmpty {
-                    rules.append(connectRule(interface: .wiFi, ssids: ssids))
-                }
-                rules.append(disconnectRule(interface: .wiFi))
-                rules.append(connectRule(interface: .any))
-                return rules
+                guard !ssids.isEmpty else { return [] }
+                return [
+                    connectRule(interface: .wiFi, ssids: ssids),
+                    disconnectRule(interface: .wiFi),
+                    connectRule(interface: .any),
+                ]
             case .exceptSpecific:
                 var rules: [NEOnDemandRule] = []
                 if !ssids.isEmpty {
