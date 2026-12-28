@@ -33,7 +33,7 @@ var serviceInstallCmd = &cobra.Command{
 		var haveReport bool
 
 		if svcSetProxy && !svcSkipCertCheck {
-			_, appDir, err := loadAppConfigFn()
+			_, appDir, err := loadAppConfigOrFallback(errOut)
 			if err != nil {
 				return err
 			}
@@ -65,7 +65,7 @@ var serviceInstallCmd = &cobra.Command{
 		fmt.Fprintln(out, "Service installed and started")
 
 		if !haveReport {
-			if _, appDir, err := loadAppConfigFn(); err == nil {
+			if _, appDir, err := loadAppConfigOrFallback(errOut); err == nil {
 				report = inspectTrustFn(certPath(appDir))
 				haveReport = true
 			}
