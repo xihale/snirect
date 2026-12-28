@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.xihale.snirect.service.VpnStatusManager
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
@@ -79,8 +80,15 @@ data class ConfigSnapshot(
     )
 }
 
-class ConfigRepository internal constructor(private val dataStore: DataStore<Preferences>) {
+class ConfigRepository internal constructor(
+    private val dataStore: DataStore<Preferences>,
+    private val onCollectionParse: ((Preferences.Key<String>) -> Unit)? = null
+) {
     constructor(context: Context) : this(context.dataStore)
+    constructor(
+        context: Context,
+        onCollectionParse: ((Preferences.Key<String>) -> Unit)?
+    ) : this(context.dataStore, onCollectionParse)
     companion object {
         val KEY_NAMESERVERS = stringPreferencesKey("nameservers")
         val KEY_BOOTSTRAP_DNS = stringPreferencesKey("bootstrap_dns")
@@ -147,61 +155,79 @@ class ConfigRepository internal constructor(private val dataStore: DataStore<Pre
         }
     }
 
-    val nameservers: Flow<List<String>> =
-        dataStore.data.map { prefs ->
-            (prefs[KEY_NAMESERVERS] ?: DEFAULT_NAMESERVERS).split(",").filter { it.isNotBlank() }
-        }
+    private fun <T> parsedCollectionFlow(key: Preferences.Key<String>, parse: (String?) -> T): Flow<T> =
+        dataStore.data
+            .map { prefs -> prefs[key] }
+            .distinctUntilChanged()
+            .map { raw ->
+                onCollectionParse?.invoke(key)
+                parse(raw)
+            }
+            .distinctUntilChanged()
 
-    val bootstrapDns: Flow<List<String>> =
-        dataStore.data.map { prefs ->
-            (prefs[KEY_BOOTSTRAP_DNS] ?: DEFAULT_BOOTSTRAP_DNS).split(",").filter { it.isNotBlank() }
-        }
+    val nameservers: Flow<List<String>> = parsedCollectionFlow(KEY_NAMESERVERS) { raw ->
+        (raw ?: DEFAULT_NAMESERVERS).split(",").filter { it.isNotBlank() }
+    }
+
+    val bootstrapDns: Flow<List<String>> = parsedCollectionFlow(KEY_BOOTSTRAP_DNS) { raw ->
+        (raw ?: DEFAULT_BOOTSTRAP_DNS).split(",").filter { it.isNotBlank() }
+    }
 
     val checkHostname: Flow<Boolean> =
         dataStore.data.map { prefs ->
             prefs[KEY_CHECK_HOSTNAME] ?: true
-        }
+        }.distinctUntilChanged()
 
-    val mtu: Flow<Int> = dataStore.data.map { it[KEY_MTU] ?: 1500 }
-    val logLevel: Flow<String> = dataStore.data.map { it[KEY_LOG_LEVEL] ?: "info" }
-    val activateOnStartup: Flow<Boolean> = dataStore.data.map { it[KEY_ACTIVATE_ON_STARTUP] ?: true }
-    val activateOnBoot: Flow<Boolean> = dataStore.data.map { it[KEY_ACTIVATE_ON_BOOT] ?: false }
-    val skipCertCheck: Flow<Boolean> = dataStore.data.map { it[KEY_SKIP_CERT_CHECK] ?: false }
-    val language: Flow<String> = dataStore.data.map { it[KEY_LANGUAGE] ?: LANGUAGE_SYSTEM }
-    val filterMode: Flow<Int> = dataStore.data.map { it[KEY_FILTER_MODE] ?: FILTER_MODE_NONE }
-    val whitelistPackages: Flow<Set<String>> = dataStore.data.map {
-        it[KEY_WHITELIST_PACKAGES]?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
+    val mtu: Flow<Int> = dataStore.data.map { it[KEY_MTU] ?: 1500 }.distinctUntilChanged()
+    val logLevel: Flow<String> = dataStore.data.map { it[KEY_LOG_LEVEL] ?: "info" }.distinctUntilChanged()
+    val activateOnStartup: Flow<Boolean> =
+        dataStore.data.map { it[KEY_ACTIVATE_ON_STARTUP] ?: true }.distinctUntilChanged()
+    val activateOnBoot: Flow<Boolean> =
+        dataStore.data.map { it[KEY_ACTIVATE_ON_BOOT] ?: false }.distinctUntilChanged()
+    val skipCertCheck: Flow<Boolean> =
+        dataStore.data.map { it[KEY_SKIP_CERT_CHECK] ?: false }.distinctUntilChanged()
+    val language: Flow<String> =
+        dataStore.data.map { it[KEY_LANGUAGE] ?: LANGUAGE_SYSTEM }.distinctUntilChanged()
+    val filterMode: Flow<Int> =
+        dataStore.data.map { it[KEY_FILTER_MODE] ?: FILTER_MODE_NONE }.distinctUntilChanged()
+    val whitelistPackages: Flow<Set<String>> = parsedCollectionFlow(KEY_WHITELIST_PACKAGES) { raw ->
+        raw?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
     }
-    val autoBlacklistEnabled: Flow<Boolean> = dataStore.data.map { it[KEY_AUTO_BLACKLIST_ENABLED] ?: false }
-    val autoExcludedPackages: Flow<Set<String>> = dataStore.data.map {
-        it[KEY_AUTO_EXCLUDED_PACKAGES]?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
+    val autoBlacklistEnabled: Flow<Boolean> =
+        dataStore.data.map { it[KEY_AUTO_BLACKLIST_ENABLED] ?: false }.distinctUntilChanged()
+    val autoExcludedPackages: Flow<Set<String>> = parsedCollectionFlow(KEY_AUTO_EXCLUDED_PACKAGES) { raw ->
+        raw?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
     }
-    val bypassLan: Flow<Boolean> = dataStore.data.map { it[KEY_BYPASS_LAN] ?: true }
-    val autoUpdateCheck: Flow<Boolean> = dataStore.data.map { it[KEY_AUTO_UPDATE_CHECK] ?: true }
+    val bypassLan: Flow<Boolean> = dataStore.data.map { it[KEY_BYPASS_LAN] ?: true }.distinctUntilChanged()
+    val autoUpdateCheck: Flow<Boolean> =
+        dataStore.data.map { it[KEY_AUTO_UPDATE_CHECK] ?: true }.distinctUntilChanged()
     val updateCheckInterval: Flow<Int> =
-        dataStore.data.map { it[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY }
-    val lastUpdateCheck: Flow<Long> = dataStore.data.map { it[KEY_LAST_UPDATE_CHECK] ?: 0L }
+        dataStore.data.map { it[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY }.distinctUntilChanged()
+    val lastUpdateCheck: Flow<Long> =
+        dataStore.data.map { it[KEY_LAST_UPDATE_CHECK] ?: 0L }.distinctUntilChanged()
     val runMode: Flow<String> = dataStore.data.map { prefs ->
         when (prefs[KEY_RUN_MODE]) {
             MODE_PROXY -> MODE_PROXY
             else -> MODE_VPN
         }
-    }
+    }.distinctUntilChanged()
     val proxyHost: Flow<String> = dataStore.data.map { prefs ->
         prefs[KEY_PROXY_HOST]?.takeIf { it.isNotBlank() } ?: DEFAULT_PROXY_HOST
-    }
-    val proxyPort: Flow<Int> = dataStore.data.map { it[KEY_PROXY_PORT] ?: DEFAULT_PROXY_PORT }
+    }.distinctUntilChanged()
+    val proxyPort: Flow<Int> =
+        dataStore.data.map { it[KEY_PROXY_PORT] ?: DEFAULT_PROXY_PORT }.distinctUntilChanged()
 
-    val customRulesJson: Flow<String> = dataStore.data.map { it[KEY_CUSTOM_RULES_JSON].orEmpty() }
-    val excludeDomains: Flow<List<String>> = dataStore.data.map { prefs ->
-        prefs[KEY_EXCLUDE_DOMAINS]
+    val customRulesJson: Flow<String> =
+        dataStore.data.map { it[KEY_CUSTOM_RULES_JSON].orEmpty() }.distinctUntilChanged()
+    val excludeDomains: Flow<List<String>> = parsedCollectionFlow(KEY_EXCLUDE_DOMAINS) { raw ->
+        raw
             ?.split(",")
             ?.map { it.trim() }
             ?.filter { it.isNotEmpty() }
             ?: emptyList()
     }
-    val ruleUpdateUrls: Flow<List<String>> = dataStore.data.map { prefs ->
-        prefs[KEY_RULE_UPDATE_URLS]
+    val ruleUpdateUrls: Flow<List<String>> = parsedCollectionFlow(KEY_RULE_UPDATE_URLS) { raw ->
+        raw
             ?.split("\n")
             ?.map { it.trim() }
             ?.filter { it.isNotEmpty() }
@@ -214,7 +240,7 @@ class ConfigRepository internal constructor(private val dataStore: DataStore<Pre
             hostsCount = prefs[KEY_LAST_RULES_SYNC_HOSTS_COUNT] ?: 0,
             alterCount = prefs[KEY_LAST_RULES_SYNC_ALTER_COUNT] ?: 0
         )
-    }
+    }.distinctUntilChanged()
 
     val ipv6Mode: Flow<Int> = dataStore.data.map { prefs ->
         prefs[KEY_IPV6_MODE] ?: when {
@@ -222,7 +248,7 @@ class ConfigRepository internal constructor(private val dataStore: DataStore<Pre
             prefs[KEY_ENABLE_IPV6] == true -> IPV6_MODE_FULL_V6
             else -> IPV6_MODE_EXCLUDE_V6
         }
-    }
+    }.distinctUntilChanged()
 
     /**
      * Reads all portable user preferences plus [ConfigSnapshot.lastUpdateCheck]

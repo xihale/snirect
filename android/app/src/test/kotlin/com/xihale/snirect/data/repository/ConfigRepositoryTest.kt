@@ -1,11 +1,26 @@
 package com.xihale.snirect.data.repository
 
 import android.content.Context
+import androidx.core.os.LocaleListCompat
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import com.xihale.snirect.applyApplicationLocalesIfChanged
 import com.xihale.snirect.service.VpnStatusManager
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -250,6 +265,618 @@ class ConfigRepositoryTest {
         assertEquals(ConfigRepository.UPDATE_INTERVAL_WEEKLY, repository.updateCheckInterval.first())
         assertEquals(123456789L, repository.lastUpdateCheck.first())
         assertFalse(VpnStatusManager.hasPendingChanges.value)
+    }
+
+
+    private suspend fun <T> awaitRealTime(timeoutMs: Long = 5_000L, block: suspend () -> T): T =
+        withContext(Dispatchers.Default) {
+            withTimeout(timeoutMs) {
+                block()
+            }
+        }
+
+    private fun allFlows(repo: ConfigRepository): Map<String, Flow<Any>> = linkedMapOf(
+        "nameservers" to repo.nameservers,
+        "bootstrapDns" to repo.bootstrapDns,
+        "checkHostname" to repo.checkHostname,
+        "mtu" to repo.mtu,
+        "logLevel" to repo.logLevel,
+        "activateOnStartup" to repo.activateOnStartup,
+        "activateOnBoot" to repo.activateOnBoot,
+        "skipCertCheck" to repo.skipCertCheck,
+        "language" to repo.language,
+        "filterMode" to repo.filterMode,
+        "whitelistPackages" to repo.whitelistPackages,
+        "autoBlacklistEnabled" to repo.autoBlacklistEnabled,
+        "autoExcludedPackages" to repo.autoExcludedPackages,
+        "bypassLan" to repo.bypassLan,
+        "autoUpdateCheck" to repo.autoUpdateCheck,
+        "updateCheckInterval" to repo.updateCheckInterval,
+        "lastUpdateCheck" to repo.lastUpdateCheck,
+        "runMode" to repo.runMode,
+        "proxyHost" to repo.proxyHost,
+        "proxyPort" to repo.proxyPort,
+        "customRulesJson" to repo.customRulesJson,
+        "excludeDomains" to repo.excludeDomains,
+        "ruleUpdateUrls" to repo.ruleUpdateUrls,
+        "lastRuleSyncMetadata" to repo.lastRuleSyncMetadata,
+        "ipv6Mode" to repo.ipv6Mode
+    )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun all25Flows_emitOnlyInitialValueOnUnrelatedPreferenceWrites() = runTest {
+        val flows = allFlows(repository)
+        assertEquals(25, flows.size)
+
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val counts = flows.keys.associateWith { AtomicInteger(0) }
+        val initialReady = flows.keys.associateWith { CompletableDeferred<Unit>() }
+        val lastUpdateTarget = CompletableDeferred<Unit>()
+        val mtuTarget = CompletableDeferred<Unit>()
+
+        val jobs = flows.map { (name, flow) ->
+            backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+                flow.collect { value ->
+                    counts.getValue(name).incrementAndGet()
+                    initialReady.getValue(name).complete(Unit)
+                    if (name == "lastUpdateCheck" && value == 987_654_321L) {
+                        lastUpdateTarget.complete(Unit)
+                    }
+                    if (name == "mtu" && value == 1400) {
+                        mtuTarget.complete(Unit)
+                    }
+                }
+            }
+        }
+
+        // Trailing raw DataStore observer guarantees every earlier collector has processed each Preferences emission.
+        val rawSawLastUpdate = CompletableDeferred<Unit>()
+        val rawSawMtu = CompletableDeferred<Unit>()
+        val rawJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            context.dataStore.data.collect { prefs ->
+                if (prefs[ConfigRepository.KEY_LAST_UPDATE_CHECK] == 987_654_321L) {
+                    rawSawLastUpdate.complete(Unit)
+                }
+                if (prefs[ConfigRepository.KEY_MTU] == 1400) {
+                    rawSawMtu.complete(Unit)
+                }
+            }
+        }
+
+        awaitRealTime {
+            initialReady.values.forEach { it.await() }
+        }
+        flows.keys.forEach { name ->
+            assertEquals("Initial emission count for $name", 1, counts.getValue(name).get())
+        }
+
+        repository.setLastUpdateCheck(987_654_321L)
+        awaitRealTime {
+            lastUpdateTarget.await()
+            rawSawLastUpdate.await()
+        }
+
+        flows.keys.forEach { name ->
+            val expected = if (name == "lastUpdateCheck") 2 else 1
+            assertEquals(
+                "Emission count for $name after KEY_LAST_UPDATE_CHECK write",
+                expected,
+                counts.getValue(name).get()
+            )
+        }
+
+        repository.setMtu(1400)
+        awaitRealTime {
+            mtuTarget.await()
+            rawSawMtu.await()
+        }
+
+        flows.keys.forEach { name ->
+            val expected = when (name) {
+                "lastUpdateCheck", "mtu" -> 2
+                else -> 1
+            }
+            assertEquals("Emission count for $name after KEY_MTU write", expected, counts.getValue(name).get())
+        }
+
+        jobs.forEach { it.cancel() }
+        rawJob.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun parsedCollectionFlows_skipParsingAndEmissionOnUnrelatedWrites() = runTest {
+        val parseCounts = ConcurrentHashMap<Preferences.Key<String>, AtomicInteger>()
+        val instrumentedRepo = ConfigRepository(context) { key ->
+            parseCounts.computeIfAbsent(key) { AtomicInteger(0) }.incrementAndGet()
+        }
+
+        val parsedKeys = listOf(
+            ConfigRepository.KEY_NAMESERVERS,
+            ConfigRepository.KEY_BOOTSTRAP_DNS,
+            ConfigRepository.KEY_WHITELIST_PACKAGES,
+            ConfigRepository.KEY_AUTO_EXCLUDED_PACKAGES,
+            ConfigRepository.KEY_EXCLUDE_DOMAINS,
+            ConfigRepository.KEY_RULE_UPDATE_URLS
+        )
+        val parsedFlows: Map<Preferences.Key<String>, Flow<Any>> = linkedMapOf(
+            ConfigRepository.KEY_NAMESERVERS to instrumentedRepo.nameservers,
+            ConfigRepository.KEY_BOOTSTRAP_DNS to instrumentedRepo.bootstrapDns,
+            ConfigRepository.KEY_WHITELIST_PACKAGES to instrumentedRepo.whitelistPackages,
+            ConfigRepository.KEY_AUTO_EXCLUDED_PACKAGES to instrumentedRepo.autoExcludedPackages,
+            ConfigRepository.KEY_EXCLUDE_DOMAINS to instrumentedRepo.excludeDomains,
+            ConfigRepository.KEY_RULE_UPDATE_URLS to instrumentedRepo.ruleUpdateUrls
+        )
+
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val emissionCounts = parsedKeys.associateWith { AtomicInteger(0) }
+        val initialReady = parsedKeys.associateWith { CompletableDeferred<Unit>() }
+        val nameserversUpdated = CompletableDeferred<Unit>()
+        val rawSawUpdateCheck = CompletableDeferred<Unit>()
+        val rawSawNameservers = CompletableDeferred<Unit>()
+
+        val jobs = parsedFlows.map { (key, flow) ->
+            backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+                flow.collect { value ->
+                    emissionCounts.getValue(key).incrementAndGet()
+                    initialReady.getValue(key).complete(Unit)
+                    if (key == ConfigRepository.KEY_NAMESERVERS && value == listOf("https://1.1.1.1/dns-query")) {
+                        nameserversUpdated.complete(Unit)
+                    }
+                }
+            }
+        }
+        val rawJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            context.dataStore.data.collect { prefs ->
+                if (prefs[ConfigRepository.KEY_LAST_UPDATE_CHECK] == 111_222L) {
+                    rawSawUpdateCheck.complete(Unit)
+                }
+                if (prefs[ConfigRepository.KEY_NAMESERVERS] == "https://1.1.1.1/dns-query") {
+                    rawSawNameservers.complete(Unit)
+                }
+            }
+        }
+
+        awaitRealTime {
+            initialReady.values.forEach { it.await() }
+        }
+        parsedKeys.forEach { key ->
+            assertEquals("Initial parse count for ${key.name}", 1, parseCounts.getValue(key).get())
+            assertEquals("Initial emission count for ${key.name}", 1, emissionCounts.getValue(key).get())
+        }
+
+        instrumentedRepo.setLastUpdateCheck(111_222L)
+        awaitRealTime { rawSawUpdateCheck.await() }
+
+        parsedKeys.forEach { key ->
+            assertEquals("Parse count for ${key.name} after unrelated write", 1, parseCounts.getValue(key).get())
+            assertEquals("Emission count for ${key.name} after unrelated write", 1, emissionCounts.getValue(key).get())
+        }
+
+        instrumentedRepo.setNameservers(listOf("https://1.1.1.1/dns-query"))
+        awaitRealTime {
+            nameserversUpdated.await()
+            rawSawNameservers.await()
+        }
+
+        parsedKeys.forEach { key ->
+            val expected = if (key == ConfigRepository.KEY_NAMESERVERS) 2 else 1
+            assertEquals(
+                "Parse count for ${key.name} after KEY_NAMESERVERS write",
+                expected,
+                parseCounts.getValue(key).get()
+            )
+            assertEquals(
+                "Emission count for ${key.name} after KEY_NAMESERVERS write",
+                expected,
+                emissionCounts.getValue(key).get()
+            )
+        }
+
+        jobs.forEach { it.cancel() }
+        rawJob.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun parsedCollectionFlows_deduplicateEquivalentRawFormattingAfterParsing() = runTest {
+        context.dataStore.edit { prefs ->
+            prefs[ConfigRepository.KEY_NAMESERVERS] = "https://1.1.1.1/dns-query"
+            prefs[ConfigRepository.KEY_BOOTSTRAP_DNS] = "tls://1.1.1.1"
+            prefs[ConfigRepository.KEY_WHITELIST_PACKAGES] = "com.a,com.b"
+            prefs[ConfigRepository.KEY_AUTO_EXCLUDED_PACKAGES] = "com.x,com.y"
+            prefs[ConfigRepository.KEY_EXCLUDE_DOMAINS] = "a.com,b.com"
+            prefs[ConfigRepository.KEY_RULE_UPDATE_URLS] = "https://a.test\nhttps://b.test"
+        }
+
+        val parsedFlows: Map<String, Flow<Any>> = linkedMapOf(
+            "nameservers" to repository.nameservers,
+            "bootstrapDns" to repository.bootstrapDns,
+            "whitelistPackages" to repository.whitelistPackages,
+            "autoExcludedPackages" to repository.autoExcludedPackages,
+            "excludeDomains" to repository.excludeDomains,
+            "ruleUpdateUrls" to repository.ruleUpdateUrls
+        )
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val counts = parsedFlows.keys.associateWith { AtomicInteger(0) }
+        val initialReady = parsedFlows.keys.associateWith { CompletableDeferred<Unit>() }
+        val rawSawMarker = CompletableDeferred<Unit>()
+
+        val jobs = parsedFlows.map { (name, flow) ->
+            backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+                flow.collect {
+                    counts.getValue(name).incrementAndGet()
+                    initialReady.getValue(name).complete(Unit)
+                }
+            }
+        }
+        val rawJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            context.dataStore.data.collect { prefs ->
+                if (prefs[ConfigRepository.KEY_LAST_UPDATE_CHECK] == 333L) {
+                    rawSawMarker.complete(Unit)
+                }
+            }
+        }
+
+        awaitRealTime {
+            initialReady.values.forEach { it.await() }
+        }
+
+        // Raw strings differ, but every parsed collection is structurally equal to the initial value.
+        context.dataStore.edit { prefs ->
+            prefs[ConfigRepository.KEY_NAMESERVERS] = "https://1.1.1.1/dns-query,,"
+            prefs[ConfigRepository.KEY_BOOTSTRAP_DNS] = ",tls://1.1.1.1,"
+            prefs[ConfigRepository.KEY_WHITELIST_PACKAGES] = "com.b,,com.a,"
+            prefs[ConfigRepository.KEY_AUTO_EXCLUDED_PACKAGES] = "com.y,com.x,"
+            prefs[ConfigRepository.KEY_EXCLUDE_DOMAINS] = " a.com , , b.com "
+            prefs[ConfigRepository.KEY_RULE_UPDATE_URLS] = " https://a.test \n\n https://b.test "
+            prefs[ConfigRepository.KEY_LAST_UPDATE_CHECK] = 333L
+        }
+        awaitRealTime { rawSawMarker.await() }
+
+        parsedFlows.keys.forEach { name ->
+            assertEquals("Post-parse deduplication failed for $name", 1, counts.getValue(name).get())
+        }
+
+        jobs.forEach { it.cancel() }
+        rawJob.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun multiKeyDerivedFlows_deduplicateUnrelatedEditsAndNoOpLegacyMigration() = runTest {
+        context.dataStore.edit { prefs ->
+            prefs[ConfigRepository.KEY_BLOCK_IPV6] = true
+        }
+
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val ipv6Values = mutableListOf<Int>()
+        val syncValues = mutableListOf<RuleSyncMetadata>()
+        val ipv6Initial = CompletableDeferred<Unit>()
+        val syncInitial = CompletableDeferred<Unit>()
+        val ipv6Full = CompletableDeferred<Unit>()
+        val syncUpdated = CompletableDeferred<Unit>()
+        val rawSawMarker = CompletableDeferred<Unit>()
+
+        val ipv6Job = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            repository.ipv6Mode.collect { mode ->
+                ipv6Values += mode
+                ipv6Initial.complete(Unit)
+                if (mode == ConfigRepository.IPV6_MODE_FULL_V6) ipv6Full.complete(Unit)
+            }
+        }
+        val syncJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            repository.lastRuleSyncMetadata.collect { meta ->
+                syncValues += meta
+                syncInitial.complete(Unit)
+                if (meta.syncedAtMs == 42L) syncUpdated.complete(Unit)
+            }
+        }
+        val rawJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            context.dataStore.data.collect { prefs ->
+                if (prefs[ConfigRepository.KEY_LAST_UPDATE_CHECK] == 444L) rawSawMarker.complete(Unit)
+            }
+        }
+
+        awaitRealTime {
+            ipv6Initial.await()
+            syncInitial.await()
+        }
+
+        // Legacy migration preserving effective mode should not re-emit ipv6Mode.
+        repository.setIpv6Mode(ConfigRepository.IPV6_MODE_ONLY_V4)
+        repository.setIpv6Mode(ConfigRepository.IPV6_MODE_FULL_V6)
+        awaitRealTime { ipv6Full.await() }
+
+        val metadata = RuleSyncMetadata(
+            syncedAtMs = 42L,
+            sourceUrl = "https://rules.test/rules.json",
+            hostsCount = 10,
+            alterCount = 2
+        )
+        repository.setLastRuleSyncMetadata(metadata)
+        awaitRealTime { syncUpdated.await() }
+        // Writing identical metadata + unrelated key should not emit again.
+        repository.setLastRuleSyncMetadata(metadata)
+        repository.setLastUpdateCheck(444L)
+        awaitRealTime { rawSawMarker.await() }
+
+        assertEquals(
+            listOf(ConfigRepository.IPV6_MODE_ONLY_V4, ConfigRepository.IPV6_MODE_FULL_V6),
+            ipv6Values
+        )
+        assertEquals(listOf(RuleSyncMetadata(), metadata), syncValues)
+
+        ipv6Job.cancel()
+        syncJob.cancel()
+        rawJob.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun dnsScreenBootstrapDraft_isNotOverwrittenByNameserverOrUnrelatedWrites() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        var bootstrapDnsText = ""
+        val bootstrapEmissions = AtomicInteger(0)
+        val initialReady = CompletableDeferred<Unit>()
+        val rawSawMarker = CompletableDeferred<Unit>()
+
+        val bootstrapJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            repository.bootstrapDns.collect { bootstrapDns ->
+                bootstrapEmissions.incrementAndGet()
+                bootstrapDnsText = bootstrapDns.joinToString(",")
+                initialReady.complete(Unit)
+            }
+        }
+        val rawJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            context.dataStore.data.collect { prefs ->
+                if (prefs[ConfigRepository.KEY_LAST_UPDATE_CHECK] == 555_555L) {
+                    rawSawMarker.complete(Unit)
+                }
+            }
+        }
+
+        awaitRealTime { initialReady.await() }
+        assertEquals(ConfigRepository.DEFAULT_BOOTSTRAP_DNS, bootstrapDnsText)
+
+        // Simulate user typing an unsaved draft into DnsScreen's bootstrap field.
+        bootstrapDnsText = "tls://9.9.9.9"
+
+        // Editing nameservers and saving a background update check timestamp must not overwrite the draft.
+        repository.setNameservers(listOf("https://1.1.1.1/dns-query"))
+        repository.setLastUpdateCheck(555_555L)
+        awaitRealTime { rawSawMarker.await() }
+
+        assertEquals("tls://9.9.9.9", bootstrapDnsText)
+        assertEquals(1, bootstrapEmissions.get())
+
+        bootstrapJob.cancel()
+        rawJob.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun mainActivityLocaleAndLogLevel_skipRedundantUpdatesOnUnrelatedWritesAndMatchingLocale() = runTest {
+        var appliedLocales = LocaleListCompat.getEmptyLocaleList()
+        val setLocaleCalls = AtomicInteger(0)
+        val setLogLevelCalls = AtomicInteger(0)
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val langInitial = CompletableDeferred<Unit>()
+        val logInitial = CompletableDeferred<Unit>()
+        val langChanged = CompletableDeferred<Unit>()
+        val rawSawStartupCheck = CompletableDeferred<Unit>()
+        val rawSawSecondCheck = CompletableDeferred<Unit>()
+
+        val langJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            repository.language.collect { lang ->
+                applyApplicationLocalesIfChanged(
+                    lang = lang,
+                    getCurrentLocales = { appliedLocales },
+                    setLocales = { next ->
+                        appliedLocales = next
+                        setLocaleCalls.incrementAndGet()
+                    }
+                )
+                langInitial.complete(Unit)
+                if (lang == "zh") langChanged.complete(Unit)
+            }
+        }
+        val logJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            repository.logLevel.collect {
+                setLogLevelCalls.incrementAndGet()
+                logInitial.complete(Unit)
+            }
+        }
+        val rawJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            context.dataStore.data.collect { prefs ->
+                if (prefs[ConfigRepository.KEY_LAST_UPDATE_CHECK] == 600_001L) rawSawStartupCheck.complete(Unit)
+                if (prefs[ConfigRepository.KEY_LAST_UPDATE_CHECK] == 600_002L) rawSawSecondCheck.complete(Unit)
+            }
+        }
+
+        awaitRealTime {
+            langInitial.await()
+            logInitial.await()
+        }
+        // Initial system locale matches empty locale list -> zero setApplicationLocales calls.
+        assertEquals(0, setLocaleCalls.get())
+        assertEquals(1, setLogLevelCalls.get())
+
+        // Startup update check writes KEY_LAST_UPDATE_CHECK -> zero locale or log-level updates.
+        repository.setLastUpdateCheck(600_001L)
+        awaitRealTime { rawSawStartupCheck.await() }
+        assertEquals(0, setLocaleCalls.get())
+        assertEquals(1, setLogLevelCalls.get())
+
+        // Changing language to "zh" applies locale once.
+        repository.setLanguage("zh")
+        awaitRealTime { langChanged.await() }
+        assertEquals(1, setLocaleCalls.get())
+        assertEquals(LocaleListCompat.forLanguageTags("zh"), appliedLocales)
+
+        // Direct guard check when locale already matches returns false without invoking setter.
+        assertFalse(
+            applyApplicationLocalesIfChanged(
+                lang = "zh",
+                getCurrentLocales = { appliedLocales },
+                setLocales = { setLocaleCalls.incrementAndGet() }
+            )
+        )
+        assertEquals(1, setLocaleCalls.get())
+
+        // Subsequent unrelated write still triggers zero locale or log-level updates.
+        repository.setLastUpdateCheck(600_002L)
+        awaitRealTime { rawSawSecondCheck.await() }
+        assertEquals(1, setLocaleCalls.get())
+        assertEquals(1, setLogLevelCalls.get())
+
+        langJob.cancel()
+        logJob.cancel()
+        rawJob.cancel()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun beforeAndAfterBenchmark_measuresWakeupAndParseReduction() = runTest {
+        val afterParseCount = AtomicInteger(0)
+        val instrumentedRepo = ConfigRepository(context) { afterParseCount.incrementAndGet() }
+
+        val beforeParseCount = AtomicInteger(0)
+        val beforeFlows: List<Flow<Any>> = listOf(
+            context.dataStore.data.map { prefs ->
+                beforeParseCount.incrementAndGet()
+                (prefs[ConfigRepository.KEY_NAMESERVERS] ?: ConfigRepository.DEFAULT_NAMESERVERS)
+                    .split(",").filter { it.isNotBlank() }
+            },
+            context.dataStore.data.map { prefs ->
+                beforeParseCount.incrementAndGet()
+                (prefs[ConfigRepository.KEY_BOOTSTRAP_DNS] ?: ConfigRepository.DEFAULT_BOOTSTRAP_DNS)
+                    .split(",").filter { it.isNotBlank() }
+            },
+            context.dataStore.data.map { it[ConfigRepository.KEY_CHECK_HOSTNAME] ?: true },
+            context.dataStore.data.map { it[ConfigRepository.KEY_MTU] ?: 1500 },
+            context.dataStore.data.map { it[ConfigRepository.KEY_LOG_LEVEL] ?: "info" },
+            context.dataStore.data.map { it[ConfigRepository.KEY_ACTIVATE_ON_STARTUP] ?: true },
+            context.dataStore.data.map { it[ConfigRepository.KEY_ACTIVATE_ON_BOOT] ?: false },
+            context.dataStore.data.map { it[ConfigRepository.KEY_SKIP_CERT_CHECK] ?: false },
+            context.dataStore.data.map { it[ConfigRepository.KEY_LANGUAGE] ?: ConfigRepository.LANGUAGE_SYSTEM },
+            context.dataStore.data.map { it[ConfigRepository.KEY_FILTER_MODE] ?: ConfigRepository.FILTER_MODE_NONE },
+            context.dataStore.data.map { prefs ->
+                beforeParseCount.incrementAndGet()
+                prefs[ConfigRepository.KEY_WHITELIST_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet()
+                    ?: emptySet()
+            },
+            context.dataStore.data.map { it[ConfigRepository.KEY_AUTO_BLACKLIST_ENABLED] ?: false },
+            context.dataStore.data.map { prefs ->
+                beforeParseCount.incrementAndGet()
+                prefs[ConfigRepository.KEY_AUTO_EXCLUDED_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet()
+                    ?: emptySet()
+            },
+            context.dataStore.data.map { it[ConfigRepository.KEY_BYPASS_LAN] ?: true },
+            context.dataStore.data.map { it[ConfigRepository.KEY_AUTO_UPDATE_CHECK] ?: true },
+            context.dataStore.data.map {
+                it[ConfigRepository.KEY_UPDATE_CHECK_INTERVAL] ?: ConfigRepository.UPDATE_INTERVAL_DAILY
+            },
+            context.dataStore.data.map { it[ConfigRepository.KEY_LAST_UPDATE_CHECK] ?: 0L },
+            context.dataStore.data.map { prefs ->
+                if (prefs[ConfigRepository.KEY_RUN_MODE] == ConfigRepository.MODE_PROXY) {
+                    ConfigRepository.MODE_PROXY
+                } else {
+                    ConfigRepository.MODE_VPN
+                }
+            },
+            context.dataStore.data.map { prefs ->
+                prefs[ConfigRepository.KEY_PROXY_HOST]?.takeIf { it.isNotBlank() }
+                    ?: ConfigRepository.DEFAULT_PROXY_HOST
+            },
+            context.dataStore.data.map { it[ConfigRepository.KEY_PROXY_PORT] ?: ConfigRepository.DEFAULT_PROXY_PORT },
+            context.dataStore.data.map { it[ConfigRepository.KEY_CUSTOM_RULES_JSON].orEmpty() },
+            context.dataStore.data.map { prefs ->
+                beforeParseCount.incrementAndGet()
+                prefs[ConfigRepository.KEY_EXCLUDE_DOMAINS]?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
+                    ?: emptyList()
+            },
+            context.dataStore.data.map { prefs ->
+                beforeParseCount.incrementAndGet()
+                prefs[ConfigRepository.KEY_RULE_UPDATE_URLS]?.split("\n")?.map { it.trim() }?.filter { it.isNotEmpty() }
+                    ?: emptyList()
+            },
+            context.dataStore.data.map { prefs ->
+                RuleSyncMetadata(
+                    syncedAtMs = prefs[ConfigRepository.KEY_LAST_RULES_SYNC_TIME] ?: 0L,
+                    sourceUrl = prefs[ConfigRepository.KEY_LAST_RULES_SYNC_SOURCE].orEmpty(),
+                    hostsCount = prefs[ConfigRepository.KEY_LAST_RULES_SYNC_HOSTS_COUNT] ?: 0,
+                    alterCount = prefs[ConfigRepository.KEY_LAST_RULES_SYNC_ALTER_COUNT] ?: 0
+                )
+            },
+            context.dataStore.data.map { prefs ->
+                prefs[ConfigRepository.KEY_IPV6_MODE] ?: ConfigRepository.IPV6_MODE_EXCLUDE_V6
+            }
+        )
+        val afterFlows = allFlows(instrumentedRepo).values.toList()
+        assertEquals(25, beforeFlows.size)
+        assertEquals(25, afterFlows.size)
+
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val beforeEmissions = AtomicInteger(0)
+        val afterEmissions = AtomicInteger(0)
+        val beforeInitial = List(beforeFlows.size) { CompletableDeferred<Unit>() }
+        val afterInitial = List(afterFlows.size) { CompletableDeferred<Unit>() }
+        val rawSawWrite = CompletableDeferred<Unit>()
+
+        val beforeJobs = beforeFlows.mapIndexed { index, flow ->
+            backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+                flow.collect {
+                    beforeEmissions.incrementAndGet()
+                    beforeInitial[index].complete(Unit)
+                }
+            }
+        }
+        val afterJobs = afterFlows.mapIndexed { index, flow ->
+            backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+                flow.collect {
+                    afterEmissions.incrementAndGet()
+                    afterInitial[index].complete(Unit)
+                }
+            }
+        }
+        val rawJob = backgroundScope.launch(dispatcher, start = CoroutineStart.UNDISPATCHED) {
+            context.dataStore.data.collect { prefs ->
+                if (prefs[ConfigRepository.KEY_LAST_UPDATE_CHECK] == 777_777L) {
+                    rawSawWrite.complete(Unit)
+                }
+            }
+        }
+
+        awaitRealTime {
+            beforeInitial.forEach { it.await() }
+            afterInitial.forEach { it.await() }
+        }
+
+        val beforeEmissionsAtStart = beforeEmissions.get()
+        val afterEmissionsAtStart = afterEmissions.get()
+        val beforeParsesAtStart = beforeParseCount.get()
+        val afterParsesAtStart = afterParseCount.get()
+
+        instrumentedRepo.setLastUpdateCheck(777_777L)
+        awaitRealTime { rawSawWrite.await() }
+
+        val beforeEmissionsDelta = beforeEmissions.get() - beforeEmissionsAtStart
+        val afterEmissionsDelta = afterEmissions.get() - afterEmissionsAtStart
+        val beforeParsesDelta = beforeParseCount.get() - beforeParsesAtStart
+        val afterParsesDelta = afterParseCount.get() - afterParsesAtStart
+
+        // Before: O(active_collectors) = 25 wakeups & 6 collection parses per write.
+        // After: 1 wakeup for the modified key & 0 collection parses for unchanged collection keys.
+        assertEquals(25, beforeEmissionsDelta)
+        assertEquals(1, afterEmissionsDelta)
+        assertEquals(6, beforeParsesDelta)
+        assertEquals(0, afterParsesDelta)
+
+        beforeJobs.forEach { it.cancel() }
+        afterJobs.forEach { it.cancel() }
+        rawJob.cancel()
     }
 
     @Test
