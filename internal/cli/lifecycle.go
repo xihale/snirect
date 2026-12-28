@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -27,10 +31,12 @@ import (
 // ProxyEnv holds a bootstrapped proxy ready to run, shared by the bare
 // `snirect` entrypoint via RunProxy. The owner calls Cleanup when done.
 type ProxyEnv struct {
-	Cfg        *config.Config
-	AppDir     string
-	ConfigPath string
-	certMgr    *cert.CertificateManager
+	Cfg         *config.Config
+	baselineCfg *config.Config
+	activeRules *rules.Rules
+	AppDir      string
+	ConfigPath  string
+	certMgr     *cert.CertificateManager
 	// resolver is the shared resolver behind both the proxy and the upstream
 	// client; closed in Cleanup.
 	resolver *dns.Resolver
@@ -128,9 +134,10 @@ func (env *ProxyEnv) watchedRulePaths(cfg *config.Config) []string {
 }
 
 // ReloadRules re-reads config.toml (when present) and layered rules, then
-// atomically swaps them into the running proxy and resolver. On any parse or
-// validation error, the previous active ruleset is preserved and the error is
-// logged and returned.
+// atomically swaps them into the running proxy and resolver. Non-rule config
+// changes are detected and logged as a warning advising a restart. On any parse
+// or validation error, the previous active ruleset is preserved and the error
+// is logged and returned.
 func (env *ProxyEnv) ReloadRules() ([]string, error) {
 	cfg := env.Cfg
 	if env.ConfigPath != "" {
@@ -139,7 +146,24 @@ func (env *ProxyEnv) ReloadRules() ([]string, error) {
 			logger.Control().Warn("failed to reload config; keeping previous active ruleset", "path", env.ConfigPath, "error", err)
 			return nil, err
 		}
+		baseCfg := env.baselineCfg
+		if baseCfg == nil {
+			baseCfg = env.Cfg
+		}
+		if unapplied := config.DiffNonRuleFields(baseCfg, loadedCfg); len(unapplied) > 0 {
+			logger.Control().Warn("config changes outside [rules] require a restart to take effect",
+				"settings", strings.Join(unapplied, ", "),
+				"path", env.ConfigPath,
+			)
+		}
 		cfg = loadedCfg
+	}
+
+	prevRules := env.activeRules
+	if prevRules == nil && env.Server != nil {
+		if rs, ok := env.Server.(interface{ Rules() *rules.Rules }); ok {
+			prevRules = rs.Rules()
+		}
 	}
 
 	newRules, err := loadActiveRules(cfg, env.AppDir)
@@ -148,14 +172,43 @@ func (env *ProxyEnv) ReloadRules() ([]string, error) {
 		return nil, err
 	}
 
-	env.Server.SwapRules(newRules)
 	snap := newRules.Snapshot()
-	logger.Control().Info("reloaded active rules",
-		"hosts", len(snap.Hosts),
-		"alter_hostname", len(snap.AlterHostname),
-		"exclude", len(snap.Exclude),
-	)
+	rulesChanged := prevRules == nil || !rulesSnapshotsEqual(prevRules.Snapshot(), snap)
+
+	env.Server.SwapRules(newRules)
+	env.activeRules = newRules
+	if rulesChanged {
+		logger.Control().Info("reloaded active rules",
+			"hosts", len(snap.Hosts),
+			"alter_hostname", len(snap.AlterHostname),
+			"exclude", len(snap.Exclude),
+		)
+	} else {
+		logger.Control().Info("no rule changes detected; active rules unchanged")
+	}
 	return env.watchedRulePaths(cfg), nil
+}
+
+func rulesSnapshotsEqual(a, b rules.RulesSnapshot) bool {
+	if !maps.Equal(a.AlterHostname, b.AlterHostname) {
+		return false
+	}
+	if !maps.Equal(a.Hosts, b.Hosts) {
+		return false
+	}
+	if !maps.Equal(a.IgnoreExpiry, b.IgnoreExpiry) {
+		return false
+	}
+	if !slices.Equal(a.Exclude, b.Exclude) {
+		return false
+	}
+	if len(a.CertVerify) != len(b.CertVerify) {
+		return false
+	}
+	if len(a.CertVerify) > 0 && !reflect.DeepEqual(a.CertVerify, b.CertVerify) {
+		return false
+	}
+	return true
 }
 
 // RunOptions configures RunProxy. Today the only option is OnReady; the type
@@ -172,6 +225,7 @@ func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
 	if err != nil {
 		return nil, err
 	}
+	baseline := cfg.Clone()
 	if portFlag > 0 {
 		cfg.Server.Port = portFlag
 	}
@@ -215,12 +269,14 @@ func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
 	srv := proxy.NewProxyServer(cfg, r, cm, resolver)
 
 	return &ProxyEnv{
-		Cfg:        cfg,
-		AppDir:     appDir,
-		ConfigPath: resolveConfigPath(appDir),
-		certMgr:    cm,
-		resolver:   resolver,
-		Server:     srv,
+		Cfg:         cfg,
+		baselineCfg: &baseline,
+		activeRules: r,
+		AppDir:      appDir,
+		ConfigPath:  resolveConfigPath(appDir),
+		certMgr:     cm,
+		resolver:    resolver,
+		Server:      srv,
 	}, nil
 }
 
@@ -329,7 +385,7 @@ func runProxyLoop(
 				fileReload = nil
 				continue
 			}
-			logger.Control().Info("detected rule or config file change, reloading rules")
+			logger.Control().Info("detected rule or config file change, checking for rule updates")
 			if onReload != nil {
 				onReload()
 			}

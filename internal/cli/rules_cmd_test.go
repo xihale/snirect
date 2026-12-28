@@ -334,7 +334,7 @@ func TestRulesUpdateCmd_MirrorProgressAndRestartNotice(t *testing.T) {
 		}
 	})
 
-	t.Run("prints daemon restart notice when foreground snirect is listening", func(t *testing.T) {
+	t.Run("prints automatic reload confirmation when foreground snirect is listening", func(t *testing.T) {
 		_ = os.Remove(cachePath)
 		rulesUpdateCheck = false
 		serviceStatusFn = func() (bool, bool, string) { return false, false, "" }
@@ -346,8 +346,12 @@ func TestRulesUpdateCmd_MirrorProgressAndRestartNotice(t *testing.T) {
 		if err := runRulesUpdate(cmd, nil); err != nil {
 			t.Fatalf("runRulesUpdate error = %v", err)
 		}
-		if !strings.Contains(out.String(), "restart Snirect") {
-			t.Fatalf("expected daemon restart notice in output:\n%s", out.String())
+		got := out.String()
+		if !strings.Contains(got, "watches rule files and reloads automatically") {
+			t.Fatalf("expected automatic reload confirmation in output:\n%s", got)
+		}
+		if strings.Contains(got, "restart Snirect") || strings.Contains(got, "snirect service restart") {
+			t.Fatalf("did not expect restart prompt for foreground snirect:\n%s", got)
 		}
 	})
 }

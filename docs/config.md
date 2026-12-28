@@ -6,7 +6,7 @@
 - **macOS**：`~/Library/Application Support/snirect/`
 - **Windows**：`%APPDATA%\snirect\`
 
-修改后需重启进程或服务。未填写或被注释的字段使用编译期默认值，可通过 `snirect config show` 查看当前生效配置，或 `snirect config reset` 恢复默认。
+`[rules]` 及关联规则文件 / `pac.custom` 修改后会自动热重载，无需重启；其余配置（如服务器地址/端口、DNS、日志、超时、限流、证书校验、系统代理等）修改后需重启进程或服务生效。未填写或被注释的字段使用编译期默认值，可通过 `snirect config show` 查看当前生效配置，或 `snirect config reset` 恢复默认。
 
 ## `config.toml`
 

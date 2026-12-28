@@ -338,7 +338,7 @@ func notifyDaemonRulesReloaded(out io.Writer, cfg *config.Config) {
 	}
 	probe := probeProxyPortFn(port)
 	if probe.err == "" && probe.occupied && (probe.owner == "" || looksLikeSnirect(probe.owner)) {
-		fmt.Fprintln(out, "Note: Snirect appears to be running; restart Snirect to apply the updated rules.")
+		fmt.Fprintln(out, "Running Snirect instance watches rule files and reloads automatically.")
 		return
 	}
 	fmt.Fprintln(out, "A running Snirect daemon watches rule files and reloads automatically.")

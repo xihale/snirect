@@ -3,7 +3,9 @@ package config
 // SampleConfigTOML is the default sample configuration in TOML format,
 // written directly into Go code.
 const SampleConfigTOML = `# Snirect Configuration File
-# Restart the program for changes to take effect.
+# Changes under [rules] and external rule/PAC files reload automatically.
+# All other settings (server, DNS, log, timeout, limit, proxy/CA/TLS) require restarting Snirect.
+# [rules] 与外部规则/PAC 文件的修改会自动热重载；其余配置修改后需重启 Snirect 生效。
 # If an option is commented out, the program will use its internal default value.
 
 # [Certificate Verification Policy]
@@ -195,9 +197,11 @@ const SampleConfigTOML = `# Snirect Configuration File
 
 # [Rules Settings]
 # Layered custom rule overlays, domain exclusions, and runtime Cealing-Host sync.
+# Changes to [rules] and referenced rule files hot-reload automatically without restarting.
 #
 # 规则设置
 # 分层自定义规则覆盖、域名排除与运行时 Cealing-Host 规则同步。
+# 本节及关联规则文件的修改会自动热重载，无需重启。
 [rules]
 # Path to local custom rules file (TOML or JSON). Relative paths resolve under the config dir.
 # 本地自定义规则文件路径 (支持 TOML 或 JSON)，相对路径基于配置目录解析。

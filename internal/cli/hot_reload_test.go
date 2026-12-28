@@ -23,6 +23,7 @@ import (
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/diag"
 	"github.com/xihale/snirect/internal/dns"
+	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
 	"github.com/xihale/snirect/internal/service"
@@ -686,4 +687,157 @@ func TestLiveHotReload_CustomPACFileWatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitPACContains(`"bsky.app": 1`)
+}
+
+func TestProxyEnvReloadRules_NonRuleWarningAndLogDistinction(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	customPath := filepath.Join(dir, "custom.toml")
+	logPath := filepath.Join(dir, "reload.log")
+
+	logger.SetConsoleEnabled(false)
+	t.Cleanup(func() {
+		_ = logger.Close()
+		logger.SetConsoleEnabled(true)
+	})
+	if err := logger.SetOutput(logPath); err != nil {
+		t.Fatalf("logger.SetOutput() error = %v", err)
+	}
+
+	readNewLogs := func(offset *int64) string {
+		t.Helper()
+		if err := logger.Flush(); err != nil {
+			t.Fatalf("logger.Flush() error = %v", err)
+		}
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s) error = %v", logPath, err)
+		}
+		chunk := string(data[*offset:])
+		*offset = int64(len(data))
+		return chunk
+	}
+
+	initialCfg := "[server]\nport = 7654\n[rules]\ncustom_file = \"custom.toml\"\n"
+	if err := os.WriteFile(cfgPath, []byte(initialCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customPath, []byte("[hosts]\n\"init.example\" = \"198.51.100.10\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	initialRules, err := loadActiveRules(cfg, dir)
+	if err != nil {
+		t.Fatalf("loadActiveRules: %v", err)
+	}
+
+	srv := &fakeLifecycleProxy{}
+	srv.SwapRules(initialRules)
+	baseline := cfg.Clone()
+	env := &ProxyEnv{
+		Cfg:         cfg,
+		baselineCfg: &baseline,
+		activeRules: initialRules,
+		AppDir:      dir,
+		ConfigPath:  cfgPath,
+		Server:      srv,
+	}
+
+	var logOffset int64
+	_ = readNewLogs(&logOffset)
+
+	// 1. Editing non-rule fields warns with field names, advises restart,
+	// does not leak secret values, and reports no rule changes.
+	secretMarker := strings.Repeat("k", 14)
+	nonRuleCfg := fmt.Sprintf(`[server]
+port = 8888
+[server.upstream]
+url = "http://127.0.0.1:8080"
+username = "user-%s"
+password = "pass-%s"
+[DNS]
+nameserver = ["tls://1.1.1.1"]
+[log]
+loglevel = "DEBUG"
+[rules]
+custom_file = "custom.toml"
+`, secretMarker, secretMarker)
+	if err := os.WriteFile(cfgPath, []byte(nonRuleCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.ReloadRules(); err != nil {
+		t.Fatalf("ReloadRules(non-rule edit) error = %v", err)
+	}
+	logs := readNewLogs(&logOffset)
+	for _, want := range []string{
+		"level=WARN",
+		"require a restart to take effect",
+		"server.port",
+		"DNS.nameserver",
+		"log.loglevel",
+		"server.upstream.password",
+		"no rule changes detected; active rules unchanged",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("non-rule edit logs missing %q:\n%s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "reloaded active rules") {
+		t.Errorf("non-rule edit should not log 'reloaded active rules':\n%s", logs)
+	}
+	if strings.Contains(logs, secretMarker) {
+		t.Errorf("non-rule edit logs leaked upstream credential value:\n%s", logs)
+	}
+
+	// 2. Editing only [rules] (with non-rule fields reverted to startup values)
+	// reloads rules cleanly without emitting a restart warning.
+	rulesOnlyCfg := "[server]\nport = 7654\n[rules]\ncustom_file = \"custom.toml\"\nexclude = [\"init.example\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(rulesOnlyCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.ReloadRules(); err != nil {
+		t.Fatalf("ReloadRules(rules-only edit) error = %v", err)
+	}
+	logs = readNewLogs(&logOffset)
+	if !strings.Contains(logs, "reloaded active rules") {
+		t.Errorf("rules-only edit expected 'reloaded active rules':\n%s", logs)
+	}
+	if strings.Contains(logs, "require a restart") {
+		t.Errorf("rules-only edit must not emit restart warning:\n%s", logs)
+	}
+
+	// 3. Editing an external rule file reloads rules without a restart warning.
+	if err := os.WriteFile(customPath, []byte("[hosts]\n\"init.example\" = \"198.51.100.10\"\n\"added.example\" = \"198.51.100.11\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.ReloadRules(); err != nil {
+		t.Fatalf("ReloadRules(custom rule file edit) error = %v", err)
+	}
+	logs = readNewLogs(&logOffset)
+	if !strings.Contains(logs, "reloaded active rules") {
+		t.Errorf("custom rule file edit expected 'reloaded active rules':\n%s", logs)
+	}
+	if strings.Contains(logs, "require a restart") {
+		t.Errorf("custom rule file edit must not emit restart warning:\n%s", logs)
+	}
+
+	// 4. Invalid config.toml preserves previous active ruleset and logs a warning.
+	prevRules := srv.lastRules.Load()
+	if err := os.WriteFile(cfgPath, []byte("[server\nbroken ="), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.ReloadRules(); err == nil {
+		t.Fatal("expected error on invalid config.toml")
+	}
+	if srv.lastRules.Load() != prevRules {
+		t.Fatal("invalid config.toml replaced active ruleset")
+	}
+	logs = readNewLogs(&logOffset)
+	if !strings.Contains(logs, "failed to reload config; keeping previous active ruleset") {
+		t.Errorf("invalid config.toml missing warning log:\n%s", logs)
+	}
 }
