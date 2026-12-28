@@ -17,20 +17,16 @@ import kotlinx.coroutines.launch
 class BootReceiver : BroadcastReceiver() {
 
     companion object {
-        // Not exposed as an SDK constant on all API levels; matches the
-        // action registered in AndroidManifest.xml.
-        private const val ACTION_QUICKBOOT_POWERON = "android.intent.action.QUICKBOOT_POWERON"
+        internal var clientProvider: (Context) -> SnirectClient = { SnirectClient.from(it) }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
-            intent.action != ACTION_QUICKBOOT_POWERON
-        ) {
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) {
             return
         }
         AppLogger.i("BootReceiver: Received ${intent.action}")
         AppLogger.init(context.applicationContext)
-        val snirectClient = SnirectClient.from(context)
+        val snirectClient = clientProvider(context)
         val repository = ConfigRepository(context)
 
         // goAsync() keeps the receiver alive while the cert check (suspend IO:
@@ -53,12 +49,24 @@ class BootReceiver : BroadcastReceiver() {
 
                     val runMode = repository.runMode.first()
                     AppLogger.i("BootReceiver: Auto-starting service in mode=$runMode")
-                    SnirectServiceController.startServiceForMode(context, runMode)
+                    try {
+                        SnirectServiceController.startServiceForMode(context, runMode)
+                    } catch (e: IllegalStateException) {
+                        AppLogger.w(
+                            "BootReceiver: Failed to start service in mode=$runMode " +
+                                "(${e::class.java.simpleName}: ${e.message})"
+                        )
+                    } catch (e: SecurityException) {
+                        AppLogger.w(
+                            "BootReceiver: Failed to start service in mode=$runMode " +
+                                "(${e::class.java.simpleName}: ${e.message})"
+                        )
+                    }
                 } else {
                     AppLogger.i("BootReceiver: Auto-start on boot is disabled")
                 }
             } finally {
-                pendingResult.finish()
+                pendingResult?.finish()
             }
         }
     }
