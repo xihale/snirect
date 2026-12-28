@@ -25,6 +25,7 @@
          backed-up CA key is not recoverable. -->
     <application
         android:allowBackup="false"
+        android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:hasFragileUserData="true"
         android:icon="@mipmap/ic_launcher"
