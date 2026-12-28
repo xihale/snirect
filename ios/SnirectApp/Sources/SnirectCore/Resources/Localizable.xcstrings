@@ -103,23 +103,6 @@
         }
       }
     },
-    "backup.error.utf8EncodingFailed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to encode UTF-8 string"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法编码 UTF-8 字符串"
-          }
-        }
-      }
-    },
     "backup.field.bootstrapDNS.one": {
       "extractionState": "manual",
       "localizations": {
