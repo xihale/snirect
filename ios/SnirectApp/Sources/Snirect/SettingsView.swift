@@ -133,7 +133,10 @@ struct SettingsView: View {
             isPresented: $showImportConfirm,
             presenting: pendingImport
         ) { preview in
-            Button(L10n.string("settings.backup.import.confirm.action", locale: locale)) {
+            Button(
+                L10n.string("settings.backup.import.confirm.action", locale: locale),
+                role: preview.clearedFields.isEmpty ? nil : .destructive
+            ) {
                 vpn.applyImportedSettings(preview.settings)
                 pendingImport = nil
                 let needsReconnect = vpn.hasPendingConfigChanges && vpn.isConnected
@@ -378,29 +381,82 @@ struct SettingsView: View {
     }
 
     private var resetConfirmationMessage: String {
-        let count = vpn.settings.bypassDomains.count
-        guard count > 0 else {
-            return L10n.string("settings.reset.confirm.message", locale: locale)
-        }
-        let key = count == 1
-            ? "settings.reset.confirm.messageWithCount.one"
-            : "settings.reset.confirm.messageWithCount.other"
-        return L10n.format(key, locale: locale, Int64(count))
+        Self.resetConfirmationMessage(for: vpn.settings, locale: locale)
     }
 
     private func importPreviewMessage(_ preview: SettingsBackupImportPreview) -> String {
-        var lines: [String] = []
-        if let platform = preview.sourcePlatform {
-            lines.append(
-                L10n.format("settings.backup.import.preview.platform", locale: locale, platform.uppercased())
-            )
-        }
-        lines.append(L10n.string("settings.backup.import.preview.fieldsHeader", locale: locale))
-        lines.append(formatRestoredFields(preview.restoredFields))
-        return lines.joined(separator: "\n")
+        Self.importPreviewMessage(preview, locale: locale)
     }
 
     private func formatRestoredFields(_ fields: [String]) -> String {
+        Self.formatFieldList(fields, locale: locale)
+    }
+
+    static func resetConfirmationMessage(for settings: SnirectSettings, locale: Locale) -> String {
+        var items: [String] = []
+        let customRulesCount = settings.customRulesCount
+        if customRulesCount > 0 {
+            let key = customRulesCount == 1
+                ? "settings.reset.confirm.item.customRules.one"
+                : "settings.reset.confirm.item.customRules.other"
+            items.append(L10n.format(key, locale: locale, Int64(customRulesCount)))
+        }
+        let bypassCount = settings.bypassDomains.count
+        if bypassCount > 0 {
+            let key = bypassCount == 1
+                ? "settings.reset.confirm.item.bypassRules.one"
+                : "settings.reset.confirm.item.bypassRules.other"
+            items.append(L10n.format(key, locale: locale, Int64(bypassCount)))
+        }
+        let updateURLsCount = settings.ruleUpdateURLs.count
+        if updateURLsCount > 0 {
+            let key = updateURLsCount == 1
+                ? "settings.reset.confirm.item.ruleUpdateURLs.one"
+                : "settings.reset.confirm.item.ruleUpdateURLs.other"
+            items.append(L10n.format(key, locale: locale, Int64(updateURLsCount)))
+        }
+        let onDemandSSIDsCount = settings.onDemandSSIDs.count
+        if onDemandSSIDsCount > 0 {
+            let key = onDemandSSIDsCount == 1
+                ? "settings.reset.confirm.item.onDemandSSIDs.one"
+                : "settings.reset.confirm.item.onDemandSSIDs.other"
+            items.append(L10n.format(key, locale: locale, Int64(onDemandSSIDsCount)))
+        }
+        guard !items.isEmpty else {
+            return L10n.string("settings.reset.confirm.message", locale: locale)
+        }
+        return L10n.format(
+            "settings.reset.confirm.messageWithItems",
+            locale: locale,
+            formatFieldList(items, locale: locale)
+        )
+    }
+
+    static func importPreviewMessage(_ preview: SettingsBackupImportPreview, locale: Locale) -> String {
+        var sections: [String] = []
+        if let platform = preview.sourcePlatform {
+            sections.append(
+                L10n.format("settings.backup.import.preview.platform", locale: locale, platform.uppercased())
+            )
+        }
+        let fieldsSummary = [
+            L10n.string("settings.backup.import.preview.fieldsHeader", locale: locale),
+            formatFieldList(preview.restoredFields, locale: locale),
+        ].joined(separator: "\n")
+        sections.append(fieldsSummary)
+        if !preview.clearedFields.isEmpty {
+            sections.append(
+                L10n.format(
+                    "settings.backup.import.preview.clearedWarning",
+                    locale: locale,
+                    formatFieldList(preview.clearedFields, locale: locale)
+                )
+            )
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    static func formatFieldList(_ fields: [String], locale: Locale) -> String {
         let formatter = ListFormatter()
         formatter.locale = locale
         if let formatted = formatter.string(from: fields), !formatted.isEmpty {

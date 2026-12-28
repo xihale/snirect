@@ -4257,13 +4257,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Exports include network, DNS, and bypass rules. Root CA keys and logs are excluded."
+            "value": "Exports include network settings, DNS, bypass rules, custom rules, rule update URLs, and Connect On Demand Wi-Fi SSIDs. Root CA keys, logs, and cached upstream rules are excluded."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导出文件包含网络、解析与绕过规则设置，不包含 Root CA 私钥或日志。"
+            "value": "导出文件包含网络设置、DNS、绕过规则、自定义规则、规则更新源和按需连接 Wi-Fi SSID；不包含 Root CA 私钥、日志和已缓存的上游规则。"
           }
         }
       }
@@ -4332,6 +4332,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "导入失败"
+          }
+        }
+      }
+    },
+    "settings.backup.import.preview.clearedWarning": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Warning: This backup will erase %@ currently saved on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "警告：此备份将清除本机当前保存的%@。"
           }
         }
       }
@@ -4676,19 +4693,172 @@
         }
       }
     },
+    "settings.reset.confirm.item.bypassRules.one": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld bypass rule"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 条绕过规则"
+          }
+        }
+      }
+    },
+    "settings.reset.confirm.item.bypassRules.other": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld bypass rules"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 条绕过规则"
+          }
+        }
+      }
+    },
+    "settings.reset.confirm.item.customRules.one": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld custom rule"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 条自定义规则"
+          }
+        }
+      }
+    },
+    "settings.reset.confirm.item.customRules.other": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld custom rules"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 条自定义规则"
+          }
+        }
+      }
+    },
+    "settings.reset.confirm.item.onDemandSSIDs.one": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld On Demand Wi-Fi SSID"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个按需连接 Wi-Fi SSID"
+          }
+        }
+      }
+    },
+    "settings.reset.confirm.item.onDemandSSIDs.other": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld On Demand Wi-Fi SSIDs"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个按需连接 Wi-Fi SSID"
+          }
+        }
+      }
+    },
+    "settings.reset.confirm.item.ruleUpdateURLs.one": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld rule update URL"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个规则更新源"
+          }
+        }
+      }
+    },
+    "settings.reset.confirm.item.ruleUpdateURLs.other": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld rule update URLs"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个规则更新源"
+          }
+        }
+      }
+    },
     "settings.reset.confirm.message": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "All custom DNS, port, IPv6, and log level settings will be reset to factory defaults. Your installed Root CA certificate will not be affected."
+            "value": "All network, DNS, bypass, rule, and Connect On Demand settings will be reset to factory defaults. Installed Root CA certificates and cached upstream rules stay intact."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "所有自定义 DNS、端口、IPv6 与日志级别都将恢复为出厂默认值，已安装的 Root CA 证书不受影响。"
+            "value": "所有网络、DNS、绕过规则、自定义规则和按需连接设置都将恢复为出厂默认值。已安装的 Root CA 证书和已缓存的上游规则不受影响。"
+          }
+        }
+      }
+    },
+    "settings.reset.confirm.messageWithItems": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All network, DNS, bypass, rule, and Connect On Demand settings—including %@—will be reset to factory defaults. Installed Root CA certificates and cached upstream rules stay intact."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有网络、DNS、绕过规则、自定义规则和按需连接设置（包括%@）都将恢复为出厂默认值。已安装的 Root CA 证书和已缓存的上游规则不受影响。"
           }
         }
       }

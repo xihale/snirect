@@ -106,4 +106,84 @@ final class UIStateAndErrorActionTests: XCTestCase {
         XCTAssertFalse(VPNError.openSafariFailed("http://127.0.0.1:8080/ca.cer").supportsRetryConnect)
         XCTAssertFalse(VPNError.raw("cert server error").supportsRetryConnect)
     }
+
+    func testImportPreviewMessageIncludesClearedWarningWhenLocalDataIsErased() {
+        let en = Locale(identifier: "en")
+        let zh = Locale(identifier: "zh-Hans")
+
+        let previewWithClears = SettingsBackupImportPreview(
+            schemaVersion: 1,
+            sourcePlatform: "ios",
+            settings: SnirectSettings(),
+            restoredFields: ["Custom Rules (Cleared)", "Excluded Domains (0 items)"],
+            clearedFields: ["4 custom rules", "2 excluded domains"]
+        )
+        let messageEN = SettingsView.importPreviewMessage(previewWithClears, locale: en)
+        XCTAssertTrue(messageEN.contains("Source platform: IOS"))
+        XCTAssertTrue(messageEN.contains("Custom Rules (Cleared)"))
+        XCTAssertTrue(messageEN.contains("Warning: This backup will erase"))
+        XCTAssertTrue(messageEN.contains("4 custom rules"))
+        XCTAssertTrue(messageEN.contains("2 excluded domains"))
+
+        let previewWithoutClears = SettingsBackupImportPreview(
+            schemaVersion: 1,
+            sourcePlatform: "ios",
+            settings: SnirectSettings(),
+            restoredFields: ["Proxy Port (Auto)"],
+            clearedFields: []
+        )
+        let cleanMessageEN = SettingsView.importPreviewMessage(previewWithoutClears, locale: en)
+        XCTAssertFalse(cleanMessageEN.contains("Warning:"))
+
+        let previewZH = SettingsBackupImportPreview(
+            schemaVersion: 1,
+            sourcePlatform: "ios",
+            settings: SnirectSettings(),
+            restoredFields: ["自定义规则（已清空）"],
+            clearedFields: ["4 条自定义规则"]
+        )
+        let messageZH = SettingsView.importPreviewMessage(previewZH, locale: zh)
+        XCTAssertTrue(messageZH.contains("警告：此备份将清除本机当前保存的"))
+        XCTAssertTrue(messageZH.contains("4 条自定义规则"))
+    }
+
+    func testResetConfirmationMessageCountsAllCustomUserDataWithoutLeakingRawValues() throws {
+        let en = Locale(identifier: "en")
+        let zh = Locale(identifier: "zh-Hans")
+
+        let defaultMessageEN = SettingsView.resetConfirmationMessage(for: SnirectSettings(), locale: en)
+        XCTAssertTrue(defaultMessageEN.contains("Root CA"))
+        XCTAssertTrue(defaultMessageEN.contains("cached upstream rules"))
+
+        let customJSON = try CustomRulesCodec.encodeForSettings(
+            alterHostname: ["secret.internal.example": "sni.secret.example"],
+            hosts: ["secret.internal.example": "10.0.0.5"],
+            locale: en
+        )
+        let populated = SnirectSettings(
+            bypassDomains: ["bank.example.com"],
+            onDemandSSIDs: ["PrivateHomeWiFi", "SecretOffice5G"],
+            customRulesJSON: customJSON,
+            excludeDomains: ["skip.example.org"],
+            ruleUpdateURLs: ["https://rules.example.org/a.json", "https://rules.example.org/b.json"]
+        )
+
+        let populatedEN = SettingsView.resetConfirmationMessage(for: populated, locale: en)
+        XCTAssertTrue(populatedEN.contains("3 custom rules"))
+        XCTAssertTrue(populatedEN.contains("1 bypass rule"))
+        XCTAssertTrue(populatedEN.contains("2 rule update URLs"))
+        XCTAssertTrue(populatedEN.contains("2 On Demand Wi-Fi SSIDs"))
+        XCTAssertTrue(populatedEN.contains("cached upstream rules"))
+        XCTAssertFalse(populatedEN.contains("PrivateHomeWiFi"))
+        XCTAssertFalse(populatedEN.contains("SecretOffice5G"))
+        XCTAssertFalse(populatedEN.contains("secret.internal.example"))
+
+        let populatedZH = SettingsView.resetConfirmationMessage(for: populated, locale: zh)
+        XCTAssertTrue(populatedZH.contains("3 条自定义规则"))
+        XCTAssertTrue(populatedZH.contains("1 条绕过规则"))
+        XCTAssertTrue(populatedZH.contains("2 个规则更新源"))
+        XCTAssertTrue(populatedZH.contains("2 个按需连接 Wi-Fi SSID"))
+        XCTAssertTrue(populatedZH.contains("已缓存的上游规则"))
+        XCTAssertFalse(populatedZH.contains("PrivateHomeWiFi"))
+    }
 }
