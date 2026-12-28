@@ -196,9 +196,9 @@ func TestInitEngine_ReturnsOutboundKeepAliveBypassDialer(t *testing.T) {
 		NameServers: []string{"1.1.1.1:53"},
 		MTU:         1500,
 	}
-	_, resolver, _, proxyBypass, err := initEngine(cfg, nil)
+	_, resolver, _, proxyBypass, err := initEngineWithMode(cfg, nil, false)
 	if err != nil {
-		t.Fatalf("initEngine: %v", err)
+		t.Fatalf("initEngineWithMode: %v", err)
 	}
 	defer resolver.Close()
 

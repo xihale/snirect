@@ -90,12 +90,6 @@ func ParseGnomeProxyMode(modeOutput string) ProxyMode {
 	}
 }
 
-// IsGnomeProxyActive reports whether `gsettings get org.gnome.system.proxy mode`
-// output indicates either PAC ("auto") or manual global ("manual") proxy mode.
-func IsGnomeProxyActive(modeOutput string) bool {
-	return ParseGnomeProxyMode(modeOutput) != ProxyModeNone
-}
-
 // IsGnomeManualMode reports whether `gsettings get org.gnome.system.proxy mode`
 // output indicates manual proxy mode.
 func IsGnomeManualMode(modeOutput string) bool {
@@ -113,12 +107,6 @@ func ParseKDEProxyMode(proxyTypeOutput string) ProxyMode {
 	default:
 		return ProxyModeNone
 	}
-}
-
-// IsKDEProxyActive reports whether KDE kioslaverc ProxyType output indicates
-// either manual global proxy ("1") or PAC ("2").
-func IsKDEProxyActive(proxyTypeOutput string) bool {
-	return ParseKDEProxyMode(proxyTypeOutput) != ProxyModeNone
 }
 
 // ParseMacOSProxyMode combines the outputs of `networksetup -getautoproxyurl`,

@@ -181,7 +181,7 @@ func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
 		return nil, fmt.Errorf("failed to create cert dir: %w", err)
 	}
 
-	setupLogging(cfg, cmd)
+	setupLogging(cfg)
 	startPprof()
 
 	if cfg.Rules.AutoUpdate {
@@ -367,7 +367,7 @@ func runProxyLoop(
 	}
 }
 
-func setupLogging(cfg *config.Config, cmd *cobra.Command) {
+func setupLogging(cfg *config.Config) {
 	level := cfg.Log.Level
 	if verboseFlag {
 		level = "debug"

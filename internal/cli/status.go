@@ -89,7 +89,7 @@ func gatherStatus() statusView {
 	}
 	cfgPath := resolveConfigPath(appDir)
 	cfg, cfgErr := loadConfigFn(cfgPath)
-	return gatherStatusWithConfig(appDir, cfgPath, cfg, cfgErr)
+	return gatherStatusWithConfig(appDir, cfg, cfgErr)
 }
 
 // gatherStatusFor gathers status from an already-loaded config/appDir pair so
@@ -98,13 +98,13 @@ func gatherStatusFor(cfg *config.Config, appDir string, cfgErr error) statusView
 	if appDir == "" {
 		appDir = "unknown"
 	}
-	return gatherStatusWithConfig(appDir, resolveConfigPath(appDir), cfg, cfgErr)
+	return gatherStatusWithConfig(appDir, cfg, cfgErr)
 }
 
 // gatherStatusWithConfig runs trust, system-proxy, service, and port probes
 // concurrently using an already-loaded config so callers such as runDoctorCmd
 // do not parse config.toml twice.
-func gatherStatusWithConfig(appDir, cfgPath string, cfg *config.Config, cfgErr error) statusView {
+func gatherStatusWithConfig(appDir string, cfg *config.Config, cfgErr error) statusView {
 	v := statusView{
 		appDir:     appDir,
 		configPath: resolveConfigPath(appDir),

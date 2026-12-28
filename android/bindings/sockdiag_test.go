@@ -13,7 +13,7 @@ import (
 )
 
 func TestBuildInetDiagRequestIPv4(t *testing.T) {
-	req := buildInetDiagRequest(unix.AF_INET,
+	req := buildInetDiagRequestInto(make([]byte, sockDiagReqTotalLen), unix.AF_INET,
 		net.IPv4(10, 0, 0, 1).To4(), 0x1234,
 		net.IPv4(1, 2, 3, 4).To4(), 443)
 
@@ -55,7 +55,7 @@ func TestBuildInetDiagRequestIPv4(t *testing.T) {
 func TestBuildInetDiagRequestIPv6(t *testing.T) {
 	src := net.ParseIP("fd00::1").To16()
 	dst := net.ParseIP("2001:db8::1").To16()
-	req := buildInetDiagRequest(unix.AF_INET6, src, 50000, dst, 8443)
+	req := buildInetDiagRequestInto(make([]byte, sockDiagReqTotalLen), unix.AF_INET6, src, 50000, dst, 8443)
 	if got := int(req[16]); got != unix.AF_INET6 {
 		t.Fatalf("sdiag_family: got %d, want %d", got, unix.AF_INET6)
 	}

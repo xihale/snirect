@@ -17,7 +17,6 @@ import (
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/logger"
-	"github.com/xihale/snirect/internal/rules"
 )
 
 const defaultHedgeDelay = 200 * time.Millisecond
@@ -211,7 +210,7 @@ func (b *stdBackend) FlushCache() {
 // It is nil when no usable bootstrap servers are configured.
 type nameResolver func(ctx context.Context, host string) (string, error)
 
-func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsBackend {
+func newBackend(cfg *config.Config, dialer *net.Dialer) dnsBackend {
 	timeout := time.Duration(cfg.Timeout.DNS) * time.Second
 	if timeout == 0 {
 		timeout = 5 * time.Second

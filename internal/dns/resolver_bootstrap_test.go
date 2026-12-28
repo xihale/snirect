@@ -15,7 +15,6 @@ import (
 
 	miekgdns "github.com/miekg/dns"
 	"github.com/xihale/snirect/internal/config"
-	ruleslib "github.com/xihale/snirect/internal/rules"
 )
 
 func TestEnsureHostPort(t *testing.T) {
@@ -79,7 +78,7 @@ func TestNewBackend_TlsDefaultPort(t *testing.T) {
 		DNS:     config.DNSConfig{Nameserver: []string{"tls://223.5.5.5"}},
 		Timeout: config.TimeoutConfig{DNS: 5},
 	}
-	b := newBackend(cfg, ruleslib.NewRules(), nil)
+	b := newBackend(cfg, nil)
 	std, ok := b.(*stdBackend)
 	if !ok || len(std.upstreams) != 1 {
 		t.Fatalf("expected 1 upstream, got %T %#v", b, b)
@@ -101,7 +100,7 @@ func TestNewBackend_HostnameUpstreamWithBootstrap(t *testing.T) {
 		},
 		Timeout: config.TimeoutConfig{DNS: 5},
 	}
-	b := newBackend(cfg, ruleslib.NewRules(), nil)
+	b := newBackend(cfg, nil)
 	if b == nil {
 		t.Fatal("expected backend when hostname DoH is paired with IP-literal bootstrap")
 	}
@@ -141,7 +140,7 @@ func TestStdBackend_CloseClosesBootstrap(t *testing.T) {
 		},
 		Timeout: config.TimeoutConfig{DNS: 5},
 	}
-	b := newBackend(cfg, ruleslib.NewRules(), nil)
+	b := newBackend(cfg, nil)
 	std, ok := b.(*stdBackend)
 	if !ok {
 		t.Fatalf("expected *stdBackend, got %T", b)
@@ -187,7 +186,7 @@ func TestStdBackend_CloseClosesBootstrap(t *testing.T) {
 		},
 		Timeout: config.TimeoutConfig{DNS: 5},
 	}
-	if nb := newBackend(emptyCfg, ruleslib.NewRules(), nil); nb != nil {
+	if nb := newBackend(emptyCfg, nil); nb != nil {
 		t.Fatalf("expected nil backend when no nameservers are configured, got %T", nb)
 	}
 }

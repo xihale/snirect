@@ -51,25 +51,25 @@ func TestIsSnirectGlobalProxyAddr(t *testing.T) {
 
 func TestStatusParsers_GlobalAndPAC(t *testing.T) {
 	t.Run("GNOME mode", func(t *testing.T) {
-		if !IsGnomeProxyActive("'auto'\n") {
+		if ParseGnomeProxyMode("'auto'\n") == ProxyModeNone {
 			t.Fatal("expected GNOME auto active")
 		}
-		if !IsGnomeProxyActive("'manual'\n") {
+		if ParseGnomeProxyMode("'manual'\n") == ProxyModeNone {
 			t.Fatal("expected GNOME manual active")
 		}
-		if IsGnomeProxyActive("'none'\n") {
+		if ParseGnomeProxyMode("'none'\n") != ProxyModeNone {
 			t.Fatal("expected GNOME none inactive")
 		}
 	})
 
 	t.Run("KDE ProxyType", func(t *testing.T) {
-		if !IsKDEProxyActive("2\n") {
+		if ParseKDEProxyMode("2\n") == ProxyModeNone {
 			t.Fatal("expected KDE ProxyType 2 active")
 		}
-		if !IsKDEProxyActive("1\n") {
+		if ParseKDEProxyMode("1\n") == ProxyModeNone {
 			t.Fatal("expected KDE ProxyType 1 active")
 		}
-		if IsKDEProxyActive("0\n") {
+		if ParseKDEProxyMode("0\n") != ProxyModeNone {
 			t.Fatal("expected KDE ProxyType 0 inactive")
 		}
 	})

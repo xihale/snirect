@@ -42,12 +42,6 @@ type Config struct {
 	RuleUpdateURLs  []string `json:"rule_update_urls,omitempty"`
 }
 
-// initEngine loads the compiled built-in rules and builds the resolver from an
-// already-parsed mobile Config for VPN (TUN) mode.
-func initEngine(config *Config, cb EngineCallbacks) (*coreconfig.Config, *coredns.Resolver, *ruleslib.Rules, *net.Dialer, error) {
-	return initEngineWithMode(config, cb, false)
-}
-
 // initEngineWithMode loads rules and builds the resolver from a mobile Config.
 // In VPN mode (proxyOnly == false), outbound and DNS dialers wrap VpnService.protect
 // so sockets escape the TUN. In proxy-only mode (proxyOnly == true), unprotected

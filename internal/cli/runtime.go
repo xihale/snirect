@@ -18,7 +18,6 @@ import (
 type cliLogSourceKind string
 
 const (
-	logSourceNone       cliLogSourceKind = ""
 	logSourceFile       cliLogSourceKind = "file"
 	logSourceServiceLog cliLogSourceKind = "service_file"
 	logSourceJournalctl cliLogSourceKind = "journalctl"

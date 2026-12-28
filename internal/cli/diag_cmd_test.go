@@ -122,11 +122,13 @@ func TestBuildDoctorReport_RedactsSecretsAndIncludesStatus(t *testing.T) {
 		},
 	}
 
-	report := buildDoctorReport(
+	report := buildDoctorReportWithRulesAndDNS(
 		context.Background(),
 		status,
 		cfg,
+		nil,
 		[]string{"[INFO] X-Snirect-Token: secret123 host=bank.example.com /home/testuser/ca.key"},
+		nil,
 		diag.Options{DNSTimeout: 2 * time.Second},
 	)
 
