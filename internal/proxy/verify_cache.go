@@ -17,9 +17,6 @@ const (
 
 type certVerifyCacheKey struct {
 	chainHash    [sha256.Size]byte
-	host         string
-	targetSNI    string
-	strict       bool
 	ignoreExpiry bool
 }
 
@@ -62,19 +59,16 @@ func hashCertChain(certs []*x509.Certificate) [sha256.Size]byte {
 	return sum
 }
 
-func makeCertVerifyCacheKey(certs []*x509.Certificate, host, targetSNI string, strict, ignoreExpiry bool) certVerifyCacheKey {
+func makeCertVerifyCacheKey(certs []*x509.Certificate, ignoreExpiry bool) certVerifyCacheKey {
 	return certVerifyCacheKey{
 		chainHash:    hashCertChain(certs),
-		host:         host,
-		targetSNI:    targetSNI,
-		strict:       strict,
 		ignoreExpiry: ignoreExpiry,
 	}
 }
 
 // certVerifyCache is a bounded, concurrency-safe LRU cache with TTL for
-// positive upstream certificate verification results. It stores only digests
-// and validity timestamps, never retaining *x509.Certificate pointers.
+// positive upstream certificate chain verification results. It stores only
+// digests and validity timestamps, never retaining *x509.Certificate pointers.
 type certVerifyCache struct {
 	mu      sync.Mutex
 	maxSize int

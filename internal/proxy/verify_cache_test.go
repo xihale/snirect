@@ -103,7 +103,7 @@ func TestCertVerifyCache_KeyIsolation(t *testing.T) {
 	baseChain := []*x509.Certificate{leaf, inter, root}
 
 	cache := newCertVerifyCache(16, 10*time.Minute)
-	baseKey := makeCertVerifyCacheKey(baseChain, "cache.example.com", "sni.example.com", true, false)
+	baseKey := makeCertVerifyCacheKey(baseChain, false)
 	cache.put(baseKey, baseChain)
 
 	if !cache.get(baseKey) {
@@ -114,7 +114,7 @@ func TestCertVerifyCache_KeyIsolation(t *testing.T) {
 	mutatedLeaf := *leaf
 	mutatedLeaf.Raw = append([]byte(nil), leaf.Raw...)
 	mutatedLeaf.Raw[len(mutatedLeaf.Raw)-1] ^= 0x01
-	if cache.get(makeCertVerifyCacheKey([]*x509.Certificate{&mutatedLeaf, inter, root}, "cache.example.com", "sni.example.com", true, false)) {
+	if cache.get(makeCertVerifyCacheKey([]*x509.Certificate{&mutatedLeaf, inter, root}, false)) {
 		t.Error("changing a leaf certificate byte must cause a cache miss")
 	}
 
@@ -122,32 +122,17 @@ func TestCertVerifyCache_KeyIsolation(t *testing.T) {
 	mutatedInter := *inter
 	mutatedInter.Raw = append([]byte(nil), inter.Raw...)
 	mutatedInter.Raw[len(mutatedInter.Raw)-1] ^= 0x01
-	if cache.get(makeCertVerifyCacheKey([]*x509.Certificate{leaf, &mutatedInter, root}, "cache.example.com", "sni.example.com", true, false)) {
+	if cache.get(makeCertVerifyCacheKey([]*x509.Certificate{leaf, &mutatedInter, root}, false)) {
 		t.Error("changing an intermediate certificate byte must cause a cache miss")
 	}
 
 	// Change chain order.
-	if cache.get(makeCertVerifyCacheKey([]*x509.Certificate{leaf, root, inter}, "cache.example.com", "sni.example.com", true, false)) {
+	if cache.get(makeCertVerifyCacheKey([]*x509.Certificate{leaf, root, inter}, false)) {
 		t.Error("changing certificate chain order must cause a cache miss")
 	}
 
-	// Change host.
-	if cache.get(makeCertVerifyCacheKey(baseChain, "other.example.com", "sni.example.com", true, false)) {
-		t.Error("changing host must cause a cache miss")
-	}
-
-	// Change targetSNI.
-	if cache.get(makeCertVerifyCacheKey(baseChain, "cache.example.com", "other-sni.example.com", true, false)) {
-		t.Error("changing targetSNI must cause a cache miss")
-	}
-
-	// Change policy.Strict.
-	if cache.get(makeCertVerifyCacheKey(baseChain, "cache.example.com", "sni.example.com", false, false)) {
-		t.Error("changing policy.Strict must cause a cache miss")
-	}
-
 	// Change ignoreExpiry.
-	if cache.get(makeCertVerifyCacheKey(baseChain, "cache.example.com", "sni.example.com", true, true)) {
+	if cache.get(makeCertVerifyCacheKey(baseChain, true)) {
 		t.Error("changing ignoreExpiry must cause a cache miss")
 	}
 }
@@ -163,7 +148,7 @@ func TestCertVerifyCache_ExpiryAndNotBefore(t *testing.T) {
 		leaf := &x509.Certificate{Raw: []byte("leaf-ttl"), NotBefore: baseNow.Add(-time.Hour), NotAfter: baseNow.Add(24 * time.Hour)}
 		inter := &x509.Certificate{Raw: []byte("inter-ttl"), NotBefore: baseNow.Add(-time.Hour), NotAfter: baseNow.Add(48 * time.Hour)}
 		chain := []*x509.Certificate{leaf, inter}
-		key := makeCertVerifyCacheKey(chain, "ttl.example.com", "", true, false)
+		key := makeCertVerifyCacheKey(chain, false)
 
 		cache.put(key, chain)
 		cur = baseNow.Add(10*time.Minute - time.Nanosecond)
@@ -188,7 +173,7 @@ func TestCertVerifyCache_ExpiryAndNotBefore(t *testing.T) {
 		leaf := &x509.Certificate{Raw: []byte("leaf-short"), NotBefore: baseNow.Add(-time.Hour), NotAfter: baseNow.Add(2 * time.Minute)}
 		inter := &x509.Certificate{Raw: []byte("inter-long"), NotBefore: baseNow.Add(-time.Hour), NotAfter: baseNow.Add(24 * time.Hour)}
 		chain := []*x509.Certificate{leaf, inter}
-		key := makeCertVerifyCacheKey(chain, "leaf.example.com", "", true, false)
+		key := makeCertVerifyCacheKey(chain, false)
 
 		cache.put(key, chain)
 		cur = baseNow.Add(2*time.Minute - time.Second)
@@ -213,7 +198,7 @@ func TestCertVerifyCache_ExpiryAndNotBefore(t *testing.T) {
 		leaf := &x509.Certificate{Raw: []byte("leaf-long"), NotBefore: baseNow.Add(-time.Hour), NotAfter: baseNow.Add(24 * time.Hour)}
 		inter := &x509.Certificate{Raw: []byte("inter-short"), NotBefore: baseNow.Add(-time.Hour), NotAfter: baseNow.Add(3 * time.Minute)}
 		chain := []*x509.Certificate{leaf, inter}
-		key := makeCertVerifyCacheKey(chain, "inter.example.com", "", true, false)
+		key := makeCertVerifyCacheKey(chain, false)
 
 		cache.put(key, chain)
 		cur = baseNow.Add(3*time.Minute - time.Second)
@@ -238,7 +223,7 @@ func TestCertVerifyCache_ExpiryAndNotBefore(t *testing.T) {
 		leaf := &x509.Certificate{Raw: []byte("leaf-nb"), NotBefore: baseNow.Add(1 * time.Minute), NotAfter: baseNow.Add(24 * time.Hour)}
 		chain := []*x509.Certificate{leaf}
 
-		keyStrictExpiry := makeCertVerifyCacheKey(chain, "nb.example.com", "", true, false)
+		keyStrictExpiry := makeCertVerifyCacheKey(chain, false)
 		cache.put(keyStrictExpiry, chain)
 		if cache.get(keyStrictExpiry) {
 			t.Fatal("expected miss when now is before leaf.NotBefore and ignoreExpiry is false")
@@ -247,7 +232,7 @@ func TestCertVerifyCache_ExpiryAndNotBefore(t *testing.T) {
 			t.Fatalf("expected not-yet-valid entry to be evicted, got len=%d", cache.len())
 		}
 
-		keyIgnoreExpiry := makeCertVerifyCacheKey(chain, "nb.example.com", "", true, true)
+		keyIgnoreExpiry := makeCertVerifyCacheKey(chain, true)
 		cache.put(keyIgnoreExpiry, chain)
 		if !cache.get(keyIgnoreExpiry) {
 			t.Fatal("expected hit when ignoreExpiry is true even if now is before leaf.NotBefore")
@@ -280,17 +265,133 @@ func TestVerifyConnCertCached_RegressionSkipsRepeatChainValidation(t *testing.T)
 		t.Fatalf("expected 1 cached entry, got %d", cache.len())
 	}
 
-	// Altered SNI match should also be cached separately and skip repeat validation.
+	// Altered SNI match on the same chain reuses the single cached chain entry.
 	for i := 0; i < 3; i++ {
 		if !verifyConnCertCached(conn, "other.example.net", "cache.example.com", policy, false, nil, cache, verifier) {
 			t.Fatalf("altered SNI call %d failed unexpectedly", i)
 		}
 	}
-	if got := chainCalls.Load(); got != 2 {
-		t.Fatalf("expected chain validation count to be 2 after altered SNI, got %d", got)
+	if got := chainCalls.Load(); got != 1 {
+		t.Fatalf("expected chain validation count to stay 1 after altered SNI on same chain, got %d", got)
 	}
-	if cache.len() != 2 {
-		t.Fatalf("expected 2 cached entries, got %d", cache.len())
+	if cache.len() != 1 {
+		t.Fatalf("expected 1 shared cached entry, got %d", cache.len())
+	}
+}
+
+func TestVerifyConnCertCached_AllowlistAndSharedChainReuse(t *testing.T) {
+	now := time.Now()
+	leaf, inter, root, pool := buildThreeCertChain(t, now.Add(-time.Hour), now.Add(24*time.Hour), now.Add(48*time.Hour), []string{"*.google.cn", "g.cn"})
+	conn := &mockConn{state: buildConnState(leaf, inter, root)}
+	cache := newCertVerifyCache(16, 10*time.Minute)
+
+	var chainCalls atomic.Int32
+	verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool, ignoreExpiry bool) error {
+		chainCalls.Add(1)
+		return verifyCertificateChain(l, st, pool, ignoreExpiry)
+	}
+
+	ytPolicy := rules.CertPolicy{Enabled: true, Allowed: []string{"*.google.cn", "g.cn"}}
+	const totalCalls = 100
+	for i := 0; i < totalCalls; i++ {
+		if !verifyConnCertCached(conn, "www.youtube.com", "g.cn", ytPolicy, false, nil, cache, verifier) {
+			t.Fatalf("allowlist call %d failed unexpectedly", i)
+		}
+	}
+	if got := chainCalls.Load(); got != 1 {
+		t.Fatalf("expected chainVerifier to run once across %d allowlisted calls, ran %d times", totalCalls, got)
+	}
+	if cache.len() != 1 {
+		t.Fatalf("expected 1 cached chain entry, got %d", cache.len())
+	}
+
+	// Multiple subdomains sharing the same fronted certificate chain reuse the
+	// single cached entry without triggering chainVerifier again.
+	imgPolicy := rules.CertPolicy{Enabled: true, Allowed: []string{"*.google.cn"}}
+	for _, host := range []string{"i.ytimg.com", "www.google.com"} {
+		if !verifyConnCertCached(conn, host, "g.cn", imgPolicy, false, nil, cache, verifier) {
+			t.Fatalf("shared-chain allowlist call for %s failed unexpectedly", host)
+		}
+	}
+	if got := chainCalls.Load(); got != 1 {
+		t.Fatalf("expected chainVerifier count to remain 1 across shared-chain hosts, got %d", got)
+	}
+	if cache.len() != 1 {
+		t.Fatalf("expected shared-chain hosts to share 1 cache entry, got %d", cache.len())
+	}
+}
+
+func TestVerifyConnCertCached_PolicyChangeImmediateEnforcement(t *testing.T) {
+	now := time.Now()
+	leaf, inter, root, pool := buildThreeCertChain(t, now.Add(-time.Hour), now.Add(24*time.Hour), now.Add(48*time.Hour), []string{"cache.example.com"})
+	conn := &mockConn{state: buildConnState(leaf, inter, root)}
+	cache := newCertVerifyCache(16, 10*time.Minute)
+
+	var chainCalls atomic.Int32
+	verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool, ignoreExpiry bool) error {
+		chainCalls.Add(1)
+		return verifyCertificateChain(l, st, pool, ignoreExpiry)
+	}
+
+	// 1. Warm cache via loose policy on subdomain, then switch to strict.
+	loosePolicy := rules.CertPolicy{Enabled: true, Strict: false}
+	if !verifyConnCertCached(conn, "sub.cache.example.com", "", loosePolicy, false, nil, cache, verifier) {
+		t.Fatal("loose policy should accept subdomain of cert eTLD+1")
+	}
+	if got := chainCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 chain verification, got %d", got)
+	}
+
+	strictPolicy := rules.CertPolicy{Enabled: true, Strict: true}
+	if verifyConnCertCached(conn, "sub.cache.example.com", "", strictPolicy, false, nil, cache, verifier) {
+		t.Fatal("strict policy must immediately reject non-matching subdomain even with cached chain")
+	}
+	if got := chainCalls.Load(); got != 1 {
+		t.Fatalf("expected cached chain hit without re-running chainVerifier, got %d", got)
+	}
+
+	// 2. Allowlist matching accepts, then tightening allowlist immediately rejects.
+	allowMatch := rules.CertPolicy{Enabled: true, Allowed: []string{"*.example.com"}}
+	if !verifyConnCertCached(conn, "other.example.net", "", allowMatch, false, nil, cache, verifier) {
+		t.Fatal("matching allowlist should pass using cached chain")
+	}
+	allowReject := rules.CertPolicy{Enabled: true, Allowed: []string{"*.other.org"}}
+	if verifyConnCertCached(conn, "other.example.net", "", allowReject, false, nil, cache, verifier) {
+		t.Fatal("tightened allowlist must immediately reject without cache flush")
+	}
+	if got := chainCalls.Load(); got != 1 {
+		t.Fatalf("expected chainVerifier count to remain 1 across policy changes, got %d", got)
+	}
+	if cache.len() != 1 {
+		t.Fatalf("expected 1 cached entry, got %d", cache.len())
+	}
+}
+
+func TestVerifyConnCertCached_PreChecksRejectEvenWhenCached(t *testing.T) {
+	now := time.Now()
+	cache := newCertVerifyCache(16, 10*time.Minute)
+	policy := rules.CertPolicy{Enabled: true, Strict: true}
+
+	// 1. Expired leaf must fail when ignoreExpiry=false even if present in cache.
+	expiredLeaf, expiredCA, _, err := generateChain(now.Add(-time.Hour), true, "expired.example.com")
+	if err != nil {
+		t.Fatalf("generateChain expired: %v", err)
+	}
+	expiredChain := []*x509.Certificate{expiredLeaf, expiredCA}
+	cache.put(makeCertVerifyCacheKey(expiredChain, false), expiredChain)
+	if verifyConnCertCached(&mockConn{state: buildConnState(expiredLeaf, expiredCA)}, "expired.example.com", "", policy, false, nil, cache, nil) {
+		t.Fatal("expired leaf must be rejected when ignoreExpiry=false")
+	}
+
+	// 2. Leaf without serverAuth EKU must fail even if chain digest was inserted into cache.
+	noEKULeaf, noEKUCA, _, err := generateChain(now.Add(24*time.Hour), false, "noeku.example.com")
+	if err != nil {
+		t.Fatalf("generateChain noEKU: %v", err)
+	}
+	noEKUChain := []*x509.Certificate{noEKULeaf, noEKUCA}
+	cache.put(makeCertVerifyCacheKey(noEKUChain, false), noEKUChain)
+	if verifyConnCertCached(&mockConn{state: buildConnState(noEKULeaf, noEKUCA)}, "noeku.example.com", "", policy, false, nil, cache, nil) {
+		t.Fatal("leaf without serverAuth EKU must be rejected even if cached")
 	}
 }
 
@@ -317,16 +418,7 @@ func TestVerifyConnCertCached_BypassAndNoNegativeCaching(t *testing.T) {
 		t.Fatalf("disabled policy must not populate cache, got len=%d", cache.len())
 	}
 
-	// 2. len(policy.Allowed) > 0 bypasses cache.
-	allowedPolicy := rules.CertPolicy{Enabled: true, Allowed: []string{"*.example.com"}}
-	if !verifyConnCertCached(conn, "other.example.net", "", allowedPolicy, false, nil, cache, verifier) {
-		t.Fatal("allowed policy should pass")
-	}
-	if cache.len() != 0 {
-		t.Fatalf("allowed policy must not populate cache, got len=%d", cache.len())
-	}
-
-	// 3. Non-nil custom roots bypasses cache.
+	// 2. Non-nil custom roots bypasses cache.
 	chainCalls.Store(0)
 	strictPolicy := rules.CertPolicy{Enabled: true, Strict: true}
 	if !verifyConnCertCached(conn, "cache.example.com", "", strictPolicy, false, pool, cache, verifier) {
@@ -342,7 +434,7 @@ func TestVerifyConnCertCached_BypassAndNoNegativeCaching(t *testing.T) {
 		t.Fatalf("expected custom roots calls to bypass cache and run verifier twice, got %d", got)
 	}
 
-	// 4. Negative verification results are never cached.
+	// 3. Negative verification results (hostname mismatch or chain failure) are never cached.
 	chainCalls.Store(0)
 	if verifyConnCertCached(conn, "mismatch.example.net", "", strictPolicy, false, nil, cache, verifier) {
 		t.Fatal("mismatched hostname must fail")
@@ -356,6 +448,25 @@ func TestVerifyConnCertCached_BypassAndNoNegativeCaching(t *testing.T) {
 	if got := chainCalls.Load(); got != 2 {
 		t.Fatalf("expected failed verifications to run full validation each time, got %d", got)
 	}
+
+	// Failed chain validation must also remain uncached.
+	chainCalls.Store(0)
+	failingVerifier := func(_ *x509.Certificate, _ tls.ConnectionState, _ *x509.CertPool, _ bool) error {
+		chainCalls.Add(1)
+		return fmt.Errorf("untrusted root")
+	}
+	if verifyConnCertCached(conn, "cache.example.com", "", strictPolicy, false, nil, cache, failingVerifier) {
+		t.Fatal("failing chain verification must return false")
+	}
+	if verifyConnCertCached(conn, "cache.example.com", "", strictPolicy, false, nil, cache, failingVerifier) {
+		t.Fatal("second failing chain verification must return false")
+	}
+	if cache.len() != 0 {
+		t.Fatalf("failed chain verification must not populate cache, got len=%d", cache.len())
+	}
+	if got := chainCalls.Load(); got != 2 {
+		t.Fatalf("expected failing chain verifications to run each time, got %d", got)
+	}
 }
 
 func TestCertVerifyCache_BoundedLRUAndConcurrency(t *testing.T) {
@@ -368,9 +479,9 @@ func TestCertVerifyCache_BoundedLRUAndConcurrency(t *testing.T) {
 	c1 := []*x509.Certificate{{Raw: []byte("c1"), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}}
 	c2 := []*x509.Certificate{{Raw: []byte("c2"), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}}
 	c3 := []*x509.Certificate{{Raw: []byte("c3"), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}}
-	k1 := makeCertVerifyCacheKey(c1, "h1", "", true, false)
-	k2 := makeCertVerifyCacheKey(c2, "h2", "", true, false)
-	k3 := makeCertVerifyCacheKey(c3, "h3", "", true, false)
+	k1 := makeCertVerifyCacheKey(c1, false)
+	k2 := makeCertVerifyCacheKey(c2, false)
+	k3 := makeCertVerifyCacheKey(c3, false)
 
 	small.put(k1, c1)
 	small.put(k2, c2)
@@ -400,7 +511,7 @@ func TestCertVerifyCache_BoundedLRUAndConcurrency(t *testing.T) {
 					NotAfter:  now.Add(time.Hour),
 				}
 				chain := []*x509.Certificate{cert}
-				key := makeCertVerifyCacheKey(chain, fmt.Sprintf("host-%d.example.com", i%64), "", i%2 == 0, false)
+				key := makeCertVerifyCacheKey(chain, i%2 == 0)
 				cache.put(key, chain)
 				_ = cache.get(key)
 				if n := cache.len(); n > maxSize {
@@ -445,9 +556,26 @@ func TestProxyServer_CertVerifyCacheConfigAndReuse(t *testing.T) {
 	}
 
 	// Once cached on ProxyServer, verifyServerCert returns true via cache hit.
-	key := makeCertVerifyCacheKey(chain, "proxy-cache.example.com", "", true, false)
+	key := makeCertVerifyCacheKey(chain, false)
 	cache.put(key, chain)
 	if !ps.verifyServerCert(conn, "proxy-cache.example.com", "") {
 		t.Fatal("expected verifyServerCert to reuse ProxyServer's cert verify cache")
+	}
+
+	// SwapRules tightening allowlist takes effect immediately without flushing certCache.
+	rAllow := rules.NewRules()
+	rAllow.CertVerify["*youtube.com"] = []string{"proxy-cache.example.com"}
+	rAllow.Init()
+	ps.SwapRules(rAllow)
+	if !ps.verifyServerCert(conn, "www.youtube.com", "") {
+		t.Fatal("expected allowlisted host to pass via cached chain after SwapRules")
+	}
+
+	rTight := rules.NewRules()
+	rTight.CertVerify["*youtube.com"] = []string{"other.example.org"}
+	rTight.Init()
+	ps.SwapRules(rTight)
+	if ps.verifyServerCert(conn, "www.youtube.com", "") {
+		t.Fatal("expected tightened allowlist after SwapRules to reject immediately with zero stale accepts")
 	}
 }

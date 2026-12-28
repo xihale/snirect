@@ -145,7 +145,7 @@ func BenchmarkVerifyCert(b *testing.B) {
 		verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool, ignoreExpiry bool) error {
 			return verifyCertificateChain(l, st, pool, ignoreExpiry)
 		}
-		// sub.bench.example.com triggers looselyMatch on cold miss, then skips it on warm hits.
+		// sub.bench.example.com reuses cached chain trust while still checking looselyMatch in memory.
 		if !verifyConnCertCached(conn, "sub.bench.example.com", "", loosePolicy, false, nil, cache, verifier) {
 			b.Fatal("expected initial loose verifyConnCertCached to pass")
 		}
@@ -154,6 +154,40 @@ func BenchmarkVerifyCert(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			if !verifyConnCertCached(conn, "sub.bench.example.com", "", loosePolicy, false, nil, cache, verifier) {
 				b.Fatal("expected cached loose verifyConnCertCached to pass")
+			}
+		}
+	})
+
+	b.Run("AllowlistUncached", func(b *testing.B) {
+		conn := &mockConn{state: buildConnState(leaf, inter, root)}
+		allowPolicy := rules.CertPolicy{Enabled: true, Allowed: []string{"*.example.com"}}
+		verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool, ignoreExpiry bool) error {
+			return verifyCertificateChain(l, st, pool, ignoreExpiry)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !verifyConnCertCached(conn, "www.youtube.com", "", allowPolicy, false, nil, nil, verifier) {
+				b.Fatal("expected uncached allowlist verifyConnCertCached to pass")
+			}
+		}
+	})
+
+	b.Run("WarmCacheHitAllowlist", func(b *testing.B) {
+		conn := &mockConn{state: buildConnState(leaf, inter, root)}
+		allowPolicy := rules.CertPolicy{Enabled: true, Allowed: []string{"*.example.com"}}
+		cache := newCertVerifyCache(defaultCertVerifyCacheSize, defaultCertVerifyCacheTTL)
+		verifier := func(l *x509.Certificate, st tls.ConnectionState, _ *x509.CertPool, ignoreExpiry bool) error {
+			return verifyCertificateChain(l, st, pool, ignoreExpiry)
+		}
+		if !verifyConnCertCached(conn, "www.youtube.com", "", allowPolicy, false, nil, cache, verifier) {
+			b.Fatal("expected initial allowlist verifyConnCertCached to pass")
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if !verifyConnCertCached(conn, "www.youtube.com", "", allowPolicy, false, nil, cache, verifier) {
+				b.Fatal("expected cached allowlist verifyConnCertCached to pass")
 			}
 		}
 	})

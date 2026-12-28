@@ -111,18 +111,6 @@ func verifyConnCertCached(
 		return true
 	}
 
-	// Only cache positive standard verification results using the default root store.
-	// Bypass cache when policy.Enabled is false (above), when policy.Allowed is
-	// non-empty, or when a custom non-nil roots pool is supplied.
-	useCache := cache != nil && roots == nil && len(policy.Allowed) == 0
-	var cacheKey certVerifyCacheKey
-	if useCache {
-		cacheKey = makeCertVerifyCacheKey(state.PeerCertificates, host, targetSNI, policy.Strict, ignoreExpiry)
-		if cache.get(cacheKey) {
-			return true
-		}
-	}
-
 	// 2. Time validity check
 	if !ignoreExpiry {
 		now := time.Now()
@@ -142,15 +130,41 @@ func verifyConnCertCached(
 		return false
 	}
 
-	// 4. Certificate chain validation
-	if chainVerifier == nil {
-		chainVerifier = verifyCertificateChain
+	// 4. Certificate chain validation (cached by chain digest + ignoreExpiry
+	// when using the default root store; hostname and allowlist policies are
+	// always evaluated in memory below).
+	useCache := cache != nil && roots == nil
+	var (
+		cacheKey     certVerifyCacheKey
+		chainTrusted bool
+	)
+	if useCache {
+		cacheKey = makeCertVerifyCacheKey(state.PeerCertificates, ignoreExpiry)
+		chainTrusted = cache.get(cacheKey)
 	}
-	if err := chainVerifier(leaf, state, roots, ignoreExpiry); err != nil {
-		logger.Upstream().Warn("certificate chain validation failed", "host", host, "error", err)
+	if !chainTrusted {
+		if chainVerifier == nil {
+			chainVerifier = verifyCertificateChain
+		}
+		if err := chainVerifier(leaf, state, roots, ignoreExpiry); err != nil {
+			logger.Upstream().Warn("certificate chain validation failed", "host", host, "error", err)
+			return false
+		}
+	}
+
+	// 5-7. Hostname / allowlist validation (always evaluated in memory so rule
+	// reloads take effect immediately without flushing chain trust).
+	if !matchCertHostname(leaf, host, targetSNI, policy) {
 		return false
 	}
 
+	if useCache && !chainTrusted {
+		cache.put(cacheKey, state.PeerCertificates)
+	}
+	return true
+}
+
+func matchCertHostname(leaf *x509.Certificate, host, targetSNI string, policy rules.CertPolicy) bool {
 	// 5. Allowed list (highest priority hostname match)
 	// Check if any certificate DNS name matches an allowed pattern.
 	if len(policy.Allowed) > 0 {
@@ -176,9 +190,6 @@ func verifyConnCertCached(
 
 	// 6. Standard hostname verification (original host)
 	if MatchHostname(leaf, host, policy) {
-		if useCache {
-			cache.put(cacheKey, state.PeerCertificates)
-		}
 		return true
 	}
 
@@ -186,9 +197,6 @@ func verifyConnCertCached(
 	if targetSNI != "" && targetSNI != host {
 		if MatchHostname(leaf, targetSNI, policy) {
 			logger.Upstream().Debug("verified certificate against altered SNI", "host", host, "target_sni", targetSNI)
-			if useCache {
-				cache.put(cacheKey, state.PeerCertificates)
-			}
 			return true
 		}
 	}
