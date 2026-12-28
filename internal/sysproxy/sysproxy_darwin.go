@@ -3,12 +3,13 @@
 package sysproxy
 
 import (
-	"errors"
+	"context"
 	"fmt"
-	"github.com/xihale/snirect/internal/logger"
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/xihale/snirect/internal/logger"
 )
 
 func installCertPlatform(certPath string) (bool, error) {
@@ -82,69 +83,22 @@ func uninstallCertPlatform() error {
 	return nil
 }
 
-type macOSInterfaceOp struct {
-	listErrMsg       string
-	emptyErrMsg      string
-	failOnEmpty      bool
-	failErrPrefix    string
-	failFastPerIface bool
-	commandsFor      func(iface string) [][]string
-	onBeforeIface    func(iface string)
-	onAfterIface     func(iface string)
-	onCmdError       func(iface string, argv []string, err error, outStr string)
+func execMacOSOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).Output()
+}
+
+func execMacOSCombinedOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
 
 func runMacOSInterfaceOp(op macOSInterfaceOp) error {
-	interfaces, err := getNetworkInterfaces()
-	if err != nil {
-		logger.System().Warn(op.listErrMsg, "error", err)
-		return fmt.Errorf("failed to list network interfaces via networksetup: %w", err)
-	}
-
-	if len(interfaces) == 0 {
-		if op.failOnEmpty {
-			logger.System().Warn(op.emptyErrMsg)
-			return errors.New("no active network interfaces found")
-		}
-		return nil
-	}
-
-	var errs []error
-	succeeded := 0
-	attempted := 0
-	for _, iface := range interfaces {
-		cmds := op.commandsFor(iface)
-		if len(cmds) == 0 {
-			continue
-		}
-		attempted++
-		if op.onBeforeIface != nil {
-			op.onBeforeIface(iface)
-		}
-		ifaceErr := false
-		for _, argv := range cmds {
-			cmd := exec.Command(argv[0], argv[1:]...)
-			if output, err := cmd.CombinedOutput(); err != nil {
-				outStr := strings.TrimSpace(string(output))
-				if op.onCmdError != nil {
-					op.onCmdError(iface, argv, err, outStr)
-				}
-				errs = append(errs, formatMacOSInterfaceError(iface, err, outStr))
-				ifaceErr = true
-				if op.failFastPerIface {
-					break
-				}
-			}
-		}
-		if !ifaceErr {
-			if op.onAfterIface != nil {
-				op.onAfterIface(iface)
-			}
-			succeeded++
-		}
-	}
-
-	return aggregateMacOSInterfaceErrors(op.failErrPrefix, attempted, succeeded, errs)
+	return runMacOSInterfaceOpWithRunner(
+		context.Background(),
+		op,
+		defaultMacOSMaxConcurrency,
+		execMacOSOutput,
+		execMacOSCombinedOutput,
+	)
 }
 
 func setPACPlatform(pacURL string) error {
@@ -209,31 +163,12 @@ func setGlobalProxyPlatform(host string, port int) error {
 
 func clearGlobalProxyPlatform() error {
 	return runMacOSInterfaceOp(macOSInterfaceOp{
-		listErrMsg:    "failed to get network interfaces",
-		failOnEmpty:   false,
-		failErrPrefix: "failed to clear global proxy on network interfaces",
-		commandsFor: func(iface string) [][]string {
-			clearHTTP := false
-			if out, err := exec.Command("networksetup", "-getwebproxy", iface).Output(); err == nil {
-				clearHTTP = IsMacOSGlobalProxyEnabled(string(out))
-			}
-			clearHTTPS := false
-			if out, err := exec.Command("networksetup", "-getsecurewebproxy", iface).Output(); err == nil {
-				clearHTTPS = IsMacOSGlobalProxyEnabled(string(out))
-			}
-			return macOSGlobalClearCommands(iface, clearHTTP, clearHTTPS)
-		},
+		listErrMsg:            "failed to get network interfaces",
+		failOnEmpty:           false,
+		failErrPrefix:         "failed to clear global proxy on network interfaces",
+		commandsForWithRunner: macOSGlobalClearCommandsForService,
 		onCmdError: func(iface string, argv []string, err error, outStr string) {
 			logger.System().Warn("failed to clear global proxy for interface", "interface", iface, "args", argv[1:], "error", err, "output", outStr)
 		},
 	})
-}
-
-func getNetworkInterfaces() ([]string, error) {
-	cmd := exec.Command("networksetup", "-listallnetworkservices")
-	output, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-	return parseMacOSNetworkServices(string(output)), nil
 }
