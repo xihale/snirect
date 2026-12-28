@@ -116,6 +116,9 @@ jobs:
       - name: Test
         run: make test
 
+      - name: Test shell scripts
+        run: make test-scripts
+
   build:
     name: Build
     runs-on: ubuntu-latest
