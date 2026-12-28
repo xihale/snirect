@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/config"
@@ -102,8 +103,21 @@ var proxyOffCmd = &cobra.Command{
 	Aliases: []string{"unset", "clear"},
 	Short:   "Disable system proxy settings",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		errPAC := clearSystemPAC()
-		errGlobal := clearSystemGlobal()
+		var (
+			wg        sync.WaitGroup
+			errPAC    error
+			errGlobal error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errPAC = clearSystemPAC()
+		}()
+		go func() {
+			defer wg.Done()
+			errGlobal = clearSystemGlobal()
+		}()
+		wg.Wait()
 
 		if errPAC == nil && errGlobal == nil {
 			fmt.Fprintln(cmd.OutOrStdout(), "System proxy disabled")

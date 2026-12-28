@@ -153,7 +153,14 @@ var defaultEngine = &coreEngine{}
 
 func (e *coreEngine) setDataDir(dir string) {
 	dir = strings.TrimSpace(dir)
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
 	e.mu.Lock()
+	if e.dataDir == dir {
+		e.mu.Unlock()
+		return
+	}
 	e.dataDir = dir
 	e.mu.Unlock()
 	globalLogSink.setDataDir(dir)

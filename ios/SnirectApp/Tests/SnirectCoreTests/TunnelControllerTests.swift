@@ -52,6 +52,19 @@ private final class ReloadCounter: @unchecked Sendable {
     }
 }
 
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    var value: Bool {
+        lock.withLock { flag }
+    }
+
+    func setTrue() {
+        lock.withLock { flag = true }
+    }
+}
+
 final class TunnelControllerTests: XCTestCase {
     func testStartBlocksWhenCANotGenerated() async {
         let client = MockTunnelManagerClient(status: .disconnected)
@@ -95,6 +108,71 @@ final class TunnelControllerTests: XCTestCase {
 
         XCTAssertEqual(client.startCount, 0)
         XCTAssertEqual(reloads.count, 1)
+    }
+
+    func testStartOffloadsCATrustEvaluationOffCooperativeThreadPool() async throws {
+        let client = MockTunnelManagerClient(status: .disconnected)
+        let reloads = ReloadCounter()
+        let queueCheck = ReloadCounter()
+        let onDedicatedQueue = LockedFlag()
+
+        let controller = TunnelController(
+            client: client,
+            caTrustEvaluator: {
+                queueCheck.increment()
+                if DispatchQueue.getSpecific(key: TunnelController.caTrustQueueSpecificKey) == true {
+                    onDedicatedQueue.setTrue()
+                }
+                return .trusted
+            },
+            controlReloader: { reloads.increment() }
+        )
+
+        let state = try await controller.start()
+        XCTAssertEqual(state, .connecting)
+        XCTAssertEqual(queueCheck.count, 1)
+        XCTAssertTrue(onDedicatedQueue.value)
+        XCTAssertEqual(client.startCount, 1)
+        XCTAssertEqual(reloads.count, 1)
+
+        // Verify .caNotGenerated and .caUntrusted still propagate from the offloaded queue.
+        let notGeneratedOnQueue = LockedFlag()
+        let notGeneratedController = TunnelController(
+            client: MockTunnelManagerClient(status: .disconnected),
+            caTrustEvaluator: {
+                if DispatchQueue.getSpecific(key: TunnelController.caTrustQueueSpecificKey) == true {
+                    notGeneratedOnQueue.setTrue()
+                }
+                return .notGenerated
+            },
+            controlReloader: {}
+        )
+        do {
+            _ = try await notGeneratedController.start()
+            XCTFail("Expected caNotGenerated error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .caNotGenerated)
+        }
+        XCTAssertTrue(notGeneratedOnQueue.value)
+
+        let untrustedOnQueue = LockedFlag()
+        let untrustedController = TunnelController(
+            client: MockTunnelManagerClient(status: .disconnected),
+            caTrustEvaluator: {
+                if DispatchQueue.getSpecific(key: TunnelController.caTrustQueueSpecificKey) == true {
+                    untrustedOnQueue.setTrue()
+                }
+                return .untrusted
+            },
+            controlReloader: {}
+        )
+        do {
+            _ = try await untrustedController.start()
+            XCTFail("Expected caUntrusted error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .caUntrusted)
+        }
+        XCTAssertTrue(untrustedOnQueue.value)
     }
 
     func testStartFailsWhenVPNProfileNotConfigured() async {
@@ -521,6 +599,339 @@ final class TunnelControllerTests: XCTestCase {
         XCTAssertEqual(cellularOnly[0].interfaceTypeMatch, .cellular)
         XCTAssertTrue(cellularOnly[1] is NEOnDemandRuleDisconnect)
         XCTAssertEqual(cellularOnly[1].interfaceTypeMatch, .wiFi)
+    }
+
+    func testOnDemandRulesEqualityComparison() {
+        XCTAssertTrue(OnDemandRules.rulesEqual(nil, nil))
+        XCTAssertTrue(OnDemandRules.rulesEqual(nil, []))
+        XCTAssertTrue(OnDemandRules.rulesEqual([], nil))
+        XCTAssertTrue(OnDemandRules.rulesEqual([], []))
+
+        let connectAny = NEOnDemandRuleConnect()
+        connectAny.interfaceTypeMatch = .any
+        XCTAssertFalse(OnDemandRules.rulesEqual(nil, [connectAny]))
+        XCTAssertFalse(OnDemandRules.rulesEqual([], [connectAny]))
+
+        // Connect vs disconnect action mismatch
+        let disconnectAny = NEOnDemandRuleDisconnect()
+        disconnectAny.interfaceTypeMatch = .any
+        XCTAssertFalse(OnDemandRules.rulesEqual([connectAny], [disconnectAny]))
+
+        // Interface type mismatch
+        let connectWiFi = NEOnDemandRuleConnect()
+        connectWiFi.interfaceTypeMatch = .wiFi
+        let connectCellular = NEOnDemandRuleConnect()
+        connectCellular.interfaceTypeMatch = .cellular
+        XCTAssertFalse(OnDemandRules.rulesEqual([connectWiFi], [connectCellular]))
+
+        // SSID nil vs empty array treated as equal
+        let wifiNilSSID = NEOnDemandRuleConnect()
+        wifiNilSSID.interfaceTypeMatch = .wiFi
+        wifiNilSSID.ssidMatch = nil
+        let wifiEmptySSID = NEOnDemandRuleConnect()
+        wifiEmptySSID.interfaceTypeMatch = .wiFi
+        wifiEmptySSID.ssidMatch = []
+        XCTAssertTrue(OnDemandRules.rulesEqual([wifiNilSSID], [wifiEmptySSID]))
+
+        // SSID normalization (trimming & deduplication)
+        let wifiRawSSIDs = NEOnDemandRuleDisconnect()
+        wifiRawSSIDs.interfaceTypeMatch = .wiFi
+        wifiRawSSIDs.ssidMatch = ["  Home  ", "Home", "Office"]
+        let wifiNormalizedSSIDs = NEOnDemandRuleDisconnect()
+        wifiNormalizedSSIDs.interfaceTypeMatch = .wiFi
+        wifiNormalizedSSIDs.ssidMatch = ["Home", "Office"]
+        XCTAssertTrue(OnDemandRules.rulesEqual([wifiRawSSIDs], [wifiNormalizedSSIDs]))
+
+        // Different SSIDs or different order
+        let wifiDifferentOrder = NEOnDemandRuleDisconnect()
+        wifiDifferentOrder.interfaceTypeMatch = .wiFi
+        wifiDifferentOrder.ssidMatch = ["Office", "Home"]
+        XCTAssertFalse(OnDemandRules.rulesEqual([wifiNormalizedSSIDs], [wifiDifferentOrder]))
+
+        let wifiOtherSSID = NEOnDemandRuleDisconnect()
+        wifiOtherSSID.interfaceTypeMatch = .wiFi
+        wifiOtherSSID.ssidMatch = ["Cafe"]
+        XCTAssertFalse(OnDemandRules.rulesEqual([wifiNormalizedSSIDs], [wifiOtherSSID]))
+
+        // Multi-rule generated arrays
+        let settingsA = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home", "Office"]
+        )
+        let settingsB = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["  Home  ", "Office", "Home"]
+        )
+        let settingsC = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .onlySpecific,
+            onDemandSSIDs: ["Home", "Office"]
+        )
+        XCTAssertTrue(OnDemandRules.rulesEqual(
+            OnDemandRules.makeRules(for: settingsA),
+            OnDemandRules.makeRules(for: settingsB)
+        ))
+        XCTAssertFalse(OnDemandRules.rulesEqual(
+            OnDemandRules.makeRules(for: settingsA),
+            OnDemandRules.makeRules(for: settingsC)
+        ))
+    }
+
+    // MARK: - Preference Write Guards & Single-Load Deduplication
+
+    func testStartTunnelSkipsPreferenceWritesWhenAlreadyMatching() async throws {
+        // 1. On Demand disabled with nil rules already matches settings(onDemandEnabled: false)
+        let disabledSettings = SnirectSettings(onDemandEnabled: false)
+        let disabledAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            onDemandRules: nil,
+            connectionStatus: .disconnected
+        )
+        let disabledClient = NETunnelProviderManagerClient(managerLoader: { disabledAdapter })
+
+        let disabledState = try await disabledClient.startTunnel(settings: disabledSettings)
+        XCTAssertEqual(disabledState, .connecting)
+        XCTAssertEqual(disabledAdapter.events, [
+            .start(configJSON: disabledSettings.toConfigJSON()),
+        ])
+
+        // 2. On Demand enabled with matching rules skips save/load
+        let enabledSettings = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home Wi-Fi"]
+        )
+        let enabledAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: true,
+            onDemandRules: OnDemandRules.makeRules(for: enabledSettings),
+            connectionStatus: .disconnected
+        )
+        let enabledClient = NETunnelProviderManagerClient(managerLoader: { enabledAdapter })
+
+        let enabledState = try await enabledClient.startTunnel(settings: enabledSettings)
+        XCTAssertEqual(enabledState, .connecting)
+        XCTAssertEqual(enabledAdapter.events, [
+            .start(configJSON: enabledSettings.toConfigJSON()),
+        ])
+
+        // 3. Changing only isEnabled still saves and reloads
+        let disabledProfileAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: false,
+            isOnDemandEnabled: false,
+            onDemandRules: [],
+            connectionStatus: .disconnected
+        )
+        let disabledProfileClient = NETunnelProviderManagerClient(managerLoader: { disabledProfileAdapter })
+        _ = try await disabledProfileClient.startTunnel(settings: disabledSettings)
+        XCTAssertEqual(disabledProfileAdapter.events, [
+            .save(isEnabled: true, isOnDemandEnabled: false, ruleCount: 0),
+            .load,
+            .start(configJSON: disabledSettings.toConfigJSON()),
+        ])
+    }
+
+    func testTunnelControllerStartLoadsManagerOnceAcrossAllPaths() async throws {
+        // Disconnected + trusted CA + unchanged preferences -> 1 load, 0 saves/reloads, 1 start
+        let disconnectedCounter = ReloadCounter()
+        let settings = SnirectSettings(onDemandEnabled: false)
+        let disconnectedAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            onDemandRules: nil,
+            connectionStatus: .disconnected
+        )
+        let disconnectedController = TunnelController(
+            client: NETunnelProviderManagerClient(managerLoader: {
+                disconnectedCounter.increment()
+                return disconnectedAdapter
+            }),
+            caTrustEvaluator: { .trusted },
+            settingsLoader: { settings },
+            controlReloader: {}
+        )
+        let startedState = try await disconnectedController.start()
+        XCTAssertEqual(startedState, .connecting)
+        XCTAssertEqual(disconnectedCounter.count, 1)
+        XCTAssertEqual(disconnectedAdapter.events, [.start(configJSON: settings.toConfigJSON())])
+
+        // Connected + untrusted CA -> 1 load, returns .connected immediately
+        let connectedCounter = ReloadCounter()
+        let connectedAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .connected
+        )
+        let connectedController = TunnelController(
+            client: NETunnelProviderManagerClient(managerLoader: {
+                connectedCounter.increment()
+                return connectedAdapter
+            }),
+            caTrustEvaluator: { .untrusted },
+            controlReloader: {}
+        )
+        let activeState = try await connectedController.start()
+        XCTAssertEqual(activeState, .connected)
+        XCTAssertEqual(connectedCounter.count, 1)
+        XCTAssertTrue(connectedAdapter.events.isEmpty)
+
+        // Disconnected + untrusted CA -> 1 load, throws .caUntrusted
+        let untrustedCounter = ReloadCounter()
+        let untrustedAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .disconnected
+        )
+        let untrustedController = TunnelController(
+            client: NETunnelProviderManagerClient(managerLoader: {
+                untrustedCounter.increment()
+                return untrustedAdapter
+            }),
+            caTrustEvaluator: { .untrusted },
+            controlReloader: {}
+        )
+        do {
+            _ = try await untrustedController.start()
+            XCTFail("Expected caUntrusted error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .caUntrusted)
+        }
+        XCTAssertEqual(untrustedCounter.count, 1)
+        XCTAssertTrue(untrustedAdapter.events.isEmpty)
+
+        // Unconfigured + untrusted CA -> 1 load, throws .caUntrusted (error precedence preserved)
+        let unconfiguredUntrustedCounter = ReloadCounter()
+        let unconfiguredUntrustedController = TunnelController(
+            client: NETunnelProviderManagerClient(managerLoader: {
+                unconfiguredUntrustedCounter.increment()
+                return nil
+            }),
+            caTrustEvaluator: { .notGenerated },
+            controlReloader: {}
+        )
+        do {
+            _ = try await unconfiguredUntrustedController.start()
+            XCTFail("Expected caNotGenerated error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .caNotGenerated)
+        }
+        XCTAssertEqual(unconfiguredUntrustedCounter.count, 1)
+
+        // Unconfigured + trusted CA -> 1 load, throws .vpnNotConfigured
+        let unconfiguredTrustedCounter = ReloadCounter()
+        let unconfiguredTrustedController = TunnelController(
+            client: NETunnelProviderManagerClient(managerLoader: {
+                unconfiguredTrustedCounter.increment()
+                return nil
+            }),
+            caTrustEvaluator: { .trusted },
+            controlReloader: {}
+        )
+        do {
+            _ = try await unconfiguredTrustedController.start()
+            XCTFail("Expected vpnNotConfigured error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .vpnNotConfigured)
+        }
+        XCTAssertEqual(unconfiguredTrustedCounter.count, 1)
+    }
+
+    func testTunnelControllerToggleLoadsManagerOnceAcrossAllPaths() async throws {
+        // Disconnected + trusted CA -> 1 load, starts on same manager
+        let startCounter = ReloadCounter()
+        let startReloads = ReloadCounter()
+        let settings = SnirectSettings(onDemandEnabled: false)
+        let startAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            onDemandRules: nil,
+            connectionStatus: .disconnected
+        )
+        let startController = TunnelController(
+            client: NETunnelProviderManagerClient(managerLoader: {
+                startCounter.increment()
+                return startAdapter
+            }),
+            caTrustEvaluator: { .trusted },
+            settingsLoader: { settings },
+            controlReloader: { startReloads.increment() }
+        )
+        let afterStart = try await startController.toggle()
+        XCTAssertEqual(afterStart, .connecting)
+        XCTAssertEqual(startCounter.count, 1)
+        XCTAssertEqual(startReloads.count, 1)
+        XCTAssertEqual(startAdapter.events, [.start(configJSON: settings.toConfigJSON())])
+
+        // Connected + untrusted CA -> 1 load, stops on same manager without CA check
+        let stopCounter = ReloadCounter()
+        let stopReloads = ReloadCounter()
+        let stopAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .connected
+        )
+        let stopController = TunnelController(
+            client: NETunnelProviderManagerClient(managerLoader: {
+                stopCounter.increment()
+                return stopAdapter
+            }),
+            caTrustEvaluator: { .untrusted },
+            controlReloader: { stopReloads.increment() }
+        )
+        let afterStop = try await stopController.toggle()
+        XCTAssertEqual(afterStop, .disconnected)
+        XCTAssertEqual(stopCounter.count, 1)
+        XCTAssertEqual(stopReloads.count, 1)
+        XCTAssertEqual(stopAdapter.events, [.stop])
+
+        // Disconnected + untrusted CA -> 1 load, throws .caUntrusted
+        let untrustedCounter = ReloadCounter()
+        let untrustedAdapter = MockTunnelProviderManagerAdapter(
+            isEnabled: true,
+            isOnDemandEnabled: false,
+            connectionStatus: .disconnected
+        )
+        let untrustedController = TunnelController(
+            client: NETunnelProviderManagerClient(managerLoader: {
+                untrustedCounter.increment()
+                return untrustedAdapter
+            }),
+            caTrustEvaluator: { .untrusted },
+            controlReloader: {}
+        )
+        do {
+            _ = try await untrustedController.toggle()
+            XCTFail("Expected caUntrusted error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .caUntrusted)
+        }
+        XCTAssertEqual(untrustedCounter.count, 1)
+        XCTAssertTrue(untrustedAdapter.events.isEmpty)
+
+        // Unconfigured + trusted CA -> 1 load, throws .vpnNotConfigured
+        let unconfiguredCounter = ReloadCounter()
+        let unconfiguredController = TunnelController(
+            client: NETunnelProviderManagerClient(managerLoader: {
+                unconfiguredCounter.increment()
+                return nil
+            }),
+            caTrustEvaluator: { .trusted },
+            controlReloader: {}
+        )
+        do {
+            _ = try await unconfiguredController.toggle()
+            XCTFail("Expected vpnNotConfigured error")
+        } catch let error as TunnelControlError {
+            XCTAssertEqual(error, .vpnNotConfigured)
+        }
+        XCTAssertEqual(unconfiguredCounter.count, 1)
     }
 }
 

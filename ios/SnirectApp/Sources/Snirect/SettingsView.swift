@@ -218,7 +218,7 @@ struct SettingsView: View {
         } label: {
             valueRow(
                 L10n.string("settings.rules", locale: locale),
-                vpn.settings.rulesSummary(locale: locale)
+                vpn.rulesSummary(locale: locale)
             )
         }
 

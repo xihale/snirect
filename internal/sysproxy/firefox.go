@@ -1,6 +1,9 @@
 package sysproxy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -13,13 +16,21 @@ import (
 	"github.com/xihale/snirect/internal/logger"
 )
 
-const rootCACommonName = "Snirect Root CA"
+const (
+	rootCACommonName  = "Snirect Root CA"
+	maxNSSConcurrency = 4
+)
 
 var (
 	// ErrNoFirefoxProfiles is returned when no Firefox-family profile with cert9.db exists.
 	ErrNoFirefoxProfiles = errors.New("no Firefox profiles found")
 	// ErrChromeNSSNotFound is returned when no Linux Chrome/Chromium/Steam NSS store is detected.
 	ErrChromeNSSNotFound = errors.New("chrome NSS database not found")
+	// ErrCertutilNotFound is returned when Mozilla NSS certutil is unavailable.
+	ErrCertutilNotFound = errors.New("certutil not found. Install libnss3-tools (Debian/Ubuntu), nss (Fedora/Arch), or brew install nss (macOS)")
+
+	// nssWorkerSem bounds total concurrent certutil subprocesses across Chrome NSS and Firefox operations.
+	nssWorkerSem = make(chan struct{}, maxNSSConcurrency)
 )
 
 // Test seams for deterministic unit tests without touching host stores.
@@ -40,7 +51,40 @@ var (
 
 // CertutilNotFoundError returns an actionable error explaining how to install certutil.
 func CertutilNotFoundError() error {
-	return errors.New("certutil not found. Install libnss3-tools (Debian/Ubuntu), nss (Fedora/Arch), or brew install nss (macOS)")
+	return ErrCertutilNotFound
+}
+
+func runBoundedNSS(n int, fn func(idx int)) {
+	if n <= 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := range n {
+		go func(idx int) {
+			defer wg.Done()
+			nssWorkerSem <- struct{}{}
+			defer func() { <-nssWorkerSem }()
+			fn(idx)
+		}(i)
+	}
+	wg.Wait()
+}
+
+func nssDBHasExactCert(certutilPath, dir, expectedFingerprint string) bool {
+	out, err := cmdOutputFn(certutilPath, "-L", "-d", "sql:"+dir, "-n", rootCACommonName, "-a")
+	if err != nil {
+		return false
+	}
+	block, rest := pem.Decode(out)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return false
+	}
+	if extra, _ := pem.Decode(rest); extra != nil {
+		return false
+	}
+	hash := sha256.Sum256(block.Bytes)
+	return hex.EncodeToString(hash[:]) == expectedFingerprint
 }
 
 func isExecutableFile(path string) bool {
@@ -98,6 +142,17 @@ func HasNSSCertutil() bool {
 // instead of invoking certutil.exe.
 // Supports: Firefox, Zen Browser, Waterfox, LibreWolf, Floorp.
 func InstallFirefoxCert(certPath string) error {
+	return installFirefoxCert(certPath, true)
+}
+
+// EnsureFirefoxCert ensures the exact CA certificate in certPath is trusted by all
+// Firefox-based browser profiles, skipping certutil -D/-A writes for profiles that
+// already trust the matching certificate.
+func EnsureFirefoxCert(certPath string) error {
+	return installFirefoxCert(certPath, false)
+}
+
+func installFirefoxCert(certPath string, force bool) error {
 	profiles, err := findFirefoxProfiles()
 	if err != nil {
 		return err
@@ -116,21 +171,53 @@ func InstallFirefoxCert(certPath string) error {
 		return err
 	}
 
-	installed := 0
-	for _, profile := range profiles {
-		if err := installCertToFirefoxProfile(certutilPath, certPath, profile); err != nil {
-			logger.System().Warn("failed to install cert to Firefox profile", "profile", filepath.Base(profile), "error", err)
-		} else {
-			installed++
-			logger.System().Info("certificate installed to Firefox profile", "profile", filepath.Base(profile))
+	var expectedFP string
+	var hasExpectedFP bool
+	if !force {
+		if fp, fpErr := GetCertFingerprint(certPath); fpErr == nil {
+			expectedFP = fp
+			hasExpectedFP = true
 		}
 	}
 
-	if installed == 0 {
+	type profileResult struct {
+		ok        bool
+		installed bool
+	}
+	results := make([]profileResult, len(profiles))
+	runBoundedNSS(len(profiles), func(idx int) {
+		profile := profiles[idx]
+		if !force && hasExpectedFP && nssDBHasExactCert(certutilPath, profile, expectedFP) {
+			results[idx] = profileResult{ok: true}
+			logger.System().Debug("certificate already installed in Firefox profile", "profile", filepath.Base(profile))
+			return
+		}
+		if err := installCertToFirefoxProfile(certutilPath, certPath, profile); err != nil {
+			logger.System().Warn("failed to install cert to Firefox profile", "profile", filepath.Base(profile), "error", err)
+			return
+		}
+		results[idx] = profileResult{ok: true, installed: true}
+		logger.System().Info("certificate installed to Firefox profile", "profile", filepath.Base(profile))
+	})
+
+	succeeded := 0
+	installed := 0
+	for _, r := range results {
+		if r.ok {
+			succeeded++
+		}
+		if r.installed {
+			installed++
+		}
+	}
+
+	if succeeded == 0 {
 		return fmt.Errorf("failed to install certificate to any Firefox profile")
 	}
 
-	logger.System().Info("certificate installed to Firefox profiles", "count", installed)
+	if installed > 0 {
+		logger.System().Info("certificate installed to Firefox profiles", "count", installed)
+	}
 	return nil
 }
 
@@ -156,11 +243,19 @@ func UninstallFirefoxCert() error {
 		return err
 	}
 
-	removed := 0
-	for _, profile := range profiles {
+	removedFlags := make([]bool, len(profiles))
+	runBoundedNSS(len(profiles), func(idx int) {
+		profile := profiles[idx]
 		if err := runCmdFn(certutilPath, "-D", "-n", rootCACommonName, "-d", "sql:"+profile); err == nil {
-			removed++
+			removedFlags[idx] = true
 			logger.System().Info("certificate removed from Firefox profile", "profile", filepath.Base(profile))
+		}
+	})
+
+	removed := 0
+	for _, ok := range removedFlags {
+		if ok {
+			removed++
 		}
 	}
 
@@ -338,22 +433,12 @@ func countTrustedFirefoxProfiles() (trusted, total int, err error) {
 		return 0, len(profiles), err
 	}
 
-	const maxFirefoxProbeConcurrency = 4
 	results := make([]bool, len(profiles))
-	sem := make(chan struct{}, maxFirefoxProbeConcurrency)
-	var wg sync.WaitGroup
-	wg.Add(len(profiles))
-	for i, profile := range profiles {
-		go func(idx int, prof string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if err := runCmdFn(certutilPath, "-L", "-d", "sql:"+prof, "-n", rootCACommonName); err == nil {
-				results[idx] = true
-			}
-		}(i, profile)
-	}
-	wg.Wait()
+	runBoundedNSS(len(profiles), func(idx int) {
+		if err := runCmdFn(certutilPath, "-L", "-d", "sql:"+profiles[idx], "-n", rootCACommonName); err == nil {
+			results[idx] = true
+		}
+	})
 
 	for _, ok := range results {
 		if ok {
@@ -519,31 +604,44 @@ func inspectLinuxNSSStores() (trusted, total int, subStores []StoreTrust, err er
 		return 0, len(stores), subStores, err
 	}
 
-	for _, s := range stores {
+	subStores = make([]StoreTrust, len(stores))
+	var probeIdxs []int
+	for i, s := range stores {
 		if !s.HasDB {
-			subStores = append(subStores, StoreTrust{
+			subStores[i] = StoreTrust{
 				Name:    s.Name,
 				Present: true,
 				State:   TrustNotInstalled,
 				Detail:  "uninitialized",
 				FixHint: "snirect cert install",
-			})
+			}
 			continue
 		}
+		probeIdxs = append(probeIdxs, i)
+	}
+
+	runBoundedNSS(len(probeIdxs), func(j int) {
+		idx := probeIdxs[j]
+		s := stores[idx]
 		if runErr := runCmdFn(certutilPath, "-L", "-d", "sql:"+s.Dir, "-n", rootCACommonName); runErr == nil {
-			trusted++
-			subStores = append(subStores, StoreTrust{
+			subStores[idx] = StoreTrust{
 				Name:    s.Name,
 				Present: true,
 				State:   TrustInstalled,
-			})
+			}
 		} else {
-			subStores = append(subStores, StoreTrust{
+			subStores[idx] = StoreTrust{
 				Name:    s.Name,
 				Present: true,
 				State:   TrustNotInstalled,
 				FixHint: "snirect cert install",
-			})
+			}
+		}
+	})
+
+	for _, st := range subStores {
+		if st.State == TrustInstalled {
+			trusted++
 		}
 	}
 
@@ -553,6 +651,17 @@ func inspectLinuxNSSStores() (trusted, total int, subStores []StoreTrust, err er
 // InstallChromeCert installs the CA certificate to all discovered Linux Chrome/Chromium/Steam NSS databases,
 // auto-initializing missing cert9.db files in existing app directories.
 func InstallChromeCert(certPath string) error {
+	return installChromeCert(certPath, true)
+}
+
+// EnsureChromeCert ensures the exact CA certificate in certPath is trusted by all
+// discovered Linux Chrome/Chromium/Steam NSS databases, skipping certutil -D/-A writes
+// for initialized stores that already trust the matching certificate.
+func EnsureChromeCert(certPath string) error {
+	return installChromeCert(certPath, false)
+}
+
+func installChromeCert(certPath string, force bool) error {
 	if currentGOOS() != "linux" {
 		return ErrChromeNSSNotFound
 	}
@@ -570,21 +679,38 @@ func InstallChromeCert(certPath string) error {
 		return err
 	}
 
-	installed := 0
-	var lastErr error
-	for _, store := range stores {
+	var expectedFP string
+	var hasExpectedFP bool
+	if !force {
+		if fp, fpErr := GetCertFingerprint(certPath); fpErr == nil {
+			expectedFP = fp
+			hasExpectedFP = true
+		}
+	}
+
+	type storeResult struct {
+		ok  bool
+		err error
+	}
+	results := make([]storeResult, len(stores))
+	runBoundedNSS(len(stores), func(idx int) {
+		store := stores[idx]
 		if !store.HasDB {
 			if err := os.MkdirAll(store.Dir, 0o700); err != nil {
 				logger.System().Warn("failed to create NSS directory", "store", store.Name, "dir", store.Dir, "error", err)
-				lastErr = err
-				continue
+				results[idx] = storeResult{err: err}
+				return
 			}
 			if err := runCmdFn(certutilPath, "-N", "-d", "sql:"+store.Dir, "--empty-password"); err != nil {
 				logger.System().Warn("failed to initialize NSS database", "store", store.Name, "dir", store.Dir, "error", err)
-				lastErr = err
-				continue
+				results[idx] = storeResult{err: err}
+				return
 			}
 			logger.System().Info("initialized NSS database", "store", store.Name, "dir", store.Dir)
+		} else if !force && hasExpectedFP && nssDBHasExactCert(certutilPath, store.Dir, expectedFP) {
+			results[idx] = storeResult{ok: true}
+			logger.System().Debug("certificate already installed in NSS database", "store", store.Name, "dir", store.Dir)
+			return
 		}
 
 		// Remove old cert if exists
@@ -593,14 +719,24 @@ func InstallChromeCert(certPath string) error {
 		// Install new cert with trust flags: C,, = Trusted CA for SSL
 		if err := runCmdFn(certutilPath, "-A", "-n", rootCACommonName, "-t", "C,,", "-i", certPath, "-d", "sql:"+store.Dir); err != nil {
 			logger.System().Warn("failed to install cert to NSS database", "store", store.Name, "dir", store.Dir, "error", err)
-			lastErr = err
-			continue
+			results[idx] = storeResult{err: err}
+			return
 		}
-		installed++
+		results[idx] = storeResult{ok: true}
 		logger.System().Info("certificate installed to NSS database", "store", store.Name, "dir", store.Dir)
+	})
+
+	succeeded := 0
+	var lastErr error
+	for _, r := range results {
+		if r.ok {
+			succeeded++
+		} else if r.err != nil {
+			lastErr = r.err
+		}
 	}
 
-	if installed == 0 {
+	if succeeded == 0 {
 		if lastErr != nil {
 			return fmt.Errorf("failed to install cert to Chrome/Steam NSS database: %w", lastErr)
 		}
@@ -625,14 +761,18 @@ func UninstallChromeCert() {
 		return
 	}
 
+	var initStores []linuxNSSStore
 	for _, store := range stores {
-		if !store.HasDB {
-			continue
+		if store.HasDB {
+			initStores = append(initStores, store)
 		}
+	}
+	runBoundedNSS(len(initStores), func(idx int) {
+		store := initStores[idx]
 		if err := runCmdFn(certutilPath, "-D", "-n", rootCACommonName, "-d", "sql:"+store.Dir); err == nil {
 			logger.System().Info("certificate removed from NSS database", "store", store.Name, "dir", store.Dir)
 		}
-	}
+	})
 }
 
 // findFirefoxProfiles locates Firefox (and Firefox-based) profile directories.

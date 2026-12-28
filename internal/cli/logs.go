@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -408,24 +409,9 @@ func tailLogFileFiltered(ctx context.Context, path string, lines int, follow boo
 		}
 	} else {
 		if lines > 0 && size > 0 {
-			matched := make([]string, 0, lines)
-			br := bufio.NewReader(io.LimitReader(f, size))
-			for {
-				line, rerr := br.ReadString('\n')
-				if len(line) > 0 && filter.match(line) {
-					if len(matched) == lines {
-						copy(matched, matched[1:])
-						matched[lines-1] = line
-					} else {
-						matched = append(matched, line)
-					}
-				}
-				if rerr != nil {
-					if errors.Is(rerr, io.EOF) {
-						break
-					}
-					return rerr
-				}
+			matched, err := tailFilteredLinesBackward(f, size, lines, filter)
+			if err != nil {
+				return err
 			}
 			for _, line := range matched {
 				if _, werr := io.WriteString(out, line); werr != nil {
@@ -450,7 +436,21 @@ func tailLogFileFiltered(ctx context.Context, path string, lines int, follow boo
 	ticker := time.NewTicker(followPollInterval)
 	defer ticker.Stop()
 
-	var pending string
+	var (
+		readBuf []byte
+		pending []byte
+	)
+	if !filter.isEmpty() {
+		readBuf = make([]byte, logReadChunkSize)
+	}
+	resetPending := func() {
+		if cap(pending) > 2*logReadChunkSize {
+			pending = nil
+		} else {
+			pending = pending[:0]
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -464,14 +464,14 @@ func tailLogFileFiltered(ctx context.Context, path string, lines int, follow boo
 					_ = f.Close()
 					f = newFile
 					offset = 0
-					pending = ""
+					resetPending()
 				}
 			} else if openStatErr == nil && openInfo.Size() < offset {
 				if _, err := f.Seek(0, io.SeekStart); err != nil {
 					return err
 				}
 				offset = 0
-				pending = ""
+				resetPending()
 			}
 
 			if filter.isEmpty() {
@@ -483,29 +483,134 @@ func tailLogFileFiltered(ctx context.Context, path string, lines int, follow boo
 				continue
 			}
 
-			chunk, err := io.ReadAll(f)
-			offset += int64(len(chunk))
-			if len(chunk) > 0 {
-				pending += string(chunk)
-				for {
-					idx := strings.IndexByte(pending, '\n')
-					if idx < 0 {
-						break
+			for {
+				if ctx.Err() != nil {
+					return nil
+				}
+				n, rerr := f.Read(readBuf)
+				if n > 0 {
+					offset += int64(n)
+					pending = append(pending, readBuf[:n]...)
+					start := 0
+					for {
+						rel := bytes.IndexByte(pending[start:], '\n')
+						if rel < 0 {
+							break
+						}
+						end := start + rel + 1
+						line := string(pending[start:end])
+						if filter.match(line) {
+							if _, werr := io.WriteString(out, line); werr != nil {
+								return werr
+							}
+						}
+						start = end
 					}
-					line := pending[:idx+1]
-					pending = pending[idx+1:]
-					if filter.match(line) {
-						if _, werr := io.WriteString(out, line); werr != nil {
-							return werr
+					if start > 0 {
+						remaining := copy(pending, pending[start:])
+						if remaining == 0 && cap(pending) > 2*logReadChunkSize {
+							pending = nil
+						} else {
+							pending = pending[:remaining]
 						}
 					}
 				}
-			}
-			if err != nil {
-				return err
+				if rerr != nil {
+					if errors.Is(rerr, io.EOF) {
+						break
+					}
+					return rerr
+				}
+				if n == 0 {
+					break
+				}
 			}
 		}
 	}
+}
+
+const logReadChunkSize = 32 * 1024
+
+func tailFilteredLinesBackward(f *os.File, size int64, lines int, filter logFilter) ([]string, error) {
+	if lines <= 0 || size <= 0 {
+		return nil, nil
+	}
+
+	buf := make([]byte, logReadChunkSize)
+	initCap := min(lines, 1024)
+	matched := make([]string, 0, initCap)
+	var carry []byte
+
+	pos := size
+	for pos > 0 {
+		readSize := min(pos, int64(logReadChunkSize))
+		pos -= readSize
+		n, err := f.ReadAt(buf[:readSize], pos)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if n == 0 {
+			continue
+		}
+
+		data := buf[:n]
+		lineEnd := len(data)
+		scanEnd := len(data)
+		for {
+			nl := bytes.LastIndexByte(data[:scanEnd], '\n')
+			if nl < 0 {
+				break
+			}
+			if lineEnd > nl+1 || len(carry) > 0 {
+				var line string
+				if len(carry) == 0 {
+					line = string(data[nl+1 : lineEnd])
+				} else {
+					var sb strings.Builder
+					sb.Grow((lineEnd - (nl + 1)) + len(carry))
+					sb.Write(data[nl+1 : lineEnd])
+					sb.Write(carry)
+					line = sb.String()
+					carry = carry[:0]
+				}
+				if filter.match(line) {
+					matched = append(matched, line)
+					if len(matched) == lines {
+						return reverseLines(matched), nil
+					}
+				}
+			}
+			lineEnd = nl + 1
+			scanEnd = nl
+		}
+
+		if lineEnd > 0 {
+			if len(carry) == 0 {
+				carry = append(carry[:0], data[:lineEnd]...)
+			} else {
+				newCarry := make([]byte, lineEnd+len(carry))
+				copy(newCarry, data[:lineEnd])
+				copy(newCarry[lineEnd:], carry)
+				carry = newCarry
+			}
+		}
+	}
+
+	if len(carry) > 0 && len(matched) < lines {
+		line := string(carry)
+		if filter.match(line) {
+			matched = append(matched, line)
+		}
+	}
+
+	return reverseLines(matched), nil
+}
+
+func reverseLines(lines []string) []string {
+	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+		lines[i], lines[j] = lines[j], lines[i]
+	}
+	return lines
 }
 
 func findTailStartOffset(f *os.File, size int64, lines int) (int64, error) {
@@ -513,7 +618,7 @@ func findTailStartOffset(f *os.File, size int64, lines int) (int64, error) {
 		return size, nil
 	}
 
-	const chunkSize int64 = 32 * 1024
+	const chunkSize int64 = logReadChunkSize
 	buf := make([]byte, chunkSize)
 
 	end := size

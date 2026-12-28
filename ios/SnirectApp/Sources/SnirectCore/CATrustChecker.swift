@@ -42,10 +42,17 @@ public enum CATrustChecker {
     private static let pemBeginMarker = "-----BEGIN CERTIFICATE-----"
     private static let pemEndMarker = "-----END CERTIFICATE-----"
 
-    /// Reads the local Snirect Root CA PEM from the shared data directory and evaluates system trust.
+    /// Reads the local Snirect Root CA PEM directly from the shared data directory and evaluates system trust.
     public static func checkCurrentRootCA() -> CATrustStatus {
-        SnirectCoreBridge.configureSharedDataDir()
-        let pem = SnirectCoreBridge.getCACertPEM()
+        checkCurrentRootCA(in: SnirectCoreBridge.resolveSharedDataDir(createIfMissing: false))
+    }
+
+    /// Reads `ca.crt` directly from the specified directory and evaluates system trust without invoking Go.
+    public static func checkCurrentRootCA(in directory: URL) -> CATrustStatus {
+        let certURL = directory.appendingPathComponent(SnirectConstants.caCertFilename, isDirectory: false)
+        guard let pem = try? String(contentsOf: certURL, encoding: .utf8), !pem.isEmpty else {
+            return .notGenerated
+        }
         return evaluate(pem: pem)
     }
 

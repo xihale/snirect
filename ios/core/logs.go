@@ -59,6 +59,7 @@ type logSink struct {
 	count         int
 	nextSeq       uint64
 	generation    uint64
+	dataDir       string
 	mirrorEnabled bool
 	writerStarted bool
 
@@ -70,6 +71,7 @@ type logSink struct {
 	bufWriter  *bufio.Writer
 	fileSize   int64
 	flushDelay time.Duration
+	mkdirAll   func(string, os.FileMode) error // optional override for tests; defaults to os.MkdirAll
 }
 
 func newLogSink() *logSink {
@@ -135,15 +137,32 @@ func (s *logSink) writerLoop() {
 				s.mirrorToFileWriter(item.line)
 				armTimerIfDirty()
 			case logOpSetDir:
+				targetPath := ""
+				if item.dir != "" {
+					targetPath = filepath.Join(item.dir, "tunnel.log")
+				}
+				if s.logPath == targetPath {
+					s.mu.Lock()
+					s.dataDir = item.dir
+					s.mirrorEnabled = s.logPath != ""
+					s.mu.Unlock()
+					close(item.done)
+					continue
+				}
 				stopTimer()
 				s.closeFileWriter()
 				if item.dir == "" {
 					s.logPath = ""
 				} else {
-					_ = os.MkdirAll(item.dir, 0o700)
-					s.logPath = filepath.Join(item.dir, "tunnel.log")
+					mkdirAll := s.mkdirAll
+					if mkdirAll == nil {
+						mkdirAll = os.MkdirAll
+					}
+					_ = mkdirAll(item.dir, 0o700)
+					s.logPath = targetPath
 				}
 				s.mu.Lock()
+				s.dataDir = item.dir
 				s.mirrorEnabled = s.logPath != ""
 				s.mu.Unlock()
 				close(item.done)
@@ -195,8 +214,17 @@ func (s *logSink) closeFileWriter() {
 }
 
 func (s *logSink) setDataDir(dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
 	s.mu.Lock()
+	if s.dataDir == dir && (dir == "" || s.writerStarted) {
+		s.mu.Unlock()
+		return
+	}
 	if dir == "" && !s.writerStarted {
+		s.dataDir = ""
 		s.mirrorEnabled = false
 		s.mu.Unlock()
 		return

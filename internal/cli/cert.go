@@ -13,23 +13,68 @@ import (
 var certFirefox bool
 
 // Package-level seams for deterministic unit tests.
+// Nil browser NSS seams fall back to sysproxy defaults so production startup
+// avoids redundant store scans and certutil lookups.
 var (
 	setupCAFn            = service.SetupCA
 	loadAppConfigFn      = loadAppConfig
 	installSystemCertFn  = sysproxy.InstallCert
 	forceInstallCertFn   = sysproxy.ForceInstallCert
 	checkSystemCertFn    = sysproxy.CheckCertStatus
-	installChromeCertFn  = sysproxy.InstallChromeCert
-	installFirefoxCertFn = sysproxy.InstallFirefoxCert
-	hasChromeNSSDBFn     = sysproxy.HasChromeNSSDB
-	hasFirefoxProfilesFn = sysproxy.HasFirefoxProfiles
+	installChromeCertFn  func(string) error
+	installFirefoxCertFn func(string) error
+	ensureChromeCertFn   func(string) error
+	ensureFirefoxCertFn  func(string) error
+	hasChromeNSSDBFn     func() bool
+	hasFirefoxProfilesFn func() bool
 	inspectTrustFn       = sysproxy.InspectTrust
-	hasToolFn            = sysproxy.HasTool
-	hasNSSCertutilFn     = sysproxy.HasNSSCertutil
+	hasToolFn            func(string) bool
+	hasNSSCertutilFn     func() bool
 	winFirefoxForkWarnFn = sysproxy.WindowsFirefoxForkWarning
 	serviceInstallFn     = service.Install
 	cliGOOS              = func() string { return runtime.GOOS }
 )
+
+func callHasChromeNSSDB() bool {
+	if hasChromeNSSDBFn != nil {
+		return hasChromeNSSDBFn()
+	}
+	return sysproxy.HasChromeNSSDB()
+}
+
+func callHasFirefoxProfiles() bool {
+	if hasFirefoxProfilesFn != nil {
+		return hasFirefoxProfilesFn()
+	}
+	return sysproxy.HasFirefoxProfiles()
+}
+
+func callInstallChromeCert(certPath string) error {
+	if installChromeCertFn != nil {
+		return installChromeCertFn(certPath)
+	}
+	return sysproxy.InstallChromeCert(certPath)
+}
+
+func callInstallFirefoxCert(certPath string) error {
+	if installFirefoxCertFn != nil {
+		return installFirefoxCertFn(certPath)
+	}
+	return sysproxy.InstallFirefoxCert(certPath)
+}
+
+func callHasCertutilOverride() (checked bool, available bool) {
+	if hasToolFn == nil && hasNSSCertutilFn == nil {
+		return false, false
+	}
+	if hasToolFn != nil && hasToolFn("certutil") {
+		return true, true
+	}
+	if hasNSSCertutilFn != nil && hasNSSCertutilFn() {
+		return true, true
+	}
+	return true, false
+}
 
 func certInstallPrivilegeHint(goos string) string {
 	switch goos {
@@ -88,9 +133,9 @@ Platform details:
 		}
 
 		if cliGOOS() == "linux" {
-			if !hasChromeNSSDBFn() {
+			if !callHasChromeNSSDB() {
 				fmt.Fprintln(out, "Chrome NSS: skipped (database not found)")
-			} else if err := installChromeCertFn(p); err != nil {
+			} else if err := callInstallChromeCert(p); err != nil {
 				if errors.Is(err, sysproxy.ErrChromeNSSNotFound) {
 					fmt.Fprintln(out, "Chrome NSS: skipped (database not found)")
 				} else {
@@ -101,12 +146,12 @@ Platform details:
 			}
 		}
 
-		if !hasFirefoxProfilesFn() {
+		if !callHasFirefoxProfiles() {
 			if certFirefox {
 				return fmt.Errorf("firefox cert install failed: %w", sysproxy.ErrNoFirefoxProfiles)
 			}
 			fmt.Fprintln(out, "Firefox:    skipped (no profiles found)")
-		} else if err := installFirefoxCertFn(p); err != nil {
+		} else if err := callInstallFirefoxCert(p); err != nil {
 			fmt.Fprintf(out, "Firefox:    failed (%v)\n", err)
 			if certFirefox {
 				return fmt.Errorf("firefox cert install failed: %w", err)

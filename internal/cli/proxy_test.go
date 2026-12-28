@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/config"
@@ -117,6 +119,130 @@ func TestProxyOffCmd_PropagatesErrorAndPrintsOnlyOnSuccess(t *testing.T) {
 			t.Fatalf("stdout = %q, want %q", out.String(), "System proxy disabled\n")
 		}
 	})
+}
+
+func TestProxyOffCmd_ConcurrentOverlapAndErrorHandling(t *testing.T) {
+	origClearPAC := clearSystemPAC
+	origClearGlobal := clearSystemGlobal
+	t.Cleanup(func() {
+		clearSystemPAC = origClearPAC
+		clearSystemGlobal = origClearGlobal
+	})
+
+	t.Run("runs clearSystemPAC and clearSystemGlobal concurrently", func(t *testing.T) {
+		var arrived atomic.Int64
+		bothStarted := make(chan struct{})
+
+		clearSystemPAC = func() error {
+			if arrived.Add(1) == 2 {
+				close(bothStarted)
+			}
+			select {
+			case <-bothStarted:
+				return nil
+			case <-time.After(2 * time.Second):
+				return errors.New("clearSystemPAC did not overlap with clearSystemGlobal")
+			}
+		}
+		clearSystemGlobal = func() error {
+			if arrived.Add(1) == 2 {
+				close(bothStarted)
+			}
+			select {
+			case <-bothStarted:
+				return nil
+			case <-time.After(2 * time.Second):
+				return errors.New("clearSystemGlobal did not overlap with clearSystemPAC")
+			}
+		}
+
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetOut(&out)
+
+		if err := proxyOffCmd.RunE(cmd, nil); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if out.String() != "System proxy disabled\n" {
+			t.Fatalf("stdout = %q, want %q", out.String(), "System proxy disabled\n")
+		}
+	})
+
+	pacErr := errors.New("pac clear failed")
+	globalErr := errors.New("global clear failed")
+
+	tests := []struct {
+		name        string
+		errPAC      error
+		errGlobal   error
+		wantErr     bool
+		wantIs      []error
+		forbidErrIs error
+	}{
+		{
+			name:      "PAC nil and global ErrUnsupportedDesktop succeeds",
+			errPAC:    nil,
+			errGlobal: sysproxy.ErrUnsupportedDesktop,
+			wantErr:   false,
+		},
+		{
+			name:      "PAC ErrUnsupportedDesktop and global nil succeeds",
+			errPAC:    sysproxy.ErrUnsupportedDesktop,
+			errGlobal: nil,
+			wantErr:   false,
+		},
+		{
+			name:      "both fail joins both errors",
+			errPAC:    pacErr,
+			errGlobal: globalErr,
+			wantErr:   true,
+			wantIs:    []error{pacErr, globalErr},
+		},
+		{
+			name:        "PAC fails and global ErrUnsupportedDesktop omits ErrUnsupportedDesktop",
+			errPAC:      pacErr,
+			errGlobal:   sysproxy.ErrUnsupportedDesktop,
+			wantErr:     true,
+			wantIs:      []error{pacErr},
+			forbidErrIs: sysproxy.ErrUnsupportedDesktop,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clearSystemPAC = func() error { return tc.errPAC }
+			clearSystemGlobal = func() error { return tc.errGlobal }
+
+			var out bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&out)
+
+			err := proxyOffCmd.RunE(cmd, nil)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				for _, target := range tc.wantIs {
+					if !errors.Is(err, target) {
+						t.Fatalf("error %v does not wrap %v", err, target)
+					}
+				}
+				if tc.forbidErrIs != nil && errors.Is(err, tc.forbidErrIs) {
+					t.Fatalf("error %v should not wrap %v", err, tc.forbidErrIs)
+				}
+				if out.Len() != 0 {
+					t.Fatalf("expected empty stdout on error, got %q", out.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if out.String() != "System proxy disabled\n" {
+				t.Fatalf("stdout = %q, want %q", out.String(), "System proxy disabled\n")
+			}
+		})
+	}
 }
 
 func TestProxyEnv_EnableSystemProxyAndCleanup(t *testing.T) {
