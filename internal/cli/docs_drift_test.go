@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 
@@ -19,10 +20,11 @@ import (
 )
 
 var (
-	htmlTagPattern    = regexp.MustCompile(`<[^>]+>`)
-	termCardPattern   = regexp.MustCompile(`(?s)<p class="term-bar">([^<]+)</p>\s*<pre>(.*?)</pre>`)
-	fencedCodePattern = regexp.MustCompile("(?s)```.*?```")
-	backtickPattern   = regexp.MustCompile("`([^`\n]+)`")
+	htmlTagPattern     = regexp.MustCompile(`<[^>]+>`)
+	termCardPattern    = regexp.MustCompile(`(?s)<p class="term-bar">([^<]+)</p>\s*<pre>(.*?)</pre>`)
+	fencedCodePattern  = regexp.MustCompile("(?s)```.*?```")
+	backtickPattern    = regexp.MustCompile("`([^`\n]+)`")
+	readmeDocLinkRegex = regexp.MustCompile(`\]\((docs/[^)#\s]+\.md)(?:#[^)\s]*)?\)`)
 )
 
 func repoRootFromCaller(t *testing.T) string {
@@ -125,123 +127,142 @@ func extractTerminalCards(htmlDoc string) map[string]string {
 }
 
 func TestSiteTerminalCardsMatchCLIOutput(t *testing.T) {
-	indexHTML := readRepoFile(t, "site/index.html")
-	cards := extractTerminalCards(indexHTML)
-
 	builtinRules, err := rules.LoadRules()
 	if err != nil {
 		t.Fatalf("rules.LoadRules() error = %v", err)
 	}
 
-	t.Run("snirect rules match zh.wikipedia.org", func(t *testing.T) {
-		card, ok := cards["snirect rules match zh.wikipedia.org"]
-		if !ok {
-			t.Fatal("site/index.html missing terminal card for 'snirect rules match zh.wikipedia.org'")
-		}
-		cfg := config.PreparsedDefaultConfig
-		var buf bytes.Buffer
-		if err := runRulesMatch(context.Background(), &buf, "zh.wikipedia.org", &cfg, builtinRules, false); err != nil {
-			t.Fatalf("runRulesMatch error = %v", err)
-		}
-		want := strings.TrimSpace(stripANSI(buf.String()))
-		got := strings.TrimSpace(card)
-		if got != want {
-			t.Errorf("site/index.html 'snirect rules match zh.wikipedia.org' card drifted:\ngot:\n%s\n\nwant:\n%s", got, want)
-		}
-	})
+	sitePages := []string{
+		"site/index.html",
+		"site/en/index.html",
+	}
 
-	t.Run("snirect rules list", func(t *testing.T) {
-		card, ok := cards["snirect rules list"]
-		if !ok {
-			t.Fatal("site/index.html missing terminal card for 'snirect rules list'")
-		}
-		var buf bytes.Buffer
-		printRulesTo(&buf, builtinRules)
-		actualOutput := stripANSI(buf.String())
+	for _, page := range sitePages {
+		t.Run(page, func(t *testing.T) {
+			indexHTML := readRepoFile(t, page)
+			cards := extractTerminalCards(indexHTML)
 
-		actualLines := make(map[string]bool)
-		var firstActualLine string
-		for _, line := range strings.Split(actualOutput, "\n") {
-			if firstActualLine == "" && strings.TrimSpace(line) != "" {
-				firstActualLine = line
-			}
-			actualLines[line] = true
-		}
+			t.Run("snirect rules match zh.wikipedia.org", func(t *testing.T) {
+				card, ok := cards["snirect rules match zh.wikipedia.org"]
+				if !ok {
+					t.Fatalf("%s missing terminal card for 'snirect rules match zh.wikipedia.org'", page)
+				}
+				cfg := config.PreparsedDefaultConfig
+				var buf bytes.Buffer
+				if err := runRulesMatch(context.Background(), &buf, "zh.wikipedia.org", &cfg, builtinRules, false); err != nil {
+					t.Fatalf("runRulesMatch error = %v", err)
+				}
+				want := strings.TrimSpace(stripANSI(buf.String()))
+				got := strings.TrimSpace(card)
+				if got != want {
+					t.Errorf("%s 'snirect rules match zh.wikipedia.org' card drifted:\ngot:\n%s\n\nwant:\n%s", page, got, want)
+				}
+			})
 
-		cardLines := strings.Split(strings.TrimSpace(card), "\n")
-		if len(cardLines) == 0 {
-			t.Fatal("site/index.html 'snirect rules list' card is empty")
-		}
-		if cardLines[0] != firstActualLine {
-			t.Errorf("site/index.html 'snirect rules list' header = %q, want %q", cardLines[0], firstActualLine)
-		}
-		for _, line := range cardLines {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || trimmed == "..." {
-				continue
-			}
-			if !actualLines[line] {
-				t.Errorf("site/index.html 'snirect rules list' line %q not found verbatim in printRulesTo output", line)
-			}
-		}
-	})
+			t.Run("snirect rules list", func(t *testing.T) {
+				card, ok := cards["snirect rules list"]
+				if !ok {
+					t.Fatalf("%s missing terminal card for 'snirect rules list'", page)
+				}
+				var buf bytes.Buffer
+				printRulesTo(&buf, builtinRules)
+				actualOutput := stripANSI(buf.String())
 
-	t.Run("snirect status", func(t *testing.T) {
-		card, ok := cards["snirect status"]
-		if !ok {
-			t.Fatal("site/index.html missing terminal card for 'snirect status'")
-		}
-		if strings.Contains(card, "Trust:") {
-			t.Errorf("site/index.html 'snirect status' card still contains stale single-line 'Trust:' row")
-		}
-		if !strings.Contains(card, "System:") {
-			t.Errorf("site/index.html 'snirect status' card must include per-store trust rows (e.g. 'System:')")
-		}
+				actualLines := make(map[string]bool)
+				var firstActualLine string
+				for _, line := range strings.Split(actualOutput, "\n") {
+					if firstActualLine == "" && strings.TrimSpace(line) != "" {
+						firstActualLine = line
+					}
+					actualLines[line] = true
+				}
 
-		var buf bytes.Buffer
-		renderStatusTo(&buf, statusView{
-			appDir:       "/home/user/.config/snirect",
-			configPort:   7654,
-			portOccupied: true,
-			portOwner:    "snirect",
-			trustReport: sysproxy.TrustReport{
-				CertPath:   "/home/user/.config/snirect/certs/root.crt",
-				CertExists: true,
-				System:     sysproxy.StoreTrust{Name: "System", Present: true, State: sysproxy.TrustInstalled},
-				Chrome:     sysproxy.StoreTrust{Name: "Chrome NSS", Present: true, State: sysproxy.TrustInstalled},
-				Firefox:    sysproxy.StoreTrust{Name: "Firefox", Present: true, State: sysproxy.TrustInstalled},
-			},
-			systemProxy: true,
+				cardLines := strings.Split(strings.TrimSpace(card), "\n")
+				if len(cardLines) == 0 {
+					t.Fatalf("%s 'snirect rules list' card is empty", page)
+				}
+				if cardLines[0] != firstActualLine {
+					t.Errorf("%s 'snirect rules list' header = %q, want %q", page, cardLines[0], firstActualLine)
+				}
+				for _, line := range cardLines {
+					trimmed := strings.TrimSpace(line)
+					if trimmed == "" || trimmed == "..." {
+						continue
+					}
+					if !actualLines[line] {
+						t.Errorf("%s 'snirect rules list' line %q not found verbatim in printRulesTo output", page, line)
+					}
+				}
+			})
+
+			t.Run("snirect status", func(t *testing.T) {
+				card, ok := cards["snirect status"]
+				if !ok {
+					t.Fatalf("%s missing terminal card for 'snirect status'", page)
+				}
+				if strings.Contains(card, "Trust:") {
+					t.Errorf("%s 'snirect status' card still contains stale single-line 'Trust:' row", page)
+				}
+				if !strings.Contains(card, "System:") {
+					t.Errorf("%s 'snirect status' card must include per-store trust rows (e.g. 'System:')", page)
+				}
+
+				var buf bytes.Buffer
+				renderStatusTo(&buf, statusView{
+					appDir:       "/home/user/.config/snirect",
+					configPort:   7654,
+					portOccupied: true,
+					portOwner:    "snirect",
+					trustReport: sysproxy.TrustReport{
+						CertPath:   "/home/user/.config/snirect/certs/root.crt",
+						CertExists: true,
+						System:     sysproxy.StoreTrust{Name: "System", Present: true, State: sysproxy.TrustInstalled},
+						Chrome:     sysproxy.StoreTrust{Name: "Chrome NSS", Present: true, State: sysproxy.TrustInstalled},
+						Firefox:    sysproxy.StoreTrust{Name: "Firefox", Present: true, State: sysproxy.TrustInstalled},
+					},
+					systemProxy: true,
+				})
+				actualOutput := stripANSI(buf.String())
+				actualLines := make(map[string]bool)
+				for _, line := range strings.Split(actualOutput, "\n") {
+					actualLines[line] = true
+				}
+
+				for _, line := range strings.Split(strings.TrimSpace(card), "\n") {
+					trimmed := strings.TrimSpace(line)
+					if trimmed == "" || trimmed == "..." {
+						continue
+					}
+					if !actualLines[line] {
+						t.Errorf("%s 'snirect status' line %q not found verbatim in renderStatusTo output", page, line)
+					}
+				}
+			})
 		})
-		actualOutput := stripANSI(buf.String())
-		actualLines := make(map[string]bool)
-		for _, line := range strings.Split(actualOutput, "\n") {
-			actualLines[line] = true
-		}
-
-		for _, line := range strings.Split(strings.TrimSpace(card), "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || trimmed == "..." {
-				continue
-			}
-			if !actualLines[line] {
-				t.Errorf("site/index.html 'snirect status' line %q not found verbatim in renderStatusTo output", line)
-			}
-		}
-	})
+	}
 }
 
 func TestRuleSyncPrivacyWordingConsistent(t *testing.T) {
 	files := []string{
 		"README.md",
+		"README.en.md",
 		"docs/rules.md",
 		"site/index.html",
+		"site/en/index.html",
 		"site/DESIGN.md",
+	}
+	stalePhrases := []string{
+		"运行时不联网拉取",
+		"No runtime rule fetches",
+		"no runtime network fetches",
 	}
 	for _, relPath := range files {
 		content := readRepoFile(t, relPath)
-		if strings.Contains(content, "运行时不联网拉取") {
-			t.Errorf("%s still contains stale rule-sync claim '运行时不联网拉取'", relPath)
+		lower := strings.ToLower(content)
+		for _, phrase := range stalePhrases {
+			if strings.Contains(lower, strings.ToLower(phrase)) {
+				t.Errorf("%s still contains stale rule-sync claim %q", relPath, phrase)
+			}
 		}
 		if !strings.Contains(content, "snirect rules update") {
 			t.Errorf("%s should mention explicit 'snirect rules update'", relPath)
@@ -249,5 +270,47 @@ func TestRuleSyncPrivacyWordingConsistent(t *testing.T) {
 		if !strings.Contains(content, "auto_update") {
 			t.Errorf("%s should mention opt-in 'auto_update'", relPath)
 		}
+	}
+}
+
+func extractReadmeDocLinks(content string) map[string]bool {
+	links := make(map[string]bool)
+	for _, m := range readmeDocLinkRegex.FindAllStringSubmatch(content, -1) {
+		links[m[1]] = true
+	}
+	return links
+}
+
+func TestReadmeDocLinksParity(t *testing.T) {
+	zhLinks := extractReadmeDocLinks(readRepoFile(t, "README.md"))
+	enLinks := extractReadmeDocLinks(readRepoFile(t, "README.en.md"))
+
+	if len(zhLinks) == 0 {
+		t.Fatal("README.md has no docs/*.md links")
+	}
+	if len(enLinks) == 0 {
+		t.Fatal("README.en.md has no docs/*.md links")
+	}
+
+	var missingInEN []string
+	for link := range zhLinks {
+		if !enLinks[link] {
+			missingInEN = append(missingInEN, link)
+		}
+	}
+	sort.Strings(missingInEN)
+	for _, link := range missingInEN {
+		t.Errorf("README.en.md is missing docs link %q present in README.md", link)
+	}
+
+	var missingInZH []string
+	for link := range enLinks {
+		if !zhLinks[link] {
+			missingInZH = append(missingInZH, link)
+		}
+	}
+	sort.Strings(missingInZH)
+	for _, link := range missingInZH {
+		t.Errorf("README.md is missing docs link %q present in README.en.md", link)
 	}
 }
