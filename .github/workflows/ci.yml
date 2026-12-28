@@ -164,7 +164,7 @@ jobs:
           fi
           CHANGED="$(git diff --name-only "$BASE_SHA" HEAD)"
           ANDROID=false
-          if grep -qE '^(android/|go\.mod$|go\.sum$|\.github/workflows/ci\.yml$|\.github/actions/setup-android/)' <<< "$CHANGED"; then
+          if grep -qE '^(android/|go\.mod$|go\.sum$|\.github/workflows/ci\.yml$|\.github/actions/setup-android-sdk/|scripts/git_version\.sh$)' <<< "$CHANGED"; then
             ANDROID=true
           fi
           echo "android=${ANDROID}" >> "$GITHUB_OUTPUT"
