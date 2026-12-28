@@ -6,6 +6,7 @@
     <string name="vpn_status_stopping">停止中...</string>
     <string name="vpn_status_running">正在运行</string>
     <string name="vpn_error_title">VPN 连接失败</string>
+    <string name="proxy_error_title">代理服务启动失败</string>
     <string name="action_retry">重试</string>
     <string name="action_view_logs">查看日志</string>
     <string name="action_dismiss_error">关闭错误提示</string>
@@ -65,6 +66,8 @@
     <string name="setting_check_hostname_desc">验证 SSL 证书合法性</string>
     <string name="setting_check_hostname_warning">当前已关闭 (存在高危安全风险)</string>
     <string name="setting_ipv6_control">IPv6 控制</string>
+    <string name="setting_ipv6_support">IPv6 支持</string>
+    <string name="setting_ipv6_support_desc">启用 IPv6 上游连接</string>
     <string name="ipv6_only_v4">仅 IPv4</string>
     <string name="ipv6_exclude_v6">排除 IPv6</string>
     <string name="ipv6_full_v6">完整 IPv6</string>
@@ -73,8 +76,10 @@
     <string name="lang_zh">简体中文</string>
     <string name="setting_active_startup">启动应用时激活</string>
     <string name="setting_active_startup_desc">打开应用时自动启动 VPN</string>
+    <string name="setting_active_startup_desc_proxy">打开应用时自动启动代理</string>
     <string name="setting_active_boot">开机自启</string>
     <string name="setting_active_boot_desc">设备启动时自动激活 VPN</string>
+    <string name="setting_active_boot_desc_proxy">设备启动时自动启动代理</string>
     <string name="setting_skip_cert_check">跳过证书检查</string>
     <string name="setting_skip_cert_check_desc">启动时不检查是否已安装 CA 证书</string>
     <string name="setting_skip_cert_check_warning">容易受到中间人 (MITM) 攻击</string>
@@ -229,7 +234,10 @@
 
     <!-- 待生效重启提示横幅 -->
     <string name="vpn_pending_restart_banner">VPN 设置已更改，重新连接后生效。</string>
+    <string name="proxy_pending_restart_banner">代理设置已更改，重启后生效。</string>
+    <string name="mode_switch_pending_restart_banner">运行模式已更改，重启后生效。</string>
     <string name="action_reconnect">重新连接</string>
+    <string name="action_restart">重启</string>
 
     <!-- 输入校验与过滤提示 -->
     <string name="mtu_helper_text">有效范围：1280–9000 字节</string>
@@ -341,8 +349,6 @@
     <string name="action_reset">恢复默认</string>
     <string name="reset_defaults_success">已恢复默认设置</string>
 
-    <!-- 规则管理页面 -->
-    <string name="rules_settings_subtitle">上游规则同步、域名排除与自定义规则叠加</string>
     <!-- 代理模式 -->
     <string name="setting_run_mode">运行模式</string>
     <string name="option_mode_vpn">VPN</string>

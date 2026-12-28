@@ -330,24 +330,49 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                             modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
                         )
                     }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
                 }
 
-                SettingsOptionRow(
-                    icon = Icons.Outlined.Route,
-                    title = stringResource(R.string.setting_ipv6_control),
-                    options = listOf(
-                        ConfigRepository.IPV6_MODE_ONLY_V4 to stringResource(R.string.ipv6_only_v4),
-                        ConfigRepository.IPV6_MODE_EXCLUDE_V6 to stringResource(R.string.ipv6_exclude_v6),
-                        ConfigRepository.IPV6_MODE_FULL_V6 to stringResource(R.string.ipv6_full_v6)
-                    ),
-                    selectedKey = ipv6Mode,
-                    onSelect = { selected ->
-                        ipv6Mode = selected
-                        scope.launch { repository.setIpv6Mode(selected) }
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
+
+                if (isProxyMode) {
+                    val ipv6Enabled = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6
+                    val toggleProxyIpv6: (Boolean) -> Unit = { enabled ->
+                        val targetMode = if (enabled) {
+                            ConfigRepository.IPV6_MODE_FULL_V6
+                        } else {
+                            ConfigRepository.IPV6_MODE_EXCLUDE_V6
+                        }
+                        ipv6Mode = targetMode
+                        scope.launch { repository.setIpv6Mode(targetMode) }
                     }
-                )
+                    SettingsTile(
+                        icon = Icons.Outlined.Route,
+                        title = stringResource(R.string.setting_ipv6_support),
+                        subtitle = stringResource(R.string.setting_ipv6_support_desc),
+                        onClick = { toggleProxyIpv6(!ipv6Enabled) },
+                        trailing = {
+                            Switch(
+                                checked = ipv6Enabled,
+                                onCheckedChange = toggleProxyIpv6
+                            )
+                        }
+                    )
+                } else {
+                    SettingsOptionRow(
+                        icon = Icons.Outlined.Route,
+                        title = stringResource(R.string.setting_ipv6_control),
+                        options = listOf(
+                            ConfigRepository.IPV6_MODE_ONLY_V4 to stringResource(R.string.ipv6_only_v4),
+                            ConfigRepository.IPV6_MODE_EXCLUDE_V6 to stringResource(R.string.ipv6_exclude_v6),
+                            ConfigRepository.IPV6_MODE_FULL_V6 to stringResource(R.string.ipv6_full_v6)
+                        ),
+                        selectedKey = ipv6Mode,
+                        onSelect = { selected ->
+                            ipv6Mode = selected
+                            scope.launch { repository.setIpv6Mode(selected) }
+                        }
+                    )
+                }
 
                 if (!isProxyMode) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
@@ -398,7 +423,13 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                 SettingsTile(
                     icon = Icons.Outlined.PowerSettingsNew,
                     title = stringResource(R.string.setting_active_startup),
-                    subtitle = stringResource(R.string.setting_active_startup_desc),
+                    subtitle = stringResource(
+                        if (isProxyMode) {
+                            R.string.setting_active_startup_desc_proxy
+                        } else {
+                            R.string.setting_active_startup_desc
+                        }
+                    ),
                     onClick = { toggleActivateOnStartup(!activateOnStartup) },
                     trailing = {
                         Switch(
@@ -417,7 +448,13 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                 SettingsTile(
                     icon = Icons.Outlined.Bolt,
                     title = stringResource(R.string.setting_active_boot),
-                    subtitle = stringResource(R.string.setting_active_boot_desc),
+                    subtitle = stringResource(
+                        if (isProxyMode) {
+                            R.string.setting_active_boot_desc_proxy
+                        } else {
+                            R.string.setting_active_boot_desc
+                        }
+                    ),
                     onClick = { toggleActivateOnBoot(!activateOnBoot) },
                     trailing = {
                         Switch(
@@ -460,16 +497,6 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
 
             // 5. TROUBLESHOOTING GROUP
             SettingsGroup(title = stringResource(R.string.group_troubleshooting)) {
-                SettingsTile(
-                    icon = Icons.AutoMirrored.Outlined.Rule,
-                    title = stringResource(R.string.rules_title),
-                    subtitle = stringResource(R.string.rules_settings_subtitle),
-                    showChevron = true,
-                    onClick = { navController.navigate("rules") }
-                )
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
-
                 SettingsTile(
                     icon = Icons.Outlined.NetworkCheck,
                     title = stringResource(R.string.diagnostics_title),

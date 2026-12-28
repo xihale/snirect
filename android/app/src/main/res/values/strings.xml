@@ -6,6 +6,7 @@
     <string name="vpn_status_stopping">Stopping...</string>
     <string name="vpn_status_running">Running</string>
     <string name="vpn_error_title">VPN connection failed</string>
+    <string name="proxy_error_title">Proxy server failed</string>
     <string name="action_retry">Retry</string>
     <string name="action_view_logs">View Logs</string>
     <string name="action_dismiss_error">Dismiss error</string>
@@ -65,6 +66,8 @@
     <string name="setting_check_hostname_desc">Verify SSL certificates</string>
     <string name="setting_check_hostname_warning">Currently disabled (High risk)</string>
     <string name="setting_ipv6_control">IPv6 Control</string>
+    <string name="setting_ipv6_support">IPv6 Support</string>
+    <string name="setting_ipv6_support_desc">Enable IPv6 upstream connections</string>
     <string name="ipv6_only_v4">Only IPv4</string>
     <string name="ipv6_exclude_v6">Exclude IPv6</string>
     <string name="ipv6_full_v6">Full IPv6</string>
@@ -73,8 +76,10 @@
     <string name="lang_zh">简体中文</string>
     <string name="setting_active_startup">Connect on App Launch</string>
     <string name="setting_active_startup_desc">Automatically connect VPN when opening the app</string>
+    <string name="setting_active_startup_desc_proxy">Automatically start proxy when opening the app</string>
     <string name="setting_active_boot">Start on Device Boot</string>
     <string name="setting_active_boot_desc">Automatically start VPN when device boots</string>
+    <string name="setting_active_boot_desc_proxy">Automatically start proxy when device boots</string>
     <string name="setting_skip_cert_check">Skip Certificate Check</string>
     <string name="setting_skip_cert_check_desc">Do not check if CA cert is installed before starting</string>
     <string name="setting_skip_cert_check_warning">Vulnerable to MITM attacks</string>
@@ -227,9 +232,12 @@
     <string name="label_bytes">Bytes</string>
     <string name="label_system_short">SYS</string>
 
-    <!-- Pending VPN Restart Banner -->
+    <!-- Pending Restart Banner -->
     <string name="vpn_pending_restart_banner">VPN settings changed. Reconnect to apply.</string>
+    <string name="proxy_pending_restart_banner">Proxy settings changed. Restart to apply.</string>
+    <string name="mode_switch_pending_restart_banner">Run mode changed. Restart to apply.</string>
     <string name="action_reconnect">Reconnect</string>
+    <string name="action_restart">Restart</string>
 
     <!-- Validation & Filter Warnings -->
     <string name="mtu_helper_text">Valid range: 1280–9000 bytes</string>
@@ -341,8 +349,6 @@
     <string name="action_reset">Reset</string>
     <string name="reset_defaults_success">Settings restored to defaults</string>
 
-    <!-- Rules Screen -->
-    <string name="rules_settings_subtitle">Upstream sync, domain exclusions, and custom overlays</string>
     <!-- Proxy Mode -->
     <string name="setting_run_mode">Run Mode</string>
     <string name="option_mode_vpn">VPN</string>

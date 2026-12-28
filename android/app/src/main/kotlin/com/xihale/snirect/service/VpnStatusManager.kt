@@ -25,7 +25,7 @@ sealed interface VpnUiState {
     data object Starting : VpnUiState
     data object Running : VpnUiState
     data object Stopping : VpnUiState
-    data class Failed(val reason: String) : VpnUiState
+    data class Failed(val reason: String, val mode: String? = null) : VpnUiState
 }
 
 /**
@@ -158,11 +158,12 @@ object VpnStatusManager {
         }
     }
 
-    fun onFailed(reason: String) {
+    fun onFailed(reason: String, mode: String? = null) {
+        val failedMode = mode ?: _activeMode.value
         clearPendingChanges()
         _sessionStartElapsedMs.value = null
         _activeMode.value = null
-        _uiState.value = VpnUiState.Failed(reason)
+        _uiState.value = VpnUiState.Failed(reason, mode = failedMode)
     }
 
     /** Clears a displayed [VpnUiState.Failed] banner back to [VpnUiState.Disconnected]. */
