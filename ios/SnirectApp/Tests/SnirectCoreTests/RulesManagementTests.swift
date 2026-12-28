@@ -223,4 +223,225 @@ final class RulesManagementTests: XCTestCase {
         XCTAssertThrowsError(try CustomRulesCodec.parseAndValidate(data: Data("   ".utf8)))
         XCTAssertThrowsError(try CustomRulesCodec.parseAndValidate(data: Data(#"{"hosts":{"https://bad":"1.2.3.4"}}"#.utf8)))
     }
+
+    func testApplyImportReplaceAllClearsExcludeDomainsWhenImportHasNone() throws {
+        let existingJSON = try CustomRulesCodec.encodeForSettings(
+            alterHostname: ["old.example.com": "old-sni.example.com"],
+            hosts: ["old.example.com": "10.0.0.1"]
+        )
+        let existingExcludes = ["keep-me.example.com", "another.example.com"]
+        let importedOverlay = CustomRulesOverlay(
+            alterHostname: ["new.example.com": ""],
+            hosts: ["new.example.com": "10.0.0.2"],
+            exclude: []
+        )
+
+        let applied = try CustomRulesCodec.applyImport(
+            existingCustomRulesJSON: existingJSON,
+            existingExcludeDomains: existingExcludes,
+            imported: importedOverlay,
+            mode: .replaceAll
+        )
+
+        XCTAssertEqual(applied.overlay.alterHostname, ["new.example.com": ""])
+        XCTAssertEqual(applied.overlay.hosts, ["new.example.com": "10.0.0.2"])
+        XCTAssertTrue(applied.excludeDomains.isEmpty)
+        XCTAssertEqual(
+            CustomRulesCodec.decodeStoredOverlay(applied.customRulesJSON),
+            CustomRulesOverlay(
+                alterHostname: ["new.example.com": ""],
+                hosts: ["new.example.com": "10.0.0.2"],
+                exclude: []
+            )
+        )
+    }
+
+    func testApplyImportMergePreservesAndDeduplicatesExistingRules() throws {
+        let existingJSON = try CustomRulesCodec.encodeForSettings(
+            alterHostname: [
+                "keep.example.com": "keep-sni.example.com",
+                "override.example.com": "old-sni.example.com",
+            ],
+            hosts: [
+                "keep.example.com": "10.0.0.1",
+                "override.example.com": "10.0.0.2",
+            ]
+        )
+        let existingExcludes = ["existing.example.com"]
+
+        // Merging an import with zero excluded domains keeps existing excluded domains.
+        let noExcludeImport = CustomRulesOverlay(
+            alterHostname: [
+                "override.example.com": "new-sni.example.com",
+                "added.example.com": "",
+            ],
+            hosts: [
+                "override.example.com": "10.0.0.99",
+                "added.example.com": "10.0.0.3",
+            ],
+            exclude: []
+        )
+        let mergedWithoutExclude = try CustomRulesCodec.applyImport(
+            existingCustomRulesJSON: existingJSON,
+            existingExcludeDomains: existingExcludes,
+            imported: noExcludeImport,
+            mode: .merge
+        )
+        XCTAssertEqual(
+            mergedWithoutExclude.overlay.alterHostname,
+            [
+                "keep.example.com": "keep-sni.example.com",
+                "override.example.com": "new-sni.example.com",
+                "added.example.com": "",
+            ]
+        )
+        XCTAssertEqual(
+            mergedWithoutExclude.overlay.hosts,
+            [
+                "keep.example.com": "10.0.0.1",
+                "override.example.com": "10.0.0.99",
+                "added.example.com": "10.0.0.3",
+            ]
+        )
+        XCTAssertEqual(mergedWithoutExclude.excludeDomains, ["existing.example.com"])
+
+        // Merging an import with overlapping and new excluded domains appends deduplicated entries.
+        let withExcludeImport = CustomRulesOverlay(
+            alterHostname: [:],
+            hosts: [:],
+            exclude: ["EXISTING.example.com", "new-skip.example.com", "new-skip.example.com"]
+        )
+        let mergedWithExclude = try CustomRulesCodec.applyImport(
+            existingCustomRulesJSON: mergedWithoutExclude.customRulesJSON,
+            existingExcludeDomains: mergedWithoutExclude.excludeDomains,
+            imported: withExcludeImport,
+            mode: .merge
+        )
+        XCTAssertEqual(mergedWithExclude.excludeDomains, ["existing.example.com", "new-skip.example.com"])
+    }
+
+    func testValidationAndParsingErrorsAreLocalizedWithoutRawKeys() {
+        let enLocale = Locale(identifier: "en")
+        let zhLocale = Locale(identifier: "zh-Hans")
+        let forbiddenKeys = ["alter_hostname", "hosts", "exclude", "Cealing-Host"]
+
+        func assertLocalizedInvalidEntry(
+            _ block: (Locale) throws -> Void,
+            expectedENSubstring: String,
+            expectedZHSubstring: String,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) {
+            var enMessage = ""
+            var zhMessage = ""
+
+            XCTAssertThrowsError(try block(enLocale), file: file, line: line) { error in
+                guard case let CustomRulesError.invalidEntry(detail) = error else {
+                    return XCTFail("Expected CustomRulesError.invalidEntry, got \(error)", file: file, line: line)
+                }
+                enMessage = detail
+            }
+            XCTAssertThrowsError(try block(zhLocale), file: file, line: line) { error in
+                guard case let CustomRulesError.invalidEntry(detail) = error else {
+                    return XCTFail("Expected CustomRulesError.invalidEntry, got \(error)", file: file, line: line)
+                }
+                zhMessage = detail
+            }
+
+            XCTAssertTrue(enMessage.contains(expectedENSubstring), "EN message '\(enMessage)' missing '\(expectedENSubstring)'", file: file, line: line)
+            XCTAssertTrue(zhMessage.contains(expectedZHSubstring), "ZH message '\(zhMessage)' missing '\(expectedZHSubstring)'", file: file, line: line)
+            XCTAssertNotEqual(enMessage, zhMessage, "Expected distinct EN and ZH messages", file: file, line: line)
+
+            for forbidden in forbiddenKeys {
+                XCTAssertFalse(enMessage.contains(forbidden), "EN message '\(enMessage)' leaked raw key '\(forbidden)'", file: file, line: line)
+                XCTAssertFalse(zhMessage.contains(forbidden), "ZH message '\(zhMessage)' leaked raw key '\(forbidden)'", file: file, line: line)
+            }
+        }
+
+        // validateOverlay paths
+        assertLocalizedInvalidEntry(
+            { try CustomRulesCodec.validateOverlay(CustomRulesOverlay(alterHostname: ["https://bad": ""]), locale: $0) },
+            expectedENSubstring: "SNI override",
+            expectedZHSubstring: "SNI 覆写"
+        )
+        assertLocalizedInvalidEntry(
+            { try CustomRulesCodec.validateOverlay(CustomRulesOverlay(alterHostname: ["ok.example.com": "*.bad"]), locale: $0) },
+            expectedENSubstring: "SNI override",
+            expectedZHSubstring: "SNI 覆写"
+        )
+        assertLocalizedInvalidEntry(
+            { try CustomRulesCodec.validateOverlay(CustomRulesOverlay(hosts: ["https://bad": "1.2.3.4"]), locale: $0) },
+            expectedENSubstring: "Host mapping",
+            expectedZHSubstring: "主机映射"
+        )
+        assertLocalizedInvalidEntry(
+            { try CustomRulesCodec.validateOverlay(CustomRulesOverlay(hosts: ["ok.example.com": "1.2.3.4:443"]), locale: $0) },
+            expectedENSubstring: "Host mapping",
+            expectedZHSubstring: "主机映射"
+        )
+        assertLocalizedInvalidEntry(
+            { try CustomRulesCodec.validateOverlay(CustomRulesOverlay(exclude: ["https://bad"]), locale: $0) },
+            expectedENSubstring: "Excluded domain",
+            expectedZHSubstring: "排除域名"
+        )
+
+        // parseOverlayJSON paths
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"{"alter_hostname":{"https://bad":""}}"#.utf8), locale: $0) },
+            expectedENSubstring: "SNI override",
+            expectedZHSubstring: "SNI 覆写"
+        )
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"{"alter_hostname":{"ok.example.com":"*.bad"}}"#.utf8), locale: $0) },
+            expectedENSubstring: "SNI override",
+            expectedZHSubstring: "SNI 覆写"
+        )
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"{"hosts":{"https://bad":"1.2.3.4"}}"#.utf8), locale: $0) },
+            expectedENSubstring: "Host mapping",
+            expectedZHSubstring: "主机映射"
+        )
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"{"hosts":{"ok.example.com":"1.2.3.4:443"}}"#.utf8), locale: $0) },
+            expectedENSubstring: "Host mapping",
+            expectedZHSubstring: "主机映射"
+        )
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"{"exclude":["https://bad"]}"#.utf8), locale: $0) },
+            expectedENSubstring: "Excluded domain",
+            expectedZHSubstring: "排除域名"
+        )
+
+        // parseCealingHostJSON paths
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"[[["example.com"], ""]]"#.utf8), locale: $0) },
+            expectedENSubstring: "Rule entry #1",
+            expectedZHSubstring: "第 1 条规则"
+        )
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"[["example.com", "", "1.2.3.4"]]"#.utf8), locale: $0) },
+            expectedENSubstring: "Rule entry #1",
+            expectedZHSubstring: "第 1 条规则"
+        )
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"[[["example.com"], 123, "1.2.3.4"]]"#.utf8), locale: $0) },
+            expectedENSubstring: "Rule entry #1",
+            expectedZHSubstring: "第 1 条规则"
+        )
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"[[["example.com"], "*.bad", "1.2.3.4"]]"#.utf8), locale: $0) },
+            expectedENSubstring: "Rule entry #1",
+            expectedZHSubstring: "第 1 条规则"
+        )
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"[[["example.com"], "", 123]]"#.utf8), locale: $0) },
+            expectedENSubstring: "Rule entry #1",
+            expectedZHSubstring: "第 1 条规则"
+        )
+        assertLocalizedInvalidEntry(
+            { _ = try CustomRulesCodec.parseAndValidate(data: Data(#"[[["example.com"], "", "1.2.3.4:443"]]"#.utf8), locale: $0) },
+            expectedENSubstring: "Rule entry #1",
+            expectedZHSubstring: "第 1 条规则"
+        )
+    }
 }

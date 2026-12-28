@@ -34,8 +34,10 @@ CROSS_TARGETS := \
 	windows/amd64 \
 	windows/arm64
 
-.PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test test-android test-ios test-ios-go lint vet-cross lint-workflows lint-scripts check-merge-conflict lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
+CLI_STATIC_CHECK_BINS ?= $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64
+
+.PHONY: all build snirect cross crossAll upx checksum release-cli check-cli-static \
+        test test-scripts test-android test-ios test-ios-go lint vet-cross lint-workflows lint-scripts check-merge-conflict check-docs lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -49,12 +51,15 @@ help:
 	@echo "  make upx             - 使用 UPX 压缩 $(BUILD_DIR)/ 下的二进制"
 	@echo "  make checksum        - 生成 $(BUILD_DIR)/checksums.txt SHA256 校验和"
 	@echo "  make release-cli     - 完整发布流程: 清理 -> 交叉编译 -> 生成校验和 (UPX=1 才压缩)"
+	@echo "  make check-cli-static - 使用 readelf 检查 Linux CLI 二进制是否为静态链接 (无 DYNAMIC/INTERP)"
 	@echo "  make test            - 运行全部 Go 单元测试"
 	@echo "  make lint            - 运行 golangci-lint 代码检查"
 	@echo "  make vet-cross            - 运行跨平台 go vet (android/arm64, windows/amd64, darwin/arm64)"
 	@echo "  make lint-workflows       - 运行 actionlint + shellcheck 检查 GitHub Actions workflow"
 	@echo "  make lint-scripts         - 运行 shellcheck 检查 scripts/ 与 .github/actions/ 下的 .sh 脚本"
+	@echo "  make test-scripts         - 运行发布标签校验脚本单元测试 (scripts/test_validate_release_tag.sh)"
 	@echo "  make check-merge-conflict - 检查已跟踪文件中的 Git 合并冲突标记"
+	@echo "  make check-docs           - 检查文档与 CLI 命令、Android 备份字段及 README 内部链接的一致性"
 	@echo "  make check-ios-deps       - 检查 ./ios/core 是否意外引入 gVisor 依赖"
 	@echo ""
 	@echo "Android 指令:"
@@ -83,7 +88,7 @@ build: snirect
 snirect:
 	@echo ">>> 正在构建 $(BINARY_NAME) [$(VERSION)]..."
 	@mkdir -p $(BUILD_DIR)
-	go build -trimpath -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME) $(CMD_PATH)
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME) $(CMD_PATH)
 	@echo "构建完成: $(BUILD_DIR)/$(BINARY_NAME)"
 
 cross: crossAll
@@ -98,7 +103,7 @@ crossAll:
 		if [ "$$os" = "windows" ]; then ext=".exe"; fi; \
 		output="$(BUILD_DIR)/$(BINARY_NAME)-$$os-$$arch$$ext"; \
 		echo "Building for $$os/$$arch -> $$output..."; \
-		GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags="$(LDFLAGS)" -o "$$output" $(CMD_PATH) || exit 1; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags="$(LDFLAGS)" -o "$$output" $(CMD_PATH) || exit 1; \
 	done
 	@echo "交叉编译完成."
 
@@ -210,9 +215,35 @@ lint-scripts:
 	@command -v shellcheck >/dev/null 2>&1 || { echo "ERROR: shellcheck not found in PATH" >&2; exit 1; }
 	find scripts .github/actions -type f -name '*.sh' -exec shellcheck {} +
 
+test-scripts:
+	@echo ">>> 运行发布标签校验脚本单元测试..."
+	bash scripts/test_validate_release_tag.sh
+
 check-merge-conflict:
 	@echo ">>> 检查已跟踪文件中的 Git 合并冲突标记..."
 	@./scripts/check_merge_conflicts.sh
+
+check-cli-static:
+	@echo ">>> 检查 Linux CLI 二进制静态链接..."
+	@command -v readelf >/dev/null 2>&1 || { echo "ERROR: readelf not found in PATH" >&2; exit 1; }
+	@for bin in $(CLI_STATIC_CHECK_BINS); do \
+		if [ ! -s "$$bin" ]; then \
+			echo "ERROR: CLI binary missing or empty: $$bin" >&2; \
+			exit 1; \
+		fi; \
+		phdrs=$$(readelf -lW "$$bin") || { echo "ERROR: readelf failed on $$bin" >&2; exit 1; }; \
+		matches=$$(printf '%s\n' "$$phdrs" | awk '$$1 == "DYNAMIC" || $$1 == "INTERP"'); \
+		if [ -n "$$matches" ]; then \
+			echo "ERROR: $$bin is dynamically linked (unexpected ELF program headers):" >&2; \
+			printf '%s\n' "$$matches" >&2; \
+			exit 1; \
+		fi; \
+		echo "Verified static ELF linkage: $$bin"; \
+	done
+
+check-docs:
+	@echo ">>> 检查文档漂移（CLI 命令、Android 备份字段、README 链接、站点卡片）..."
+	go test -count=1 ./internal/cli -run 'Test(CLIDocsMatchRegisteredCommands|AndroidBackupDocsMatchSettingsBackup|ReadmeInternalLinksResolve|SiteTerminalCardsMatchCLIOutput|RuleSyncPrivacyWordingConsistent)'
 
 check-ios-deps:
 	@echo ">>> 检查 $(IOS_CORE_PKG) zero-gVisor 依赖约束..."

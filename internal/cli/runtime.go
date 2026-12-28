@@ -59,7 +59,7 @@ func loadCLIRuntime(errOut io.Writer, opts runtimeLoadOptions) *cliRuntimeProfil
 	if err != nil {
 		prof.configErr = err
 	}
-	if cfg == nil {
+	if cfg == nil || prof.configErr != nil {
 		cfgCopy := config.PreparsedDefaultConfig
 		cfg = &cfgCopy
 	}
@@ -74,7 +74,7 @@ func loadCLIRuntime(errOut io.Writer, opts runtimeLoadOptions) *cliRuntimeProfil
 			}
 			prof.rules = r
 			if errOut != nil {
-				fmt.Fprintf(errOut, "WARNING: failed to load config, using built-in rules: %v\n", prof.configErr)
+				fmt.Fprintf(errOut, "WARNING: failed to load config, using built-in rules: %s\n", redactErrorSecrets(prof.configErr.Error()))
 			}
 		} else {
 			r, rErr := loadActiveRules(prof.cfg, prof.appDir)

@@ -82,6 +82,20 @@ jobs:
               exit 1
             fi
           )
+          command -v readelf >/dev/null 2>&1 || { echo "::error::readelf not found in PATH" >&2; exit 1; }
+          for bin in dist/snirect-linux-amd64 dist/snirect-linux-arm64; do
+            if ! phdrs="$(readelf -lW "$bin")"; then
+              echo "::error::readelf failed on ${bin}" >&2
+              exit 1
+            fi
+            matches="$(printf '%s\n' "$phdrs" | awk '$1 == "DYNAMIC" || $1 == "INTERP"')"
+            if [ -n "$matches" ]; then
+              echo "::error::${bin} is dynamically linked (unexpected ELF DYNAMIC/INTERP program headers)" >&2
+              printf '%s\n' "$matches" >&2
+              exit 1
+            fi
+            echo "Verified static ELF linkage: ${bin}"
+          done
 
       - name: Verify release artifacts before publish
         if: inputs.verify-android-artifacts

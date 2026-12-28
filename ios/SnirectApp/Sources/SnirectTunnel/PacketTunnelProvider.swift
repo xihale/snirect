@@ -246,7 +246,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let rawPayload = command.hasPrefix("reloadRules:")
                 ? String(command.dropFirst("reloadRules:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 : ""
-            handleReloadRulesMessage(payloadJSON: rawPayload, completionHandler: completionHandler)
+            handleRuleIPCMessage(
+                fallbackError: "SnirectReloadRules failed",
+                completionHandler: completionHandler,
+                operation: {
+                    let effectivePayload = rawPayload.isEmpty
+                        ? SnirectSettings.load().ruleReloadConfigJSON()
+                        : rawPayload
+                    return RuleIPCResult(SnirectCoreBridge.reloadRules(configJSON: effectivePayload))
+                }
+            )
             return
         }
 
@@ -254,12 +263,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let rawPayload = command.hasPrefix("syncRules:")
                 ? String(command.dropFirst("syncRules:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 : ""
-            handleSyncRulesMessage(urlsJSON: rawPayload, completionHandler: completionHandler)
+            handleRuleIPCMessage(
+                fallbackError: "SnirectSyncRules failed",
+                completionHandler: completionHandler,
+                operation: {
+                    RuleIPCResult(SnirectCoreBridge.syncRules(urlsJSON: rawPayload))
+                }
+            )
             return
         }
 
         if command == "resetUpstreamRules" {
-            handleResetUpstreamRulesMessage(completionHandler: completionHandler)
+            handleRuleIPCMessage(
+                fallbackError: "SnirectResetUpstreamRules failed",
+                completionHandler: completionHandler,
+                operation: {
+                    RuleIPCResult(SnirectCoreBridge.resetUpstreamRules())
+                }
+            )
             return
         }
 
@@ -268,67 +289,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Live Rule Reload IPC
 
-    private func handleReloadRulesMessage(
-        payloadJSON: String,
-        completionHandler: ((Data?) -> Void)?
-    ) {
-        settingsUpdateQueue.async { [weak self] in
-            guard let self else {
-                completionHandler?(nil)
-                return
-            }
-            let effectivePayload = payloadJSON.isEmpty
-                ? SnirectSettings.load().ruleReloadConfigJSON()
-                : payloadJSON
-            let result = SnirectCoreBridge.reloadRules(configJSON: effectivePayload)
-            guard result.ok else {
-                let ipc = TunnelRuleIPCResponse(
-                    ok: false,
-                    error: result.error ?? "SnirectReloadRules failed",
-                    networkSettingsUpdated: false,
-                    requiresReconnect: false
-                )
-                completionHandler?(self.encodeIPCResponse(ipc))
-                return
-            }
+    private struct RuleIPCResult {
+        let ok: Bool
+        let matchDomains: [String]?
+        let error: String?
+        let sourceURL: String?
+        let hostsCount: Int?
+        let alterCount: Int?
+        let changed: Bool?
 
-            let updateResult = self.applyUpdatedMatchDomainsLocked(result.matchDomains ?? [])
-            switch updateResult {
-            case let .success((updated, count)):
-                let ipc = TunnelRuleIPCResponse(
-                    ok: true,
-                    matchDomainsCount: count,
-                    networkSettingsUpdated: updated,
-                    requiresReconnect: false
-                )
-                completionHandler?(self.encodeIPCResponse(ipc))
-            case let .failure(error):
-                let ipc = TunnelRuleIPCResponse(
-                    ok: false,
-                    error: error.localizedDescription,
-                    matchDomainsCount: result.matchDomains?.count,
-                    networkSettingsUpdated: false,
-                    requiresReconnect: true
-                )
-                completionHandler?(self.encodeIPCResponse(ipc))
-            }
+        init(_ result: RuleReloadResult) {
+            ok = result.ok
+            matchDomains = result.matchDomains
+            error = result.error
+            sourceURL = nil
+            hostsCount = nil
+            alterCount = nil
+            changed = nil
+        }
+
+        init(_ result: RuleSyncResult) {
+            ok = result.ok
+            matchDomains = result.matchDomains
+            error = result.error
+            sourceURL = result.sourceURL
+            hostsCount = result.hostsCount
+            alterCount = result.alterCount
+            changed = result.changed
         }
     }
 
-    private func handleSyncRulesMessage(
-        urlsJSON: String,
-        completionHandler: ((Data?) -> Void)?
+    private func handleRuleIPCMessage(
+        fallbackError: String,
+        completionHandler: ((Data?) -> Void)?,
+        operation: @escaping () -> RuleIPCResult
     ) {
         settingsUpdateQueue.async { [weak self] in
             guard let self else {
                 completionHandler?(nil)
                 return
             }
-            let result = SnirectCoreBridge.syncRules(urlsJSON: urlsJSON)
+            let result = operation()
             guard result.ok else {
                 let ipc = TunnelRuleIPCResponse(
                     ok: false,
-                    error: result.error ?? "SnirectSyncRules failed",
+                    error: result.error ?? fallbackError,
                     networkSettingsUpdated: false,
                     requiresReconnect: false
                 )
@@ -361,49 +366,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     hostsCount: result.hostsCount,
                     alterCount: result.alterCount,
                     changed: result.changed
-                )
-                completionHandler?(self.encodeIPCResponse(ipc))
-            }
-        }
-    }
-
-    private func handleResetUpstreamRulesMessage(
-        completionHandler: ((Data?) -> Void)?
-    ) {
-        settingsUpdateQueue.async { [weak self] in
-            guard let self else {
-                completionHandler?(nil)
-                return
-            }
-            let result = SnirectCoreBridge.resetUpstreamRules()
-            guard result.ok else {
-                let ipc = TunnelRuleIPCResponse(
-                    ok: false,
-                    error: result.error ?? "SnirectResetUpstreamRules failed",
-                    networkSettingsUpdated: false,
-                    requiresReconnect: false
-                )
-                completionHandler?(self.encodeIPCResponse(ipc))
-                return
-            }
-
-            let updateResult = self.applyUpdatedMatchDomainsLocked(result.matchDomains ?? [])
-            switch updateResult {
-            case let .success((updated, count)):
-                let ipc = TunnelRuleIPCResponse(
-                    ok: true,
-                    matchDomainsCount: count,
-                    networkSettingsUpdated: updated,
-                    requiresReconnect: false
-                )
-                completionHandler?(self.encodeIPCResponse(ipc))
-            case let .failure(error):
-                let ipc = TunnelRuleIPCResponse(
-                    ok: false,
-                    error: error.localizedDescription,
-                    matchDomainsCount: result.matchDomains?.count,
-                    networkSettingsUpdated: false,
-                    requiresReconnect: true
                 )
                 completionHandler?(self.encodeIPCResponse(ipc))
             }

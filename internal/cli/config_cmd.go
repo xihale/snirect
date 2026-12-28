@@ -61,12 +61,43 @@ var configPathCmd = &cobra.Command{
 		appDir := ""
 		if configFile == "" {
 			var err error
-			appDir, err = config.GetAppDataDir()
+			appDir, err = getAppDataDirFn()
 			if err != nil {
 				return err
 			}
 		}
 		fmt.Fprintln(cmd.OutOrStdout(), resolveConfigPath(appDir))
+		return nil
+	},
+}
+
+var configValidateCmd = &cobra.Command{
+	Use:   "validate",
+	Short: "Validate config.toml without modifying files",
+	Long:  "Load and validate the resolved config.toml (or --config path) for syntax and configuration errors without modifying any files.",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		appDir := ""
+		if configFile == "" {
+			var err error
+			appDir, err = getAppDataDirFn()
+			if err != nil {
+				return fmt.Errorf("failed to resolve config path: %w", err)
+			}
+		}
+		targetPath := resolveConfigPath(appDir)
+
+		if _, err := os.Stat(targetPath); err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("config file not found: %s\nHint: run 'snirect config reset' to create a default config", targetPath)
+			}
+			return fmt.Errorf("failed to access config file %s: %w", targetPath, err)
+		}
+
+		if _, err := loadConfigFn(targetPath); err != nil {
+			return fmt.Errorf("invalid config in %s: %s\nHint: fix the error above or run 'snirect config reset' to restore defaults", targetPath, redactErrorSecrets(err.Error()))
+		}
+
+		fmt.Fprintf(cmd.OutOrStdout(), "Configuration is valid: %s\n", targetPath)
 		return nil
 	},
 }
@@ -200,5 +231,5 @@ func printConfigTo(w io.Writer, cfg *config.Config) {
 
 func init() {
 	configResetCmd.Flags().BoolVarP(&configResetYes, "yes", "y", false, "Skip confirmation prompt")
-	configCmd.AddCommand(configShowCmd, configPathCmd, configResetCmd)
+	configCmd.AddCommand(configShowCmd, configPathCmd, configValidateCmd, configResetCmd)
 }

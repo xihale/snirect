@@ -16,10 +16,10 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.xihale.snirect.BuildConfig
 import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.data.repository.EngineConfigBuilder
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ktlib.SnirectEngineCallbacks
-import com.xihale.snirect.ktlib.SnirectEngineConfig
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.EngineLogParser
 import java.lang.reflect.Method
@@ -263,7 +263,12 @@ class SnirectVpnService :
                 lifecycle.serviceScope.launch { autoExcludePackage(pkg) }
             }
         }
-        registerReceiver(receiver, IntentFilter(ACTION_DEBUG_AUTO_EXCLUDE))
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(ACTION_DEBUG_AUTO_EXCLUDE),
+            ContextCompat.RECEIVER_EXPORTED
+        )
         debugReceiver = receiver
     }
 
@@ -410,7 +415,6 @@ class SnirectVpnService :
         val snapshot = repository.readConfigSnapshot()
         val nameservers = snapshot.nameservers
         val bootstrapDns = snapshot.bootstrapDns
-        val checkHostname = snapshot.checkHostname
         val mtuValue = snapshot.mtu
         val ipv6Mode = snapshot.ipv6Mode
         val logLvl = snapshot.logLevel
@@ -418,11 +422,7 @@ class SnirectVpnService :
         val whitelistPackages = snapshot.whitelistPackages
         val autoExcluded = snapshot.autoExcludedPackages
         val bypassLan = snapshot.bypassLan
-        val customRulesJson = snapshot.customRulesJson
-        val excludeDomains = snapshot.excludeDomains
-        val ruleUpdateUrls = snapshot.ruleUpdateUrls
         val blockIpv6 = ipv6Mode == ConfigRepository.IPV6_MODE_ONLY_V4
-        val ipv6Enabled = ipv6Mode == ConfigRepository.IPV6_MODE_FULL_V6
 
         AppLogger.i(
             "VPN Setup: Config loaded - MTU=$mtuValue, IPv6Mode=$ipv6Mode, LogLevel=$logLvl, FilterMode=$filterMode, BypassLAN=$bypassLan, Bootstrap=$bootstrapDns, Nameservers=$nameservers"
@@ -451,17 +451,10 @@ class SnirectVpnService :
         AppLogger.d("VPN Setup: TUN interface established")
 
         val fd = vpnInterface!!.fd
-        val config = SnirectEngineConfig.Builder()
-            .nameservers(nameservers)
-            .bootstrapDns(bootstrapDns)
-            .checkHostname(checkHostname)
-            .mtu(mtuValue)
-            .enableIpv6(ipv6Enabled)
-            .logLevel(logLvl)
-            .customRulesJson(customRulesJson)
-            .excludeDomains(excludeDomains)
-            .ruleUpdateUrls(ruleUpdateUrls)
-            .build()
+        val config = EngineConfigBuilder.fromSnapshot(
+            snapshot = snapshot,
+            mtu = mtuValue
+        )
         AppLogger.i("VPN Setup: Starting core engine...")
 
         // Non-blocking suspend call; the outcome arrives via engineState and

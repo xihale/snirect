@@ -882,3 +882,144 @@ func BenchmarkReadTailLines_10MiB(b *testing.B) {
 		}
 	}
 }
+
+func TestDoctorCmd_BrokenConfigReportsErrorInTextJSONAndExport(t *testing.T) {
+	resetDoctorSeams(t)
+
+	for _, tc := range []struct {
+		name        string
+		brokenTOML  string
+		wantErrPart string
+		secrets     []string
+	}{
+		{
+			name:        "malformed TOML syntax",
+			brokenTOML:  "invalid = [toml\n",
+			wantErrPart: "toml",
+		},
+		{
+			name:        "validation error with embedded credentials",
+			brokenTOML:  "[rules]\nupstream_urls = [\"http://docuser:docsecret@example.com/rules.json\"]\n",
+			wantErrPart: "must use https scheme",
+			secrets:     []string{"docuser", "docsecret"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			appDir := filepath.Join(t.TempDir(), "snirect")
+			config.SetAppDataDirForTest(t, appDir)
+			if err := os.MkdirAll(appDir, 0o700); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			cfgPath := filepath.Join(appDir, "config.toml")
+			if err := os.WriteFile(cfgPath, []byte(tc.brokenTOML), 0o600); err != nil {
+				t.Fatalf("write config.toml: %v", err)
+			}
+
+			configFile = ""
+			inspectTrustFn = func(cp string) sysproxy.TrustReport { return sysproxy.TrustReport{CertPath: cp} }
+			systemProxyStatusFn = func() sysproxy.ProxyStatus {
+				return sysproxy.ProxyStatus{Enabled: false, Mode: sysproxy.ProxyModeNone}
+			}
+			serviceStatusFn = func() (bool, bool, string) { return false, false, "" }
+			probeProxyPortFn = func(port int) portProbe { return portProbe{} }
+			readTailLinesFn = func(path string, maxLines int) []string { return nil }
+			probeDNSFn = func(ctx context.Context, cfg *config.Config, opts diag.Options) diag.DNSProbeSummary {
+				return diag.DNSProbeSummary{ProbeHost: "github.com", OK: true, Results: []diag.DNSProbeResult{}}
+			}
+
+			// Baseline: snirect status reports the config error.
+			st := gatherStatus()
+			if st.configErr == "" {
+				t.Fatal("gatherStatus() configErr is empty, want non-empty")
+			}
+			wantSanitizedStatus := "error: " + diag.SanitizeText(st.configErr)
+
+			// 1. Text mode
+			doctorJSONFlag = false
+			doctorExport = false
+			doctorOutput = ""
+			doctorTimeout = 2
+			var textOut, textErr bytes.Buffer
+			textCmd := &cobra.Command{}
+			textCmd.SetOut(&textOut)
+			textCmd.SetErr(&textErr)
+			textCmd.SetContext(context.Background())
+			if err := runDoctorCmd(textCmd, nil); err != nil {
+				t.Fatalf("runDoctorCmd(text) error = %v", err)
+			}
+			if !strings.Contains(textOut.String(), "Status:         "+wantSanitizedStatus) {
+				t.Errorf("doctor text output missing %q:\n%s", wantSanitizedStatus, textOut.String())
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(textOut.String(), secret) || strings.Contains(textErr.String(), secret) {
+					t.Errorf("doctor text/stderr leaked secret %q", secret)
+				}
+			}
+
+			// 2. JSON mode (stdout must remain valid JSON with no human warnings)
+			doctorJSONFlag = true
+			doctorExport = false
+			doctorOutput = ""
+			var jsonOut, jsonErr bytes.Buffer
+			jsonCmd := &cobra.Command{}
+			jsonCmd.SetOut(&jsonOut)
+			jsonCmd.SetErr(&jsonErr)
+			jsonCmd.SetContext(context.Background())
+			if err := runDoctorCmd(jsonCmd, nil); err != nil {
+				t.Fatalf("runDoctorCmd(json) error = %v", err)
+			}
+			var report diag.DiagnosticReport
+			if err := json.Unmarshal(jsonOut.Bytes(), &report); err != nil {
+				t.Fatalf("doctor --json stdout is not valid JSON: %v\nstdout:\n%s", err, jsonOut.String())
+			}
+			if report.Config.ConfigStatus != wantSanitizedStatus {
+				t.Errorf("doctor --json ConfigStatus = %q, want %q", report.Config.ConfigStatus, wantSanitizedStatus)
+			}
+			if !strings.Contains(report.Config.ConfigStatus, tc.wantErrPart) {
+				t.Errorf("doctor --json ConfigStatus %q missing %q", report.Config.ConfigStatus, tc.wantErrPart)
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(jsonOut.String(), secret) || strings.Contains(jsonErr.String(), secret) {
+					t.Errorf("doctor --json/stderr leaked secret %q", secret)
+				}
+			}
+
+			// 3. Export mode
+			exportPath := filepath.Join(t.TempDir(), "report.txt")
+			doctorJSONFlag = false
+			doctorExport = true
+			doctorOutput = exportPath
+			var expOut, expErr bytes.Buffer
+			expCmd := &cobra.Command{}
+			expCmd.SetOut(&expOut)
+			expCmd.SetErr(&expErr)
+			expCmd.SetContext(context.Background())
+			if err := runDoctorCmd(expCmd, nil); err != nil {
+				t.Fatalf("runDoctorCmd(export) error = %v", err)
+			}
+			exportedBytes, err := os.ReadFile(exportPath)
+			if err != nil {
+				t.Fatalf("read exported report: %v", err)
+			}
+			exportedText := string(exportedBytes)
+			if !strings.Contains(exportedText, "Status:         "+wantSanitizedStatus) {
+				t.Errorf("exported report missing %q:\n%s", wantSanitizedStatus, exportedText)
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(exportedText, secret) {
+					t.Errorf("exported report leaked secret %q", secret)
+				}
+			}
+
+			// Verify config.toml was not modified and no backup files were created.
+			gotBody, err := os.ReadFile(cfgPath)
+			if err != nil || string(gotBody) != tc.brokenTOML {
+				t.Fatalf("doctor modified config.toml: %q (err=%v)", string(gotBody), err)
+			}
+			entries, err := os.ReadDir(appDir)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("doctor created unexpected files in %s: %d entries (err=%v)", appDir, len(entries), err)
+			}
+		})
+	}
+}

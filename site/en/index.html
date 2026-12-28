@@ -89,20 +89,21 @@
   <section class="results">
     <div class="term">
       <p class="term-bar">snirect rules match zh.wikipedia.org</p>
-      <pre><span class="c-dim">Host:         </span>185.15.59.224
-<span class="c-dim">SNI:          </span><span class="c-hi">&lt;stripped&gt;</span>
+      <pre><span class="c-dim">Host:         </span>185.15.59.224 <span class="c-dim">[built-in]</span>
+<span class="c-dim">SNI:          </span><span class="c-hi">&lt;stripped&gt;</span> <span class="c-dim">[built-in]</span>
 <span class="c-dim">CertVerify:   </span>default (true)
-<span class="c-dim">IgnoreExpiry: </span>false</pre>
+<span class="c-dim">IgnoreExpiry: </span>false
+<span class="c-dim">Layer:        </span>built-in</pre>
       <p class="term-bar">snirect rules list</p>
-      <pre><span class="c-dim">=== Built-in Rules ===</span>
+      <pre><span class="c-dim">=== Active Rules (layers: built-in) ===</span>
 <span class="c-hi">[alter_hostname]</span>
   <span class="c-dim">...</span>
-  *wikipedia.org <span class="c-dim">-&gt;</span> None
+  *wikipedia.org <span class="c-dim">-&gt;</span> None <span class="c-dim">[built-in]</span>
   <span class="c-dim">...</span>
 
 <span class="c-hi">[hosts]</span>
   <span class="c-dim">...</span>
-  *wikipedia.org <span class="c-dim">-&gt;</span> 185.15.59.224
+  *wikipedia.org <span class="c-dim">-&gt;</span> 185.15.59.224 <span class="c-dim">[built-in]</span>
   <span class="c-dim">...</span>
 
 <span class="c-hi">[cert_verify]</span>
@@ -120,8 +121,10 @@
   <span class="c-dim">Port:      </span><span class="c-ok">7654 in use by snirect</span>  (proxy running)
 
 <span class="c-dim">Certificate</span>
-  <span class="c-dim">File:      </span><span class="c-ok">exists</span>
-  <span class="c-dim">Trust:     </span><span class="c-ok">installed</span>
+  <span class="c-dim">File:       </span><span class="c-ok">exists</span>
+  <span class="c-dim">System:     </span><span class="c-ok">installed</span>
+  <span class="c-dim">Chrome NSS: </span><span class="c-ok">installed</span>
+  <span class="c-dim">Firefox:    </span><span class="c-ok">installed</span>
 
 <span class="c-dim">Proxy</span>
   <span class="c-dim">System:    </span><span class="c-ok">enabled</span>
@@ -189,7 +192,7 @@
         <p class="path-note">Raw TCP passthrough; handshakes are neither logged nor decrypted.</p>
       </article>
     </div>
-    <p class="block-foot">Root CA stays on your device · Rules compiled into binary · No runtime rule fetches</p>
+    <p class="block-foot">Root CA stays on your device · Built-in rules run offline by default · Fetches upstream updates only via <code>snirect rules update</code> or explicit <code>rules.auto_update = true</code></p>
   </section>
 
   <section id="install" class="install-section" aria-label="Install and download">
@@ -276,7 +279,7 @@
         <ol class="install-steps">
           <li>1. Download and install <code>snirect-android-arm64-*.apk</code> (use <code>x86_64</code> for emulators)</li>
           <li>2. Export the root CA from the app and install it as a CA certificate in system settings (see Android 7+ user CA limits below)</li>
-          <li>3. Enable the local VPN (<code>VpnService</code>); apps with certificate pinning are automatically excluded to connect directly</li>
+          <li>3. Enable the local VPN (<code>VpnService</code>) — apps with certificate pinning are automatically excluded to connect directly — or switch to standalone HTTP/HTTPS Proxy mode (default <code>127.0.0.1:8080</code>) in Settings to run alongside another VPN</li>
         </ol>
       </div>
       <div class="install-actions">
