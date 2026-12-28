@@ -23,7 +23,7 @@ ANDROID_API ?= 26
 BUILD_TYPE ?= Debug
 PKG := com.xihale.snirect$(if $(filter Debug,$(BUILD_TYPE)),.debug)
 MAIN := com.xihale.snirect.MainActivity
-GRADLE := $(shell cd $(ANDROID_DIR) 2>/dev/null && ./gradlew --version >/dev/null 2>&1 && echo "./gradlew" || echo "gradle")
+GRADLE ?= $(if $(wildcard $(ANDROID_DIR)/gradlew),./gradlew,gradle)
 
 # Target platforms for cross-compilation
 CROSS_TARGETS := \
@@ -35,7 +35,7 @@ CROSS_TARGETS := \
 	windows/arm64
 
 .PHONY: all build snirect cross crossAll upx checksum release-cli \
-        test test-android test-ios test-ios-go lint lint-workflows lint-scripts lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
+        test test-android test-ios test-ios-go lint vet-cross lint-workflows lint-scripts check-merge-conflict lint-android format-android lint-ios check-ios-deps core app debug release install run clean help
 
 # Default target
 all: build
@@ -51,9 +51,11 @@ help:
 	@echo "  make release-cli     - 完整发布流程: 清理 -> 交叉编译 -> 生成校验和 (UPX=1 才压缩)"
 	@echo "  make test            - 运行全部 Go 单元测试"
 	@echo "  make lint            - 运行 golangci-lint 代码检查"
-	@echo "  make lint-workflows  - 运行 actionlint + shellcheck 检查 GitHub Actions workflow"
-	@echo "  make lint-scripts    - 运行 shellcheck 检查 scripts/ 与 .github/actions/ 下的 .sh 脚本"
-	@echo "  make check-ios-deps  - 检查 ./ios/core 是否意外引入 gVisor 依赖"
+	@echo "  make vet-cross            - 运行跨平台 go vet (android/arm64, windows/amd64, darwin/arm64)"
+	@echo "  make lint-workflows       - 运行 actionlint + shellcheck 检查 GitHub Actions workflow"
+	@echo "  make lint-scripts         - 运行 shellcheck 检查 scripts/ 与 .github/actions/ 下的 .sh 脚本"
+	@echo "  make check-merge-conflict - 检查已跟踪文件中的 Git 合并冲突标记"
+	@echo "  make check-ios-deps       - 检查 ./ios/core 是否意外引入 gVisor 依赖"
 	@echo ""
 	@echo "Android 指令:"
 	@echo "  make test-android    - 运行 Android Kotlin 单元测试 (./gradlew testDebugUnitTest)"
@@ -191,6 +193,12 @@ lint:
 	@echo ">>> 运行 golangci-lint..."
 	GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
 
+vet-cross:
+	@echo ">>> 运行跨平台 go vet (android/arm64, windows/amd64, darwin/arm64)..."
+	GOOS=android GOARCH=arm64 go vet ./android/bindings/...
+	GOOS=windows GOARCH=amd64 go vet ./...
+	GOOS=darwin GOARCH=arm64 go vet ./...
+
 lint-workflows:
 	@echo ">>> 运行 actionlint..."
 	@command -v actionlint >/dev/null 2>&1 || { echo "ERROR: actionlint not found in PATH" >&2; exit 1; }
@@ -201,6 +209,10 @@ lint-scripts:
 	@echo ">>> 运行 shellcheck..."
 	@command -v shellcheck >/dev/null 2>&1 || { echo "ERROR: shellcheck not found in PATH" >&2; exit 1; }
 	find scripts .github/actions -type f -name '*.sh' -exec shellcheck {} +
+
+check-merge-conflict:
+	@echo ">>> 检查已跟踪文件中的 Git 合并冲突标记..."
+	@./scripts/check_merge_conflicts.sh
 
 check-ios-deps:
 	@echo ">>> 检查 $(IOS_CORE_PKG) zero-gVisor 依赖约束..."
@@ -224,8 +236,8 @@ core:
 	@ls -lh $(CORE_AAR)
 
 app:
-	@echo ">>> 正在构建 Android 应用 [$(BUILD_TYPE)]$(if $(ABI), ABI=$(ABI),)..."
-	@cd $(ANDROID_DIR) && $(GRADLE) assemble$(BUILD_TYPE) $(if $(ABI),-Pabi=$(ABI))
+	@echo ">>> 正在构建 Android 应用 [$(BUILD_TYPE)]$(if $(ABI), ABI=$(ABI),)$(if $(VERSION_NAME), VERSION_NAME=$(VERSION_NAME),)..."
+	@cd $(ANDROID_DIR) && $(GRADLE) assemble$(BUILD_TYPE) $(if $(ABI),-Pabi=$(ABI)) $(if $(VERSION_NAME),-PversionName=$(VERSION_NAME))
 	@echo ">>> APK 路径:"
 	@find $(ANDROID_DIR)/app/build/outputs/apk -name "*.apk" 2>/dev/null | xargs ls -lh 2>/dev/null || true
 

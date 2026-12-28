@@ -44,6 +44,7 @@ import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.service.SnirectServiceController
+import com.xihale.snirect.service.VpnStartHandoff
 import com.xihale.snirect.service.VpnStatusManager
 import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ui.screens.AppWhitelistScreen
@@ -67,8 +68,35 @@ import kotlinx.coroutines.launch
 data class LogSnapshot(
     val entries: List<LogEntry> = emptyList(),
     val countsByLevel: Map<LogLevel, Int> = emptyMap(),
-    val revision: Long = 0L
-)
+    val revision: Long = 0L,
+    val baseRevision: Long = 0L,
+    val firstSequence: Long = 0L,
+    val appendedCount: Int = 0,
+    val isReset: Boolean = false
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is LogSnapshot) return false
+        if (revision != other.revision) return false
+        if (baseRevision != other.baseRevision) return false
+        if (firstSequence != other.firstSequence) return false
+        if (appendedCount != other.appendedCount) return false
+        if (isReset != other.isReset) return false
+        if (countsByLevel != other.countsByLevel) return false
+        return entries == other.entries
+    }
+
+    override fun hashCode(): Int {
+        var result = revision.hashCode()
+        result = 31 * result + baseRevision.hashCode()
+        result = 31 * result + firstSequence.hashCode()
+        result = 31 * result + appendedCount
+        result = 31 * result + isReset.hashCode()
+        result = 31 * result + countsByLevel.size
+        result = 31 * result + entries.size
+        return result
+    }
+}
 
 internal class BatchedLogBuffer(
     private val maxEntries: Int = MAX_LOG_ENTRIES,
@@ -78,12 +106,20 @@ internal class BatchedLogBuffer(
     initialActive: Boolean = true
 ) {
     private val lock = Any()
-    private val ring = ArrayDeque<LogEntry>(maxEntries.coerceAtMost(256))
+    private val ring = ChunkedRingBuffer<LogEntry>()
     private val levelCounts = EnumMap<LogLevel, Int>(LogLevel::class.java)
     private var revision: Long = 0L
+    private var lastPublishedRevision: Long = 0L
+    private var nextSequence: Long = 0L
+    private var appendedSincePublish: Long = 0L
+    private var resetSincePublish: Boolean = false
     private var active: Boolean = initialActive
     private var dirty: Boolean = false
     private var flushPending: Boolean = false
+
+    init {
+        require(maxEntries > 0) { "maxEntries must be positive" }
+    }
 
     fun append(rawMessage: String, timestamp: Long = System.currentTimeMillis()) {
         val (level, cleanMessage) = parseRawLog(rawMessage)
@@ -99,6 +135,8 @@ internal class BatchedLogBuffer(
             }
             ring.addLast(entry)
             incrementCount(entry.level)
+            nextSequence++
+            appendedSincePublish++
             revision++
             dirty = true
             shouldSchedule = active && !flushPending
@@ -154,6 +192,8 @@ internal class BatchedLogBuffer(
             ring.clear()
             levelCounts.clear()
             revision++
+            appendedSincePublish = 0L
+            resetSincePublish = true
             flushPending = false
             cancelScheduledFlush()
             if (active) {
@@ -183,20 +223,28 @@ internal class BatchedLogBuffer(
     }
 
     private fun buildSnapshotLocked(): LogSnapshot {
-        val entriesCopy = if (ring.isEmpty()) {
-            emptyList()
-        } else {
-            Collections.unmodifiableList(ArrayList(ring))
-        }
+        val entriesCopy = ring.snapshot()
         val countsCopy = if (levelCounts.isEmpty()) {
             emptyMap()
         } else {
             Collections.unmodifiableMap(EnumMap(levelCounts))
         }
+        val firstSequence = nextSequence - entriesCopy.size
+        val isBurstOverflow = appendedSincePublish >= maxEntries.toLong()
+        val clampedAppended = appendedSincePublish.coerceAtMost(entriesCopy.size.toLong()).toInt()
+        val isReset = resetSincePublish || isBurstOverflow
+        val baseRevision = lastPublishedRevision
+        lastPublishedRevision = revision
+        appendedSincePublish = 0L
+        resetSincePublish = false
         return LogSnapshot(
             entries = entriesCopy,
             countsByLevel = countsCopy,
-            revision = revision
+            revision = revision,
+            baseRevision = baseRevision,
+            firstSequence = firstSequence,
+            appendedCount = clampedAppended,
+            isReset = isReset
         )
     }
 
@@ -267,7 +315,7 @@ class MainViewModel(
     init {
         // ktlib's EngineState flow (via VpnStatusManager) is the single source
         // of truth; the ViewModel only republishes it for Compose.
-        VpnStatusManager.attach(SnirectClient.from(appContext))
+        VpnStatusManager.attach(MainActivity.clientProvider(appContext))
         viewModelScope.launch {
             VpnStatusManager.uiState.collect { vpnUiState = it }
         }
@@ -287,7 +335,7 @@ class MainViewModel(
     /** Walks AndroidCAStore and publishes the result. Used by Help after install. */
     suspend fun scanCertStatus(): Boolean {
         val installed = runCatching {
-            SnirectClient.from(appContext).isCaCertificateInstalled()
+            MainActivity.clientProvider(appContext).isCaCertificateInstalled()
         }.getOrElse { e ->
             AppLogger.e("CA cert check failed", e)
             false
@@ -322,16 +370,31 @@ class MainViewModel(
             }
 
             VpnUiState.Disconnected,
+            is VpnUiState.Failed -> startVpnIfDisconnected(context)
+        }
+    }
+
+    /**
+     * Start-only entry point used by internal VPN-consent handoffs. Never tears
+     * down an active or transitioning session.
+     */
+    fun startVpnIfDisconnected(context: Context) {
+        when (VpnStatusManager.uiState.value) {
+            VpnUiState.Starting,
+            VpnUiState.Running,
+            VpnUiState.Stopping -> return
+
+            VpnUiState.Disconnected,
             is VpnUiState.Failed -> {
                 // Publish before the suspend cert scan so a tile launch and the
                 // Home auto-start cannot both decide to connect.
                 VpnStatusManager.onStarting()
                 viewModelScope.launch {
-                    val skipCheck = repository.skipCertCheck.first()
+                    val snapshot = repository.readConfigSnapshot()
                     // Reuse the Home cache when it already says installed; only
                     // rescan when unknown or previously missing (user may have
                     // just imported the CA).
-                    if (!skipCheck) {
+                    if (!snapshot.skipCertCheck) {
                         val installed = if (isCertInstalled == true) true else scanCertStatus()
                         if (!installed) {
                             VpnStatusManager.onDisconnected()
@@ -343,8 +406,7 @@ class MainViewModel(
                             return@launch
                         }
                     }
-                    val runMode = repository.runMode.first()
-                    if (SnirectServiceController.isProxyMode(runMode)) {
+                    if (SnirectServiceController.isProxyMode(snapshot.runMode)) {
                         startProxy(context)
                     } else {
                         prepareVpn(context)
@@ -355,7 +417,7 @@ class MainViewModel(
     }
 
     private fun prepareVpn(context: Context) {
-        val intent = VpnService.prepare(context)
+        val intent = MainActivity.vpnPrepareProvider(context)
         if (intent != null) {
             permissionGateway.launchVpnConsent(intent)
         } else {
@@ -451,8 +513,10 @@ class MainViewModel(
 
 class MainActivity : AppCompatActivity() {
     companion object {
-        const val EXTRA_START_FROM_TILE = "com.xihale.snirect.START_FROM_TILE"
         private const val LOG_FLUSH_INTERVAL_MS = 100L
+
+        internal var clientProvider: (Context) -> SnirectClient = { SnirectClient.from(it) }
+        internal var vpnPrepareProvider: (Context) -> Intent? = { VpnService.prepare(it) }
 
         private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
         private val flushRunnable: Runnable = Runnable { logBuffer.flushNow() }
@@ -466,12 +530,12 @@ class MainActivity : AppCompatActivity() {
             cancelScheduledFlush = { mainHandler.removeCallbacks(flushRunnable) },
             publishSnapshot = { snapshot ->
                 if (Looper.myLooper() == Looper.getMainLooper()) {
-                    if (snapshot.revision >= logSnapshot.revision) {
+                    if (snapshot.revision > logSnapshot.revision) {
                         logSnapshot = snapshot
                     }
                 } else {
                     mainHandler.post {
-                        if (snapshot.revision >= logSnapshot.revision) {
+                        if (snapshot.revision > logSnapshot.revision) {
                             logSnapshot = snapshot
                         }
                     }
@@ -513,7 +577,7 @@ class MainActivity : AppCompatActivity() {
         AppLogger.i("App Starting...")
         AppLogger.init(applicationContext)
 
-        SnirectClient.from(this)
+        VpnStatusManager.attach(clientProvider(this))
 
         val repository = ConfigRepository(applicationContext)
         val gateway = object : PermissionGateway {
@@ -631,9 +695,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleTileIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_START_FROM_TILE, false) != true) return
-        intent.removeExtra(EXTRA_START_FROM_TILE)
-        viewModel.toggleVpn(this)
+        if (!VpnStartHandoff.consume(intent)) return
+        viewModel.startVpnIfDisconnected(this)
     }
 }
 

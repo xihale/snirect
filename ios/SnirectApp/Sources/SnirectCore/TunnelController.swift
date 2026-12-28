@@ -117,6 +117,18 @@ public protocol TunnelManagerClient: Sendable {
     func stopTunnel() async throws -> TunnelConnectionState
 }
 
+internal protocol TunnelManagerSingleLoadClient: TunnelManagerClient {
+    func startTunnel(
+        verifyTrust: @Sendable () throws -> Void,
+        loadSettings: @Sendable () -> SnirectSettings
+    ) async throws -> TunnelConnectionState
+
+    func toggleTunnel(
+        verifyTrust: @Sendable () throws -> Void,
+        loadSettings: @Sendable () -> SnirectSettings
+    ) async throws -> TunnelConnectionState
+}
+
 internal protocol TunnelProviderManagerAdapting: AnyObject, Sendable {
     var isEnabled: Bool { get set }
     var isOnDemandEnabled: Bool { get set }
@@ -171,7 +183,7 @@ private final class SystemTunnelProviderManagerAdapter: TunnelProviderManagerAda
     }
 }
 
-public struct NETunnelProviderManagerClient: TunnelManagerClient {
+public struct NETunnelProviderManagerClient: TunnelManagerClient, TunnelManagerSingleLoadClient {
     internal typealias ManagerLoader = @Sendable () async throws -> TunnelProviderManagerAdapting?
 
     private let managerLoader: ManagerLoader
@@ -201,17 +213,93 @@ public struct NETunnelProviderManagerClient: TunnelManagerClient {
             return existingState
         }
 
+        return try await startInactiveTunnel(on: manager, settings: settings)
+    }
+
+    public func stopTunnel() async throws -> TunnelConnectionState {
+        guard let manager = try await loadSnirectManager() else {
+            return .disconnected
+        }
+
+        return try await stopTunnel(on: manager)
+    }
+
+    internal func startTunnel(
+        verifyTrust: @Sendable () throws -> Void,
+        loadSettings: @Sendable () -> SnirectSettings
+    ) async throws -> TunnelConnectionState {
+        let manager = try await loadSnirectManager()
+        return try await startLoadedManager(
+            manager,
+            verifyTrust: verifyTrust,
+            loadSettings: loadSettings
+        )
+    }
+
+    internal func toggleTunnel(
+        verifyTrust: @Sendable () throws -> Void,
+        loadSettings: @Sendable () -> SnirectSettings
+    ) async throws -> TunnelConnectionState {
+        let manager = try await loadSnirectManager()
+        if let manager, TunnelConnectionState(vpnStatus: manager.connectionStatus).isActive {
+            return try await stopTunnel(on: manager)
+        }
+        return try await startLoadedManager(
+            manager,
+            verifyTrust: verifyTrust,
+            loadSettings: loadSettings
+        )
+    }
+
+    private func startLoadedManager(
+        _ manager: TunnelProviderManagerAdapting?,
+        verifyTrust: @Sendable () throws -> Void,
+        loadSettings: @Sendable () -> SnirectSettings
+    ) async throws -> TunnelConnectionState {
+        if let manager {
+            let existingState = TunnelConnectionState(vpnStatus: manager.connectionStatus)
+            if existingState.isActive {
+                return existingState
+            }
+        }
+
+        try verifyTrust()
+
+        guard let manager else {
+            throw TunnelControlError.vpnNotConfigured
+        }
+
+        let settings = loadSettings()
+        return try await startInactiveTunnel(on: manager, settings: settings)
+    }
+
+    private func startInactiveTunnel(
+        on manager: TunnelProviderManagerAdapting,
+        settings: SnirectSettings
+    ) async throws -> TunnelConnectionState {
         let onDemandRules = OnDemandRules.makeRules(for: settings)
         let shouldEnableOnDemand = settings.onDemandEnabled && !onDemandRules.isEmpty
 
-        manager.isEnabled = true
-        manager.onDemandRules = onDemandRules
-        manager.isOnDemandEnabled = shouldEnableOnDemand
-        do {
-            try await manager.saveToPreferences()
-            try await manager.loadFromPreferences()
-        } catch {
-            throw TunnelControlError.loadFailed(error.localizedDescription)
+        let enabledChanged = !manager.isEnabled
+        let onDemandEnabledChanged = manager.isOnDemandEnabled != shouldEnableOnDemand
+        let rulesChanged = !OnDemandRules.rulesEqual(manager.onDemandRules, onDemandRules)
+
+        if enabledChanged || onDemandEnabledChanged || rulesChanged {
+            if enabledChanged {
+                manager.isEnabled = true
+            }
+            if rulesChanged {
+                manager.onDemandRules = onDemandRules
+            }
+            if onDemandEnabledChanged {
+                manager.isOnDemandEnabled = shouldEnableOnDemand
+            }
+            do {
+                try await manager.saveToPreferences()
+                try await manager.loadFromPreferences()
+            } catch {
+                throw TunnelControlError.loadFailed(error.localizedDescription)
+            }
         }
 
         let options: [String: NSObject] = [
@@ -227,11 +315,7 @@ public struct NETunnelProviderManagerClient: TunnelManagerClient {
         return updated == .disconnected ? .connecting : updated
     }
 
-    public func stopTunnel() async throws -> TunnelConnectionState {
-        guard let manager = try await loadSnirectManager() else {
-            return .disconnected
-        }
-
+    private func stopTunnel(on manager: TunnelProviderManagerAdapting) async throws -> TunnelConnectionState {
         if manager.isOnDemandEnabled {
             // Suspend On Demand before stopping so iOS does not immediately restart the tunnel.
             manager.isOnDemandEnabled = false
@@ -291,6 +375,17 @@ public final class TunnelController: Sendable {
 
     public static let shared = TunnelController()
 
+    internal static let caTrustQueueSpecificKey = DispatchSpecificKey<Bool>()
+
+    private static let caTrustQueue: DispatchQueue = {
+        let queue = DispatchQueue(
+            label: "\(SnirectConstants.appBundleID).ca-trust",
+            qos: .userInitiated
+        )
+        queue.setSpecific(key: caTrustQueueSpecificKey, value: true)
+        return queue
+    }()
+
     private let client: TunnelManagerClient
     private let caTrustEvaluator: CATrustEvaluator
     private let settingsLoader: SettingsLoader
@@ -320,11 +415,18 @@ public final class TunnelController: Sendable {
     public func start() async throws -> TunnelConnectionState {
         defer { controlReloader() }
 
+        if let singleLoadClient = client as? TunnelManagerSingleLoadClient {
+            return try await singleLoadClient.startTunnel(
+                verifyTrust: { [self] in try verifyCATrustBeforeStart() },
+                loadSettings: settingsLoader
+            )
+        }
+
         if let existing = try await client.currentStatus(), existing.isActive {
             return existing
         }
 
-        try verifyCATrustBeforeStart()
+        try await verifyCATrustBeforeStart()
         let settings = settingsLoader()
         return try await client.startTunnel(settings: settings)
     }
@@ -337,6 +439,14 @@ public final class TunnelController: Sendable {
 
     @discardableResult
     public func toggle() async throws -> TunnelConnectionState {
+        if let singleLoadClient = client as? TunnelManagerSingleLoadClient {
+            defer { controlReloader() }
+            return try await singleLoadClient.toggleTunnel(
+                verifyTrust: { [self] in try verifyCATrustBeforeStart() },
+                loadSettings: settingsLoader
+            )
+        }
+
         let state = try await client.currentStatus() ?? .disconnected
         if state.isActive {
             return try await stop()
@@ -354,8 +464,13 @@ public final class TunnelController: Sendable {
         }
     }
 
-    private func verifyCATrustBeforeStart() throws {
-        let trustStatus = caTrustEvaluator()
+    private func verifyCATrustBeforeStart() async throws {
+        let evaluator = caTrustEvaluator
+        let trustStatus = await withCheckedContinuation { (continuation: CheckedContinuation<CATrustStatus, Never>) in
+            Self.caTrustQueue.async {
+                continuation.resume(returning: evaluator())
+            }
+        }
         switch trustStatus {
         case .trusted:
             return

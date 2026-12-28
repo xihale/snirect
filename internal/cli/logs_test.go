@@ -548,6 +548,312 @@ func TestTailLogFileFiltered_TailAndFollow(t *testing.T) {
 			t.Fatalf("unexpected filtered-out lines in output:\n%s", got)
 		}
 	})
+
+	t.Run("chunk boundary lines and straddling lines", func(t *testing.T) {
+		boundaryFile := filepath.Join(t.TempDir(), "boundary.log")
+		// Build a file where one matching line ends exactly at a 32 KiB boundary
+		// from EOF and another matching line straddles a 32 KiB boundary.
+		var sb strings.Builder
+		prefixLine := `time="2026/12/23 19:46:00" level=INFO host=example.com msg="` + strings.Repeat("a", 80) + `"` + "\n"
+		for sb.Len() < logReadChunkSize-50 {
+			sb.WriteString(prefixLine)
+		}
+		// This matching line straddles the first 32 KiB offset.
+		straddleMatch := `time="2026/12/23 19:47:00" level=WARN host=github.com msg="straddle-` + strings.Repeat("s", 120) + `"` + "\n"
+		sb.WriteString(straddleMatch)
+
+		// Pad so the next matching line ends exactly logReadChunkSize bytes before EOF.
+		exactBoundaryMatch := `time="2026/12/23 19:48:00" level=ERROR host=github.com msg="exact-boundary"` + "\n"
+		sb.WriteString(exactBoundaryMatch)
+
+		// Write exactly logReadChunkSize bytes of non-matching trailing data + 1 trailing match.
+		trailingMatch := `time="2026/12/23 19:49:00" level=ERROR host=github.com msg="tail-match"` + "\n"
+		padNeeded := logReadChunkSize - len(trailingMatch)
+		padLine := `time="2026/12/23 19:48:30" level=INFO host=example.com msg="` + strings.Repeat("p", 60) + `"` + "\n"
+		for padNeeded > len(padLine) {
+			sb.WriteString(padLine)
+			padNeeded -= len(padLine)
+		}
+		if padNeeded > 0 {
+			// Emit a final non-matching padding line of exact length padNeeded.
+			header := `time="2026/12/23 19:48:30" level=INFO host=example.com msg="`
+			footer := "\"\n"
+			if padNeeded > len(header)+len(footer) {
+				sb.WriteString(header)
+				sb.WriteString(strings.Repeat("z", padNeeded-len(header)-len(footer)))
+				sb.WriteString(footer)
+			} else {
+				sb.WriteString(strings.Repeat("z", padNeeded-1))
+				sb.WriteByte('\n')
+			}
+		}
+		sb.WriteString(trailingMatch)
+
+		if err := os.WriteFile(boundaryFile, []byte(sb.String()), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var out bytes.Buffer
+		if err := tailLogFileFiltered(context.Background(), boundaryFile, 3, false, filter, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered: %v", err)
+		}
+		want := straddleMatch + exactBoundaryMatch + trailingMatch
+		if out.String() != want {
+			t.Fatalf("boundary output mismatch:\ngot len=%d\nwant len=%d", out.Len(), len(want))
+		}
+	})
+
+	t.Run("lines exceeding 32 KiB chunk size", func(t *testing.T) {
+		longFile := filepath.Join(t.TempDir(), "longline.log")
+		line1 := `time="2026/12/23 19:46:00" level=WARN host=github.com msg="before-long"` + "\n"
+		hugeMatch := `time="2026/12/23 19:47:00" level=ERROR host=github.com msg="` + strings.Repeat("L", 2*logReadChunkSize+1234) + `"` + "\n"
+		hugeSkip := `time="2026/12/23 19:48:00" level=INFO host=example.com msg="` + strings.Repeat("I", logReadChunkSize+500) + `"` + "\n"
+		line2 := `time="2026/12/23 19:49:00" level=ERROR host=github.com msg="after-long"` + "\n"
+
+		if err := os.WriteFile(longFile, []byte(line1+hugeMatch+hugeSkip+line2), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var out bytes.Buffer
+		if err := tailLogFileFiltered(context.Background(), longFile, 3, false, filter, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered: %v", err)
+		}
+		want := line1 + hugeMatch + line2
+		if out.String() != want {
+			t.Fatalf("long line mismatch: got len=%d, want len=%d", out.Len(), len(want))
+		}
+	})
+
+	t.Run("missing trailing newline preserved", func(t *testing.T) {
+		noNLFile := filepath.Join(t.TempDir(), "no_nl.log")
+		line1 := `time="2026/12/23 19:46:00" level=WARN host=github.com msg="first"` + "\n"
+		line2 := `time="2026/12/23 19:47:00" level=INFO host=github.com msg="skip"` + "\n"
+		line3 := `time="2026/12/23 19:48:00" level=ERROR host=github.com msg="no-trailing-nl"`
+		if err := os.WriteFile(noNLFile, []byte(line1+line2+line3), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var out bytes.Buffer
+		if err := tailLogFileFiltered(context.Background(), noNLFile, 2, false, filter, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered: %v", err)
+		}
+		if got, want := out.String(), line1+line3; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+
+		// Non-matching final line without trailing newline.
+		nonMatchNoNL := filepath.Join(t.TempDir(), "non_match_no_nl.log")
+		if err := os.WriteFile(nonMatchNoNL, []byte(line1+`time="2026/12/23 19:49:00" level=INFO host=example.com msg="tail-skip"`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := tailLogFileFiltered(context.Background(), nonMatchNoNL, 2, false, filter, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered: %v", err)
+		}
+		if got, want := out.String(), line1; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("fewer than N matches and zero matches", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := tailLogFileFiltered(context.Background(), p, 50, false, filter, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "match-1") || !strings.Contains(got, "match-2") {
+			t.Fatalf("expected all matching lines, got %q", got)
+		}
+		if strings.Index(got, "match-1") > strings.Index(got, "match-2") {
+			t.Fatalf("expected chronological order, got %q", got)
+		}
+
+		noMatchFilter, err := parseLogFilter("error", "nonexistent-host.invalid", "", now)
+		if err != nil {
+			t.Fatalf("parseLogFilter: %v", err)
+		}
+		out.Reset()
+		if err := tailLogFileFiltered(context.Background(), p, 10, false, noMatchFilter, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered: %v", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("expected empty output for zero matches, got %q", out.String())
+		}
+	})
+
+	t.Run("does not stop early on non-monotonic since timestamps", func(t *testing.T) {
+		nonMonoFile := filepath.Join(t.TempDir(), "non_mono.log")
+		content := strings.Join([]string{
+			`time="2026/12/23 19:50:00" level=ERROR host=github.com msg="recent-before-old"`,
+			`time="2026/12/23 19:10:00" level=ERROR host=github.com msg="old-out-of-order"`,
+			`unparseable line without timestamp`,
+			"\x1b[90m[19:55:00]\x1b[0m [\x1b[33mWARN\x1b[0m] github.com console-recent",
+			"",
+		}, "\n")
+		if err := os.WriteFile(nonMonoFile, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var out bytes.Buffer
+		if err := tailLogFileFiltered(context.Background(), nonMonoFile, 5, false, filter, &out); err != nil {
+			t.Fatalf("tailLogFileFiltered: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "recent-before-old") || !strings.Contains(got, "console-recent") {
+			t.Fatalf("expected both recent lines despite intervening old line, got %q", got)
+		}
+		if strings.Contains(got, "old-out-of-order") {
+			t.Fatalf("unexpected old line in output: %q", got)
+		}
+	})
+
+	t.Run("follow handles partial lines, multi-chunk burst, and truncation", func(t *testing.T) {
+		fp := filepath.Join(t.TempDir(), "follow_bounded.log")
+		if err := os.WriteFile(fp, []byte(`time="2026/12/23 19:50:00" level=WARN host=github.com msg="follow-init"`+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var out syncBuffer
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- tailLogFileFiltered(ctx, fp, 10, true, filter, &out)
+		}()
+
+		waitFor := func(substr string) {
+			t.Helper()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if strings.Contains(out.String(), substr) {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %q in %q", substr, out.String())
+		}
+
+		waitFor("follow-init")
+
+		// 1. Write a partial line, wait a poll tick, then complete it.
+		f, err := os.OpenFile(fp, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(`time="2026/12/23 19:51:00" level=WARN host=github.com `)
+		_ = f.Close()
+		time.Sleep(30 * time.Millisecond)
+
+		f, err = os.OpenFile(fp, os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(`msg="split-line"` + "\n")
+		// 2. Append a > 32 KiB burst ending with a matching line.
+		var burst strings.Builder
+		skipLine := `time="2026/12/23 19:51:10" level=INFO host=example.com msg="` + strings.Repeat("b", 120) + `"` + "\n"
+		for burst.Len() < logReadChunkSize+4096 {
+			burst.WriteString(skipLine)
+		}
+		burst.WriteString(`time="2026/12/23 19:52:00" level=ERROR host=github.com msg="after-burst"` + "\n")
+		// Leave an incomplete trailing fragment before truncation.
+		burst.WriteString(`stale-partial-prefix-`)
+		_, _ = f.WriteString(burst.String())
+		_ = f.Close()
+
+		waitFor("split-line")
+		waitFor("after-burst")
+
+		// 3. Truncate file and write a fresh matching line; stale partial prefix must be discarded.
+		if err := os.Truncate(fp, 0); err != nil {
+			t.Fatal(err)
+		}
+		f, err = os.OpenFile(fp, os.O_WRONLY, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString(`time="2026/12/23 19:53:00" level=ERROR host=github.com msg="after-truncate"` + "\n")
+		_ = f.Close()
+
+		waitFor("after-truncate")
+		cancel()
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("follow error: %v", err)
+		}
+		got := out.String()
+		if strings.Contains(got, "stale-partial-prefix-") {
+			t.Fatalf("stale partial line leaked across truncation:\n%s", got)
+		}
+	})
+}
+
+func BenchmarkTailLogFile100kLines(b *testing.B) {
+	const totalLines = 100_000
+	now := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	start := now.Add(-100_000 * time.Second)
+
+	path := filepath.Join(b.TempDir(), "bench100k.log")
+	var sb strings.Builder
+	sb.Grow(totalLines * 115)
+	for i := 0; i < totalLines; i++ {
+		ts := start.Add(time.Duration(i) * time.Second).Format("2006/01/02 15:04:05")
+		level := "INFO"
+		if i%10 == 0 {
+			level = "WARN"
+		} else if i%25 == 0 {
+			level = "ERROR"
+		}
+		host := "example.com"
+		if i%5 == 0 {
+			host = "github.com"
+		}
+		fmt.Fprintf(&sb, "time=%q level=%s side=upstream host=%s msg=\"request processed idx=%06d payload=snirect\"\n", ts, level, host, i)
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0644); err != nil {
+		b.Fatal(err)
+	}
+
+	levelFilter, err := parseLogFilter("warn", "", "", now)
+	if err != nil {
+		b.Fatal(err)
+	}
+	grepFilter, err := parseLogFilter("", "github.com", "", now)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sinceFilter, err := parseLogFilter("", "", "15m", now)
+	if err != nil {
+		b.Fatal(err)
+	}
+	combinedFilter, err := parseLogFilter("warn", "github.com", "15m", now)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	cases := []struct {
+		name   string
+		filter logFilter
+	}{
+		{name: "unfiltered", filter: logFilter{}},
+		{name: "level", filter: levelFilter},
+		{name: "grep", filter: grepFilter},
+		{name: "since", filter: sinceFilter},
+		{name: "combined", filter: combinedFilter},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := tailLogFileFiltered(context.Background(), path, 100, false, tc.filter, io.Discard); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestJournalctlArgsAndStreamFilter(t *testing.T) {

@@ -66,6 +66,7 @@ import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
 import com.xihale.snirect.service.SnirectServiceController
+import com.xihale.snirect.service.VpnStartHandoff
 import com.xihale.snirect.service.VpnStatusManager
 import com.xihale.snirect.service.VpnUiState
 import com.xihale.snirect.ui.theme.SnirectMotion
@@ -375,10 +376,12 @@ fun PendingVpnRestartBanner(modifier: Modifier = Modifier) {
                                         VpnStatusManager.onStarting(ConfigRepository.MODE_VPN)
                                         SnirectServiceController.startServiceForMode(context, ConfigRepository.MODE_VPN)
                                     } else {
-                                        val intent = Intent(context, MainActivity::class.java).apply {
-                                            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                                            putExtra(MainActivity.EXTRA_START_FROM_TILE, true)
-                                        }
+                                        val intent = VpnStartHandoff.arm(
+                                            Intent(context, MainActivity::class.java).apply {
+                                                flags =
+                                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                            }
+                                        )
                                         context.startActivity(intent)
                                     }
                                 }

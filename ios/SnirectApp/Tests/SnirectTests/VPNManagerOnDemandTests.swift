@@ -301,4 +301,225 @@ final class VPNManagerOnDemandTests: XCTestCase {
         XCTAssertFalse(mock.isOnDemandEnabled)
         XCTAssertEqual(mock.onDemandRules?.count, 1)
     }
+
+    // MARK: - Preference Write Guards
+
+    func testConnectAndDisconnectSkipPreferenceWritesWhenUnchanged() async {
+        let mock = MockTunnelManagerController()
+        mock.isOnDemandEnabled = false
+        mock.onDemandRules = nil
+        mock.connectionStatus = .disconnected
+
+        let manager = VPNManager(
+            initialCATrustStatus: .trusted,
+            caTrustEvaluator: { .trusted },
+            autoInitialize: false,
+            initialSettings: SnirectSettings(onDemandEnabled: false),
+            tunnelManagerProvider: { mock },
+            existingTunnelManager: mock
+        )
+
+        // 1. Connect with On Demand already disabled and empty/nil rules -> 0 saves, 0 loads
+        await manager.performSetVPNEnabled(true)
+        XCTAssertEqual(mock.events, [.start])
+
+        // 2. Disconnect with On Demand already disabled -> 0 saves, 0 loads
+        mock.events.removeAll()
+        await manager.performSetVPNEnabled(false)
+        XCTAssertEqual(mock.events, [.stop])
+
+        // 3. Connect when On Demand is enabled and profile already matches -> 0 saves, 0 loads
+        let enabledSettings = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home Wi-Fi"]
+        )
+        let matchingMock = MockTunnelManagerController()
+        matchingMock.isOnDemandEnabled = true
+        matchingMock.onDemandRules = OnDemandRules.makeRules(for: enabledSettings)
+        matchingMock.connectionStatus = .disconnected
+
+        let enabledManager = VPNManager(
+            initialCATrustStatus: .trusted,
+            caTrustEvaluator: { .trusted },
+            autoInitialize: false,
+            initialSettings: enabledSettings,
+            tunnelManagerProvider: { matchingMock },
+            existingTunnelManager: matchingMock
+        )
+
+        await enabledManager.performSetVPNEnabled(true)
+        XCTAssertEqual(matchingMock.events, [.start])
+    }
+
+    func testReconnectSkipsPreferenceWritesWhenOnDemandIsDisabled() async {
+        let mock = MockTunnelManagerController()
+        mock.connectionStatus = .connected
+        mock.isOnDemandEnabled = false
+        mock.onDemandRules = []
+
+        let manager = VPNManager(
+            initialCATrustStatus: .trusted,
+            caTrustEvaluator: { .trusted },
+            autoInitialize: false,
+            initialSettings: SnirectSettings(onDemandEnabled: false),
+            tunnelManagerProvider: { mock },
+            existingTunnelManager: mock
+        )
+
+        await manager.performReconnect()
+
+        XCTAssertFalse(mock.isOnDemandEnabled)
+        XCTAssertEqual(mock.events, [.stop, .start])
+    }
+
+    func testSyncOnDemandPreferencesSkipsWritesWhenUnchangedAndSavesWhenChanged() async {
+        let initialSettings = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Home Wi-Fi"]
+        )
+        let mock = MockTunnelManagerController()
+        mock.isOnDemandEnabled = true
+        mock.onDemandRules = OnDemandRules.makeRules(for: initialSettings)
+
+        let manager = VPNManager(
+            initialCATrustStatus: .trusted,
+            caTrustEvaluator: { .trusted },
+            autoInitialize: false,
+            initialVPNStatus: .connected,
+            initialSettings: initialSettings,
+            existingTunnelManager: mock
+        )
+
+        // Unchanged -> 0 saves, 0 loads
+        await manager.syncOnDemandPreferences(enableIfPreviouslySuspended: false)
+        XCTAssertTrue(mock.events.isEmpty)
+
+        // Change SSID list -> saves and loads
+        let updatedSettings = SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .any,
+            onDemandSSIDMode: .exceptSpecific,
+            onDemandSSIDs: ["Office Wi-Fi"]
+        )
+        let updatedManager = VPNManager(
+            initialCATrustStatus: .trusted,
+            caTrustEvaluator: { .trusted },
+            autoInitialize: false,
+            initialVPNStatus: .connected,
+            initialSettings: updatedSettings,
+            existingTunnelManager: mock
+        )
+        await updatedManager.syncOnDemandPreferences(enableIfPreviouslySuspended: false)
+        XCTAssertEqual(mock.events, [
+            .save(isOnDemandEnabled: true, ruleCount: 2),
+            .load,
+        ])
+
+        // Re-running after sync -> 0 saves, 0 loads
+        mock.events.removeAll()
+        await updatedManager.syncOnDemandPreferences(enableIfPreviouslySuspended: false)
+        XCTAssertTrue(mock.events.isEmpty)
+    }
+
+    func testApplyProfileConfigurationDiffsAllProfileFields() {
+        let rules = OnDemandRules.makeRules(for: SnirectSettings(
+            onDemandEnabled: true,
+            onDemandInterface: .wifiOnly
+        ))
+
+        // 1. New profile always initializes all fields and requires save
+        let newManager = NETunnelProviderManager()
+        let newNeedsSave = VPNManager.applyProfileConfiguration(
+            to: newManager,
+            isNewProfile: true,
+            onDemandEnabled: true,
+            onDemandRules: rules
+        )
+        XCTAssertTrue(newNeedsSave)
+        let createdProto = newManager.protocolConfiguration as? NETunnelProviderProtocol
+        XCTAssertEqual(createdProto?.providerBundleIdentifier, SnirectConstants.tunnelBundleID)
+        XCTAssertEqual(createdProto?.serverAddress, "198.18.0.2")
+        XCTAssertEqual(newManager.localizedDescription, "Snirect")
+        XCTAssertTrue(newManager.isEnabled)
+        XCTAssertTrue(newManager.isOnDemandEnabled)
+        XCTAssertTrue(OnDemandRules.rulesEqual(newManager.onDemandRules, rules))
+
+        // 2. Existing matching profile skips protocol reallocation and returns false
+        let existingProto = newManager.protocolConfiguration
+        let unchangedNeedsSave = VPNManager.applyProfileConfiguration(
+            to: newManager,
+            isNewProfile: false,
+            onDemandEnabled: true,
+            onDemandRules: rules
+        )
+        XCTAssertFalse(unchangedNeedsSave)
+        XCTAssertTrue(newManager.protocolConfiguration === existingProto)
+
+        // 3. Mutating providerBundleIdentifier triggers update
+        (newManager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier = "com.example.other"
+        XCTAssertTrue(VPNManager.applyProfileConfiguration(
+            to: newManager,
+            isNewProfile: false,
+            onDemandEnabled: true,
+            onDemandRules: rules
+        ))
+        XCTAssertEqual(
+            (newManager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier,
+            SnirectConstants.tunnelBundleID
+        )
+
+        // 4. Mutating serverAddress triggers update
+        (newManager.protocolConfiguration as? NETunnelProviderProtocol)?.serverAddress = "10.0.0.1"
+        XCTAssertTrue(VPNManager.applyProfileConfiguration(
+            to: newManager,
+            isNewProfile: false,
+            onDemandEnabled: true,
+            onDemandRules: rules
+        ))
+        XCTAssertEqual((newManager.protocolConfiguration as? NETunnelProviderProtocol)?.serverAddress, "198.18.0.2")
+
+        // 5. Mutating localizedDescription triggers update
+        newManager.localizedDescription = "Other"
+        XCTAssertTrue(VPNManager.applyProfileConfiguration(
+            to: newManager,
+            isNewProfile: false,
+            onDemandEnabled: true,
+            onDemandRules: rules
+        ))
+        XCTAssertEqual(newManager.localizedDescription, "Snirect")
+
+        // 6. Mutating isEnabled triggers update
+        newManager.isEnabled = false
+        XCTAssertTrue(VPNManager.applyProfileConfiguration(
+            to: newManager,
+            isNewProfile: false,
+            onDemandEnabled: true,
+            onDemandRules: rules
+        ))
+        XCTAssertTrue(newManager.isEnabled)
+
+        // 7. Mutating isOnDemandEnabled triggers update
+        newManager.isOnDemandEnabled = false
+        XCTAssertTrue(VPNManager.applyProfileConfiguration(
+            to: newManager,
+            isNewProfile: false,
+            onDemandEnabled: true,
+            onDemandRules: rules
+        ))
+        XCTAssertTrue(newManager.isOnDemandEnabled)
+
+        // 8. Mutating onDemandRules triggers update
+        newManager.onDemandRules = []
+        XCTAssertTrue(VPNManager.applyProfileConfiguration(
+            to: newManager,
+            isNewProfile: false,
+            onDemandEnabled: true,
+            onDemandRules: rules
+        ))
+        XCTAssertTrue(OnDemandRules.rulesEqual(newManager.onDemandRules, rules))
+    }
 }

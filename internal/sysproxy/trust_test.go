@@ -1,11 +1,19 @@
 package sysproxy
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -544,9 +552,12 @@ func TestLinuxNSSAndFirefoxDiscoveryAndAutoInit(t *testing.T) {
 		name string
 		args []string
 	}
+	var callsMu sync.Mutex
 	var calls []cmdCall
 	runCmdFn = func(name string, args ...string) error {
+		callsMu.Lock()
 		calls = append(calls, cmdCall{name: name, args: append([]string(nil), args...)})
+		callsMu.Unlock()
 		return nil
 	}
 
@@ -742,5 +753,402 @@ func TestCountTrustedFirefoxProfiles_BoundedConcurrency(t *testing.T) {
 		t.Fatalf("max concurrent certutil calls = %d, want >= 2 (concurrent execution)", peak)
 	} else if peak > 4 {
 		t.Fatalf("max concurrent certutil calls = %d, want <= 4 (bounded concurrency)", peak)
+	}
+}
+
+func makeTestCACertPEM(t *testing.T, serial int64) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial),
+		Subject: pkix.Name{
+			CommonName: rootCACommonName,
+		},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func setup8LinuxNSSStores(t *testing.T, home, xdgData string, uninitFlatpakBrave bool) []string {
+	t.Helper()
+	dirs := []string{
+		filepath.Join(home, ".pki", "nssdb"),
+		filepath.Join(xdgData, "pki", "nssdb"),
+		filepath.Join(home, "snap", "chromium", "current", ".pki", "nssdb"),
+		filepath.Join(home, ".var", "app", "com.valvesoftware.Steam", ".pki", "nssdb"),
+		filepath.Join(home, ".var", "app", "com.google.Chrome", ".pki", "nssdb"),
+		filepath.Join(home, ".var", "app", "org.chromium.Chromium", ".pki", "nssdb"),
+		filepath.Join(home, ".var", "app", "com.microsoft.Edge", ".pki", "nssdb"),
+		filepath.Join(home, ".var", "app", "com.brave.Browser", ".pki", "nssdb"),
+	}
+	for i, dir := range dirs {
+		if uninitFlatpakBrave && i == len(dirs)-1 {
+			if err := os.MkdirAll(filepath.Join(home, ".var", "app", "com.brave.Browser"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cert9.db"), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dirs
+}
+
+func TestInspectLinuxNSSStores_BoundedConcurrencyAndOrder(t *testing.T) {
+	resetTrustSeams(t)
+
+	home := t.TempDir()
+	xdgData := filepath.Join(t.TempDir(), "xdg-data")
+	dirs := setup8LinuxNSSStores(t, home, xdgData, true)
+
+	currentGOOS = func() string { return "linux" }
+	userHomeDirFn = func() (string, error) { return home, nil }
+	getEnvFn = func(key string) string {
+		if key == "XDG_DATA_HOME" {
+			return xdgData
+		}
+		return ""
+	}
+	lookPathFn = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+	trustedDirs := map[string]bool{
+		"sql:" + dirs[0]: true,
+		"sql:" + dirs[2]: true,
+		"sql:" + dirs[5]: true,
+	}
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	runCmdFn = func(name string, args ...string) error {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		// Reverse-bias delay so earlier stores finish later, proving SubStores keeps discovery order.
+		if len(args) >= 3 && args[2] == "sql:"+dirs[0] {
+			time.Sleep(45 * time.Millisecond)
+		} else {
+			time.Sleep(25 * time.Millisecond)
+		}
+		inFlight.Add(-1)
+
+		if len(args) >= 3 && trustedDirs[args[2]] {
+			return nil
+		}
+		return errors.New("not trusted")
+	}
+
+	trusted, total, subStores, err := inspectLinuxNSSStores()
+	if err != nil {
+		t.Fatalf("inspectLinuxNSSStores error: %v", err)
+	}
+	if trusted != 3 || total != 8 {
+		t.Fatalf("got (%d, %d), want (3, 8)", trusted, total)
+	}
+	if peak := maxInFlight.Load(); peak < 2 {
+		t.Fatalf("max concurrent certutil calls = %d, want >= 2", peak)
+	} else if peak > 4 {
+		t.Fatalf("max concurrent certutil calls = %d, want <= 4", peak)
+	}
+
+	wantOrder := []struct {
+		name   string
+		state  TrustState
+		detail string
+	}{
+		{name: "~/.pki/nssdb", state: TrustInstalled},
+		{name: "XDG NSS", state: TrustNotInstalled},
+		{name: "Snap Chromium", state: TrustInstalled},
+		{name: "Flatpak Steam", state: TrustNotInstalled},
+		{name: "Flatpak Chrome", state: TrustNotInstalled},
+		{name: "Flatpak Chromium", state: TrustInstalled},
+		{name: "Flatpak Edge", state: TrustNotInstalled},
+		{name: "Flatpak Brave", state: TrustNotInstalled, detail: "uninitialized"},
+	}
+	if len(subStores) != len(wantOrder) {
+		t.Fatalf("subStores len = %d, want %d", len(subStores), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		got := subStores[i]
+		if got.Name != want.name || got.State != want.state || got.Detail != want.detail {
+			t.Fatalf("subStores[%d] = %+v, want {Name:%q State:%q Detail:%q}", i, got, want.name, want.state, want.detail)
+		}
+	}
+}
+
+func TestInstallAndUninstallNSS_BoundedConcurrencyAndPartialFailure(t *testing.T) {
+	resetTrustSeams(t)
+
+	home := t.TempDir()
+	xdgData := filepath.Join(t.TempDir(), "xdg-data")
+	certPath := filepath.Join(home, "root.crt")
+	if err := os.WriteFile(certPath, makeTestCACertPEM(t, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	chromeDirs := setup8LinuxNSSStores(t, home, xdgData, false)
+	for i := 0; i < 8; i++ {
+		dir := filepath.Join(home, ".mozilla", "firefox", fmt.Sprintf("prof-%d.default", i))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cert9.db"), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	currentGOOS = func() string { return "linux" }
+	userHomeDirFn = func() (string, error) { return home, nil }
+	getEnvFn = func(key string) string {
+		if key == "XDG_DATA_HOME" {
+			return xdgData
+		}
+		return ""
+	}
+	lookPathFn = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+	measurePeak := func(t *testing.T, op string, failArg string, fn func() error) {
+		t.Helper()
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		runCmdFn = func(name string, args ...string) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+			inFlight.Add(-1)
+			if failArg != "" && len(args) > 0 && args[0] == "-A" {
+				for _, a := range args {
+					if a == failArg {
+						return errors.New("simulated failure")
+					}
+				}
+			}
+			return nil
+		}
+
+		if err := fn(); err != nil {
+			t.Fatalf("%s returned unexpected error: %v", op, err)
+		}
+		if peak := maxInFlight.Load(); peak < 2 || peak > 4 {
+			t.Fatalf("%s max concurrent certutil calls = %d, want in [2, 4]", op, peak)
+		}
+	}
+
+	t.Run("InstallChromeCert bounded concurrency and partial failure succeeds", func(t *testing.T) {
+		measurePeak(t, "InstallChromeCert", "sql:"+chromeDirs[0], func() error {
+			return InstallChromeCert(certPath)
+		})
+	})
+
+	t.Run("InstallChromeCert all failures returns error", func(t *testing.T) {
+		runCmdFn = func(name string, args ...string) error {
+			if len(args) > 0 && args[0] == "-A" {
+				return errors.New("db locked")
+			}
+			return nil
+		}
+		if err := InstallChromeCert(certPath); err == nil || !strings.Contains(err.Error(), "db locked") {
+			t.Fatalf("InstallChromeCert = %v, want wrapped db locked error", err)
+		}
+	})
+
+	t.Run("InstallFirefoxCert bounded concurrency and partial failure succeeds", func(t *testing.T) {
+		failProf := filepath.Join(home, ".mozilla", "firefox", "prof-0.default")
+		measurePeak(t, "InstallFirefoxCert", "sql:"+failProf, func() error {
+			return InstallFirefoxCert(certPath)
+		})
+	})
+
+	t.Run("InstallFirefoxCert all failures returns error", func(t *testing.T) {
+		runCmdFn = func(name string, args ...string) error {
+			if len(args) > 0 && args[0] == "-A" {
+				return errors.New("profile locked")
+			}
+			return nil
+		}
+		if err := InstallFirefoxCert(certPath); err == nil {
+			t.Fatal("InstallFirefoxCert expected error when all profiles fail")
+		}
+	})
+
+	t.Run("UninstallChromeCert bounded concurrency", func(t *testing.T) {
+		measurePeak(t, "UninstallChromeCert", "", func() error {
+			UninstallChromeCert()
+			return nil
+		})
+	})
+
+	t.Run("UninstallFirefoxCert bounded concurrency", func(t *testing.T) {
+		measurePeak(t, "UninstallFirefoxCert", "", UninstallFirefoxCert)
+	})
+}
+
+func TestEnsureChromeAndFirefoxCert_IdempotencyAndRotation(t *testing.T) {
+	resetTrustSeams(t)
+
+	home := t.TempDir()
+	xdgData := filepath.Join(t.TempDir(), "xdg-data")
+	certA := makeTestCACertPEM(t, 100)
+	certB := makeTestCACertPEM(t, 200)
+
+	certPath := filepath.Join(home, "root.crt")
+	if err := os.WriteFile(certPath, certA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2 initialized Linux NSS stores + 1 uninitialized (Snap Chromium).
+	nativeNSS := filepath.Join(home, ".pki", "nssdb")
+	xdgNSS := filepath.Join(xdgData, "pki", "nssdb")
+	snapRoot := filepath.Join(home, "snap", "chromium", "current")
+	snapNSS := filepath.Join(snapRoot, ".pki", "nssdb")
+	for _, dir := range []string{nativeNSS, xdgNSS} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cert9.db"), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(snapRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2 Firefox profiles.
+	ff1 := filepath.Join(home, ".mozilla", "firefox", "p1.default")
+	ff2 := filepath.Join(home, ".mozilla", "firefox", "p2.default")
+	for _, dir := range []string{ff1, ff2} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cert9.db"), []byte("db"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	currentGOOS = func() string { return "linux" }
+	userHomeDirFn = func() (string, error) { return home, nil }
+	getEnvFn = func(key string) string {
+		if key == "XDG_DATA_HOME" {
+			return xdgData
+		}
+		return ""
+	}
+	lookPathFn = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+	var mu sync.Mutex
+	storePEM := map[string][]byte{
+		"sql:" + nativeNSS: certA,
+		"sql:" + xdgNSS:    certA,
+		"sql:" + ff1:       certA,
+		"sql:" + ff2:       certA,
+	}
+	var writeCalls []string
+
+	cmdOutputFn = func(name string, args ...string) ([]byte, error) {
+		// Expected: -L -d sql:<dir> -n "Snirect Root CA" -a
+		if len(args) >= 6 && args[0] == "-L" && args[1] == "-d" && args[5] == "-a" {
+			mu.Lock()
+			pemData, ok := storePEM[args[2]]
+			mu.Unlock()
+			if ok {
+				return pemData, nil
+			}
+			return nil, errors.New("not found")
+		}
+		return nil, errors.New("unexpected command")
+	}
+	runCmdFn = func(name string, args ...string) error {
+		mu.Lock()
+		writeCalls = append(writeCalls, strings.Join(args, " "))
+		mu.Unlock()
+		return nil
+	}
+
+	// 1. EnsureChromeCert: already-trusted initialized stores skip -D/-A, uninitialized Snap store runs -N/-D/-A.
+	if err := EnsureChromeCert(certPath); err != nil {
+		t.Fatalf("EnsureChromeCert error: %v", err)
+	}
+	for _, c := range writeCalls {
+		if strings.Contains(c, nativeNSS) || strings.Contains(c, xdgNSS) {
+			t.Fatalf("EnsureChromeCert must skip write calls on already-trusted store, got %q", c)
+		}
+	}
+	if len(writeCalls) == 0 || !strings.Contains(strings.Join(writeCalls, "\n"), snapNSS) {
+		t.Fatalf("EnsureChromeCert must initialize and install uninitialized store %s, got %v", snapNSS, writeCalls)
+	}
+
+	// Mark Snap store initialized and trusted with certA too.
+	if err := os.MkdirAll(snapNSS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapNSS, "cert9.db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storePEM["sql:"+snapNSS] = certA
+
+	// 2. Repeated EnsureChromeCert + EnsureFirefoxCert: zero write calls across all stores and profiles.
+	writeCalls = nil
+	if err := EnsureChromeCert(certPath); err != nil {
+		t.Fatalf("second EnsureChromeCert error: %v", err)
+	}
+	if err := EnsureFirefoxCert(certPath); err != nil {
+		t.Fatalf("EnsureFirefoxCert error: %v", err)
+	}
+	if len(writeCalls) != 0 {
+		t.Fatalf("expected 0 write calls when all stores trust current cert, got %v", writeCalls)
+	}
+
+	// 3. Rotate root.crt to certB (same nickname, different cert): must reinstall everywhere.
+	if err := os.WriteFile(certPath, certB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeCalls = nil
+	if err := EnsureChromeCert(certPath); err != nil {
+		t.Fatalf("rotated EnsureChromeCert error: %v", err)
+	}
+	if err := EnsureFirefoxCert(certPath); err != nil {
+		t.Fatalf("rotated EnsureFirefoxCert error: %v", err)
+	}
+	// Expect -D and -A for 3 Chrome stores + 2 Firefox profiles = 10 write calls.
+	if len(writeCalls) != 10 {
+		t.Fatalf("expected 10 write calls (-D and -A for 5 DBs) after CA rotation, got %d: %v", len(writeCalls), writeCalls)
+	}
+
+	// 4. Forced InstallChromeCert / InstallFirefoxCert always write even when stores already match certB.
+	for k := range storePEM {
+		storePEM[k] = certB
+	}
+	writeCalls = nil
+	if err := InstallChromeCert(certPath); err != nil {
+		t.Fatalf("InstallChromeCert error: %v", err)
+	}
+	if err := InstallFirefoxCert(certPath); err != nil {
+		t.Fatalf("InstallFirefoxCert error: %v", err)
+	}
+	if len(writeCalls) != 10 {
+		t.Fatalf("expected 10 write calls for forced Install*, got %d: %v", len(writeCalls), writeCalls)
 	}
 }

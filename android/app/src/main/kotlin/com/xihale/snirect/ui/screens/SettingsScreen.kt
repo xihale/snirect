@@ -95,7 +95,6 @@ import com.xihale.snirect.util.CustomRulesOverlayCodec
 import com.xihale.snirect.util.SettingsValidator
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -933,12 +932,11 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                             try {
                                 val result = repository.importBackupJson(payload, options)
                                 if (result.restoredGeneralSettings) {
-                                    val restoredRulesJson = repository.customRulesJson.first()
-                                    val restoredExcludes = repository.excludeDomains.first()
+                                    val snapshot = repository.readConfigSnapshot()
                                     runCatching {
                                         SnirectClient.from(context).reloadRules(
-                                            customRulesJson = restoredRulesJson,
-                                            excludeDomains = restoredExcludes
+                                            customRulesJson = snapshot.customRulesJson,
+                                            excludeDomains = snapshot.excludeDomains
                                         )
                                     }.onFailure { e ->
                                         AppLogger.w("hot-reload after backup import skipped: ${e.message}")

@@ -7,6 +7,9 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.PowerManager
+import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.data.repository.CountingDataStore
+import com.xihale.snirect.data.repository.dataStore
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
 import java.util.concurrent.atomic.AtomicInteger
@@ -320,6 +323,27 @@ class SnirectProxyServiceTest {
             assertTrue(waitUntil { networkChangeCount.get() == 1 })
         } finally {
             controller.destroy()
+        }
+    }
+
+    @Test
+    fun setupProxy_performsSingleAtomicDataStoreRead() {
+        val countingStore = CountingDataStore(app.dataStore)
+        val previousProvider = SnirectProxyService.repositoryProvider
+        SnirectProxyService.repositoryProvider = { ConfigRepository(countingStore) }
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        try {
+            val service = controller.get()
+            countingStore.readCount.set(0)
+            val endpoint = runBlocking { service.setupProxy() }
+            assertEquals(
+                "${ConfigRepository.DEFAULT_PROXY_HOST}:${ConfigRepository.DEFAULT_PROXY_PORT}",
+                endpoint
+            )
+            assertEquals(1, countingStore.readCount.get())
+        } finally {
+            controller.destroy()
+            SnirectProxyService.repositoryProvider = previousProvider
         }
     }
 

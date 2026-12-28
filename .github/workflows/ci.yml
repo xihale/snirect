@@ -50,6 +50,9 @@ jobs:
         with:
           version: v2.12.2
 
+      - name: Cross-OS go vet
+        run: make vet-cross
+
       - name: Cache actionlint and shellcheck
         id: lint-tools-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -161,7 +164,7 @@ jobs:
           fi
           CHANGED="$(git diff --name-only "$BASE_SHA" HEAD)"
           ANDROID=false
-          if grep -qE '^(android/|go\.mod$|go\.sum$|\.github/workflows/ci\.yml$|\.github/actions/setup-android/)' <<< "$CHANGED"; then
+          if grep -qE '^(android/|go\.mod$|go\.sum$|\.github/workflows/ci\.yml$|\.github/actions/setup-android-sdk/|scripts/git_version\.sh$)' <<< "$CHANGED"; then
             ANDROID=true
           fi
           echo "android=${ANDROID}" >> "$GITHUB_OUTPUT"

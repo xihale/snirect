@@ -16,6 +16,14 @@ repos:
         types: [go]
         pass_filenames: false
 
+      - id: go-vet-cross
+        name: go vet (cross-OS)
+        description: Run cross-OS go vet for android/arm64, windows/amd64, and darwin/arm64
+        entry: bash -c 'set -euo pipefail; GOOS=android GOARCH=arm64 go vet ./android/bindings/...; GOOS=windows GOARCH=amd64 go vet ./...; GOOS=darwin GOARCH=arm64 go vet ./...'
+        language: system
+        types: [go]
+        pass_filenames: false
+
       - id: golangci-lint
         name: golangci-lint
         description: Run golangci-lint with the repository toolchain pin
@@ -49,3 +57,10 @@ repos:
         language: system
         files: ^android/.*\.kt$
         pass_filenames: false
+
+      - id: check-merge-conflict
+        name: check merge conflict markers
+        description: Check text files for unresolved Git merge conflict markers
+        entry: ./scripts/check_merge_conflicts.sh
+        language: system
+        types: [text]

@@ -27,11 +27,68 @@ data class RuleSyncMetadata(
     val hasSynced: Boolean get() = syncedAtMs > 0L
 }
 
-class ConfigRepository internal constructor(
-    private val context: Context,
-    private val onCollectionParse: ((Preferences.Key<String>) -> Unit)?
+data class ConfigSnapshot(
+    val nameservers: List<String>,
+    val bootstrapDns: List<String>,
+    val checkHostname: Boolean,
+    val mtu: Int,
+    val logLevel: String,
+    val activateOnStartup: Boolean,
+    val activateOnBoot: Boolean,
+    val skipCertCheck: Boolean,
+    val language: String,
+    val filterMode: Int,
+    val whitelistPackages: Set<String>,
+    val autoBlacklistEnabled: Boolean,
+    val autoExcludedPackages: Set<String>,
+    val bypassLan: Boolean,
+    val ipv6Mode: Int,
+    val autoUpdateCheck: Boolean,
+    val updateCheckInterval: Int,
+    val lastUpdateCheck: Long = 0L,
+    val runMode: String = ConfigRepository.MODE_VPN,
+    val proxyHost: String = ConfigRepository.DEFAULT_PROXY_HOST,
+    val proxyPort: Int = ConfigRepository.DEFAULT_PROXY_PORT,
+    val customRulesJson: String = "",
+    val excludeDomains: List<String> = emptyList(),
+    val ruleUpdateUrls: List<String> = emptyList()
 ) {
-    constructor(context: Context) : this(context, null)
+    internal fun toAndroidSettingsSnapshot(): AndroidSettingsSnapshot = AndroidSettingsSnapshot(
+        nameservers = nameservers,
+        bootstrapDns = bootstrapDns,
+        checkHostname = checkHostname,
+        mtu = mtu,
+        logLevel = logLevel,
+        activateOnStartup = activateOnStartup,
+        activateOnBoot = activateOnBoot,
+        skipCertCheck = skipCertCheck,
+        language = language,
+        filterMode = filterMode,
+        whitelistPackages = whitelistPackages,
+        autoBlacklistEnabled = autoBlacklistEnabled,
+        autoExcludedPackages = autoExcludedPackages,
+        bypassLan = bypassLan,
+        ipv6Mode = ipv6Mode,
+        autoUpdateCheck = autoUpdateCheck,
+        updateCheckInterval = updateCheckInterval,
+        runMode = runMode,
+        proxyHost = proxyHost,
+        proxyPort = proxyPort,
+        customRulesJson = customRulesJson,
+        excludeDomains = excludeDomains,
+        ruleUpdateUrls = ruleUpdateUrls
+    )
+}
+
+class ConfigRepository internal constructor(
+    private val dataStore: DataStore<Preferences>,
+    private val onCollectionParse: ((Preferences.Key<String>) -> Unit)? = null
+) {
+    constructor(context: Context) : this(context.dataStore)
+    constructor(
+        context: Context,
+        onCollectionParse: ((Preferences.Key<String>) -> Unit)?
+    ) : this(context.dataStore, onCollectionParse)
     companion object {
         val KEY_NAMESERVERS = stringPreferencesKey("nameservers")
         val KEY_BOOTSTRAP_DNS = stringPreferencesKey("bootstrap_dns")
@@ -99,7 +156,7 @@ class ConfigRepository internal constructor(
     }
 
     private fun <T> parsedCollectionFlow(key: Preferences.Key<String>, parse: (String?) -> T): Flow<T> =
-        context.dataStore.data
+        dataStore.data
             .map { prefs -> prefs[key] }
             .distinctUntilChanged()
             .map { raw ->
@@ -117,51 +174,51 @@ class ConfigRepository internal constructor(
     }
 
     val checkHostname: Flow<Boolean> =
-        context.dataStore.data.map { prefs ->
+        dataStore.data.map { prefs ->
             prefs[KEY_CHECK_HOSTNAME] ?: true
         }.distinctUntilChanged()
 
-    val mtu: Flow<Int> = context.dataStore.data.map { it[KEY_MTU] ?: 1500 }.distinctUntilChanged()
-    val logLevel: Flow<String> = context.dataStore.data.map { it[KEY_LOG_LEVEL] ?: "info" }.distinctUntilChanged()
+    val mtu: Flow<Int> = dataStore.data.map { it[KEY_MTU] ?: 1500 }.distinctUntilChanged()
+    val logLevel: Flow<String> = dataStore.data.map { it[KEY_LOG_LEVEL] ?: "info" }.distinctUntilChanged()
     val activateOnStartup: Flow<Boolean> =
-        context.dataStore.data.map { it[KEY_ACTIVATE_ON_STARTUP] ?: true }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_ACTIVATE_ON_STARTUP] ?: true }.distinctUntilChanged()
     val activateOnBoot: Flow<Boolean> =
-        context.dataStore.data.map { it[KEY_ACTIVATE_ON_BOOT] ?: false }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_ACTIVATE_ON_BOOT] ?: false }.distinctUntilChanged()
     val skipCertCheck: Flow<Boolean> =
-        context.dataStore.data.map { it[KEY_SKIP_CERT_CHECK] ?: false }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_SKIP_CERT_CHECK] ?: false }.distinctUntilChanged()
     val language: Flow<String> =
-        context.dataStore.data.map { it[KEY_LANGUAGE] ?: LANGUAGE_SYSTEM }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_LANGUAGE] ?: LANGUAGE_SYSTEM }.distinctUntilChanged()
     val filterMode: Flow<Int> =
-        context.dataStore.data.map { it[KEY_FILTER_MODE] ?: FILTER_MODE_NONE }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_FILTER_MODE] ?: FILTER_MODE_NONE }.distinctUntilChanged()
     val whitelistPackages: Flow<Set<String>> = parsedCollectionFlow(KEY_WHITELIST_PACKAGES) { raw ->
         raw?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
     }
     val autoBlacklistEnabled: Flow<Boolean> =
-        context.dataStore.data.map { it[KEY_AUTO_BLACKLIST_ENABLED] ?: false }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_AUTO_BLACKLIST_ENABLED] ?: false }.distinctUntilChanged()
     val autoExcludedPackages: Flow<Set<String>> = parsedCollectionFlow(KEY_AUTO_EXCLUDED_PACKAGES) { raw ->
         raw?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
     }
-    val bypassLan: Flow<Boolean> = context.dataStore.data.map { it[KEY_BYPASS_LAN] ?: true }.distinctUntilChanged()
+    val bypassLan: Flow<Boolean> = dataStore.data.map { it[KEY_BYPASS_LAN] ?: true }.distinctUntilChanged()
     val autoUpdateCheck: Flow<Boolean> =
-        context.dataStore.data.map { it[KEY_AUTO_UPDATE_CHECK] ?: true }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_AUTO_UPDATE_CHECK] ?: true }.distinctUntilChanged()
     val updateCheckInterval: Flow<Int> =
-        context.dataStore.data.map { it[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY }.distinctUntilChanged()
     val lastUpdateCheck: Flow<Long> =
-        context.dataStore.data.map { it[KEY_LAST_UPDATE_CHECK] ?: 0L }.distinctUntilChanged()
-    val runMode: Flow<String> = context.dataStore.data.map { prefs ->
+        dataStore.data.map { it[KEY_LAST_UPDATE_CHECK] ?: 0L }.distinctUntilChanged()
+    val runMode: Flow<String> = dataStore.data.map { prefs ->
         when (prefs[KEY_RUN_MODE]) {
             MODE_PROXY -> MODE_PROXY
             else -> MODE_VPN
         }
     }.distinctUntilChanged()
-    val proxyHost: Flow<String> = context.dataStore.data.map { prefs ->
+    val proxyHost: Flow<String> = dataStore.data.map { prefs ->
         prefs[KEY_PROXY_HOST]?.takeIf { it.isNotBlank() } ?: DEFAULT_PROXY_HOST
     }.distinctUntilChanged()
     val proxyPort: Flow<Int> =
-        context.dataStore.data.map { it[KEY_PROXY_PORT] ?: DEFAULT_PROXY_PORT }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_PROXY_PORT] ?: DEFAULT_PROXY_PORT }.distinctUntilChanged()
 
     val customRulesJson: Flow<String> =
-        context.dataStore.data.map { it[KEY_CUSTOM_RULES_JSON].orEmpty() }.distinctUntilChanged()
+        dataStore.data.map { it[KEY_CUSTOM_RULES_JSON].orEmpty() }.distinctUntilChanged()
     val excludeDomains: Flow<List<String>> = parsedCollectionFlow(KEY_EXCLUDE_DOMAINS) { raw ->
         raw
             ?.split(",")
@@ -176,7 +233,7 @@ class ConfigRepository internal constructor(
             ?.filter { it.isNotEmpty() }
             ?: emptyList()
     }
-    val lastRuleSyncMetadata: Flow<RuleSyncMetadata> = context.dataStore.data.map { prefs ->
+    val lastRuleSyncMetadata: Flow<RuleSyncMetadata> = dataStore.data.map { prefs ->
         RuleSyncMetadata(
             syncedAtMs = prefs[KEY_LAST_RULES_SYNC_TIME] ?: 0L,
             sourceUrl = prefs[KEY_LAST_RULES_SYNC_SOURCE].orEmpty(),
@@ -185,7 +242,7 @@ class ConfigRepository internal constructor(
         )
     }.distinctUntilChanged()
 
-    val ipv6Mode: Flow<Int> = context.dataStore.data.map { prefs ->
+    val ipv6Mode: Flow<Int> = dataStore.data.map { prefs ->
         prefs[KEY_IPV6_MODE] ?: when {
             prefs[KEY_BLOCK_IPV6] == true -> IPV6_MODE_ONLY_V4
             prefs[KEY_ENABLE_IPV6] == true -> IPV6_MODE_FULL_V6
@@ -193,9 +250,15 @@ class ConfigRepository internal constructor(
         }
     }.distinctUntilChanged()
 
+    /**
+     * Reads all portable user preferences plus [ConfigSnapshot.lastUpdateCheck]
+     * from a single atomic DataStore snapshot.
+     */
+    suspend fun readConfigSnapshot(): ConfigSnapshot = decodeConfigSnapshot(dataStore.data.first())
+
     private suspend fun editAndTrack(transform: (MutablePreferences) -> Boolean) {
         var changed = false
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             changed = transform(prefs)
         }
         if (changed) VpnStatusManager.markPendingChanges()
@@ -237,16 +300,16 @@ class ConfigRepository internal constructor(
 
     suspend fun setLogLevel(level: String) = updatePreference(KEY_LOG_LEVEL, "info", level)
 
-    suspend fun setActivateOnStartup(enable: Boolean) = context.dataStore.edit { it[KEY_ACTIVATE_ON_STARTUP] = enable }
-    suspend fun setActivateOnBoot(enable: Boolean) = context.dataStore.edit { it[KEY_ACTIVATE_ON_BOOT] = enable }
-    suspend fun setSkipCertCheck(skip: Boolean) = context.dataStore.edit { it[KEY_SKIP_CERT_CHECK] = skip }
-    suspend fun setLanguage(lang: String) = context.dataStore.edit { it[KEY_LANGUAGE] = lang }
+    suspend fun setActivateOnStartup(enable: Boolean) = dataStore.edit { it[KEY_ACTIVATE_ON_STARTUP] = enable }
+    suspend fun setActivateOnBoot(enable: Boolean) = dataStore.edit { it[KEY_ACTIVATE_ON_BOOT] = enable }
+    suspend fun setSkipCertCheck(skip: Boolean) = dataStore.edit { it[KEY_SKIP_CERT_CHECK] = skip }
+    suspend fun setLanguage(lang: String) = dataStore.edit { it[KEY_LANGUAGE] = lang }
 
     suspend fun setFilterMode(mode: Int) = updatePreference(KEY_FILTER_MODE, FILTER_MODE_NONE, mode)
 
     suspend fun setWhitelistPackages(packages: Set<String>) = updatePackageSet(KEY_WHITELIST_PACKAGES, packages)
 
-    suspend fun setAutoBlacklistEnabled(enable: Boolean) = context.dataStore.edit {
+    suspend fun setAutoBlacklistEnabled(enable: Boolean) = dataStore.edit {
         it[KEY_AUTO_BLACKLIST_ENABLED] = enable
     }
 
@@ -263,13 +326,13 @@ class ConfigRepository internal constructor(
 
     suspend fun setProxyPort(port: Int) = updatePreference(KEY_PROXY_PORT, DEFAULT_PROXY_PORT, port)
 
-    suspend fun setAutoUpdateCheck(enable: Boolean) = context.dataStore.edit { it[KEY_AUTO_UPDATE_CHECK] = enable }
-    suspend fun setUpdateCheckInterval(mode: Int) = context.dataStore.edit { it[KEY_UPDATE_CHECK_INTERVAL] = mode }
-    suspend fun setLastUpdateCheck(epochMs: Long) = context.dataStore.edit { it[KEY_LAST_UPDATE_CHECK] = epochMs }
+    suspend fun setAutoUpdateCheck(enable: Boolean) = dataStore.edit { it[KEY_AUTO_UPDATE_CHECK] = enable }
+    suspend fun setUpdateCheckInterval(mode: Int) = dataStore.edit { it[KEY_UPDATE_CHECK_INTERVAL] = mode }
+    suspend fun setLastUpdateCheck(epochMs: Long) = dataStore.edit { it[KEY_LAST_UPDATE_CHECK] = epochMs }
 
     // Rule edits are hot-reloaded in-place via ReloadRules, so they intentionally
     // do not call VpnStatusManager.markPendingChanges().
-    suspend fun setCustomRulesJson(json: String) = context.dataStore.edit { prefs ->
+    suspend fun setCustomRulesJson(json: String) = dataStore.edit { prefs ->
         val trimmed = json.trim()
         if (trimmed.isEmpty()) {
             prefs -= KEY_CUSTOM_RULES_JSON
@@ -278,7 +341,7 @@ class ConfigRepository internal constructor(
         }
     }
 
-    suspend fun setExcludeDomains(domains: List<String>) = context.dataStore.edit { prefs ->
+    suspend fun setExcludeDomains(domains: List<String>) = dataStore.edit { prefs ->
         val normalized = domains.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (normalized.isEmpty()) {
             prefs -= KEY_EXCLUDE_DOMAINS
@@ -287,7 +350,7 @@ class ConfigRepository internal constructor(
         }
     }
 
-    suspend fun setRuleUpdateUrls(urls: List<String>) = context.dataStore.edit { prefs ->
+    suspend fun setRuleUpdateUrls(urls: List<String>) = dataStore.edit { prefs ->
         val normalized = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (normalized.isEmpty()) {
             prefs -= KEY_RULE_UPDATE_URLS
@@ -296,14 +359,14 @@ class ConfigRepository internal constructor(
         }
     }
 
-    suspend fun setLastRuleSyncMetadata(metadata: RuleSyncMetadata) = context.dataStore.edit { prefs ->
+    suspend fun setLastRuleSyncMetadata(metadata: RuleSyncMetadata) = dataStore.edit { prefs ->
         prefs[KEY_LAST_RULES_SYNC_TIME] = metadata.syncedAtMs
         prefs[KEY_LAST_RULES_SYNC_SOURCE] = metadata.sourceUrl
         prefs[KEY_LAST_RULES_SYNC_HOSTS_COUNT] = metadata.hostsCount
         prefs[KEY_LAST_RULES_SYNC_ALTER_COUNT] = metadata.alterCount
     }
 
-    suspend fun clearLastRuleSyncMetadata() = context.dataStore.edit { prefs ->
+    suspend fun clearLastRuleSyncMetadata() = dataStore.edit { prefs ->
         prefs -= KEY_LAST_RULES_SYNC_TIME
         prefs -= KEY_LAST_RULES_SYNC_SOURCE
         prefs -= KEY_LAST_RULES_SYNC_HOSTS_COUNT
@@ -333,7 +396,7 @@ class ConfigRepository internal constructor(
      * Excludes device-local runtime metadata (`last_update_check`), CA keys/certificates, and logs.
      */
     suspend fun exportBackupJson(): String {
-        val prefs = context.dataStore.data.first()
+        val prefs = dataStore.data.first()
         val snapshot = readSnapshot(prefs)
         return SettingsBackupCodec.encode(snapshot)
     }
@@ -364,7 +427,7 @@ class ConfigRepository internal constructor(
         }
 
         var vpnChanged = false
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             val before = readSnapshot(prefs)
 
             if (applyGeneral) {
@@ -478,7 +541,7 @@ class ConfigRepository internal constructor(
         val defaultBootstrapDns = DEFAULT_BOOTSTRAP_DNS.split(",").filter { it.isNotBlank() }
         var vpnChanged = false
 
-        context.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             val before = readSnapshot(prefs)
             vpnChanged = before.nameservers != defaultNameservers ||
                 before.bootstrapDns != defaultBootstrapDns ||
@@ -529,13 +592,16 @@ class ConfigRepository internal constructor(
         return vpnChanged
     }
 
-    private fun readSnapshot(prefs: Preferences): AndroidSettingsSnapshot {
+    private fun readSnapshot(prefs: Preferences): AndroidSettingsSnapshot =
+        decodeConfigSnapshot(prefs).toAndroidSettingsSnapshot()
+
+    private fun decodeConfigSnapshot(prefs: Preferences): ConfigSnapshot {
         val effectiveIpv6Mode = prefs[KEY_IPV6_MODE] ?: when {
             prefs[KEY_BLOCK_IPV6] == true -> IPV6_MODE_ONLY_V4
             prefs[KEY_ENABLE_IPV6] == true -> IPV6_MODE_FULL_V6
             else -> IPV6_MODE_EXCLUDE_V6
         }
-        return AndroidSettingsSnapshot(
+        return ConfigSnapshot(
             nameservers = (prefs[KEY_NAMESERVERS] ?: DEFAULT_NAMESERVERS).split(",").filter { it.isNotBlank() },
             bootstrapDns = (prefs[KEY_BOOTSTRAP_DNS] ?: DEFAULT_BOOTSTRAP_DNS).split(",").filter { it.isNotBlank() },
             checkHostname = prefs[KEY_CHECK_HOSTNAME] ?: true,
@@ -555,6 +621,7 @@ class ConfigRepository internal constructor(
             ipv6Mode = effectiveIpv6Mode,
             autoUpdateCheck = prefs[KEY_AUTO_UPDATE_CHECK] ?: true,
             updateCheckInterval = prefs[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY,
+            lastUpdateCheck = prefs[KEY_LAST_UPDATE_CHECK] ?: 0L,
             runMode = when (prefs[KEY_RUN_MODE]) {
                 MODE_PROXY -> MODE_PROXY
                 else -> MODE_VPN
