@@ -267,7 +267,6 @@ class ConfigRepositoryTest {
         assertFalse(VpnStatusManager.hasPendingChanges.value)
     }
 
-
     private suspend fun <T> awaitRealTime(timeoutMs: Long = 5_000L, block: suspend () -> T): T =
         withContext(Dispatchers.Default) {
             withTimeout(timeoutMs) {

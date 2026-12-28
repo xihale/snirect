@@ -155,15 +155,14 @@ class ConfigRepository internal constructor(
         }
     }
 
-    private fun <T> parsedCollectionFlow(key: Preferences.Key<String>, parse: (String?) -> T): Flow<T> =
-        dataStore.data
-            .map { prefs -> prefs[key] }
-            .distinctUntilChanged()
-            .map { raw ->
-                onCollectionParse?.invoke(key)
-                parse(raw)
-            }
-            .distinctUntilChanged()
+    private fun <T> parsedCollectionFlow(key: Preferences.Key<String>, parse: (String?) -> T): Flow<T> = dataStore.data
+        .map { prefs -> prefs[key] }
+        .distinctUntilChanged()
+        .map { raw ->
+            onCollectionParse?.invoke(key)
+            parse(raw)
+        }
+        .distinctUntilChanged()
 
     val nameservers: Flow<List<String>> = parsedCollectionFlow(KEY_NAMESERVERS) { raw ->
         (raw ?: DEFAULT_NAMESERVERS).split(",").filter { it.isNotBlank() }
