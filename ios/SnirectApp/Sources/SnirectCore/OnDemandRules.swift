@@ -76,4 +76,25 @@ public enum OnDemandRules {
             }
         }
     }
+
+    /// Returns `true` when two optional `NEOnDemandRule` arrays have equivalent actions,
+    /// interface match types, and normalized SSID match lists, treating `nil` and empty arrays as equal.
+    public static func rulesEqual(
+        _ lhs: [NEOnDemandRule]?,
+        _ rhs: [NEOnDemandRule]?
+    ) -> Bool {
+        let lhsRules = lhs ?? []
+        let rhsRules = rhs ?? []
+        guard lhsRules.count == rhsRules.count else { return false }
+        return zip(lhsRules, rhsRules).allSatisfy { left, right in
+            left.action == right.action
+                && left.interfaceTypeMatch == right.interfaceTypeMatch
+                && normalizedSSIDs(left.ssidMatch) == normalizedSSIDs(right.ssidMatch)
+        }
+    }
+
+    private static func normalizedSSIDs(_ ssids: [String]?) -> [String] {
+        guard let ssids, !ssids.isEmpty else { return [] }
+        return SettingsValidator.normalizeSSIDs(ssids)
+    }
 }
