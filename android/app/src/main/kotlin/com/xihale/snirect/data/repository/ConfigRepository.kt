@@ -165,11 +165,11 @@ class ConfigRepository internal constructor(
         .distinctUntilChanged()
 
     val nameservers: Flow<List<String>> = parsedCollectionFlow(KEY_NAMESERVERS) { raw ->
-        (raw ?: DEFAULT_NAMESERVERS).split(",").filter { it.isNotBlank() }
+        decodeCommaList(raw, DEFAULT_NAMESERVERS)
     }
 
     val bootstrapDns: Flow<List<String>> = parsedCollectionFlow(KEY_BOOTSTRAP_DNS) { raw ->
-        (raw ?: DEFAULT_BOOTSTRAP_DNS).split(",").filter { it.isNotBlank() }
+        decodeCommaList(raw, DEFAULT_BOOTSTRAP_DNS)
     }
 
     val checkHostname: Flow<Boolean> =
@@ -189,14 +189,10 @@ class ConfigRepository internal constructor(
         dataStore.data.map { it[KEY_LANGUAGE] ?: LANGUAGE_SYSTEM }.distinctUntilChanged()
     val filterMode: Flow<Int> =
         dataStore.data.map { it[KEY_FILTER_MODE] ?: FILTER_MODE_NONE }.distinctUntilChanged()
-    val whitelistPackages: Flow<Set<String>> = parsedCollectionFlow(KEY_WHITELIST_PACKAGES) { raw ->
-        raw?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
-    }
+    val whitelistPackages: Flow<Set<String>> = parsedCollectionFlow(KEY_WHITELIST_PACKAGES, ::decodeCommaSet)
     val autoBlacklistEnabled: Flow<Boolean> =
         dataStore.data.map { it[KEY_AUTO_BLACKLIST_ENABLED] ?: false }.distinctUntilChanged()
-    val autoExcludedPackages: Flow<Set<String>> = parsedCollectionFlow(KEY_AUTO_EXCLUDED_PACKAGES) { raw ->
-        raw?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
-    }
+    val autoExcludedPackages: Flow<Set<String>> = parsedCollectionFlow(KEY_AUTO_EXCLUDED_PACKAGES, ::decodeCommaSet)
     val bypassLan: Flow<Boolean> = dataStore.data.map { it[KEY_BYPASS_LAN] ?: true }.distinctUntilChanged()
     val autoUpdateCheck: Flow<Boolean> =
         dataStore.data.map { it[KEY_AUTO_UPDATE_CHECK] ?: true }.distinctUntilChanged()
@@ -205,10 +201,7 @@ class ConfigRepository internal constructor(
     val lastUpdateCheck: Flow<Long> =
         dataStore.data.map { it[KEY_LAST_UPDATE_CHECK] ?: 0L }.distinctUntilChanged()
     val runMode: Flow<String> = dataStore.data.map { prefs ->
-        when (prefs[KEY_RUN_MODE]) {
-            MODE_PROXY -> MODE_PROXY
-            else -> MODE_VPN
-        }
+        decodeRunMode(prefs[KEY_RUN_MODE])
     }.distinctUntilChanged()
     val proxyHost: Flow<String> = dataStore.data.map { prefs ->
         prefs[KEY_PROXY_HOST]?.takeIf { it.isNotBlank() } ?: DEFAULT_PROXY_HOST
@@ -219,18 +212,10 @@ class ConfigRepository internal constructor(
     val customRulesJson: Flow<String> =
         dataStore.data.map { it[KEY_CUSTOM_RULES_JSON].orEmpty() }.distinctUntilChanged()
     val excludeDomains: Flow<List<String>> = parsedCollectionFlow(KEY_EXCLUDE_DOMAINS) { raw ->
-        raw
-            ?.split(",")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?: emptyList()
+        decodeTrimmedList(raw, ",")
     }
     val ruleUpdateUrls: Flow<List<String>> = parsedCollectionFlow(KEY_RULE_UPDATE_URLS) { raw ->
-        raw
-            ?.split("\n")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?: emptyList()
+        decodeTrimmedList(raw, "\n")
     }
     val lastRuleSyncMetadata: Flow<RuleSyncMetadata> = dataStore.data.map { prefs ->
         RuleSyncMetadata(
@@ -241,13 +226,7 @@ class ConfigRepository internal constructor(
         )
     }.distinctUntilChanged()
 
-    val ipv6Mode: Flow<Int> = dataStore.data.map { prefs ->
-        prefs[KEY_IPV6_MODE] ?: when {
-            prefs[KEY_BLOCK_IPV6] == true -> IPV6_MODE_ONLY_V4
-            prefs[KEY_ENABLE_IPV6] == true -> IPV6_MODE_FULL_V6
-            else -> IPV6_MODE_EXCLUDE_V6
-        }
-    }.distinctUntilChanged()
+    val ipv6Mode: Flow<Int> = dataStore.data.map(::decodeIpv6Mode).distinctUntilChanged()
 
     /**
      * Reads all portable user preferences plus [ConfigSnapshot.lastUpdateCheck]
@@ -277,7 +256,7 @@ class ConfigRepository internal constructor(
 
     private suspend fun updatePackageSet(key: Preferences.Key<String>, packages: Set<String>) {
         editAndTrack { prefs ->
-            val current = prefs[key]?.split(",")?.filter { p -> p.isNotBlank() }?.toSet() ?: emptySet()
+            val current = decodeCommaSet(prefs[key])
             if (current != packages) {
                 prefs[key] = packages.joinToString(",")
                 true
@@ -317,8 +296,7 @@ class ConfigRepository internal constructor(
     suspend fun setBypassLan(enable: Boolean) = updatePreference(KEY_BYPASS_LAN, true, enable)
 
     suspend fun setRunMode(mode: String) {
-        val normalized = if (mode == MODE_PROXY) MODE_PROXY else MODE_VPN
-        updatePreference(KEY_RUN_MODE, MODE_VPN, normalized)
+        updatePreference(KEY_RUN_MODE, MODE_VPN, decodeRunMode(mode))
     }
 
     suspend fun setProxyHost(host: String) = updatePreference(KEY_PROXY_HOST, DEFAULT_PROXY_HOST, host.trim())
@@ -374,11 +352,7 @@ class ConfigRepository internal constructor(
 
     suspend fun setIpv6Mode(mode: Int) {
         editAndTrack { prefs ->
-            val current = prefs[KEY_IPV6_MODE] ?: when {
-                prefs[KEY_BLOCK_IPV6] == true -> IPV6_MODE_ONLY_V4
-                prefs[KEY_ENABLE_IPV6] == true -> IPV6_MODE_FULL_V6
-                else -> IPV6_MODE_EXCLUDE_V6
-            }
+            val current = decodeIpv6Mode(prefs)
             if (current != mode || prefs.contains(KEY_BLOCK_IPV6) || prefs.contains(KEY_ENABLE_IPV6)) {
                 prefs[KEY_IPV6_MODE] = mode
                 prefs.remove(KEY_BLOCK_IPV6)
@@ -536,8 +510,8 @@ class ConfigRepository internal constructor(
      * the local CA certificate, private key, and runtime metadata untouched.
      */
     suspend fun resetToDefaults(): Boolean {
-        val defaultNameservers = DEFAULT_NAMESERVERS.split(",").filter { it.isNotBlank() }
-        val defaultBootstrapDns = DEFAULT_BOOTSTRAP_DNS.split(",").filter { it.isNotBlank() }
+        val defaultNameservers = decodeCommaList(DEFAULT_NAMESERVERS)
+        val defaultBootstrapDns = decodeCommaList(DEFAULT_BOOTSTRAP_DNS)
         var vpnChanged = false
 
         dataStore.edit { prefs ->
@@ -594,50 +568,50 @@ class ConfigRepository internal constructor(
     private fun readSnapshot(prefs: Preferences): AndroidSettingsSnapshot =
         decodeConfigSnapshot(prefs).toAndroidSettingsSnapshot()
 
-    private fun decodeConfigSnapshot(prefs: Preferences): ConfigSnapshot {
-        val effectiveIpv6Mode = prefs[KEY_IPV6_MODE] ?: when {
-            prefs[KEY_BLOCK_IPV6] == true -> IPV6_MODE_ONLY_V4
-            prefs[KEY_ENABLE_IPV6] == true -> IPV6_MODE_FULL_V6
-            else -> IPV6_MODE_EXCLUDE_V6
-        }
-        return ConfigSnapshot(
-            nameservers = (prefs[KEY_NAMESERVERS] ?: DEFAULT_NAMESERVERS).split(",").filter { it.isNotBlank() },
-            bootstrapDns = (prefs[KEY_BOOTSTRAP_DNS] ?: DEFAULT_BOOTSTRAP_DNS).split(",").filter { it.isNotBlank() },
-            checkHostname = prefs[KEY_CHECK_HOSTNAME] ?: true,
-            mtu = prefs[KEY_MTU] ?: 1500,
-            logLevel = prefs[KEY_LOG_LEVEL] ?: "info",
-            activateOnStartup = prefs[KEY_ACTIVATE_ON_STARTUP] ?: true,
-            activateOnBoot = prefs[KEY_ACTIVATE_ON_BOOT] ?: false,
-            skipCertCheck = prefs[KEY_SKIP_CERT_CHECK] ?: false,
-            language = prefs[KEY_LANGUAGE] ?: LANGUAGE_SYSTEM,
-            filterMode = prefs[KEY_FILTER_MODE] ?: FILTER_MODE_NONE,
-            whitelistPackages =
-                prefs[KEY_WHITELIST_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet() ?: emptySet(),
-            autoBlacklistEnabled = prefs[KEY_AUTO_BLACKLIST_ENABLED] ?: false,
-            autoExcludedPackages =
-                prefs[KEY_AUTO_EXCLUDED_PACKAGES]?.split(",")?.filter { it.isNotBlank() }?.toSet() ?: emptySet(),
-            bypassLan = prefs[KEY_BYPASS_LAN] ?: true,
-            ipv6Mode = effectiveIpv6Mode,
-            autoUpdateCheck = prefs[KEY_AUTO_UPDATE_CHECK] ?: true,
-            updateCheckInterval = prefs[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY,
-            lastUpdateCheck = prefs[KEY_LAST_UPDATE_CHECK] ?: 0L,
-            runMode = when (prefs[KEY_RUN_MODE]) {
-                MODE_PROXY -> MODE_PROXY
-                else -> MODE_VPN
-            },
-            proxyHost = prefs[KEY_PROXY_HOST]?.takeIf { it.isNotBlank() } ?: DEFAULT_PROXY_HOST,
-            proxyPort = prefs[KEY_PROXY_PORT] ?: DEFAULT_PROXY_PORT,
-            customRulesJson = prefs[KEY_CUSTOM_RULES_JSON].orEmpty(),
-            excludeDomains = prefs[KEY_EXCLUDE_DOMAINS]
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?: emptyList(),
-            ruleUpdateUrls = prefs[KEY_RULE_UPDATE_URLS]
-                ?.split("\n")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?: emptyList()
-        )
+    private fun decodeConfigSnapshot(prefs: Preferences): ConfigSnapshot = ConfigSnapshot(
+        nameservers = decodeCommaList(prefs[KEY_NAMESERVERS], DEFAULT_NAMESERVERS),
+        bootstrapDns = decodeCommaList(prefs[KEY_BOOTSTRAP_DNS], DEFAULT_BOOTSTRAP_DNS),
+        checkHostname = prefs[KEY_CHECK_HOSTNAME] ?: true,
+        mtu = prefs[KEY_MTU] ?: 1500,
+        logLevel = prefs[KEY_LOG_LEVEL] ?: "info",
+        activateOnStartup = prefs[KEY_ACTIVATE_ON_STARTUP] ?: true,
+        activateOnBoot = prefs[KEY_ACTIVATE_ON_BOOT] ?: false,
+        skipCertCheck = prefs[KEY_SKIP_CERT_CHECK] ?: false,
+        language = prefs[KEY_LANGUAGE] ?: LANGUAGE_SYSTEM,
+        filterMode = prefs[KEY_FILTER_MODE] ?: FILTER_MODE_NONE,
+        whitelistPackages = decodeCommaSet(prefs[KEY_WHITELIST_PACKAGES]),
+        autoBlacklistEnabled = prefs[KEY_AUTO_BLACKLIST_ENABLED] ?: false,
+        autoExcludedPackages = decodeCommaSet(prefs[KEY_AUTO_EXCLUDED_PACKAGES]),
+        bypassLan = prefs[KEY_BYPASS_LAN] ?: true,
+        ipv6Mode = decodeIpv6Mode(prefs),
+        autoUpdateCheck = prefs[KEY_AUTO_UPDATE_CHECK] ?: true,
+        updateCheckInterval = prefs[KEY_UPDATE_CHECK_INTERVAL] ?: UPDATE_INTERVAL_DAILY,
+        lastUpdateCheck = prefs[KEY_LAST_UPDATE_CHECK] ?: 0L,
+        runMode = decodeRunMode(prefs[KEY_RUN_MODE]),
+        proxyHost = prefs[KEY_PROXY_HOST]?.takeIf { it.isNotBlank() } ?: DEFAULT_PROXY_HOST,
+        proxyPort = prefs[KEY_PROXY_PORT] ?: DEFAULT_PROXY_PORT,
+        customRulesJson = prefs[KEY_CUSTOM_RULES_JSON].orEmpty(),
+        excludeDomains = decodeTrimmedList(prefs[KEY_EXCLUDE_DOMAINS], ","),
+        ruleUpdateUrls = decodeTrimmedList(prefs[KEY_RULE_UPDATE_URLS], "\n")
+    )
+
+    private fun decodeIpv6Mode(prefs: Preferences): Int = prefs[KEY_IPV6_MODE] ?: when {
+        prefs[KEY_BLOCK_IPV6] == true -> IPV6_MODE_ONLY_V4
+        prefs[KEY_ENABLE_IPV6] == true -> IPV6_MODE_FULL_V6
+        else -> IPV6_MODE_EXCLUDE_V6
     }
+
+    private fun decodeRunMode(raw: String?): String = when (raw) {
+        MODE_PROXY -> MODE_PROXY
+        else -> MODE_VPN
+    }
+
+    private fun decodeCommaList(raw: String?, defaultValue: String = ""): List<String> =
+        (raw ?: defaultValue).split(",").filter { it.isNotBlank() }
+
+    private fun decodeCommaSet(raw: String?): Set<String> =
+        raw?.split(",")?.filter { it.isNotBlank() }?.toSet() ?: emptySet()
+
+    private fun decodeTrimmedList(raw: String?, delimiter: String): List<String> =
+        raw?.split(delimiter)?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
 }
