@@ -24,6 +24,7 @@ import com.xihale.snirect.ktlib.SnirectEngineCallbacks
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.EngineLogParser
 import com.xihale.snirect.util.SettingsValidator
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -116,7 +117,15 @@ class SnirectProxyService :
                     }
                 }
             },
-            logWarning = { msg -> AppLogger.w(msg) }
+            logWarning = { msg -> AppLogger.w(msg) },
+            scheduleDebounce = { delayMs, block ->
+                val job = lifecycle.serviceScope.launch {
+                    delay(delayMs)
+                    block()
+                }
+                val cancel: () -> Unit = { job.cancel() }
+                cancel
+            }
         )
     }
 
@@ -148,6 +157,7 @@ class SnirectProxyService :
                 }
             },
             onWake = {
+                defaultNetworkMonitor.cancelPendingNetworkChange()
                 if (!lifecycle.isDestroyed && lifecycle.isRunning) {
                     lifecycle.serviceScope.launch {
                         runCatching {
