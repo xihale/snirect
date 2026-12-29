@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/xihale/snirect/internal/rules"
 )
@@ -28,6 +29,11 @@ var DefaultRuleURLs = []string{
 // (notably iOS's 24 MiB soft memory cap) cannot be OOM-killed by an oversized
 // or hostile upstream response.
 const MaxRulesPayloadBytes = 4 << 20 // 4 MiB
+
+// DefaultMirrorTimeout bounds each non-final mirror attempt and the HTTP
+// response header wait on RuleSyncClient so a stalled primary mirror fails
+// over promptly instead of exhausting the caller's full deadline.
+const DefaultMirrorTimeout = 5 * time.Second
 
 // RuleSyncResult describes the outcome of fetching and optionally saving
 // upstream Cealing-Host rules.
@@ -49,6 +55,9 @@ type RuleSyncClient struct {
 	HTTP     *http.Client
 	Do       func(*http.Request) (*http.Response, error)
 	MaxBytes int64
+	// MirrorTimeout caps each non-final mirror attempt when multiple candidate
+	// URLs remain. Zero or negative values fall back to DefaultMirrorTimeout.
+	MirrorTimeout time.Duration
 	// Progress, when set, receives plain-text status lines for each mirror
 	// attempt and fallback error. nil keeps fetches silent.
 	Progress io.Writer
@@ -66,14 +75,17 @@ func NewRuleSyncClient(r *rules.Rules, dialer *net.Dialer) *RuleSyncClient {
 			r = loaded
 		}
 	}
+	tr := newTransport(r, dialer)
+	tr.ResponseHeaderTimeout = DefaultMirrorTimeout
 	return &RuleSyncClient{
 		Rules: r,
 		HTTP: &http.Client{
 			Timeout:       0, // callers bound operations with context
-			Transport:     newTransport(r, dialer),
+			Transport:     tr,
 			CheckRedirect: checkHTTPSRedirect,
 		},
-		MaxBytes: MaxRulesPayloadBytes,
+		MaxBytes:      MaxRulesPayloadBytes,
+		MirrorTimeout: DefaultMirrorTimeout,
 	}
 }
 
@@ -94,6 +106,34 @@ func (c *RuleSyncClient) maxBytes() int64 {
 		return c.MaxBytes
 	}
 	return MaxRulesPayloadBytes
+}
+
+func (c *RuleSyncClient) mirrorTimeout() time.Duration {
+	if c != nil && c.MirrorTimeout > 0 {
+		return c.MirrorTimeout
+	}
+	return DefaultMirrorTimeout
+}
+
+func (c *RuleSyncClient) mirrorAttemptContext(ctx context.Context, remainingMirrors int) (context.Context, context.CancelFunc) {
+	if remainingMirrors <= 1 {
+		return ctx, func() {}
+	}
+	timeout := c.mirrorTimeout()
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return ctx, func() {}
+		}
+		fairShare := remaining / time.Duration(remainingMirrors)
+		if fairShare <= 0 {
+			fairShare = remaining
+		}
+		if fairShare < timeout {
+			timeout = fairShare
+		}
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 func (c *RuleSyncClient) roundTrip(req *http.Request) (*http.Response, error) {
@@ -119,7 +159,9 @@ func (c *RuleSyncClient) Fetch(ctx context.Context, urls []string) ([]byte, *rul
 		if c.Progress != nil {
 			fmt.Fprintf(c.Progress, "trying %s (%d/%d)...\n", rawURL, i+1, len(candidates))
 		}
-		payload, ov, err := c.fetchOne(ctx, rawURL)
+		attemptCtx, attemptCancel := c.mirrorAttemptContext(ctx, len(candidates)-i)
+		payload, ov, err := c.fetchOne(attemptCtx, rawURL)
+		attemptCancel()
 		if err == nil {
 			return payload, ov, rawURL, nil
 		}

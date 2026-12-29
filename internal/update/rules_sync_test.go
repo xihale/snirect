@@ -339,3 +339,398 @@ func TestRuleSyncClient_CustomDialerUsedForTLS(t *testing.T) {
 		t.Fatalf("custom dialer Control invoked %d times, want 1", got)
 	}
 }
+
+func TestRuleSyncClient_TransportResponseHeaderTimeout(t *testing.T) {
+	// Binary update client must keep ResponseHeaderTimeout unset so large/slow
+	// release asset downloads are not tightened.
+	updateTr, ok := New().HTTP.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport on update Client, got %T", New().HTTP.Transport)
+	}
+	if updateTr.ResponseHeaderTimeout != 0 {
+		t.Fatalf("update Client ResponseHeaderTimeout = %v, want 0", updateTr.ResponseHeaderTimeout)
+	}
+
+	cases := []struct {
+		name   string
+		client *RuleSyncClient
+	}{
+		{"default_dialer", NewRuleSyncClient(nil, nil)},
+		{"custom_dialer", NewRuleSyncClient(nil, &net.Dialer{Timeout: 5 * time.Second})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, ok := tc.client.HTTP.Transport.(*http.Transport)
+			if !ok {
+				t.Fatalf("expected *http.Transport, got %T", tc.client.HTTP.Transport)
+			}
+			if tr.ResponseHeaderTimeout != DefaultMirrorTimeout {
+				t.Fatalf("ResponseHeaderTimeout = %v, want %v", tr.ResponseHeaderTimeout, DefaultMirrorTimeout)
+			}
+			if tc.client.MirrorTimeout != DefaultMirrorTimeout {
+				t.Fatalf("MirrorTimeout = %v, want %v", tc.client.MirrorTimeout, DefaultMirrorTimeout)
+			}
+			if tr.Proxy != nil {
+				t.Fatal("expected Proxy = nil")
+			}
+			if tr.ForceAttemptHTTP2 {
+				t.Fatal("expected ForceAttemptHTTP2 = false")
+			}
+			if !tr.DisableKeepAlives {
+				t.Fatal("expected DisableKeepAlives = true")
+			}
+			if tr.DialContext == nil {
+				t.Fatal("expected DialContext != nil (rejectPlaintextDial)")
+			}
+		})
+	}
+}
+
+func TestRuleSyncClient_HungPrimaryFailsOverWithinMirrorTimeout(t *testing.T) {
+	const validBody = `[[["ok.example"], "", "1.2.3.4"]]`
+
+	var progress bytes.Buffer
+	var tried []string
+	c := NewRuleSyncClient(nil, nil)
+	c.MirrorTimeout = 80 * time.Millisecond
+	c.Progress = &progress
+	c.Do = func(req *http.Request) (*http.Response, error) {
+		tried = append(tried, req.URL.String())
+		if req.URL.String() == "https://primary.test/rules.json" {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(validBody)),
+		}, nil
+	}
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, _, src, err := c.Fetch(parentCtx, []string{
+		"https://primary.test/rules.json",
+		"https://mirror.test/rules.json",
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+	if src != "https://mirror.test/rules.json" {
+		t.Fatalf("src = %q, want mirror", src)
+	}
+	if len(tried) != 2 || tried[0] != "https://primary.test/rules.json" || tried[1] != "https://mirror.test/rules.json" {
+		t.Fatalf("unexpected mirror order: %v", tried)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Fetch() took %v; expected failover within MirrorTimeout (%v) instead of 60s parent deadline", elapsed, c.MirrorTimeout)
+	}
+
+	got := progress.String()
+	for _, want := range []string{
+		"trying https://primary.test/rules.json (1/2)...",
+		"failed https://primary.test/rules.json: context deadline exceeded",
+		"trying https://mirror.test/rules.json (2/2)...",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("progress output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestRuleSyncClient_HungPrimaryTLSServerFailover(t *testing.T) {
+	const validBody = `[[["tls.example"], "", "1.2.3.4"]]`
+
+	hungUnblock := make(chan struct{})
+	hungSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-hungUnblock:
+		}
+	}))
+	defer func() {
+		close(hungUnblock)
+		hungSrv.Close()
+	}()
+
+	healthySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(validBody))
+	}))
+	defer healthySrv.Close()
+
+	c := NewRuleSyncClient(loopbackRules(), nil)
+	c.MirrorTimeout = 100 * time.Millisecond
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	payload, ov, src, err := c.Fetch(parentCtx, []string{
+		hungSrv.URL + "/rules.json",
+		healthySrv.URL + "/rules.json",
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+	if string(payload) != validBody || len(ov.Hosts) != 1 || src != healthySrv.URL+"/rules.json" {
+		t.Fatalf("unexpected Fetch result: src=%q hosts=%d", src, len(ov.Hosts))
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("TLS failover took %v; expected ~%v instead of 15s parent deadline", elapsed, c.MirrorTimeout)
+	}
+}
+
+func TestRuleSyncClient_TwoStalledMirrorsReachThirdWith15sParentDeadline(t *testing.T) {
+	const validBody = `[[["third.example"], "", "1.2.3.4"]]`
+
+	t.Run("15s_parent_deadline_with_configured_mirror_timeout", func(t *testing.T) {
+		var tried []string
+		c := NewRuleSyncClient(nil, nil)
+		c.MirrorTimeout = 60 * time.Millisecond
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			tried = append(tried, req.URL.String())
+			if req.URL.String() != "https://mirror2.test/rules.json" {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(validBody)),
+			}, nil
+		}
+
+		parentCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		_, _, src, err := c.Fetch(parentCtx, []string{
+			"https://primary.test/rules.json",
+			"https://mirror1.test/rules.json",
+			"https://mirror2.test/rules.json",
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Fetch() error = %v", err)
+		}
+		if src != "https://mirror2.test/rules.json" {
+			t.Fatalf("src = %q, want mirror2", src)
+		}
+		if len(tried) != 3 {
+			t.Fatalf("tried %d mirrors, want 3: %v", len(tried), tried)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Fetch() took %v; expected ~120ms", elapsed)
+		}
+	})
+
+	t.Run("tight_parent_deadline_fair_division", func(t *testing.T) {
+		var tried []string
+		c := NewRuleSyncClient(nil, nil)
+		// MirrorTimeout is much larger than the 360ms parent budget, so
+		// fair division (~120ms each) must still allow mirror 3 to run and succeed.
+		c.MirrorTimeout = 5 * time.Second
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			tried = append(tried, req.URL.String())
+			if req.URL.String() != "https://mirror2.test/rules.json" {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(validBody)),
+			}, nil
+		}
+
+		parentCtx, cancel := context.WithTimeout(context.Background(), 360*time.Millisecond)
+		defer cancel()
+
+		_, _, src, err := c.Fetch(parentCtx, []string{
+			"https://primary.test/rules.json",
+			"https://mirror1.test/rules.json",
+			"https://mirror2.test/rules.json",
+		})
+		if err != nil {
+			t.Fatalf("Fetch() error = %v", err)
+		}
+		if src != "https://mirror2.test/rules.json" {
+			t.Fatalf("src = %q, want mirror2", src)
+		}
+		if len(tried) != 3 {
+			t.Fatalf("tried %d mirrors, want 3: %v", len(tried), tried)
+		}
+	})
+
+	t.Run("default_5s_budget_math_for_15s_startup", func(t *testing.T) {
+		c := NewRuleSyncClient(nil, nil)
+		parentCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		parentDeadline, _ := parentCtx.Deadline()
+
+		attemptCtx1, cancel1 := c.mirrorAttemptContext(parentCtx, 3)
+		defer cancel1()
+		d1, ok := attemptCtx1.Deadline()
+		if !ok {
+			t.Fatal("expected deadline on first mirror attempt")
+		}
+		if rem := time.Until(d1); rem < 4*time.Second || rem > 5*time.Second+100*time.Millisecond {
+			t.Fatalf("first mirror budget = %v, want ~5s", rem)
+		}
+
+		attemptCtxLast, cancelLast := c.mirrorAttemptContext(parentCtx, 1)
+		defer cancelLast()
+		dLast, ok := attemptCtxLast.Deadline()
+		if !ok || !dLast.Equal(parentDeadline) {
+			t.Fatalf("final mirror deadline = %v, want parent deadline %v", dLast, parentDeadline)
+		}
+	})
+}
+
+func TestRuleSyncClient_ParentCancellationStopsImmediately(t *testing.T) {
+	parentCtx, cancel := context.WithCancel(context.Background())
+
+	var tried []string
+	c := NewRuleSyncClient(nil, nil)
+	c.MirrorTimeout = 5 * time.Second
+	c.Do = func(req *http.Request) (*http.Response, error) {
+		tried = append(tried, req.URL.String())
+		cancel()
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+
+	_, _, _, err := c.Fetch(parentCtx, []string{
+		"https://primary.test/rules.json",
+		"https://mirror1.test/rules.json",
+		"https://mirror2.test/rules.json",
+	})
+	if err == nil {
+		t.Fatal("expected error when parent context is canceled")
+	}
+	if len(tried) != 1 || tried[0] != "https://primary.test/rules.json" {
+		t.Fatalf("expected loop to stop immediately on parent cancel, tried = %v", tried)
+	}
+}
+
+func TestRuleSyncClient_SingleAndFinalMirrorGetFullParentBudget(t *testing.T) {
+	const validBody = `[[["slow.example"], "", "1.2.3.4"]]`
+
+	t.Run("single_url_exceeds_mirror_timeout", func(t *testing.T) {
+		c := NewRuleSyncClient(nil, nil)
+		c.MirrorTimeout = 40 * time.Millisecond
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			select {
+			case <-time.After(110 * time.Millisecond):
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(validBody)),
+				}, nil
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+		}
+
+		parentCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		_, _, src, err := c.Fetch(parentCtx, []string{"https://single.test/rules.json"})
+		if err != nil {
+			t.Fatalf("single-URL Fetch() failed prematurely: %v", err)
+		}
+		if src != "https://single.test/rules.json" {
+			t.Fatalf("src = %q, want single.test", src)
+		}
+	})
+
+	t.Run("final_mirror_exceeds_mirror_timeout", func(t *testing.T) {
+		c := NewRuleSyncClient(nil, nil)
+		c.MirrorTimeout = 40 * time.Millisecond
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() == "https://primary.test/rules.json" {
+				return nil, errors.New("connection refused")
+			}
+			select {
+			case <-time.After(110 * time.Millisecond):
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(validBody)),
+				}, nil
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+		}
+
+		parentCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		_, _, src, err := c.Fetch(parentCtx, []string{
+			"https://primary.test/rules.json",
+			"https://final.test/rules.json",
+		})
+		if err != nil {
+			t.Fatalf("final-mirror Fetch() failed prematurely: %v", err)
+		}
+		if src != "https://final.test/rules.json" {
+			t.Fatalf("src = %q, want final.test", src)
+		}
+	})
+}
+
+func TestRuleSyncClient_HealthyPrimaryDoesNotSpeculate(t *testing.T) {
+	const validBody = `[[["fast.example"], "", "1.2.3.4"]]`
+
+	var tried []string
+	c := NewRuleSyncClient(nil, nil)
+	c.MirrorTimeout = 500 * time.Millisecond
+	c.Do = func(req *http.Request) (*http.Response, error) {
+		tried = append(tried, req.URL.String())
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(validBody)),
+		}, nil
+	}
+
+	_, _, src, err := c.Fetch(context.Background(), []string{
+		"https://primary.test/rules.json",
+		"https://mirror1.test/rules.json",
+		"https://mirror2.test/rules.json",
+	})
+	if err != nil {
+		t.Fatalf("Fetch() error = %v", err)
+	}
+	if src != "https://primary.test/rules.json" {
+		t.Fatalf("src = %q, want primary", src)
+	}
+	if len(tried) != 1 {
+		t.Fatalf("expected only primary mirror to be contacted, tried = %v", tried)
+	}
+}
+
+func TestRuleSyncClient_ResponseHeaderTimeoutAbortsStalledHeaders(t *testing.T) {
+	unblock := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	}))
+	defer func() {
+		close(unblock)
+		srv.Close()
+	}()
+
+	c := NewRuleSyncClient(loopbackRules(), nil)
+	c.HTTP.Transport.(*http.Transport).ResponseHeaderTimeout = 80 * time.Millisecond
+
+	start := time.Now()
+	_, _, _, err := c.Fetch(context.Background(), []string{srv.URL + "/rules.json"})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error when server stalls before sending headers")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("stalled header request took %v; expected ResponseHeaderTimeout (~80ms)", elapsed)
+	}
+}
