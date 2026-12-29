@@ -12,14 +12,14 @@ import (
 // Setting KeepAlive to Disabled (-1) explicitly turns off TCP keepalive.
 const Disabled time.Duration = -1
 
-// OutboundProxy is the long-idle keepalive profile for outbound proxy tunnels.
-// It stays silent through the default 5-minute idle window, then probes every
-// 60 seconds up to 3 times to detect silently dropped NAT mappings on
-// long-lived tunnels.
+// OutboundProxy is the long-idle keepalive profile for desktop outbound proxy
+// tunnels. It stays silent for 10 minutes (above the 5-minute desktop idle
+// tunnel timeout), then probes every 5 minutes up to 3 times to detect
+// silently dropped NAT mappings on long-lived tunnels.
 var OutboundProxy = net.KeepAliveConfig{
 	Enable:   true,
-	Idle:     5 * time.Minute,
-	Interval: 60 * time.Second,
+	Idle:     10 * time.Minute,
+	Interval: 5 * time.Minute,
 	Count:    3,
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/xihale/snirect/internal/config"
 	coredns "github.com/xihale/snirect/internal/dns"
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
 )
@@ -73,6 +74,9 @@ func formatCertPolicy(pol rules.CertPolicy) string {
 
 // newResolverFn is overridden in unit tests to observe resolver construction.
 var newResolverFn = coredns.NewResolver
+
+// dialOutboundFn is overridden in unit tests to observe outbound dialer socket options.
+var dialOutboundFn = proxy.DialOutbound
 
 func parseIPLiteral(s string) net.IP {
 	s = strings.TrimSpace(s)
@@ -312,7 +316,7 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 	dialTimeout := opts.dialTimeout()
 	baseDialer := opts.Dialer
 	if baseDialer == nil {
-		baseDialer = &net.Dialer{Timeout: dialTimeout}
+		baseDialer = keepalive.NewNoKeepAliveDialer(dialTimeout)
 	}
 
 	outboundRoute := "direct"
@@ -326,7 +330,7 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 	res.OutboundRoute = outboundRoute
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
-	netConn, dialErr := proxy.DialOutbound(dialCtx, baseDialer, cfg.Server.Upstream, remoteAddr, dialTimeout)
+	netConn, dialErr := dialOutboundFn(dialCtx, baseDialer, cfg.Server.Upstream, remoteAddr, dialTimeout)
 	dialCancel()
 	if dialErr != nil {
 		cat, hint := classifyTCPError(dialErr)

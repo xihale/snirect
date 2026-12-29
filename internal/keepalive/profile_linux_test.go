@@ -71,7 +71,7 @@ func TestKeepAliveProfiles_KernelSocketOptions(t *testing.T) {
 		}
 	}()
 
-	t.Run("OutboundDialer enables 5m/60s/3 keepalive", func(t *testing.T) {
+	t.Run("OutboundDialer enables 10m/5m/3 keepalive", func(t *testing.T) {
 		conn, err := NewOutboundDialer(5*time.Second).DialContext(context.Background(), "tcp", ln.Addr().String())
 		if err != nil {
 			t.Fatalf("dial: %v", err)
@@ -84,11 +84,11 @@ func TestKeepAliveProfiles_KernelSocketOptions(t *testing.T) {
 		if opts.enabled != 1 {
 			t.Fatalf("SO_KEEPALIVE = %d, want 1", opts.enabled)
 		}
-		if opts.idle != 300 {
-			t.Fatalf("TCP_KEEPIDLE = %d, want 300", opts.idle)
+		if opts.idle != 600 {
+			t.Fatalf("TCP_KEEPIDLE = %d, want 600", opts.idle)
 		}
-		if opts.interval != 60 {
-			t.Fatalf("TCP_KEEPINTVL = %d, want 60", opts.interval)
+		if opts.interval != 300 {
+			t.Fatalf("TCP_KEEPINTVL = %d, want 300", opts.interval)
 		}
 		if opts.count != 3 {
 			t.Fatalf("TCP_KEEPCNT = %d, want 3", opts.count)

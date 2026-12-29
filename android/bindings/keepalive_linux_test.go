@@ -103,7 +103,7 @@ func TestAndroidDialerKeepAliveProfiles(t *testing.T) {
 	ln, cleanup := startEchoListener(t)
 	defer cleanup()
 
-	t.Run("bypassDialer uses long-idle 5m/60s/3 profile", func(t *testing.T) {
+	t.Run("bypassDialer disables keepalive", func(t *testing.T) {
 		conn, err := bypassDialer(nil).DialContext(context.Background(), "tcp", ln.Addr().String())
 		if err != nil {
 			t.Fatalf("dial: %v", err)
@@ -111,8 +111,8 @@ func TestAndroidDialerKeepAliveProfiles(t *testing.T) {
 		defer conn.Close()
 
 		opts := readAndroidKeepAliveOpts(t, conn)
-		if opts.enabled != 1 || opts.idle != 300 || opts.interval != 60 || opts.count != 3 {
-			t.Fatalf("bypassDialer opts = %+v, want {enabled:1 idle:300 interval:60 count:3}", opts)
+		if opts.enabled != 0 {
+			t.Fatalf("bypassDialer SO_KEEPALIVE = %d, want 0", opts.enabled)
 		}
 	})
 
@@ -134,7 +134,25 @@ func TestNewProtectedDialer_RunsProtectAndPreservesKeepAlive(t *testing.T) {
 	ln, cleanup := startEchoListener(t)
 	defer cleanup()
 
-	t.Run("proxy outbound protected dial", func(t *testing.T) {
+	t.Run("proxy outbound protected dial disables keepalive", func(t *testing.T) {
+		cb := &fakeEngineCallbacks{protectResult: true}
+		d := newProtectedDialer(cb, keepalive.NewNoKeepAliveDialer(5*time.Second))
+		conn, err := d.DialContext(context.Background(), "tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+
+		if cb.protectCalls.Load() != 1 {
+			t.Fatalf("Protect calls = %d, want 1", cb.protectCalls.Load())
+		}
+		opts := readAndroidKeepAliveOpts(t, conn)
+		if opts.enabled != 0 {
+			t.Fatalf("protected outbound SO_KEEPALIVE = %d, want 0", opts.enabled)
+		}
+	})
+
+	t.Run("preserves custom keepalive config", func(t *testing.T) {
 		cb := &fakeEngineCallbacks{protectResult: true}
 		d := newProtectedDialer(cb, keepalive.NewOutboundDialer(5*time.Second))
 		conn, err := d.DialContext(context.Background(), "tcp", ln.Addr().String())
@@ -147,8 +165,8 @@ func TestNewProtectedDialer_RunsProtectAndPreservesKeepAlive(t *testing.T) {
 			t.Fatalf("Protect calls = %d, want 1", cb.protectCalls.Load())
 		}
 		opts := readAndroidKeepAliveOpts(t, conn)
-		if opts.enabled != 1 || opts.idle != 300 || opts.interval != 60 || opts.count != 3 {
-			t.Fatalf("protected outbound opts = %+v, want {enabled:1 idle:300 interval:60 count:3}", opts)
+		if opts.enabled != 1 || opts.idle != 600 || opts.interval != 300 || opts.count != 3 {
+			t.Fatalf("protected custom opts = %+v, want {enabled:1 idle:600 interval:300 count:3}", opts)
 		}
 	})
 
@@ -180,7 +198,7 @@ func TestNewProtectedDialer_RunsProtectAndPreservesKeepAlive(t *testing.T) {
 
 	t.Run("failed protect aborts dial", func(t *testing.T) {
 		cb := &fakeEngineCallbacks{protectResult: false}
-		d := newProtectedDialer(cb, keepalive.NewOutboundDialer(5*time.Second))
+		d := newProtectedDialer(cb, keepalive.NewNoKeepAliveDialer(5*time.Second))
 		if conn, err := d.DialContext(context.Background(), "tcp", ln.Addr().String()); err == nil {
 			conn.Close()
 			t.Fatal("expected error when Protect returns false")
@@ -191,21 +209,58 @@ func TestNewProtectedDialer_RunsProtectAndPreservesKeepAlive(t *testing.T) {
 	})
 }
 
-func TestInitEngine_ReturnsOutboundKeepAliveBypassDialer(t *testing.T) {
-	cfg := &Config{
-		NameServers: []string{"1.1.1.1:53"},
-		MTU:         1500,
-	}
-	_, resolver, _, proxyBypass, err := initEngineWithMode(cfg, nil, false)
-	if err != nil {
-		t.Fatalf("initEngineWithMode: %v", err)
-	}
-	defer resolver.Close()
+func TestInitEngine_DisablesOutboundKeepAlive(t *testing.T) {
+	ln, cleanup := startEchoListener(t)
+	defer cleanup()
 
-	if proxyBypass == nil {
-		t.Fatal("expected non-nil proxy bypass dialer")
+	modes := []struct {
+		name      string
+		proxyOnly bool
+		cfg       *Config
+	}{
+		{
+			name:      "VPN mode",
+			proxyOnly: false,
+			cfg: &Config{
+				NameServers: []string{"1.1.1.1:53"},
+				MTU:         1500,
+			},
+		},
+		{
+			name:      "proxy-only mode",
+			proxyOnly: true,
+			cfg: &Config{
+				NameServers: []string{"1.1.1.1:53"},
+				ProxyPort:   1080,
+			},
+		},
 	}
-	if proxyBypass.KeepAliveConfig != keepalive.OutboundProxy {
-		t.Fatalf("proxyBypass.KeepAliveConfig = %+v, want %+v", proxyBypass.KeepAliveConfig, keepalive.OutboundProxy)
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			_, resolver, _, proxyDialer, err := initEngineWithMode(tc.cfg, nil, tc.proxyOnly)
+			if err != nil {
+				t.Fatalf("initEngineWithMode: %v", err)
+			}
+			defer resolver.Close()
+
+			if proxyDialer == nil {
+				t.Fatal("expected non-nil proxy dialer")
+			}
+			if proxyDialer.KeepAlive != keepalive.Disabled {
+				t.Fatalf("proxyDialer.KeepAlive = %v, want %v", proxyDialer.KeepAlive, keepalive.Disabled)
+			}
+
+			conn, err := proxyDialer.DialContext(context.Background(), "tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.Close()
+
+			opts := readAndroidKeepAliveOpts(t, conn)
+			if opts.enabled != 0 {
+				t.Fatalf("%s proxyDialer SO_KEEPALIVE = %d, want 0", tc.name, opts.enabled)
+			}
+		})
 	}
 }

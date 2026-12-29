@@ -112,15 +112,15 @@ func initEngineWithMode(config *Config, cb EngineCallbacks, proxyOnly bool) (*co
 
 	var proxyDialer, dnsDialer *net.Dialer
 	if proxyOnly {
-		// Proxy-only mode: no VpnService is active, so use unprotected dialers.
-		// Outbound traffic flows normally through the active network or a
-		// third-party VPN.
-		proxyDialer = keepalive.NewOutboundDialer(30 * time.Second)
+		// Proxy-only mode: no VpnService is active, so use unprotected dialers
+		// with TCP keepalive disabled to avoid mobile radio wakeups. Outbound
+		// traffic flows normally through the active network or a third-party VPN.
+		proxyDialer = keepalive.NewNoKeepAliveDialer(30 * time.Second)
 		dnsDialer = keepalive.NewNoKeepAliveDialer(30 * time.Second)
 	} else {
 		// protect() bypass dialers: all outbound sockets must escape the VPN's own
-		// TUN, but DNS upstreams disable TCP keepalive while proxy outbound tunnels
-		// use the long-idle keepalive profile.
+		// TUN, and both proxy and DNS dialers disable TCP keepalive to avoid
+		// mobile radio wakeups.
 		proxyDialer = bypassDialer(cb)
 		dnsDialer = dnsBypassDialer(cb)
 	}
