@@ -121,6 +121,9 @@ internal class BatchedLogBuffer(
     private var dirty: Boolean = false
     private var flushPending: Boolean = false
 
+    internal var lockAcquisitionCount: Long = 0L
+        private set
+
     init {
         require(maxEntries > 0) { "maxEntries must be positive" }
     }
@@ -133,6 +136,7 @@ internal class BatchedLogBuffer(
     fun appendEntry(entry: LogEntry) {
         val shouldSchedule: Boolean
         synchronized(lock) {
+            lockAcquisitionCount++
             if (ring.size >= maxEntries) {
                 val evicted = ring.removeFirst()
                 decrementCount(evicted.level)
@@ -142,6 +146,33 @@ internal class BatchedLogBuffer(
             nextSequence++
             appendedSincePublish++
             revision++
+            dirty = true
+            shouldSchedule = active && !flushPending
+            if (shouldSchedule) {
+                flushPending = true
+            }
+        }
+        if (shouldSchedule) {
+            scheduleFlush(::flushNow)
+        }
+    }
+
+    fun appendEntries(entries: List<LogEntry>) {
+        if (entries.isEmpty()) return
+        val shouldSchedule: Boolean
+        synchronized(lock) {
+            lockAcquisitionCount++
+            for (entry in entries) {
+                if (ring.size >= maxEntries) {
+                    val evicted = ring.removeFirst()
+                    decrementCount(evicted.level)
+                }
+                ring.addLast(entry)
+                incrementCount(entry.level)
+                nextSequence++
+                appendedSincePublish++
+                revision++
+            }
             dirty = true
             shouldSchedule = active && !flushPending
             if (shouldSchedule) {
@@ -565,6 +596,10 @@ class MainActivity : AppCompatActivity() {
 
         fun log(message: String) {
             logBuffer.append(message)
+        }
+
+        internal fun logEntries(entries: List<LogEntry>) {
+            logBuffer.appendEntries(entries)
         }
 
         fun setLogUiActive(active: Boolean) {

@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,14 @@ const (
 	LevelInfo
 	LevelWarn
 	LevelError
+)
+
+const (
+	logChanCapacity        = 512
+	logBatchMaxLines       = 32
+	logBatchMaxBytes       = 16 * 1024
+	logBatchCoalesceWindow = 15 * time.Millisecond
+	logErrorPrefix         = "[ERROR]"
 )
 
 var (
@@ -33,7 +42,7 @@ var (
 	currentLogLevel = LevelInfo
 	lastCb          EngineCallbacks
 	cbMutex         sync.RWMutex
-	logChan         = make(chan string, 100)
+	logChan         = make(chan string, logChanCapacity)
 
 	// Overflow accounting for logChan: instead of dropping silently, count
 	// the drops and warn (rate-limited) so a wedged UI consumer is visible
@@ -44,19 +53,119 @@ var (
 )
 
 func init() {
-	go func() {
-		for msg := range logChan {
-			cbMutex.RLock()
-			cb := lastCb
-			cbMutex.RUnlock()
-			if cb != nil {
-				func() {
-					defer func() { recover() }()
-					cb.OnStatusChanged(msg)
-				}()
+	go runLogPump(logChan, deliverLogBatch, logBatchMaxLines, logBatchMaxBytes, logBatchCoalesceWindow)
+}
+
+func deliverLogBatch(payload string) {
+	cbMutex.RLock()
+	cb := lastCb
+	cbMutex.RUnlock()
+	if cb != nil {
+		func() {
+			defer func() { _ = recover() }()
+			cb.OnStatusChanged(payload)
+		}()
+	}
+}
+
+func normalizeLogLine(msg string) string {
+	if !strings.ContainsAny(msg, "\r\n") {
+		return msg
+	}
+	msg = strings.ReplaceAll(msg, "\r\n", " ")
+	msg = strings.ReplaceAll(msg, "\n", " ")
+	msg = strings.ReplaceAll(msg, "\r", " ")
+	return msg
+}
+
+func runLogPump(ch <-chan string, deliver func(string), maxLines, maxBytes int, window time.Duration) {
+	if maxLines <= 0 {
+		maxLines = 1
+	}
+	if maxBytes <= 0 {
+		maxBytes = 1
+	}
+
+	batch := make([]string, 0, maxLines)
+	timer := time.NewTimer(window)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		payload := batch[0]
+		if len(batch) > 1 {
+			payload = strings.Join(batch, "\n")
+		}
+		batch = batch[:0]
+		deliver(payload)
+	}
+
+	for {
+		first, ok := <-ch
+		if !ok {
+			return
+		}
+		first = normalizeLogLine(first)
+		batch = append(batch[:0], first)
+		batchBytes := len(first)
+
+		if strings.HasPrefix(first, logErrorPrefix) || len(batch) >= maxLines || batchBytes >= maxBytes {
+			flush()
+			continue
+		}
+
+		timer.Reset(window)
+		for len(batch) < maxLines && batchBytes < maxBytes {
+			select {
+			case msg, ok := <-ch:
+				if !ok {
+					timer.Stop()
+					flush()
+					return
+				}
+				msg = normalizeLogLine(msg)
+				// Keep multi-line batches within maxBytes by flushing the
+				// accumulated lines before starting a new batch with msg.
+				if len(batch) > 0 && batchBytes+1+len(msg) > maxBytes {
+					timer.Stop()
+					flush()
+					batch = append(batch[:0], msg)
+					batchBytes = len(msg)
+					if strings.HasPrefix(msg, logErrorPrefix) || len(batch) >= maxLines || batchBytes >= maxBytes {
+						flush()
+						break
+					}
+					timer.Reset(window)
+					continue
+				}
+				batch = append(batch, msg)
+				batchBytes += 1 + len(msg)
+				if strings.HasPrefix(msg, logErrorPrefix) {
+					timer.Stop()
+					flush()
+					break
+				}
+			case <-timer.C:
+				flush()
+				break
+			}
+			if len(batch) == 0 {
+				break
 			}
 		}
-	}()
+		if len(batch) > 0 {
+			timer.Stop()
+			flush()
+		}
+	}
 }
 
 // SetLogLevel sets both the mobile log level and snirect-core's. Core's

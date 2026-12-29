@@ -5,7 +5,12 @@ import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.ui.screens.formatLogMessage
 import com.xihale.snirect.ui.screens.parseLogMessage
 import com.xihale.snirect.util.AppLogger
+import com.xihale.snirect.util.AsyncLogDispatcher
+import com.xihale.snirect.util.EngineLogParser
 import com.xihale.snirect.util.RotatingLogFileWriter
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.system.measureNanoTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -219,5 +224,115 @@ class LogPipelineBenchmarkTest {
 
         assertEquals(capacity, latestSnap.entries.size)
         assertEquals(baselineMatchedCount, incrementalResult.entries.size)
+    }
+
+    @Test
+    fun benchmarkBeforeAndAfterBatchedAsyncLogPipeline() {
+        val burstLines = 500
+        val batchSize = 32
+        val sampleLines = List(burstLines) { i ->
+            when (i % 20) {
+                0 -> "[ERROR] [upstream] dial failed host=example-$i.com addr=127.0.0.1:443 fd=$i"
+                1, 2 -> "[WARN] [rules] fallback host=cdn-$i.example.com addr=10.0.0.1:443"
+                3, 4, 5 -> "[DEBUG] [dns] cache hit host=api-$i.example.com via [2001:db8::1]"
+                else -> "[INFO] [proxy] forward host=svc-$i.example.com addr=192.168.1.10:443 fd=$i"
+            }
+        }
+        val coalescedBatches = sampleLines.chunked(batchSize).map { it.joinToString("\n") }
+
+        val executor = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "bench-log-writer").apply { isDaemon = true }
+        }
+        try {
+            // Warmup both paths so JIT compilation does not skew measurements.
+            run {
+                val warmBuf = BatchedLogBuffer(scheduleFlush = {}, publishSnapshot = {})
+                for (line in sampleLines) {
+                    val (_, clean) = EngineLogParser.parse(line, ignoreCase = false, matchColonPrefix = false)
+                    AppLogger.sanitize(clean)
+                    warmBuf.append(line)
+                }
+                val warmAsyncBuf = BatchedLogBuffer(scheduleFlush = {}, publishSnapshot = {})
+                val warmDispatcher = AsyncLogDispatcher(
+                    executor = executor,
+                    minLevelProvider = { LogLevel.DEBUG },
+                    logcatSink = { _, _, _ -> },
+                    bufferSink = { warmAsyncBuf.appendEntries(it) }
+                )
+                for (batch in coalescedBatches) {
+                    warmDispatcher.enqueueRawBatch(batch)
+                }
+                val warmDone = CountDownLatch(1)
+                executor.execute { warmDone.countDown() }
+                assertTrue(warmDone.await(5, TimeUnit.SECONDS))
+            }
+
+            // BEFORE: synchronous per-line parse + 4-regex sanitize + per-line BatchedLogBuffer.append on caller thread
+            var beforeSnap = LogSnapshot()
+            val beforeBuffer = BatchedLogBuffer(
+                maxEntries = BatchedLogBuffer.MAX_LOG_ENTRIES,
+                scheduleFlush = {},
+                publishSnapshot = { beforeSnap = it }
+            )
+            var beforeSanitizedChars = 0L
+            val beforeCallerNanos = measureNanoTime {
+                for (line in sampleLines) {
+                    val (level, clean) = EngineLogParser.parse(line, ignoreCase = false, matchColonPrefix = false)
+                    beforeSanitizedChars += AppLogger.sanitize(clean).length
+                    beforeBuffer.append("[${level.name}] $clean")
+                }
+            }
+            beforeBuffer.flushNow()
+            val beforeLocks = beforeBuffer.lockAcquisitionCount
+
+            // AFTER: 32-line newline-delimited batches enqueued to AsyncLogDispatcher (offloading parse/sanitize/buffer)
+            var afterSnap = LogSnapshot()
+            val afterBuffer = BatchedLogBuffer(
+                maxEntries = BatchedLogBuffer.MAX_LOG_ENTRIES,
+                scheduleFlush = {},
+                publishSnapshot = { afterSnap = it }
+            )
+            var afterSanitizedChars = 0L
+            val dispatcher = AsyncLogDispatcher(
+                executor = executor,
+                minLevelProvider = { LogLevel.DEBUG },
+                logcatSink = { _, sanitized, _ -> afterSanitizedChars += sanitized.length },
+                bufferSink = { entries -> afterBuffer.appendEntries(entries) }
+            )
+
+            val afterCallerNanos = measureNanoTime {
+                for (batch in coalescedBatches) {
+                    dispatcher.enqueueRawBatch(batch)
+                }
+            }
+            val drainDone = CountDownLatch(1)
+            executor.execute { drainDone.countDown() }
+            assertTrue("Timed out waiting for async pipeline drain", drainDone.await(5, TimeUnit.SECONDS))
+            afterBuffer.flushNow()
+            val afterLocks = afterBuffer.lockAcquisitionCount
+
+            val beforeMs = beforeCallerNanos / 1_000_000.0
+            val afterMs = afterCallerNanos / 1_000_000.0
+            val speedup = if (afterCallerNanos > 0) beforeCallerNanos.toDouble() / afterCallerNanos.toDouble() else 0.0
+            println(
+                "BatchedAsyncLogPipelineBenchmark ($burstLines lines, ${coalescedBatches.size} batches): " +
+                    "before=%.3f ms (%d locks) -> after=%.3f ms (%d locks) | %.1fx faster caller thread"
+                        .format(beforeMs, beforeLocks, afterMs, afterLocks, speedup)
+            )
+
+            assertEquals(burstLines, beforeSnap.entries.size)
+            assertEquals(burstLines, afterSnap.entries.size)
+            assertEquals(beforeSanitizedChars, afterSanitizedChars)
+            assertTrue(
+                "Caller-thread latency should decrease (before=%.3f ms, after=%.3f ms)".format(beforeMs, afterMs),
+                afterCallerNanos < beforeCallerNanos
+            )
+            assertTrue(
+                "Lock acquisitions should drop by >= 80%% (before=$beforeLocks, after=$afterLocks)",
+                afterLocks <= beforeLocks / 5
+            )
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }

@@ -62,9 +62,11 @@ func TestMobileSink_DeliversPerSideTags(t *testing.T) {
 	for len(found) < len(wants) {
 		select {
 		case msg := <-cb.ch:
-			for _, w := range wants {
-				if strings.Contains(msg, w.marker) {
-					found[w.marker] = msg
+			for _, line := range strings.Split(msg, "\n") {
+				for _, w := range wants {
+					if strings.Contains(line, w.marker) {
+						found[w.marker] = line
+					}
 				}
 			}
 		case <-deadline:

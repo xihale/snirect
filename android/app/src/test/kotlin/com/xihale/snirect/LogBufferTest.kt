@@ -366,4 +366,50 @@ class LogBufferTest {
             assertEquals(expectedMessages, snap.entries.map { it.message })
         }
     }
+
+    @Test
+    fun appendEntries_appendsBatchUnderSingleLockWithoutReparsingPrefixes() {
+        var published = LogSnapshot()
+        var scheduleCount = 0
+        val buffer = BatchedLogBuffer(
+            maxEntries = 10,
+            scheduleFlush = { scheduleCount++ },
+            publishSnapshot = { published = it }
+        )
+
+        // Empty batch is a no-op and acquires no lock.
+        buffer.appendEntries(emptyList())
+        assertEquals(0L, buffer.lockAcquisitionCount)
+        assertEquals(0, scheduleCount)
+
+        // Batch of 12 pre-parsed entries (exceeding capacity 10) appends under ONE lock acquisition.
+        // Include a literal "[ERROR]" inside an INFO message to verify prefixes are not re-parsed.
+        val batch = List(12) { i ->
+            val level = when (i % 4) {
+                0 -> LogLevel.DEBUG
+                1 -> LogLevel.INFO
+                2 -> LogLevel.WARN
+                else -> LogLevel.ERROR
+            }
+            com.xihale.snirect.data.model.LogEntry(
+                level = level,
+                message = if (i == 5) "[ERROR] literal text kept as INFO" else "batch-$i"
+            )
+        }
+        buffer.appendEntries(batch)
+
+        assertEquals("Batch append should acquire lock exactly once", 1L, buffer.lockAcquisitionCount)
+        assertEquals("Batch append should schedule flush once", 1, scheduleCount)
+
+        buffer.flushNow()
+
+        assertEquals(10, published.entries.size)
+        assertEquals(12L, published.revision)
+        assertEquals("batch-2", published.entries.first().message)
+        assertEquals("batch-11", published.entries.last().message)
+        val entry5 = published.entries[3]
+        assertEquals(LogLevel.INFO, entry5.level)
+        assertEquals("[ERROR] literal text kept as INFO", entry5.message)
+        assertEquals(published.entries.groupingBy { it.level }.eachCount(), published.countsByLevel)
+    }
 }
