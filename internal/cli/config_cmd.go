@@ -24,6 +24,14 @@ var (
 	configResetNowFn     = time.Now
 )
 
+func isTerminalReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	return color.IsTerminal(f)
+}
+
 func isTerminalWriter(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	if !ok {
