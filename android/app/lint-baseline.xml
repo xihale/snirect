@@ -57,17 +57,6 @@
     </issue>
 
     <issue
-        id="StartActivityAndCollapseDeprecated"
-        message="TileService#startActivityAndCollapse(Intent) is deprecated. Use TileService#startActivityAndCollapse(PendingIntent) instead."
-        errorLine1="            startActivityAndCollapse(intent)"
-        errorLine2="                                     ~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/service/SnirectTileService.kt"
-            line="160"
-            column="38"/>
-    </issue>
-
-    <issue
         id="UnusedAttribute"
         message="Attribute `hasFragileUserData` is only used in API level 29 and higher (current min is 26)"
         errorLine1="        android:hasFragileUserData=&quot;true&quot;"

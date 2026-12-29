@@ -8,6 +8,8 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
+import androidx.core.service.quicksettings.PendingIntentActivityWrapper
+import androidx.core.service.quicksettings.TileServiceCompat
 import com.xihale.snirect.MainActivity
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
@@ -170,20 +172,16 @@ class SnirectTileService : TileService() {
         false
     }
 
-    private fun collapseToActivity(intent: Intent) {
+    internal fun collapseToActivity(intent: Intent) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pending = PendingIntent.getActivity(
-                this,
-                TILE_ACTIVITY_REQUEST,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            startActivityAndCollapse(pending)
-        } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
-        }
+        val wrapper = PendingIntentActivityWrapper(
+            this,
+            TILE_ACTIVITY_REQUEST,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT,
+            false
+        )
+        TileServiceCompat.startActivityAndCollapse(this, wrapper)
     }
 
     private fun refreshTile() {
