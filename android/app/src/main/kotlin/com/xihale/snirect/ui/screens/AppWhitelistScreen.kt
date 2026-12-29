@@ -102,43 +102,44 @@ fun AppWhitelistScreen(navController: NavController, repository: ConfigRepositor
 
     val appsState = rememberInstalledAppsState(includeSystemApps = showSystemApps)
 
+    val browsersOnly = categoryFilter == AppCategoryFilter.Browsers
+    val selectedOnly = categoryFilter == AppCategoryFilter.Selected
+
+    val baseFilteredApps =
+        remember(
+            appsState.allApps,
+            appsState.browserPackages,
+            showSystemApps,
+            browsersOnly,
+            searchQuery
+        ) {
+            filterBaseWhitelistApps(
+                allApps = appsState.allApps,
+                browserPackages = appsState.browserPackages,
+                showSystemApps = showSystemApps,
+                browsersOnly = browsersOnly,
+                searchQuery = searchQuery
+            )
+        }
+
+    val selectionMemoKey = whitelistSelectionMemoKey(
+        whitelistPackages = whitelistPackages,
+        selectedOnly = selectedOnly,
+        sortBySelectedFirst = sortBySelectedFirst
+    )
     val filteredApps =
         remember(
-            searchQuery,
-            showSystemApps,
+            baseFilteredApps,
+            selectedOnly,
             sortBySelectedFirst,
-            categoryFilter,
-            appsState.browserPackages,
-            appsState.allApps,
-            whitelistPackages
+            selectionMemoKey
         ) {
-            val list = appsState.allApps.asSequence()
-                .filter { if (!showSystemApps) !it.isSystem else true }
-                .filter {
-                    when (categoryFilter) {
-                        AppCategoryFilter.Browsers -> it.packageName in appsState.browserPackages
-                        AppCategoryFilter.Selected -> it.packageName in whitelistPackages
-                        AppCategoryFilter.All -> true
-                    }
-                }
-                .filter {
-                    if (searchQuery.isBlank()) {
-                        true
-                    } else {
-                        it.label.contains(searchQuery, ignoreCase = true) ||
-                            it.packageName.contains(searchQuery, ignoreCase = true)
-                    }
-                }
-                .toList()
-
-            if (sortBySelectedFirst) {
-                list.sortedWith(
-                    compareByDescending<AppItem> { whitelistPackages.contains(it.packageName) }
-                        .thenBy { it.label.lowercase() }
-                )
-            } else {
-                list
-            }
+            applyWhitelistSelectionAndOrder(
+                baseApps = baseFilteredApps,
+                whitelistPackages = selectionMemoKey.orEmpty(),
+                selectedOnly = selectedOnly,
+                sortBySelectedFirst = sortBySelectedFirst
+            )
         }
 
     AppScreenScaffold(
@@ -587,6 +588,76 @@ private fun AppSelectionItem(
             )
         }
     }
+}
+
+internal fun filterBaseWhitelistApps(
+    allApps: List<AppItem>,
+    browserPackages: Set<String>,
+    showSystemApps: Boolean,
+    browsersOnly: Boolean,
+    searchQuery: String
+): List<AppItem> {
+    val hasQuery = searchQuery.isNotBlank()
+    if (showSystemApps && !browsersOnly && !hasQuery) {
+        return allApps
+    }
+    val result = ArrayList<AppItem>(allApps.size)
+    for (app in allApps) {
+        if (!showSystemApps && app.isSystem) continue
+        if (browsersOnly && app.packageName !in browserPackages) continue
+        if (hasQuery &&
+            !app.label.contains(searchQuery, ignoreCase = true) &&
+            !app.packageName.contains(searchQuery, ignoreCase = true)
+        ) {
+            continue
+        }
+        result.add(app)
+    }
+    return result
+}
+
+internal fun whitelistSelectionMemoKey(
+    whitelistPackages: Set<String>,
+    selectedOnly: Boolean,
+    sortBySelectedFirst: Boolean
+): Set<String>? = if (selectedOnly || sortBySelectedFirst) whitelistPackages else null
+
+internal fun applyWhitelistSelectionAndOrder(
+    baseApps: List<AppItem>,
+    whitelistPackages: Set<String>,
+    selectedOnly: Boolean,
+    sortBySelectedFirst: Boolean
+): List<AppItem> {
+    if (selectedOnly) {
+        if (baseApps.isEmpty() || whitelistPackages.isEmpty()) {
+            return emptyList()
+        }
+        return baseApps.filter { it.packageName in whitelistPackages }
+    }
+    if (!sortBySelectedFirst) {
+        return baseApps
+    }
+    return partitionSelectedFirst(baseApps, whitelistPackages)
+}
+
+internal fun partitionSelectedFirst(baseApps: List<AppItem>, whitelistPackages: Set<String>): List<AppItem> {
+    if (baseApps.size <= 1 || whitelistPackages.isEmpty()) {
+        return baseApps
+    }
+    val selected = ArrayList<AppItem>(baseApps.size)
+    val unselected = ArrayList<AppItem>(baseApps.size)
+    for (app in baseApps) {
+        if (app.packageName in whitelistPackages) {
+            selected.add(app)
+        } else {
+            unselected.add(app)
+        }
+    }
+    if (selected.isEmpty() || unselected.isEmpty()) {
+        return baseApps
+    }
+    selected.addAll(unselected)
+    return selected
 }
 
 internal fun selectAllFilteredPackages(currentSelected: Set<String>, filteredApps: List<AppItem>): Set<String> {
