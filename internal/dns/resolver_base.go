@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/keepalive"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/rules"
 	"io"
@@ -287,7 +288,7 @@ func (r *Resolver) initAutoECS() {
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(1)
 
 	// IPv4 Services
 	go r.detectPublicIP(4, []string{
@@ -297,11 +298,14 @@ func (r *Resolver) initAutoECS() {
 	}, &wg)
 
 	// IPv6 Services
-	go r.detectPublicIP(6, []string{
-		"https://v6.ident.me",
-		"https://api6.ipify.org",
-		"https://ifconfig.co/ip",
-	}, &wg)
+	if r.Config != nil && r.Config.IPv6 {
+		wg.Add(1)
+		go r.detectPublicIP(6, []string{
+			"https://v6.ident.me",
+			"https://api6.ipify.org",
+			"https://ifconfig.co/ip",
+		}, &wg)
+	}
 
 	wg.Wait()
 }
@@ -324,8 +328,24 @@ func (r *Resolver) detectPublicIP(family int, services []string, wg *sync.WaitGr
 	probeCtx, cancel := context.WithTimeout(parentCtx, autoECSProbeTimeout)
 	defer cancel()
 
+	transport := r.autoECSTransport
+	if transport == nil {
+		dialer := r.dialer
+		if dialer == nil {
+			dialer = keepalive.NewNoKeepAliveDialer(autoECSProbeTimeout)
+		}
+		tr := &http.Transport{
+			Proxy:               nil,
+			DialContext:         dialer.DialContext,
+			DisableKeepAlives:   true,
+			TLSHandshakeTimeout: autoECSProbeTimeout,
+		}
+		defer tr.CloseIdleConnections()
+		transport = tr
+	}
+
 	client := &http.Client{
-		Transport: r.autoECSTransport,
+		Transport: transport,
 	}
 
 	resultCh := make(chan net.IP, 1)
