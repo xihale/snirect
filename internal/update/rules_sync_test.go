@@ -172,12 +172,13 @@ func TestRuleSyncClient_EmitsProgressOnFallback(t *testing.T) {
 
 func TestTransportsDisableKeepAlives(t *testing.T) {
 	tests := []struct {
-		name string
-		tr   http.RoundTripper
+		name              string
+		tr                http.RoundTripper
+		disableKeepAlives bool
 	}{
-		{"update_client", New().HTTP.Transport},
-		{"rule_sync_default", NewRuleSyncClient(nil, nil).HTTP.Transport},
-		{"rule_sync_custom_dialer", NewRuleSyncClient(nil, &net.Dialer{Timeout: 5 * time.Second}).HTTP.Transport},
+		{"update_client", New().HTTP.Transport, false},
+		{"rule_sync_default", NewRuleSyncClient(nil, nil).HTTP.Transport, true},
+		{"rule_sync_custom_dialer", NewRuleSyncClient(nil, &net.Dialer{Timeout: 5 * time.Second}).HTTP.Transport, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,8 +186,16 @@ func TestTransportsDisableKeepAlives(t *testing.T) {
 			if !ok {
 				t.Fatalf("expected *http.Transport, got %T", tc.tr)
 			}
-			if !tr.DisableKeepAlives {
-				t.Fatal("expected DisableKeepAlives=true on short-lived client transport")
+			if tr.DisableKeepAlives != tc.disableKeepAlives {
+				t.Fatalf("DisableKeepAlives = %v, want %v", tr.DisableKeepAlives, tc.disableKeepAlives)
+			}
+			if !tc.disableKeepAlives {
+				if tr.MaxIdleConnsPerHost <= 0 {
+					t.Fatalf("MaxIdleConnsPerHost = %d, want > 0 when keep-alives are enabled", tr.MaxIdleConnsPerHost)
+				}
+				if tr.IdleConnTimeout <= 0 {
+					t.Fatalf("IdleConnTimeout = %v, want > 0 when keep-alives are enabled", tr.IdleConnTimeout)
+				}
 			}
 		})
 	}

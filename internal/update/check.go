@@ -10,15 +10,17 @@ import (
 )
 
 const (
-	repoOwner       = "xihale"
-	repoName        = "snirect"
-	maxBody         = 8 << 20   // 8 MiB for JSON / checksums
-	maxAssetBytes   = 200 << 20 // 200 MiB for a release binary
-	releasesPerPage = 5         // releases fetched per /releases page
-	// Same window the old single per_page=30 fetch covered; reaching it
+	repoOwner     = "xihale"
+	repoName      = "snirect"
+	maxBody       = 8 << 20   // 8 MiB for JSON / checksums
+	maxAssetBytes = 200 << 20 // 200 MiB for a release binary
+	// Same window the single per_page=30 fetch covers; reaching it
 	// means the caller's line has no stable release among the recent 30.
 	maxReleaseScans = 30
 )
+
+// Variable rather than constant so tests can exercise multi-page scanning.
+var releasesPerPage = 30 // releases fetched per /releases page
 
 // Info is the result of checking GitHub Releases for a newer build.
 type Info struct {
@@ -64,9 +66,11 @@ func releaseTagPrefix(goos string) string {
 // goos/goarch select the release asset name (ignored for a missing asset:
 // Check still succeeds so mobile apps can report "newer" without a matching
 // asset). Draft releases are always skipped; prereleases are skipped unless
-// current itself is a prerelease (alpha/beta/rc). The listing is paged in
-// releasesPerPage-sized chunks so the common case stays a small single request.
+// current itself is a prerelease (alpha/beta/rc). The listing is fetched in
+// releasesPerPage-sized pages (default 30, covering maxReleaseScans in one
+// request) and any idle HTTP connections are closed when Check returns.
 func (c *Client) Check(ctx context.Context, current, goos, goarch string) (*Info, error) {
+	defer c.CloseIdleConnections()
 	if c.APIBase == "" {
 		c.APIBase = defaultAPIBase
 	}

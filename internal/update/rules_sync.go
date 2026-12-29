@@ -75,7 +75,7 @@ func NewRuleSyncClient(r *rules.Rules, dialer *net.Dialer) *RuleSyncClient {
 			r = loaded
 		}
 	}
-	tr := newTransport(r, dialer)
+	tr := newTransport(r, dialer, false)
 	tr.ResponseHeaderTimeout = DefaultMirrorTimeout
 	return &RuleSyncClient{
 		Rules: r,
