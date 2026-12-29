@@ -134,6 +134,10 @@ type netstackBridge struct {
 	cancel context.CancelFunc
 	dnsSem chan struct{}
 
+	dnsEpochMu     sync.Mutex
+	dnsEpochCtx    context.Context
+	dnsEpochCancel context.CancelFunc
+
 	mu sync.Mutex
 	// closed is set by Close (external stop or our own fatal path);
 	// fatalReason is set only when the bridge died on its own, making Run
@@ -293,6 +297,33 @@ func (b *netstackBridge) bridgeContext() context.Context {
 	return context.Background()
 }
 
+func (b *netstackBridge) dnsFlightContext() context.Context {
+	base := b.bridgeContext()
+	b.dnsEpochMu.Lock()
+	defer b.dnsEpochMu.Unlock()
+	if b.dnsEpochCtx == nil {
+		b.dnsEpochCtx, b.dnsEpochCancel = context.WithCancel(base)
+	}
+	return b.dnsEpochCtx
+}
+
+// ResetDNSFlights cancels all in-flight DNS handler contexts and swaps in a
+// fresh child context derived from the bridge context so subsequent queries
+// continue to run after sleep, wake, or network handover.
+func (b *netstackBridge) ResetDNSFlights() {
+	if b == nil {
+		return
+	}
+	base := b.bridgeContext()
+	b.dnsEpochMu.Lock()
+	prevCancel := b.dnsEpochCancel
+	b.dnsEpochCtx, b.dnsEpochCancel = context.WithCancel(base)
+	b.dnsEpochMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
 // tryAcquireDNSSlot performs a non-blocking check against bridge cancellation
 // and the bounded DNS concurrency semaphore so the gVisor packet delivery loop
 // never blocks during DNS bursts or teardown.
@@ -374,7 +405,7 @@ func (b *netstackBridge) handleDNS(conn net.Conn) {
 		_ = conn.Close()
 	}()
 
-	ctx := b.bridgeContext()
+	ctx := b.dnsFlightContext()
 	if ctx.Err() != nil {
 		return
 	}
@@ -723,6 +754,14 @@ func (b *netstackBridge) Close() error {
 	stk := b.stk
 	ep := b.ep
 	b.mu.Unlock()
+
+	b.dnsEpochMu.Lock()
+	dnsCancel := b.dnsEpochCancel
+	b.dnsEpochCancel = nil
+	b.dnsEpochMu.Unlock()
+	if dnsCancel != nil {
+		dnsCancel()
+	}
 
 	if stk != nil {
 		stk.Close()

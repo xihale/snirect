@@ -527,12 +527,20 @@ func StopEngine() {
 func OnSleep() {
 	appState.mu.Lock()
 	ps := appState.engine.proxyServer
+	bridge := appState.engine.bridge
 	appState.mu.Unlock()
-	if ps == nil {
+	if ps == nil && bridge == nil {
 		return
 	}
 	LogDebug("CORE: OnSleep")
-	ps.OnSleep()
+	// Reset bridge DNS flights before proxyServer quiesces the shared resolver
+	// so handleDNS sees ctx.Err() != nil and suppresses stale SERVFAIL replies.
+	if bridge != nil {
+		bridge.ResetDNSFlights()
+	}
+	if ps != nil {
+		ps.OnSleep()
+	}
 }
 
 // OnWake notifies the running engine that the host device has woken from sleep.
@@ -540,12 +548,18 @@ func OnSleep() {
 func OnWake() {
 	appState.mu.Lock()
 	ps := appState.engine.proxyServer
+	bridge := appState.engine.bridge
 	appState.mu.Unlock()
-	if ps == nil {
+	if ps == nil && bridge == nil {
 		return
 	}
 	LogDebug("CORE: OnWake")
-	ps.OnWake()
+	if bridge != nil {
+		bridge.ResetDNSFlights()
+	}
+	if ps != nil {
+		ps.OnWake()
+	}
 }
 
 // OnNetworkChange notifies the running engine that the underlying network changed.
@@ -553,12 +567,18 @@ func OnWake() {
 func OnNetworkChange() {
 	appState.mu.Lock()
 	ps := appState.engine.proxyServer
+	bridge := appState.engine.bridge
 	appState.mu.Unlock()
-	if ps == nil {
+	if ps == nil && bridge == nil {
 		return
 	}
 	LogDebug("CORE: OnNetworkChange")
-	ps.OnNetworkChange()
+	if bridge != nil {
+		bridge.ResetDNSFlights()
+	}
+	if ps != nil {
+		ps.OnNetworkChange()
+	}
 }
 
 // GetCACertificate returns the root CA PEM, loading it on demand if the engine

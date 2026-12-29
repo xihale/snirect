@@ -203,6 +203,10 @@ type Resolver struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	flightEpochMu     sync.Mutex
+	flightEpochCtx    context.Context
+	flightEpochCancel context.CancelFunc
+
 	negativeCacheTTL time.Duration // Optional override for testing; defaults to 60s
 	systemLookup     func(ctx context.Context, host string) ([]string, error)
 
@@ -429,6 +433,9 @@ func (r *Resolver) Resolve(ctx context.Context, host string, clientIP net.IP) (s
 		logger.DNS().Debug("dns upstream returned authoritative negative answer, skipping system fallback", "target", target, "error", err)
 		return "", err
 	}
+	if errors.Is(err, context.Canceled) {
+		return "", err
+	}
 
 	logger.DNS().Debug("dns upstreams failed, falling back to system DNS", "target", target, "error", err)
 	return r.resolveSystem(ctx, host, target)
@@ -465,7 +472,7 @@ func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (stri
 			}
 			return ip, nil
 		}
-		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.queryTimeout())
+		flightCtx, cancel := r.newFlightContext(ctx)
 		defer cancel()
 
 		lookup := r.systemLookup
@@ -641,6 +648,51 @@ func (r *Resolver) resolveStandard(ctx context.Context, target string, clientIP 
 	}
 }
 
+func (r *Resolver) baseContext() context.Context {
+	if r.ctx != nil {
+		return r.ctx
+	}
+	return context.Background()
+}
+
+func (r *Resolver) flightEpochContext() context.Context {
+	base := r.baseContext()
+	r.flightEpochMu.Lock()
+	defer r.flightEpochMu.Unlock()
+	if r.flightEpochCtx == nil {
+		r.flightEpochCtx, r.flightEpochCancel = context.WithCancel(base)
+	}
+	return r.flightEpochCtx
+}
+
+func (r *Resolver) resetFlightEpoch() {
+	base := r.baseContext()
+	r.flightEpochMu.Lock()
+	prevCancel := r.flightEpochCancel
+	r.flightEpochCtx, r.flightEpochCancel = context.WithCancel(base)
+	r.flightEpochMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
+// newFlightContext builds a timeout-bounded context for a shared singleflight
+// lookup that ignores individual caller cancellation (so peer callers still
+// succeed) while remaining bound to the resolver's resettable flight epoch
+// (and therefore to Close, FlushCache, and CloseIdleConnections).
+func (r *Resolver) newFlightContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	epochCtx := r.flightEpochContext()
+	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.queryTimeout())
+	stop := context.AfterFunc(epochCtx, cancel)
+	return flightCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (r *Resolver) queryTimeout() time.Duration {
 	if r.Config != nil && r.Config.Timeout.DNS > 0 {
 		return time.Duration(r.Config.Timeout.DNS) * time.Second
@@ -793,8 +845,9 @@ func (r *Resolver) ExchangeCached(ctx context.Context, req *dns.Msg) (*dns.Msg, 
 			return msgFlightResult{msg: entry.msg, cachedAt: entry.cachedAt}, nil
 		}
 
-		// Detached bounded timeout prevents one caller's cancellation from aborting peers.
-		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.queryTimeout())
+		// Detached bounded timeout prevents one caller's cancellation from aborting peers,
+		// while remaining bound to the resolver's resettable flight epoch.
+		flightCtx, cancel := r.newFlightContext(ctx)
 		defer cancel()
 
 		reply, _, err := r.exchangeBackend(flightCtx, req.Copy())
@@ -950,8 +1003,9 @@ func (r *Resolver) lookupTypeEntry(ctx context.Context, target string, qType uin
 			return lookupResult{ip: ip, ttl: ttl, negative: neg, rcode: rcode}, nil
 		}
 
-		// Detached bounded timeout prevents one caller's cancellation from aborting peers.
-		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.queryTimeout())
+		// Detached bounded timeout prevents one caller's cancellation from aborting peers,
+		// while remaining bound to the resolver's resettable flight epoch.
+		flightCtx, cancel := r.newFlightContext(ctx)
 		defer cancel()
 
 		records, addr, err := r.queryDNS(flightCtx, target, qType, clientIP)
@@ -1284,8 +1338,8 @@ func (r *Resolver) flushDNSCache() {
 	}
 }
 
-// FlushCache clears all cached positive, negative, system, and auto-ECS entries
-// and forgets active singleflight keys.
+// FlushCache clears all cached positive, negative, system, and auto-ECS entries,
+// forgets active singleflight keys, and cancels in-flight upstream queries.
 func (r *Resolver) FlushCache() {
 	if r == nil {
 		return
@@ -1296,29 +1350,41 @@ func (r *Resolver) FlushCache() {
 	r.autoECSNetMu.Unlock()
 
 	r.flushDNSCache()
+	r.resetFlightEpoch()
 
 	logger.DNS().Debug("dns cache flushed")
 }
 
-// CloseIdleConnections drains idle pooled connections across all DNS upstreams
-// while keeping the resolver usable for subsequent lookups.
+// CloseIdleConnections cancels active singleflight queries and drains idle
+// pooled connections across all DNS upstreams while keeping cached entries and
+// the resolver usable for subsequent lookups.
 func (r *Resolver) CloseIdleConnections() {
 	if r == nil {
 		return
 	}
+	r.lookupSF.forgetAll()
+	r.systemSF.forgetAll()
+	r.resetFlightEpoch()
 	if c, ok := r.backend.(idleConnCloser); ok {
 		c.CloseIdleConnections()
 	}
 }
 
 // Close gracefully shuts down the resolver, cancels background Auto-ECS tasks,
-// and closes its underlying backend if applicable.
+// cancels active singleflight queries, and closes its underlying backend if applicable.
 func (r *Resolver) Close() error {
 	if r == nil {
 		return nil
 	}
 	if r.cancel != nil {
 		r.cancel()
+	}
+	r.flightEpochMu.Lock()
+	flightCancel := r.flightEpochCancel
+	r.flightEpochCancel = nil
+	r.flightEpochMu.Unlock()
+	if flightCancel != nil {
+		flightCancel()
 	}
 	if c, ok := r.backend.(io.Closer); ok {
 		return c.Close()
