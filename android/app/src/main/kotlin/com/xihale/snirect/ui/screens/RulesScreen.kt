@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,7 +14,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -33,6 +37,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,6 +50,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
@@ -53,6 +61,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import com.xihale.snirect.R
 import com.xihale.snirect.data.repository.ConfigRepository
@@ -147,264 +156,300 @@ fun RulesScreen(navController: NavController, repository: ConfigRepository) {
         }
     }
 
+    val listItems = remember(customEntries, excludeDomains) {
+        buildRulesListItems(customEntries = customEntries, excludeDomains = excludeDomains)
+    }
+
     AppScreenScaffold(
         title = stringResource(R.string.rules_title),
         onBack = { navController.popBackStack() },
         backContentDescription = stringResource(R.string.action_back)
     ) { padding ->
-        Column(
+        val topCardShape = MaterialTheme.shapes.medium.copy(
+            bottomStart = CornerSize(0.dp),
+            bottomEnd = CornerSize(0.dp)
+        )
+        val bottomCardShape = MaterialTheme.shapes.medium.copy(
+            topStart = CornerSize(0.dp),
+            topEnd = CornerSize(0.dp)
+        )
+
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = SnirectSpacing.marginMobile, vertical = SnirectSpacing.medium),
-            verticalArrangement = Arrangement.spacedBy(SnirectSpacing.large)
+                .padding(padding),
+            contentPadding = PaddingValues(
+                horizontal = SnirectSpacing.marginMobile,
+                vertical = SnirectSpacing.medium
+            )
         ) {
-            // 1. UPSTREAM RULES GROUP
-            SettingsGroup(title = stringResource(R.string.rules_group_upstream)) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (syncMetadata.hasSynced) {
-                        val formattedTime = remember(syncMetadata.syncedAtMs) {
-                            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
-                                .format(Date(syncMetadata.syncedAtMs))
-                        }
-                        val sourceLabel = remember(syncMetadata.sourceUrl) {
-                            formatSyncSource(syncMetadata.sourceUrl)
-                        }
-                        Text(
-                            text = stringResource(
-                                R.string.rules_upstream_synced_counts,
-                                syncMetadata.hostsCount,
-                                syncMetadata.alterCount
-                            ),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        if (sourceLabel.isNotBlank()) {
-                            Text(
-                                text = stringResource(R.string.rules_upstream_source, sourceLabel),
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Text(
-                            text = stringResource(R.string.rules_upstream_last_sync, formattedTime),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        Text(
-                            text = stringResource(R.string.rules_upstream_bundled_status),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = stringResource(R.string.rules_upstream_desc),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    upstreamError?.let { err ->
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                if (isUpstreamBusy) return@Button
-                                syncingUpstream = true
-                                upstreamError = null
-                                scope.launch {
-                                    try {
-                                        val info = SnirectClient.from(context).syncUpstreamRules(ruleUpdateUrls)
-                                        val meta = RuleSyncMetadata(
-                                            syncedAtMs = System.currentTimeMillis(),
-                                            sourceUrl = info.sourceUrl,
-                                            hostsCount = info.hostsCount,
-                                            alterCount = info.alterCount
-                                        )
-                                        repository.setLastRuleSyncMetadata(meta)
-                                        Toast.makeText(
-                                            context,
-                                            resources.getString(
-                                                R.string.rules_upstream_sync_success,
-                                                info.hostsCount,
-                                                info.alterCount
+            items(
+                items = listItems,
+                key = { it.key },
+                contentType = { it.contentType }
+            ) { item ->
+                when (item) {
+                    RulesListItem.UpstreamGroup -> {
+                        // 1. UPSTREAM RULES GROUP
+                        SettingsGroup(title = stringResource(R.string.rules_group_upstream)) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                if (syncMetadata.hasSynced) {
+                                    val formattedTime = remember(syncMetadata.syncedAtMs) {
+                                        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                                            .format(Date(syncMetadata.syncedAtMs))
+                                    }
+                                    val sourceLabel = remember(syncMetadata.sourceUrl) {
+                                        formatSyncSource(syncMetadata.sourceUrl)
+                                    }
+                                    Text(
+                                        text = stringResource(
+                                            R.string.rules_upstream_synced_counts,
+                                            syncMetadata.hostsCount,
+                                            syncMetadata.alterCount
+                                        ),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    if (sourceLabel.isNotBlank()) {
+                                        Text(
+                                            text = stringResource(R.string.rules_upstream_source, sourceLabel),
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace
                                             ),
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    } catch (e: Exception) {
-                                        AppLogger.e("upstream rules sync failed", e)
-                                        upstreamError = e.message ?: e.toString()
-                                    } finally {
-                                        syncingUpstream = false
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = stringResource(R.string.rules_upstream_last_sync, formattedTime),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    Text(
+                                        text = stringResource(R.string.rules_upstream_bundled_status),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.rules_upstream_desc),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                upstreamError?.let { err ->
+                                    Text(
+                                        text = err,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            if (isUpstreamBusy) return@Button
+                                            syncingUpstream = true
+                                            upstreamError = null
+                                            scope.launch {
+                                                try {
+                                                    val info = SnirectClient.from(context)
+                                                        .syncUpstreamRules(ruleUpdateUrls)
+                                                    val meta = RuleSyncMetadata(
+                                                        syncedAtMs = System.currentTimeMillis(),
+                                                        sourceUrl = info.sourceUrl,
+                                                        hostsCount = info.hostsCount,
+                                                        alterCount = info.alterCount
+                                                    )
+                                                    repository.setLastRuleSyncMetadata(meta)
+                                                    Toast.makeText(
+                                                        context,
+                                                        resources.getString(
+                                                            R.string.rules_upstream_sync_success,
+                                                            info.hostsCount,
+                                                            info.alterCount
+                                                        ),
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                } catch (e: Exception) {
+                                                    AppLogger.e("upstream rules sync failed", e)
+                                                    upstreamError = e.message ?: e.toString()
+                                                } finally {
+                                                    syncingUpstream = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !isUpstreamBusy,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        if (syncingUpstream) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimary
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(stringResource(R.string.rules_action_syncing))
+                                        } else {
+                                            Icon(
+                                                Icons.Outlined.CloudSync,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(stringResource(R.string.rules_action_sync_now))
+                                        }
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = { showResetUpstreamDialog = true },
+                                        enabled = !isUpstreamBusy
+                                    ) {
+                                        if (resettingUpstream) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                        } else {
+                                            Icon(
+                                                Icons.Outlined.RestartAlt,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(stringResource(R.string.rules_action_reset_bundled))
                                     }
                                 }
-                            },
-                            enabled = !isUpstreamBusy,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            if (syncingUpstream) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(stringResource(R.string.rules_action_syncing))
-                            } else {
-                                Icon(
-                                    Icons.Outlined.CloudSync,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(stringResource(R.string.rules_action_sync_now))
                             }
-                        }
-
-                        OutlinedButton(
-                            onClick = { showResetUpstreamDialog = true },
-                            enabled = !isUpstreamBusy
-                        ) {
-                            if (resettingUpstream) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Outlined.RestartAlt,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.rules_action_reset_bundled))
                         }
                     }
-                }
-            }
 
-            // 2. CUSTOM RULES GROUP
-            SettingsGroup(title = stringResource(R.string.rules_group_custom)) {
-                if (overlayParseError != null) {
-                    Text(
-                        text = overlayParseError,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
-                }
-
-                ruleActionError?.let { err ->
-                    Text(
-                        text = err,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
-                }
-
-                RuleListSection(
-                    items = customEntries,
-                    emptyIcon = Icons.AutoMirrored.Outlined.Rule,
-                    emptyTitle = stringResource(R.string.rules_custom_empty_title),
-                    emptySupportingText = stringResource(R.string.rules_custom_empty_hint),
-                    addButtonLabel = stringResource(R.string.rules_action_add_custom),
-                    onAddClick = {
-                        ruleActionError = null
-                        editingRule = null
-                        showRuleDialog = true
-                    }
-                ) { entry ->
-                    CustomRuleRow(
-                        entry = entry,
-                        onEdit = {
-                            ruleActionError = null
-                            editingRule = entry
-                            showRuleDialog = true
-                        },
-                        onDelete = {
-                            val nextOverlay = overlay.deleteRule(entry.pattern)
-                            val nextJson = CustomRulesOverlayCodec.encode(nextOverlay)
-                            launchRuleMutation(
-                                errorLogTag = "delete custom rule failed",
-                                nextCustomRulesJson = nextJson,
-                                persist = { repository.setCustomRulesJson(nextJson) }
-                            )
-                        }
-                    )
-                }
-            }
-
-            // 3. EXCLUDED DOMAINS GROUP
-            SettingsGroup(title = stringResource(R.string.rules_group_excluded)) {
-                Text(
-                    text = stringResource(R.string.rules_excluded_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-
-                RuleListSection(
-                    items = excludeDomains,
-                    emptyIcon = Icons.Outlined.Block,
-                    emptyTitle = stringResource(R.string.rules_excluded_empty_title),
-                    emptySupportingText = stringResource(R.string.rules_excluded_empty_hint),
-                    addButtonLabel = stringResource(R.string.rules_action_add_excluded),
-                    onAddClick = { showExcludeDialog = true }
-                ) { domain ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Block,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Text(
-                            text = domain,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(
-                            onClick = {
-                                val nextExcludes = excludeDomains.filterNot { it == domain }
-                                launchRuleMutation(
-                                    errorLogTag = "remove excluded domain failed",
-                                    nextExcludeDomains = nextExcludes,
-                                    persist = { repository.setExcludeDomains(nextExcludes) }
+                    RulesListItem.CustomRulesHeader -> {
+                        // 2. CUSTOM RULES GROUP
+                        SegmentedSectionHeader(
+                            title = stringResource(R.string.rules_group_custom),
+                            shape = topCardShape,
+                            modifier = Modifier.padding(top = SnirectSpacing.large)
+                        ) {
+                            if (overlayParseError != null) {
+                                Text(
+                                    text = overlayParseError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                 )
                             }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Delete,
-                                contentDescription = stringResource(R.string.action_remove),
-                                tint = MaterialTheme.colorScheme.error
+
+                            ruleActionError?.let { err ->
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    RulesListItem.CustomRulesEmpty -> {
+                        SegmentedEmptyStateRow(
+                            icon = Icons.AutoMirrored.Outlined.Rule,
+                            title = stringResource(R.string.rules_custom_empty_title),
+                            supportingText = stringResource(R.string.rules_custom_empty_hint)
+                        )
+                    }
+
+                    is RulesListItem.CustomRule -> {
+                        SegmentedRowContainer(showTopDivider = item.showTopDivider) {
+                            CustomRuleRow(
+                                entry = item.entry,
+                                onEdit = {
+                                    ruleActionError = null
+                                    editingRule = item.entry
+                                    showRuleDialog = true
+                                },
+                                onDelete = {
+                                    val nextOverlay = overlay.deleteRule(item.entry.pattern)
+                                    val nextJson = CustomRulesOverlayCodec.encode(nextOverlay)
+                                    launchRuleMutation(
+                                        errorLogTag = "delete custom rule failed",
+                                        nextCustomRulesJson = nextJson,
+                                        persist = { repository.setCustomRulesJson(nextJson) }
+                                    )
+                                }
                             )
                         }
+                    }
+
+                    RulesListItem.CustomRulesFooter -> {
+                        SegmentedSectionFooter(
+                            addButtonLabel = stringResource(R.string.rules_action_add_custom),
+                            shape = bottomCardShape,
+                            onAddClick = {
+                                ruleActionError = null
+                                editingRule = null
+                                showRuleDialog = true
+                            }
+                        )
+                    }
+
+                    RulesListItem.ExcludedDomainsHeader -> {
+                        // 3. EXCLUDED DOMAINS GROUP
+                        SegmentedSectionHeader(
+                            title = stringResource(R.string.rules_group_excluded),
+                            shape = topCardShape,
+                            modifier = Modifier.padding(top = SnirectSpacing.large)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.rules_excluded_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
+                    RulesListItem.ExcludedDomainsEmpty -> {
+                        SegmentedEmptyStateRow(
+                            icon = Icons.Outlined.Block,
+                            title = stringResource(R.string.rules_excluded_empty_title),
+                            supportingText = stringResource(R.string.rules_excluded_empty_hint)
+                        )
+                    }
+
+                    is RulesListItem.ExcludedDomain -> {
+                        SegmentedRowContainer(showTopDivider = item.showTopDivider) {
+                            ExcludedDomainRow(
+                                domain = item.domain,
+                                onDelete = {
+                                    val nextExcludes = excludeDomains.filterNot { it == item.domain }
+                                    launchRuleMutation(
+                                        errorLogTag = "remove excluded domain failed",
+                                        nextExcludeDomains = nextExcludes,
+                                        persist = { repository.setExcludeDomains(nextExcludes) }
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    RulesListItem.ExcludedDomainsFooter -> {
+                        SegmentedSectionFooter(
+                            addButtonLabel = stringResource(R.string.rules_action_add_excluded),
+                            shape = bottomCardShape,
+                            onAddClick = { showExcludeDialog = true }
+                        )
                     }
                 }
             }
@@ -552,16 +597,95 @@ private fun CustomRuleRow(entry: CustomRuleEntry, onEdit: () -> Unit, onDelete: 
 }
 
 @Composable
-private fun <T> RuleListSection(
-    items: List<T>,
-    emptyIcon: ImageVector,
-    emptyTitle: String,
-    emptySupportingText: String,
-    addButtonLabel: String,
-    onAddClick: () -> Unit,
-    itemContent: @Composable (T) -> Unit
+private fun ExcludedDomainRow(domain: String, onDelete: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Block,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier.size(20.dp)
+        )
+        Text(
+            text = domain,
+            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f)
+        )
+        IconButton(onClick = onDelete) {
+            Icon(
+                imageVector = Icons.Outlined.Delete,
+                contentDescription = stringResource(R.string.action_remove),
+                tint = MaterialTheme.colorScheme.error
+            )
+        }
+    }
+}
+
+@Composable
+private fun SegmentedSectionHeader(
+    title: String,
+    shape: Shape,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit = {}
 ) {
-    if (items.isEmpty()) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+        ) {
+            Text(
+                text = title.uppercase(),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                letterSpacing = 1.2.sp,
+                modifier = Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 8.dp)
+            )
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SegmentedRowContainer(showTopDivider: Boolean, content: @Composable () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RectangleShape,
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RectangleShape)
+        ) {
+            if (showTopDivider) {
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    thickness = 1.dp
+                )
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SegmentedEmptyStateRow(icon: ImageVector, title: String, supportingText: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RectangleShape,
+        color = MaterialTheme.colorScheme.surfaceContainer
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -569,36 +693,153 @@ private fun <T> RuleListSection(
             contentAlignment = Alignment.Center
         ) {
             AppEmptyState(
-                icon = emptyIcon,
-                title = emptyTitle,
-                supportingText = emptySupportingText
+                icon = icon,
+                title = title,
+                supportingText = supportingText
             )
         }
-    } else {
-        items.forEachIndexed { index, item ->
-            if (index > 0) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
-            }
-            itemContent(item)
-        }
     }
+}
 
-    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+@Composable
+private fun SegmentedSectionFooter(addButtonLabel: String, shape: Shape, onAddClick: () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainer
     ) {
-        OutlinedButton(
-            onClick = onAddClick,
-            modifier = Modifier.fillMaxWidth()
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
         ) {
-            Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(addButtonLabel)
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                thickness = 1.dp
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onAddClick,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(addButtonLabel)
+                }
+            }
         }
     }
+}
+
+internal enum class RulesListContentType {
+    UPSTREAM_GROUP,
+    CUSTOM_HEADER,
+    CUSTOM_RULE,
+    EXCLUDED_HEADER,
+    EXCLUDED_DOMAIN,
+    EMPTY_STATE,
+    SECTION_FOOTER
+}
+
+internal sealed interface RulesListItem {
+    val key: String
+    val contentType: RulesListContentType
+
+    data object UpstreamGroup : RulesListItem {
+        override val key: String = "upstream_group"
+        override val contentType: RulesListContentType = RulesListContentType.UPSTREAM_GROUP
+    }
+
+    data object CustomRulesHeader : RulesListItem {
+        override val key: String = "custom_header"
+        override val contentType: RulesListContentType = RulesListContentType.CUSTOM_HEADER
+    }
+
+    data object CustomRulesEmpty : RulesListItem {
+        override val key: String = "custom_empty"
+        override val contentType: RulesListContentType = RulesListContentType.EMPTY_STATE
+    }
+
+    data class CustomRule(val entry: CustomRuleEntry, val showTopDivider: Boolean, override val key: String) :
+        RulesListItem {
+        override val contentType: RulesListContentType = RulesListContentType.CUSTOM_RULE
+    }
+
+    data object CustomRulesFooter : RulesListItem {
+        override val key: String = "custom_footer"
+        override val contentType: RulesListContentType = RulesListContentType.SECTION_FOOTER
+    }
+
+    data object ExcludedDomainsHeader : RulesListItem {
+        override val key: String = "excluded_header"
+        override val contentType: RulesListContentType = RulesListContentType.EXCLUDED_HEADER
+    }
+
+    data object ExcludedDomainsEmpty : RulesListItem {
+        override val key: String = "excluded_empty"
+        override val contentType: RulesListContentType = RulesListContentType.EMPTY_STATE
+    }
+
+    data class ExcludedDomain(val domain: String, val showTopDivider: Boolean, override val key: String) :
+        RulesListItem {
+        override val contentType: RulesListContentType = RulesListContentType.EXCLUDED_DOMAIN
+    }
+
+    data object ExcludedDomainsFooter : RulesListItem {
+        override val key: String = "excluded_footer"
+        override val contentType: RulesListContentType = RulesListContentType.SECTION_FOOTER
+    }
+}
+
+internal fun buildRulesListItems(
+    customEntries: List<CustomRuleEntry>,
+    excludeDomains: List<String>
+): List<RulesListItem> = buildList(
+    capacity = 5 + maxOf(1, customEntries.size) + maxOf(1, excludeDomains.size)
+) {
+    add(RulesListItem.UpstreamGroup)
+
+    add(RulesListItem.CustomRulesHeader)
+    if (customEntries.isEmpty()) {
+        add(RulesListItem.CustomRulesEmpty)
+    } else {
+        val seenPatterns = HashMap<String, Int>(customEntries.size)
+        customEntries.forEachIndexed { index, entry ->
+            val occurrence = seenPatterns.getOrDefault(entry.pattern, 0)
+            seenPatterns[entry.pattern] = occurrence + 1
+            add(
+                RulesListItem.CustomRule(
+                    entry = entry,
+                    showTopDivider = index > 0,
+                    key = "custom_rule:$occurrence:${entry.pattern}"
+                )
+            )
+        }
+    }
+    add(RulesListItem.CustomRulesFooter)
+
+    add(RulesListItem.ExcludedDomainsHeader)
+    if (excludeDomains.isEmpty()) {
+        add(RulesListItem.ExcludedDomainsEmpty)
+    } else {
+        val seenDomains = HashMap<String, Int>(excludeDomains.size)
+        excludeDomains.forEachIndexed { index, domain ->
+            val occurrence = seenDomains.getOrDefault(domain, 0)
+            seenDomains[domain] = occurrence + 1
+            add(
+                RulesListItem.ExcludedDomain(
+                    domain = domain,
+                    showTopDivider = index > 0,
+                    key = "excluded_domain:$occurrence:$domain"
+                )
+            )
+        }
+    }
+    add(RulesListItem.ExcludedDomainsFooter)
 }
 
 @Composable
