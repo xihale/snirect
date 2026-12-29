@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestNewer(t *testing.T) {
@@ -211,38 +214,162 @@ func TestCheckSkipsDraft(t *testing.T) {
 	}
 }
 
+func withReleasesPerPage(t *testing.T, n int) {
+	t.Helper()
+	prev := releasesPerPage
+	releasesPerPage = n
+	t.Cleanup(func() {
+		releasesPerPage = prev
+	})
+}
+
 func TestCheckPagesUntilLineMatch(t *testing.T) {
-	var pages []string
+	t.Run("default_per_page_30_single_request", func(t *testing.T) {
+		var pages []string
+		var feed strings.Builder
+		feed.WriteByte('[')
+		for i := range 29 {
+			if i > 0 {
+				feed.WriteByte(',')
+			}
+			if i%2 == 0 {
+				fmt.Fprintf(&feed, `{"tag_name":"android-v1.6.%d"}`, 29-i)
+			} else {
+				fmt.Fprintf(&feed, `{"tag_name":"ios-v0.2.%d"}`, 29-i)
+			}
+		}
+		feed.WriteString(`,{"tag_name":"v1.6.0","html_url":"https://example/releases/v1.6.0","body":"notes"}]`)
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("/repos/xihale/snirect/releases", func(w http.ResponseWriter, r *http.Request) {
+			if got := r.URL.Query().Get("per_page"); got != "30" {
+				t.Errorf("per_page = %q, want 30", got)
+			}
+			pages = append(pages, r.URL.Query().Get("page"))
+			_, _ = io.WriteString(w, feed.String())
+		})
+		srv := httptest.NewTLSServer(mux)
+		defer srv.Close()
+
+		c := &Client{APIBase: srv.URL, Do: srv.Client().Do}
+		info, err := c.Check(context.Background(), "v1.5.0", "linux", "amd64")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.Newer || info.Latest != "v1.6.0" {
+			t.Fatalf("check must find the v* release at slot 30: %+v", info)
+		}
+		if strings.Join(pages, ",") != "1" {
+			t.Fatalf("requested pages = [%s], want [1] — 30-release window must resolve in one request", strings.Join(pages, ","))
+		}
+	})
+
+	t.Run("paginates_when_per_page_below_max_scans", func(t *testing.T) {
+		withReleasesPerPage(t, 5)
+		var pages []string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/repos/xihale/snirect/releases", func(w http.ResponseWriter, r *http.Request) {
+			if got := r.URL.Query().Get("per_page"); got != "5" {
+				t.Errorf("per_page = %q, want 5", got)
+			}
+			pages = append(pages, r.URL.Query().Get("page"))
+			switch r.URL.Query().Get("page") {
+			case "1":
+				// A full page of only the other line forces the second request.
+				io.WriteString(w, `[
+					{"tag_name":"android-v1.6.4"},{"tag_name":"android-v1.6.3"},
+					{"tag_name":"android-v1.6.2"},{"tag_name":"android-v1.6.1"},
+					{"tag_name":"android-v1.6.0"}]`)
+			default:
+				io.WriteString(w, `[{"tag_name":"v1.6.0","html_url":"https://example/releases/v1.6.0","body":"notes"}]`)
+			}
+		})
+		srv := httptest.NewTLSServer(mux)
+		defer srv.Close()
+
+		c := &Client{APIBase: srv.URL, Do: srv.Client().Do}
+		info, err := c.Check(context.Background(), "v1.5.0", "linux", "amd64")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.Newer || info.Latest != "v1.6.0" {
+			t.Fatalf("paged check must find the v* release on page 2: %+v", info)
+		}
+		if strings.Join(pages, ",") != "1,2" {
+			t.Fatalf("requested pages = [%s], want 1,2 — must stop once the line is found", strings.Join(pages, ","))
+		}
+	})
+}
+
+func TestClientCheckReusesConnectionAndClosesIdle(t *testing.T) {
+	withReleasesPerPage(t, 5)
+
+	var reqCount atomic.Int32
+	var newConns atomic.Int32
+	closedCh := make(chan struct{}, 8)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/xihale/snirect/releases", func(w http.ResponseWriter, r *http.Request) {
-		if got := r.URL.Query().Get("per_page"); got != "5" {
-			t.Errorf("per_page = %q, want 5", got)
-		}
-		pages = append(pages, r.URL.Query().Get("page"))
+		reqCount.Add(1)
 		switch r.URL.Query().Get("page") {
 		case "1":
-			// A full page of only the other line forces the second request.
-			io.WriteString(w, `[
+			_, _ = io.WriteString(w, `[
 				{"tag_name":"android-v1.6.4"},{"tag_name":"android-v1.6.3"},
 				{"tag_name":"android-v1.6.2"},{"tag_name":"android-v1.6.1"},
 				{"tag_name":"android-v1.6.0"}]`)
 		default:
-			io.WriteString(w, `[{"tag_name":"v1.6.0","html_url":"https://example/releases/v1.6.0","body":"notes"}]`)
+			_, _ = io.WriteString(w, `[{"tag_name":"v1.6.0","html_url":"https://example/releases/v1.6.0","body":"notes"}]`)
 		}
 	})
-	srv := httptest.NewTLSServer(mux)
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			newConns.Add(1)
+		case http.StateClosed:
+			select {
+			case closedCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+	srv.StartTLS()
 	defer srv.Close()
 
-	c := &Client{APIBase: srv.URL, Do: srv.Client().Do}
+	c := New()
+	c.Rules = loopbackRules()
+	c.APIBase = srv.URL
+	c.HTTP.Transport = newTransport(c.Rules, nil, true)
+
 	info, err := c.Check(context.Background(), "v1.5.0", "linux", "amd64")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("first Check() error = %v", err)
 	}
 	if !info.Newer || info.Latest != "v1.6.0" {
-		t.Fatalf("paged check must find the v* release on page 2: %+v", info)
+		t.Fatalf("unexpected Check info: %+v", info)
 	}
-	if strings.Join(pages, ",") != "1,2" {
-		t.Fatalf("requested pages = [%s], want 1,2 — must stop once the line is found", strings.Join(pages, ","))
+	if got := reqCount.Load(); got != 2 {
+		t.Fatalf("HTTP requests = %d, want 2", got)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("TCP/TLS connections = %d, want 1 (paginated requests must reuse keep-alive connection)", got)
+	}
+
+	// Client.Check defers CloseIdleConnections(), so the server must observe the
+	// keep-alive socket closing once Check returns.
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for idle connection to close after Check returned")
+	}
+
+	// A subsequent Check must dial a fresh connection because the idle socket was closed.
+	if _, err := c.Check(context.Background(), "v1.5.0", "linux", "amd64"); err != nil {
+		t.Fatalf("second Check() error = %v", err)
+	}
+	if got := newConns.Load(); got != 2 {
+		t.Fatalf("TCP/TLS connections after second Check = %d, want 2", got)
 	}
 }
 

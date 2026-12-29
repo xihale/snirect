@@ -70,7 +70,7 @@ func NewRuleSyncClient(r *rules.Rules, dialer *net.Dialer) *RuleSyncClient {
 		Rules: r,
 		HTTP: &http.Client{
 			Timeout:       0, // callers bound operations with context
-			Transport:     newTransport(r, dialer),
+			Transport:     newTransport(r, dialer, false),
 			CheckRedirect: checkHTTPSRedirect,
 		},
 		MaxBytes: MaxRulesPayloadBytes,

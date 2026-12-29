@@ -40,22 +40,28 @@ func New() *Client {
 		APIBase: defaultAPIBase,
 		HTTP: &http.Client{
 			Timeout:       0, // callers bound the whole op with context
-			Transport:     newTransport(r, nil),
+			Transport:     newTransport(r, nil, true),
 			CheckRedirect: checkHTTPSRedirect,
 		},
 	}
 }
 
-func newTransport(r *rules.Rules, dialer *net.Dialer) *http.Transport {
-	return &http.Transport{
+func newTransport(r *rules.Rules, dialer *net.Dialer, keepAlives bool) *http.Transport {
+	tr := &http.Transport{
 		Proxy:             nil, // never inherit HTTP_PROXY (loop / chicken-egg)
 		ForceAttemptHTTP2: false,
-		DisableKeepAlives: true,
+		DisableKeepAlives: !keepAlives,
 		DialContext:       rejectPlaintextDial,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialTLS(ctx, r, dialer, addr)
 		},
 	}
+	if keepAlives {
+		tr.MaxIdleConns = 4
+		tr.MaxIdleConnsPerHost = 2
+		tr.IdleConnTimeout = 30 * time.Second
+	}
+	return tr
 }
 
 func dialTLS(ctx context.Context, r *rules.Rules, dialer *net.Dialer, addr string) (net.Conn, error) {
