@@ -406,10 +406,7 @@ func TestHost(ctx context.Context, rawHost string, cfg *config.Config, r *rules.
 		leaf := state.PeerCertificates[0]
 		res.CertSubject = leaf.Subject.CommonName
 		if len(leaf.DNSNames) > 0 {
-			maxSANs := len(leaf.DNSNames)
-			if maxSANs > 8 {
-				maxSANs = 8
-			}
+			maxSANs := min(len(leaf.DNSNames), 8)
 			res.CertSANs = append([]string(nil), leaf.DNSNames[:maxSANs]...)
 		}
 	}

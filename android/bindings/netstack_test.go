@@ -102,6 +102,69 @@ func TestNewAndroidProxyServer_MobileSizingAndCallbacks(t *testing.T) {
 	}
 }
 
+func TestInstallForwarders_AndroidTCPBounds(t *testing.T) {
+	if androidTCPReceiveWindow <= 0 || androidTCPReceiveWindow != 256*1024 {
+		t.Fatalf("androidTCPReceiveWindow = %d, want %d", androidTCPReceiveWindow, 256*1024)
+	}
+	if androidTCPMaxInFlight <= 0 || androidTCPMaxInFlight != 256 {
+		t.Fatalf("androidTCPMaxInFlight = %d, want %d", androidTCPMaxInFlight, 256)
+	}
+
+	coreCfg := buildCoreConfig(&Config{NameServers: []string{"1.1.1.1:53"}})
+	srv := proxy.NewProxyServer(coreCfg, rules.NewRules(), nil, &staticProxyResolver{})
+	b, err := newNetstackBridge(newNoopTunFile(), srv, 1500, coreCfg, nil, rules.NewRules())
+	if err != nil {
+		t.Fatalf("newNetstackBridge: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+
+	// Inject a valid IPv4 TCP SYN and verify gVisor's TCP forwarder replies with SYN-ACK.
+	srcIP := [4]byte{10, 0, 0, 1}
+	dstIP := [4]byte{93, 184, 216, 34}
+	totalLen := header.IPv4MinimumSize + header.TCPMinimumSize
+	raw := make([]byte, totalLen)
+
+	ip := header.IPv4(raw[:header.IPv4MinimumSize])
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(totalLen),
+		TTL:         64,
+		Protocol:    uint8(header.TCPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(srcIP),
+		DstAddr:     tcpip.AddrFrom4(dstIP),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+
+	tcpHdr := header.TCP(raw[header.IPv4MinimumSize:])
+	tcpHdr.Encode(&header.TCPFields{
+		SrcPort:    49152,
+		DstPort:    443,
+		SeqNum:     1000,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn,
+		WindowSize: 65535,
+	})
+	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), header.TCPMinimumSize)
+	tcpHdr.SetChecksum(^tcpHdr.CalculateChecksum(xsum))
+
+	injectPacket(b, raw)
+
+	out := readOutboundPacket(t, b, time.Second)
+	if out == nil {
+		t.Fatal("expected SYN-ACK reply from gVisor TCP forwarder, got none")
+	}
+	if header.IPVersion(out) != 4 {
+		t.Fatalf("expected IPv4 SYN-ACK, got version %d", header.IPVersion(out))
+	}
+	outIP := header.IPv4(out)
+	if outIP.TransportProtocol() != header.TCPProtocolNumber {
+		t.Fatalf("expected TCP reply, got protocol %d", outIP.TransportProtocol())
+	}
+	outTCP := header.TCP(outIP.Payload())
+	if wantFlags := header.TCPFlagSyn | header.TCPFlagAck; outTCP.Flags()&wantFlags != wantFlags {
+		t.Fatalf("expected SYN-ACK flags (0x%x), got 0x%x", wantFlags, outTCP.Flags())
+	}
+}
+
 func TestHandleTCPFlow_DirectInProcessHandoffAndTeardown(t *testing.T) {
 	// Start an echo upstream server. The ProxyServer has NO local listener
 	// (Listen/Serve are never called), proving traffic flows directly in process

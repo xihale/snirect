@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -580,30 +581,14 @@ func mergeOverlays(base, top *Overlay) *Overlay {
 		IgnoreExpiry:  make(map[string]bool, len(base.IgnoreExpiry)+len(top.IgnoreExpiry)),
 		Exclude:       append(append([]string(nil), base.Exclude...), top.Exclude...),
 	}
-	for k, v := range base.AlterHostname {
-		out.AlterHostname[k] = v
-	}
-	for k, v := range top.AlterHostname {
-		out.AlterHostname[k] = v
-	}
-	for k, v := range base.Hosts {
-		out.Hosts[k] = v
-	}
-	for k, v := range top.Hosts {
-		out.Hosts[k] = v
-	}
-	for k, v := range base.CertVerify {
-		out.CertVerify[k] = v
-	}
-	for k, v := range top.CertVerify {
-		out.CertVerify[k] = v
-	}
-	for k, v := range base.IgnoreExpiry {
-		out.IgnoreExpiry[k] = v
-	}
-	for k, v := range top.IgnoreExpiry {
-		out.IgnoreExpiry[k] = v
-	}
+	maps.Copy(out.AlterHostname, base.AlterHostname)
+	maps.Copy(out.AlterHostname, top.AlterHostname)
+	maps.Copy(out.Hosts, base.Hosts)
+	maps.Copy(out.Hosts, top.Hosts)
+	maps.Copy(out.CertVerify, base.CertVerify)
+	maps.Copy(out.CertVerify, top.CertVerify)
+	maps.Copy(out.IgnoreExpiry, base.IgnoreExpiry)
+	maps.Copy(out.IgnoreExpiry, top.IgnoreExpiry)
 	return out
 }
 
@@ -693,30 +678,16 @@ func (r *Rules) Snapshot() RulesSnapshot {
 		IgnoreLayers:  make(map[string]RuleLayer, len(r.ignoreLayers)),
 		ActiveLayers:  append([]RuleLayer(nil), r.activeLayers...),
 	}
-	for k, v := range r.AlterHostname {
-		snap.AlterHostname[k] = v
-	}
-	for k, v := range r.Hosts {
-		snap.Hosts[k] = v
-	}
+	maps.Copy(snap.AlterHostname, r.AlterHostname)
+	maps.Copy(snap.Hosts, r.Hosts)
 	for k, v := range r.CertVerify {
 		snap.CertVerify[k] = cloneCertValue(v)
 	}
-	for k, v := range r.IgnoreExpiry {
-		snap.IgnoreExpiry[k] = v
-	}
-	for k, v := range r.alterLayers {
-		snap.AlterLayers[k] = v
-	}
-	for k, v := range r.hostsLayers {
-		snap.HostsLayers[k] = v
-	}
-	for k, v := range r.certLayers {
-		snap.CertLayers[k] = v
-	}
-	for k, v := range r.ignoreLayers {
-		snap.IgnoreLayers[k] = v
-	}
+	maps.Copy(snap.IgnoreExpiry, r.IgnoreExpiry)
+	maps.Copy(snap.AlterLayers, r.alterLayers)
+	maps.Copy(snap.HostsLayers, r.hostsLayers)
+	maps.Copy(snap.CertLayers, r.certLayers)
+	maps.Copy(snap.IgnoreLayers, r.ignoreLayers)
 	return snap
 }
 
