@@ -379,7 +379,7 @@ func TestResolver_LookupRecord_CacheRemainingTTLAndRcodes(t *testing.T) {
 	}
 
 	// Nil backend returns SERVFAIL error without panicking.
-	rNil := &Resolver{Config: &config.Config{}, cache: make(map[dnsCacheKey]*cacheEntry)}
+	rNil := &Resolver{Config: &config.Config{}}
 	if _, _, rcodeNil, err := rNil.LookupRecord(context.Background(), "example.com", miekgdns.TypeA); err == nil || rcodeNil != miekgdns.RcodeServerFailure {
 		t.Fatalf("expected SERVFAIL error on nil backend, got rcode=%d err=%v", rcodeNil, err)
 	}
@@ -482,14 +482,11 @@ func TestResolver_ExchangeCached_TXT_TTLDecayOPTAndFlush(t *testing.T) {
 
 	// Backdate cachedAt by 10 seconds to test TTL decay without sleeping.
 	key := dnsCacheKey{host: "txt.example.com", qType: miekgdns.TypeTXT}
-	r.cacheMu.Lock()
-	entry := r.msgCache[key]
-	if entry == nil {
-		r.cacheMu.Unlock()
+	if !r.withMsgCacheEntry(key, func(entry *msgCacheEntry) {
+		entry.cachedAt = entry.cachedAt.Add(-10 * time.Second)
+	}) {
 		t.Fatalf("expected msgCache entry for %+v", key)
 	}
-	entry.cachedAt = entry.cachedAt.Add(-10 * time.Second)
-	r.cacheMu.Unlock()
 
 	req2 := new(miekgdns.Msg)
 	req2.SetQuestion("TXT.Example.COM.", miekgdns.TypeTXT)
@@ -690,9 +687,7 @@ func TestResolver_ExchangeCached_SingleflightAndEdgeCases(t *testing.T) {
 			t.Fatalf("bounded ExchangeCached %d failed: %v", i, err)
 		}
 	}
-	rBounded.cacheMu.RLock()
-	size := len(rBounded.msgCache)
-	rBounded.cacheMu.RUnlock()
+	size := rBounded.msgCacheLen()
 	if size > cacheLimit {
 		t.Fatalf("msgCache size = %d, want <= %d", size, cacheLimit)
 	}

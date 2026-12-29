@@ -27,7 +27,6 @@ func TestResolver_SwapRules_UpdatesHostOverridesAndFlushesCache(t *testing.T) {
 	r := &Resolver{
 		Config:  &config.Config{},
 		backend: backend,
-		cache:   make(map[dnsCacheKey]*cacheEntry),
 	}
 	r.rules.Store(ruleslib.NewRules())
 
@@ -86,7 +85,6 @@ func TestResolver_SwapRules_ConcurrentRace(t *testing.T) {
 	r := &Resolver{
 		Config:  &config.Config{},
 		backend: backend,
-		cache:   make(map[dnsCacheKey]*cacheEntry),
 	}
 	r.rules.Store(rA)
 

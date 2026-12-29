@@ -657,9 +657,7 @@ func TestResolver_ConcurrentCacheEvictionAndInvalidate(t *testing.T) {
 	}
 	wg.Wait()
 
-	r.cacheMu.RLock()
-	size := len(r.cache)
-	r.cacheMu.RUnlock()
+	size := r.cacheLen()
 	if size > cacheCap {
 		t.Fatalf("cache size %d exceeded cap %d", size, cacheCap)
 	}
