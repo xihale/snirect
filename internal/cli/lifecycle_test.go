@@ -3,7 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,11 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/xihale/snirect/internal/cert"
 	"github.com/xihale/snirect/internal/config"
 	"github.com/xihale/snirect/internal/logger"
 	"github.com/xihale/snirect/internal/proxy"
 	"github.com/xihale/snirect/internal/rules"
+	"github.com/xihale/snirect/internal/update"
 )
 
 func TestSkipPrivilegedCAInstall(t *testing.T) {
@@ -393,5 +398,380 @@ func TestProxyEnvCleanup_FlushesShutdownLogs(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "shutting down") {
 		t.Fatalf("expected shutdown log line to be flushed to %s, got %q", logPath, string(data))
+	}
+}
+
+type spyCloseIdleTransport struct {
+	closeIdleCalls atomic.Int32
+}
+
+func (s *spyCloseIdleTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unexpected direct RoundTrip")
+}
+
+func (s *spyCloseIdleTransport) CloseIdleConnections() {
+	s.closeIdleCalls.Add(1)
+}
+
+func setupAutoUpdateProxyTestEnv(t *testing.T, upstreamURL string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	config.SetAppDataDirForTest(t, dir)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve ephemeral port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	cfgPath := filepath.Join(dir, "config.toml")
+	cachePath := filepath.Join(dir, defaultUpstreamCacheFile)
+	cfgBody := fmt.Sprintf(`ca_install = "never"
+set_proxy = false
+
+[server]
+address = "127.0.0.1"
+port = %d
+pac_host = "127.0.0.1"
+
+[rules]
+auto_update = true
+cache_file = %q
+upstream_urls = [%q]
+`, port, defaultUpstreamCacheFile, upstreamURL)
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+
+	origConfigFile := configFile
+	origPortFlag := portFlag
+	origSetProxy := setProxy
+	origVerbose := verboseFlag
+	origLogLevel := logLevel
+	origLifecycleWatcher := newLifecycleWatcherFn
+	origRuleFileWatcher := newRuleFileWatcherFn
+	origRuleSyncClient := newRuleSyncClientFn
+	origLoadActiveRules := loadActiveRulesFn
+	origInstallSystemCert := installSystemCertFn
+	origCheckSystemCert := checkSystemCertFn
+	origHasChrome := hasChromeNSSDBFn
+	origHasFirefox := hasFirefoxProfilesFn
+	t.Cleanup(func() {
+		configFile = origConfigFile
+		portFlag = origPortFlag
+		setProxy = origSetProxy
+		verboseFlag = origVerbose
+		logLevel = origLogLevel
+		newLifecycleWatcherFn = origLifecycleWatcher
+		newRuleFileWatcherFn = origRuleFileWatcher
+		newRuleSyncClientFn = origRuleSyncClient
+		loadActiveRulesFn = origLoadActiveRules
+		installSystemCertFn = origInstallSystemCert
+		checkSystemCertFn = origCheckSystemCert
+		hasChromeNSSDBFn = origHasChrome
+		hasFirefoxProfilesFn = origHasFirefox
+	})
+
+	configFile = cfgPath
+	portFlag = 0
+	setProxy = false
+	verboseFlag = false
+	logLevel = ""
+	newLifecycleWatcherFn = func(context.Context) (lifecycleWatcher, error) {
+		return nil, errors.New("disabled in unit test")
+	}
+	installSystemCertFn = func(string) (bool, error) { return false, nil }
+	checkSystemCertFn = func(string) (bool, error) { return true, nil }
+	hasChromeNSSDBFn = func() bool { return false }
+	hasFirefoxProfilesFn = func() bool { return false }
+
+	return dir, cachePath
+}
+
+func TestBootstrapProxy_LoadsRulesOnceAndDoesNotSync(t *testing.T) {
+	setupAutoUpdateProxyTestEnv(t, "https://stalled.test/Cealing-Host.json")
+
+	var loadCalls atomic.Int32
+	origLoad := loadActiveRulesFn
+	loadActiveRulesFn = func(cfg *config.Config, appDir string) (*rules.Rules, error) {
+		loadCalls.Add(1)
+		return origLoad(cfg, appDir)
+	}
+
+	var syncCalls atomic.Int32
+	newRuleSyncClientFn = func(r *rules.Rules) *update.RuleSyncClient {
+		syncCalls.Add(1)
+		c := update.NewRuleSyncClient(r, nil)
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		return c
+	}
+
+	cmd := &cobra.Command{}
+	start := time.Now()
+	env, err := BootstrapProxy(cmd)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("BootstrapProxy() error = %v", err)
+	}
+	defer env.Cleanup()
+
+	if got := loadCalls.Load(); got != 1 {
+		t.Fatalf("BootstrapProxy called loadActiveRules %d times, want 1", got)
+	}
+	if got := syncCalls.Load(); got != 0 {
+		t.Fatalf("BootstrapProxy called newRuleSyncClientFn %d times, want 0", got)
+	}
+	if env.activeRules == nil {
+		t.Fatal("BootstrapProxy returned nil activeRules")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("BootstrapProxy took %v, expected immediate local initialization", elapsed)
+	}
+}
+
+func TestRunProxy_AsyncStartupSync_ReadyImmediatelyWhenUpstreamStalled(t *testing.T) {
+	setupAutoUpdateProxyTestEnv(t, "https://stalled.test/Cealing-Host.json")
+	newRuleFileWatcherFn = func([]string, time.Duration) (*ruleFileWatcher, error) {
+		return nil, errors.New("watcher disabled in unit test")
+	}
+
+	syncStarted := make(chan struct{}, 1)
+	newRuleSyncClientFn = func(r *rules.Rules) *update.RuleSyncClient {
+		c := update.NewRuleSyncClient(r, nil)
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			select {
+			case syncStarted <- struct{}{}:
+			default:
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		return c
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+
+	var syncBeforeReady atomic.Bool
+	readyCh := make(chan int, 1)
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		done <- RunProxy(cmd, RunOptions{
+			OnReady: func(port int) {
+				select {
+				case <-syncStarted:
+					syncBeforeReady.Store(true)
+				default:
+				}
+				readyCh <- port
+			},
+		})
+	}()
+
+	select {
+	case port := <-readyCh:
+		elapsed := time.Since(start)
+		if port <= 0 {
+			t.Fatalf("expected bound ephemeral port > 0, got %d", port)
+		}
+		if syncBeforeReady.Load() {
+			t.Fatal("startup rule sync must not start before OnReady")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("OnReady took %v with stalled upstream, want immediate local readiness", elapsed)
+		}
+	case err := <-done:
+		t.Fatalf("RunProxy exited before OnReady: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnReady with stalled upstream")
+	}
+
+	select {
+	case <-syncStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected background startup sync to start after OnReady")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunProxy() error = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RunProxy to stop")
+	}
+}
+
+func TestRunProxy_AsyncStartupSync_SwapsRulesWithoutFileWatcher(t *testing.T) {
+	_, cachePath := setupAutoUpdateProxyTestEnv(t, "https://mirror.test/Cealing-Host.json")
+	newRuleFileWatcherFn = func([]string, time.Duration) (*ruleFileWatcher, error) {
+		return nil, errors.New("watcher disabled in unit test")
+	}
+
+	spyTransport := &spyCloseIdleTransport{}
+	var receivedSeed atomic.Pointer[rules.Rules]
+	newRuleSyncClientFn = func(r *rules.Rules) *update.RuleSyncClient {
+		receivedSeed.Store(r)
+		return &update.RuleSyncClient{
+			Rules: r,
+			HTTP:  &http.Client{Transport: spyTransport},
+			Do: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`[[["async-sync-updated.example"], "front.async", "198.51.100.42"]]`)),
+				}, nil
+			},
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+
+	readyCh := make(chan int, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- RunProxy(cmd, RunOptions{
+			OnReady: func(port int) {
+				readyCh <- port
+			},
+		})
+	}()
+
+	var port int
+	select {
+	case port = <-readyCh:
+	case err := <-done:
+		t.Fatalf("RunProxy exited before OnReady: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnReady")
+	}
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.Now().Add(3 * time.Second)
+	var lastBody string
+	found := false
+	for time.Now().Before(deadline) {
+		resp, err := httpClient.Get("http://" + proxyAddr + "/pac/")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			lastBody = string(b)
+			if strings.Contains(lastBody, `"async-sync-updated.example": 1`) {
+				found = true
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !found {
+		t.Fatalf("timed out waiting for swapped rules in /pac/ without file watcher; last PAC:\n%s", lastBody)
+	}
+
+	if receivedSeed.Load() == nil {
+		t.Fatal("expected non-nil active rules snapshot passed to newRuleSyncClientFn")
+	}
+	waitForCount(t, &spyTransport.closeIdleCalls, 1, "CloseIdleConnections after async sync")
+
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Fatalf("expected cache file %s to exist after sync: %v", cachePath, err)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunProxy() error = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RunProxy to stop")
+	}
+}
+
+func TestRunProxy_AsyncStartupSync_CancelStopsInFlightSyncCleanly(t *testing.T) {
+	_, cachePath := setupAutoUpdateProxyTestEnv(t, "https://stalled.test/Cealing-Host.json")
+	newRuleFileWatcherFn = func([]string, time.Duration) (*ruleFileWatcher, error) {
+		return nil, errors.New("watcher disabled in unit test")
+	}
+
+	spyTransport := &spyCloseIdleTransport{}
+	syncInFlight := make(chan struct{}, 1)
+	var syncCanceled atomic.Bool
+	newRuleSyncClientFn = func(r *rules.Rules) *update.RuleSyncClient {
+		return &update.RuleSyncClient{
+			Rules: r,
+			HTTP:  &http.Client{Transport: spyTransport},
+			Do: func(req *http.Request) (*http.Response, error) {
+				select {
+				case syncInFlight <- struct{}{}:
+				default:
+				}
+				<-req.Context().Done()
+				syncCanceled.Store(true)
+				return nil, req.Context().Err()
+			},
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+
+	readyCh := make(chan int, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- RunProxy(cmd, RunOptions{
+			OnReady: func(port int) {
+				readyCh <- port
+			},
+		})
+	}()
+
+	select {
+	case <-readyCh:
+	case err := <-done:
+		t.Fatalf("RunProxy exited before OnReady: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnReady")
+	}
+
+	select {
+	case <-syncInFlight:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for background startup sync to start")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunProxy() error = %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunProxy did not return promptly after canceling during in-flight sync")
+	}
+
+	if !syncCanceled.Load() {
+		t.Fatal("expected in-flight startup sync context to be canceled on shutdown")
+	}
+	if got := spyTransport.closeIdleCalls.Load(); got != 1 {
+		t.Fatalf("expected CloseIdleConnections to be called once on shutdown, got %d", got)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected no cache file written after canceled sync, stat err = %v", err)
 	}
 }
