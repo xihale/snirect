@@ -63,3 +63,58 @@ func TestQuiesceHooks_NoOpWhenStoppedAndForwardWhenRunning(t *testing.T) {
 		t.Fatalf("after OnNetworkChange: idle=%d flush=%d, want 3 and 2", res.idleCalls.Load(), res.flushCalls.Load())
 	}
 }
+
+func TestOnSleep_ReleasesOSMemoryAfterProxyQuiesceAndNoOpsWhenStopped(t *testing.T) {
+	appState.mu.Lock()
+	prevEngine := appState.engine
+	prevFree := appState.freeOSMemory
+	appState.engine = engineParts{}
+	appState.mu.Unlock()
+	t.Cleanup(func() {
+		appState.mu.Lock()
+		appState.engine = prevEngine
+		appState.freeOSMemory = prevFree
+		appState.mu.Unlock()
+	})
+
+	var freeCalls atomic.Int32
+	var idleAtFree atomic.Int32
+	res := &quiesceMockResolver{}
+
+	appState.mu.Lock()
+	appState.freeOSMemory = func() {
+		idleAtFree.Store(res.idleCalls.Load())
+		freeCalls.Add(1)
+	}
+	appState.mu.Unlock()
+
+	// Stopped engine: OnSleep must be a no-op and must not call freeOSMemory.
+	OnSleep()
+	if got := freeCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 freeOSMemory calls when stopped, got %d", got)
+	}
+
+	ps := proxy.NewProxyServer(&config.Config{}, rules.NewRules(), nil, res)
+	appState.mu.Lock()
+	appState.engine.proxyServer = ps
+	appState.mu.Unlock()
+
+	// Running engine: OnSleep calls ps.OnSleep() first, then freeOSMemory().
+	OnSleep()
+	if got := res.idleCalls.Load(); got != 1 {
+		t.Fatalf("after OnSleep: idle=%d, want 1", got)
+	}
+	if got := freeCalls.Load(); got != 1 {
+		t.Fatalf("after OnSleep: freeOSMemory calls=%d, want 1", got)
+	}
+	if got := idleAtFree.Load(); got != 1 {
+		t.Fatalf("expected ps.OnSleep() to complete before freeOSMemory(): idle seen in hook=%d, want 1", got)
+	}
+
+	// OnWake and OnNetworkChange must not trigger freeOSMemory.
+	OnWake()
+	OnNetworkChange()
+	if got := freeCalls.Load(); got != 1 {
+		t.Fatalf("expected freeOSMemory calls to remain 1 after wake/network change, got %d", got)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,6 +133,7 @@ type app struct {
 	customRulesJSON string
 	excludeDomains  []string
 	ruleUpdateURLs  []string
+	freeOSMemory    func() // optional override for tests; defaults to debug.FreeOSMemory
 }
 
 // closeableResolver is the slice of *dns.Resolver StartEngine needs (Close).
@@ -253,6 +255,7 @@ func startEngineInternal(fd int, proxyOnly bool, configStr string, cb EngineCall
 	// Bridge snirect-core's slog into the Android log page early so resolver /
 	// proxy / TUN failures are surfaced (not lost to stdout).
 	installMobileSink()
+	applyMemoryTuning()
 
 	if proxyOnly {
 		LogInfo("CORE: Starting proxy engine... addr=%s port=%d", config.ProxyAddress, config.ProxyPort)
@@ -327,6 +330,7 @@ func runEngine(gen uint64, fd int, proxyOnly bool, config Config, cb EngineCallb
 		fail(fmt.Sprintf("CA init failed: %v", err))
 		return
 	}
+	cm.SetMaxCacheSize(androidCertCacheSize)
 	parts.certManager = cm
 	LogInfo("CORE: CA ready")
 
@@ -527,12 +531,17 @@ func StopEngine() {
 func OnSleep() {
 	appState.mu.Lock()
 	ps := appState.engine.proxyServer
+	freeOSMemory := appState.freeOSMemory
 	appState.mu.Unlock()
 	if ps == nil {
 		return
 	}
 	LogDebug("CORE: OnSleep")
 	ps.OnSleep()
+	if freeOSMemory == nil {
+		freeOSMemory = debug.FreeOSMemory
+	}
+	freeOSMemory()
 }
 
 // OnWake notifies the running engine that the host device has woken from sleep.

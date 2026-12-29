@@ -3,7 +3,9 @@ package core
 import (
 	"fmt"
 	"net"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -14,13 +16,31 @@ import (
 )
 
 const (
+	// androidMemoryLimitBytes is a conservative soft heap limit for Android VPN
+	// processes: high enough to avoid GC thrashing under multitasking (unlike
+	// iOS's 24 MiB Network Extension cap), while curbing idle heap retention.
+	// GOGC is intentionally left at its default to avoid raising active CPU use.
+	androidMemoryLimitBytes = 64 << 20
 	androidDNSCacheSize     = 1024
 	androidBufferSize       = 16384
 	androidSessionCacheSize = 128
 	androidCertCacheSize    = 128
+	androidTCPReceiveWindow = 256 * 1024
+	androidTCPMaxInFlight   = 256
 	androidIdleTimeout      = 60 * time.Second
 	defaultProxyAddress     = "127.0.0.1"
 )
+
+var (
+	memoryTuneOnce   = new(sync.Once)
+	setMemoryLimitFn = debug.SetMemoryLimit
+)
+
+func applyMemoryTuning() {
+	memoryTuneOnce.Do(func() {
+		setMemoryLimitFn(androidMemoryLimitBytes)
+	})
+}
 
 // Config is the JSON-shaped engine configuration handed in from the Kotlin side
 // (SnirectEngineConfig → CoreConfig). It is mobile-specific: the desktop
