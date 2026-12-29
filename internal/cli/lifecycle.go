@@ -29,6 +29,14 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const defaultStartupRuleSyncTimeout = 15 * time.Second
+
+var (
+	// loadActiveRulesFn and newRuleFileWatcherFn are overridden in unit tests.
+	loadActiveRulesFn    = loadActiveRules
+	newRuleFileWatcherFn = newRuleFileWatcher
+)
+
 // ProxyEnv holds a bootstrapped proxy ready to run, shared by the bare
 // `snirect` entrypoint via RunProxy. The owner calls Cleanup when done.
 type ProxyEnv struct {
@@ -167,7 +175,7 @@ func (env *ProxyEnv) ReloadRules() ([]string, error) {
 		}
 	}
 
-	newRules, err := loadActiveRules(cfg, env.AppDir)
+	newRules, err := loadActiveRulesFn(cfg, env.AppDir)
 	if err != nil {
 		logger.Control().Warn("failed to reload rules; keeping previous active ruleset", "error", err)
 		return nil, err
@@ -243,22 +251,7 @@ func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
 	setupLogging(cfg)
 	startPprof()
 
-	if cfg.Rules.AutoUpdate {
-		cachePath := resolveRulePath(appDir, cfg.Rules.CacheFile, defaultUpstreamCacheFile)
-		seedRules, _ := loadActiveRules(cfg, appDir)
-		syncCtx, syncCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		client := newRuleSyncClientFn(seedRules)
-		defer client.CloseIdleConnections()
-		res, syncErr := client.SyncToFile(syncCtx, cfg.Rules.UpstreamURLs, cachePath, false)
-		syncCancel()
-		if syncErr != nil {
-			logger.Control().Warn("startup upstream rule sync failed; continuing with local rules", "error", syncErr)
-		} else if res.Changed {
-			logger.Control().Info("startup upstream rules updated", "source", res.SourceURL, "hosts", res.HostsCount)
-		}
-	}
-
-	r, err := loadActiveRules(cfg, appDir)
+	r, err := loadActiveRulesFn(cfg, appDir)
 	if err != nil {
 		logger.Control().Warn("failed to load layered rules; using built-in defaults", "error", err)
 	}
@@ -323,10 +316,15 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 	signal.Notify(reloadSig, syscall.SIGHUP)
 	defer signal.Stop(reloadSig)
 
-	watchCtx, watchCancel := context.WithCancel(context.Background())
+	parentCtx := context.Background()
+	if cmd != nil && cmd.Context() != nil {
+		parentCtx = cmd.Context()
+	}
+
+	watchCtx, watchCancel := context.WithCancel(parentCtx)
 	events, closeWatcher := startLifecycleWatcherSafe(watchCtx)
 
-	watcher, watchErr := newRuleFileWatcher(env.watchedRulePaths(env.Cfg), defaultRuleWatchDebounce)
+	watcher, watchErr := newRuleFileWatcherFn(env.watchedRulePaths(env.Cfg), defaultRuleWatchDebounce)
 	if watchErr != nil {
 		logger.Control().Warn("failed to start rule file watcher; automatic hot-reload disabled", "error", watchErr)
 	} else {
@@ -339,9 +337,46 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 		}
 	}
 
-	runErr := runProxyLoop(env.Server, proxyErr, sig, reloadSig, watcher.Events(), onReload, events, defaultNetworkDebounce)
+	syncReload := make(chan struct{}, 1)
+	var syncWG sync.WaitGroup
+	if env.Cfg != nil && env.Cfg.Rules.AutoUpdate {
+		cachePath := resolveRulePath(env.AppDir, env.Cfg.Rules.CacheFile, defaultUpstreamCacheFile)
+		upstreamURLs := slices.Clone(env.Cfg.Rules.UpstreamURLs)
+		seedRules := env.activeRules
+
+		syncWG.Add(1)
+		go func() {
+			defer syncWG.Done()
+			syncCtx, syncCancel := context.WithTimeout(watchCtx, defaultStartupRuleSyncTimeout)
+			defer syncCancel()
+
+			client := newRuleSyncClientFn(seedRules)
+			if client == nil {
+				return
+			}
+			defer client.CloseIdleConnections()
+
+			res, syncErr := client.SyncToFile(syncCtx, upstreamURLs, cachePath, false)
+			if syncErr != nil {
+				if watchCtx.Err() == nil {
+					logger.Control().Warn("startup upstream rule sync failed; continuing with local rules", "error", syncErr)
+				}
+				return
+			}
+			if res.Changed {
+				logger.Control().Info("startup upstream rules updated", "source", res.SourceURL, "hosts", res.HostsCount)
+				select {
+				case syncReload <- struct{}{}:
+				default:
+				}
+			}
+		}()
+	}
+
+	runErr := runProxyLoopWithSync(env.Server, proxyErr, sig, reloadSig, watcher.Events(), syncReload, parentCtx.Done(), onReload, events, defaultNetworkDebounce)
 
 	watchCancel()
+	syncWG.Wait()
 	closeWatcher()
 
 	// Centralized teardown. Shutdown is a safe no-op on an already-stopped server.
@@ -357,6 +392,21 @@ func runProxyLoop(
 	stopSig <-chan os.Signal,
 	reloadSig <-chan os.Signal,
 	fileReload <-chan struct{},
+	onReload func(),
+	events <-chan LifecycleEvent,
+	networkDebounce time.Duration,
+) error {
+	return runProxyLoopWithSync(srv, proxyErr, stopSig, reloadSig, fileReload, nil, nil, onReload, events, networkDebounce)
+}
+
+func runProxyLoopWithSync(
+	srv proxyServer,
+	proxyErr <-chan error,
+	stopSig <-chan os.Signal,
+	reloadSig <-chan os.Signal,
+	fileReload <-chan struct{},
+	syncReload <-chan struct{},
+	stopDone <-chan struct{},
 	onReload func(),
 	events <-chan LifecycleEvent,
 	networkDebounce time.Duration,
@@ -379,6 +429,9 @@ func runProxyLoop(
 		case <-stopSig:
 			logger.Control().Info("shutting down")
 			return nil
+		case <-stopDone:
+			logger.Control().Info("shutting down")
+			return nil
 		case <-reloadSig:
 			logger.Control().Info("received SIGHUP, reloading rules and resetting DNS pools")
 			if onReload != nil {
@@ -391,6 +444,15 @@ func runProxyLoop(
 				continue
 			}
 			logger.Control().Info("detected rule or config file change, checking for rule updates")
+			if onReload != nil {
+				onReload()
+			}
+		case _, ok := <-syncReload:
+			if !ok {
+				syncReload = nil
+				continue
+			}
+			logger.Control().Info("startup upstream rule sync updated cache, reloading rules")
 			if onReload != nil {
 				onReload()
 			}
