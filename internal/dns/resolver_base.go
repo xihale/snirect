@@ -39,9 +39,21 @@ type cacheFlusher interface {
 	FlushCache()
 }
 
+const (
+	dnsCacheShardCount    = 32
+	dnsCacheTouchInterval = int64(time.Millisecond)
+)
+
 type dnsCacheKey struct {
 	host  string
 	qType uint16
+}
+
+type dnsCacheShard struct {
+	mu       sync.RWMutex
+	cache    map[dnsCacheKey]*cacheEntry
+	msgCache map[dnsCacheKey]*msgCacheEntry
+	_        [64]byte // prevent false sharing between adjacent shards
 }
 
 type sampledCacheEntry interface {
@@ -183,10 +195,8 @@ type Resolver struct {
 	rules   atomic.Pointer[rules.Rules]
 	backend dnsBackend
 
-	cache      map[dnsCacheKey]*cacheEntry
-	msgCache   map[dnsCacheKey]*msgCacheEntry
-	cacheMu    sync.RWMutex
-	cacheEpoch atomic.Uint64
+	cacheShards [dnsCacheShardCount]dnsCacheShard
+	cacheEpoch  atomic.Uint64
 
 	lookupSF trackedSingleflight
 	systemSF trackedSingleflight
@@ -244,11 +254,9 @@ func withAutoECSTransport(rt http.RoundTripper) ResolverOption {
 func NewResolver(cfg *config.Config, ruleSet *rules.Rules, opts ...ResolverOption) *Resolver {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Resolver{
-		Config:   cfg,
-		cache:    make(map[dnsCacheKey]*cacheEntry),
-		msgCache: make(map[dnsCacheKey]*msgCacheEntry),
-		ctx:      ctx,
-		cancel:   cancel,
+		Config: cfg,
+		ctx:    ctx,
+		cancel: cancel,
 	}
 	r.rules.Store(ruleSet)
 
@@ -1156,26 +1164,66 @@ func (r *Resolver) getCacheEntry(host string, qType uint16) (string, bool, bool)
 	return ip, neg, ok
 }
 
+func hashDNSCacheHost(host string) uint32 {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := 0; i < len(host); i++ {
+		h ^= uint32(host[i])
+		h *= prime32
+	}
+	return h
+}
+
+func touchLastAccessed(lastAccessed *atomic.Int64, nowNano int64) {
+	if nowNano-lastAccessed.Load() >= dnsCacheTouchInterval {
+		lastAccessed.Store(nowNano)
+	}
+}
+
+func (r *Resolver) cacheShard(host string) *dnsCacheShard {
+	if r.cacheLimit() < dnsCacheShardCount {
+		return &r.cacheShards[0]
+	}
+	return &r.cacheShards[hashDNSCacheHost(host)&(dnsCacheShardCount-1)]
+}
+
+func (r *Resolver) cacheShardWithLimit(host string) (*dnsCacheShard, int) {
+	limit := r.cacheLimit()
+	if limit < dnsCacheShardCount {
+		return &r.cacheShards[0], limit
+	}
+	idx := int(hashDNSCacheHost(host) & (dnsCacheShardCount - 1))
+	shardLimit := limit / dnsCacheShardCount
+	if idx < limit%dnsCacheShardCount {
+		shardLimit++
+	}
+	return &r.cacheShards[idx], shardLimit
+}
+
 func (r *Resolver) getCacheEntryWithTTL(host string, qType uint16) (string, uint32, bool, int, bool) {
 	key := dnsCacheKey{host: host, qType: qType}
 	now := time.Now()
+	shard := r.cacheShard(host)
 
-	r.cacheMu.RLock()
-	entry := r.cache[key]
+	shard.mu.RLock()
+	entry := shard.cache[key]
 	if entry != nil && now.Before(entry.expiresAt) {
-		entry.lastAccessed.Store(now.UnixNano())
+		touchLastAccessed(&entry.lastAccessed, now.UnixNano())
 		ip := entry.ip
 		neg := entry.negative
 		rcode := entry.rcode
 		rem := entry.expiresAt.Sub(now)
-		r.cacheMu.RUnlock()
+		shard.mu.RUnlock()
 		ttl := uint32(rem / time.Second)
 		if ttl == 0 {
 			ttl = 1
 		}
 		return ip, ttl, neg, rcode, true
 	}
-	r.cacheMu.RUnlock()
+	shard.mu.RUnlock()
 	return "", 0, false, 0, false
 }
 
@@ -1211,32 +1259,34 @@ func (r *Resolver) cacheLimit() int {
 func (r *Resolver) getMsgCacheEntry(host string, qType uint16) (*msgCacheEntry, bool) {
 	key := dnsCacheKey{host: host, qType: qType}
 	now := time.Now()
+	shard := r.cacheShard(host)
 
-	r.cacheMu.RLock()
-	entry := r.msgCache[key]
+	shard.mu.RLock()
+	entry := shard.msgCache[key]
 	if entry != nil && now.Before(entry.expiresAt) {
-		entry.lastAccessed.Store(now.UnixNano())
-		r.cacheMu.RUnlock()
+		touchLastAccessed(&entry.lastAccessed, now.UnixNano())
+		shard.mu.RUnlock()
 		return entry, true
 	}
-	r.cacheMu.RUnlock()
+	shard.mu.RUnlock()
 	return nil, false
 }
 
 func (r *Resolver) getMsgCache(host string, qType uint16, req *dns.Msg) (*dns.Msg, bool) {
 	key := dnsCacheKey{host: host, qType: qType}
 	now := time.Now()
+	shard := r.cacheShard(host)
 
-	r.cacheMu.RLock()
-	entry := r.msgCache[key]
+	shard.mu.RLock()
+	entry := shard.msgCache[key]
 	if entry != nil && now.Before(entry.expiresAt) {
-		entry.lastAccessed.Store(now.UnixNano())
+		touchLastAccessed(&entry.lastAccessed, now.UnixNano())
 		msg := entry.msg
 		cachedAt := entry.cachedAt
-		r.cacheMu.RUnlock()
+		shard.mu.RUnlock()
 		return cloneCachedMsg(msg, req, cachedAt, now), true
 	}
-	r.cacheMu.RUnlock()
+	shard.mu.RUnlock()
 	return nil, false
 }
 
@@ -1248,19 +1298,19 @@ func (r *Resolver) putMsgCacheEntry(key dnsCacheKey, msg *dns.Msg, now time.Time
 	}
 	entry.lastAccessed.Store(now.UnixNano())
 
-	r.cacheMu.Lock()
-	defer r.cacheMu.Unlock()
+	shard, limit := r.cacheShardWithLimit(key.host)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 
-	if r.msgCache == nil {
-		r.msgCache = make(map[dnsCacheKey]*msgCacheEntry)
+	if shard.msgCache == nil {
+		shard.msgCache = make(map[dnsCacheKey]*msgCacheEntry)
 	}
 
-	limit := r.cacheLimit()
-	if _, exists := r.msgCache[key]; !exists && len(r.msgCache) >= limit {
-		evictSampledLocked(r.msgCache, now, limit)
+	if _, exists := shard.msgCache[key]; !exists && len(shard.msgCache) >= limit {
+		evictSampledLocked(shard.msgCache, now, limit)
 	}
 
-	r.msgCache[key] = entry
+	shard.msgCache[key] = entry
 }
 
 func (r *Resolver) putCacheEntry(key dnsCacheKey, ip string, negative bool, rcode int, ttl time.Duration) {
@@ -1273,23 +1323,22 @@ func (r *Resolver) putCacheEntry(key dnsCacheKey, ip string, negative bool, rcod
 	}
 	entry.lastAccessed.Store(now.UnixNano())
 
-	r.cacheMu.Lock()
-	defer r.cacheMu.Unlock()
+	shard, limit := r.cacheShardWithLimit(key.host)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 
-	if r.cache == nil {
-		r.cache = make(map[dnsCacheKey]*cacheEntry)
+	if shard.cache == nil {
+		shard.cache = make(map[dnsCacheKey]*cacheEntry)
 	}
 
-	limit := r.cacheLimit()
-
-	if _, exists := r.cache[key]; !exists && len(r.cache) >= limit {
-		evictSampledLocked(r.cache, now, limit)
+	if _, exists := shard.cache[key]; !exists && len(shard.cache) >= limit {
+		evictSampledLocked(shard.cache, now, limit)
 	}
 
-	r.cache[key] = entry
+	shard.cache[key] = entry
 }
 
-// evictSampledLocked performs bounded O(1) sampled LRU eviction under cacheMu.Lock.
+// evictSampledLocked performs bounded O(1) sampled LRU eviction under shard.mu.Lock.
 func evictSampledLocked[V sampledCacheEntry](m map[dnsCacheKey]V, now time.Time, limit int) {
 	const sampleLimit = 32
 	const maxIter = 64
@@ -1329,11 +1378,12 @@ func evictSampledLocked[V sampledCacheEntry](m map[dnsCacheKey]V, now time.Time,
 }
 
 func (r *Resolver) Invalidate(host string) {
-	r.cacheMu.Lock()
-	delete(r.cache, dnsCacheKey{host: host, qType: dns.TypeA})
-	delete(r.cache, dnsCacheKey{host: host, qType: dns.TypeAAAA})
-	delete(r.cache, dnsCacheKey{host: host, qType: 0}) // System DNS cache
-	r.cacheMu.Unlock()
+	shard := r.cacheShard(host)
+	shard.mu.Lock()
+	delete(shard.cache, dnsCacheKey{host: host, qType: dns.TypeA})
+	delete(shard.cache, dnsCacheKey{host: host, qType: dns.TypeAAAA})
+	delete(shard.cache, dnsCacheKey{host: host, qType: 0}) // System DNS cache
+	shard.mu.Unlock()
 
 	r.lookupSF.forget(sfLookupKey(host, dns.TypeA))
 	r.lookupSF.forget(sfLookupKey(host, dns.TypeAAAA))
@@ -1345,10 +1395,13 @@ func (r *Resolver) Invalidate(host string) {
 func (r *Resolver) flushDNSCache() {
 	r.cacheEpoch.Add(1)
 
-	r.cacheMu.Lock()
-	clear(r.cache)
-	clear(r.msgCache)
-	r.cacheMu.Unlock()
+	for i := range r.cacheShards {
+		shard := &r.cacheShards[i]
+		shard.mu.Lock()
+		clear(shard.cache)
+		clear(shard.msgCache)
+		shard.mu.Unlock()
+	}
 
 	r.lookupSF.forgetAll()
 	r.systemSF.forgetAll()

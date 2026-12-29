@@ -53,6 +53,54 @@ func BenchmarkResolver_GetCache_Parallel(b *testing.B) {
 	})
 }
 
+func BenchmarkResolver_GetMsgCache_Parallel(b *testing.B) {
+	r := NewResolver(&config.Config{
+		Limit: config.LimitConfig{DNSCacheSize: 10000},
+	}, nil)
+	defer r.Close()
+
+	const numHosts = 1000
+	hosts := make([]string, numHosts)
+	now := time.Now()
+	for i := 0; i < numHosts; i++ {
+		host := "host-" + strconv.Itoa(i) + ".example.com"
+		hosts[i] = host
+		resp := new(miekgdns.Msg)
+		resp.SetQuestion(miekgdns.Fqdn(host), miekgdns.TypeTXT)
+		resp.Response = true
+		resp.Answer = []miekgdns.RR{
+			&miekgdns.TXT{
+				Hdr: miekgdns.RR_Header{
+					Name:   miekgdns.Fqdn(host),
+					Rrtype: miekgdns.TypeTXT,
+					Class:  miekgdns.ClassINET,
+					Ttl:    300,
+				},
+				Txt: []string{"v=spf1 ~all"},
+			},
+		}
+		r.putMsgCacheEntry(dnsCacheKey{host: host, qType: miekgdns.TypeTXT}, resp, now, 5*time.Minute)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		req := new(miekgdns.Msg)
+		req.SetQuestion("host-0.example.com.", miekgdns.TypeTXT)
+		i := 0
+		for pb.Next() {
+			host := hosts[i%numHosts]
+			req.Question[0].Name = host + "."
+			req.Id = uint16(i)
+			msg, ok := r.getMsgCache(host, miekgdns.TypeTXT, req)
+			if !ok || msg == nil {
+				b.Fatalf("expected msgCache hit for %s", host)
+			}
+			i++
+		}
+	})
+}
+
 func BenchmarkResolver_SetCache_Evict(b *testing.B) {
 	const cacheCap = 10000
 	r := NewResolver(&config.Config{

@@ -78,7 +78,6 @@ func TestResolver_FlushCache_ClearsPositiveNegativeAutoECSAndForgetsSingleflight
 	r := &Resolver{
 		Config:  cfg,
 		backend: backend,
-		cache:   make(map[dnsCacheKey]*cacheEntry),
 	}
 	defer r.Close()
 
@@ -191,7 +190,6 @@ func TestResolver_CloseIdleConnections_CancelsActiveFlightsAndKeepsCache(t *test
 	r := &Resolver{
 		Config:  &config.Config{Timeout: config.TimeoutConfig{DNS: 5}},
 		backend: backend,
-		cache:   make(map[dnsCacheKey]*cacheEntry),
 		systemLookup: func(ctx context.Context, host string) ([]string, error) {
 			if block.Load() {
 				sysStarted <- struct{}{}
@@ -312,7 +310,6 @@ func TestResolver_Singleflight_CallerCancelKeepsPeerRunning(t *testing.T) {
 	r := &Resolver{
 		Config:  &config.Config{Timeout: config.TimeoutConfig{DNS: 5}},
 		backend: backend,
-		cache:   make(map[dnsCacheKey]*cacheEntry),
 	}
 	defer r.Close()
 
@@ -482,7 +479,6 @@ func TestResolver_CloseIdleConnections_DrainsTCPPoolAndDoHClient(t *testing.T) {
 	r := &Resolver{
 		Config:  &config.Config{Timeout: config.TimeoutConfig{DNS: 2}},
 		backend: &stdBackend{upstreams: []stdUpstream{tcpUp, dohUp}, timeout: 2 * time.Second},
-		cache:   make(map[dnsCacheKey]*cacheEntry),
 	}
 	defer r.Close()
 
@@ -634,18 +630,16 @@ func TestResolver_PutMsgCacheEntry_EvictsExpiredAndOldest(t *testing.T) {
 		r.putMsgCacheEntry(liveKey, makeMsg(liveKey.host), base.Add(time.Second), time.Minute)
 		r.putMsgCacheEntry(freshKey, makeMsg(freshKey.host), base.Add(10*time.Second), time.Minute)
 
-		r.cacheMu.RLock()
-		defer r.cacheMu.RUnlock()
-		if len(r.msgCache) != 2 {
-			t.Fatalf("expected 2 entries in msgCache, got %d", len(r.msgCache))
+		if got := r.msgCacheLen(); got != 2 {
+			t.Fatalf("expected 2 entries in msgCache, got %d", got)
 		}
-		if _, ok := r.msgCache[expiredKey]; ok {
+		if r.hasMsgCacheEntry(expiredKey) {
 			t.Fatal("expected expired entry to be evicted")
 		}
-		if _, ok := r.msgCache[liveKey]; !ok {
+		if !r.hasMsgCacheEntry(liveKey) {
 			t.Fatal("expected live entry to be retained")
 		}
-		if _, ok := r.msgCache[freshKey]; !ok {
+		if !r.hasMsgCacheEntry(freshKey) {
 			t.Fatal("expected fresh entry to be present")
 		}
 	})
@@ -666,38 +660,31 @@ func TestResolver_PutMsgCacheEntry_EvictsExpiredAndOldest(t *testing.T) {
 		r.putMsgCacheEntry(newerKey, makeMsg(newerKey.host), base.Add(2*time.Second), time.Minute)
 		r.putMsgCacheEntry(newestKey, makeMsg(newestKey.host), base.Add(4*time.Second), time.Minute)
 
-		r.cacheMu.RLock()
-		if len(r.msgCache) != 2 {
-			r.cacheMu.RUnlock()
-			t.Fatalf("expected 2 entries in msgCache, got %d", len(r.msgCache))
+		if got := r.msgCacheLen(); got != 2 {
+			t.Fatalf("expected 2 entries in msgCache, got %d", got)
 		}
-		if _, ok := r.msgCache[oldestKey]; ok {
-			r.cacheMu.RUnlock()
+		if r.hasMsgCacheEntry(oldestKey) {
 			t.Fatal("expected oldest entry to be evicted")
 		}
-		if entry, ok := r.msgCache[newerKey]; !ok {
-			r.cacheMu.RUnlock()
-			t.Fatal("expected newer entry to be retained")
-		} else {
+		if !r.withMsgCacheEntry(newerKey, func(entry *msgCacheEntry) {
 			// Touch newerKey so newestKey becomes the least recently accessed entry.
 			entry.lastAccessed.Store(base.Add(5 * time.Second).UnixNano())
+		}) {
+			t.Fatal("expected newer entry to be retained")
 		}
-		r.cacheMu.RUnlock()
 
 		r.putMsgCacheEntry(fourthKey, makeMsg(fourthKey.host), base.Add(6*time.Second), time.Minute)
 
-		r.cacheMu.RLock()
-		defer r.cacheMu.RUnlock()
-		if len(r.msgCache) != 2 {
-			t.Fatalf("expected 2 entries in msgCache after second eviction, got %d", len(r.msgCache))
+		if got := r.msgCacheLen(); got != 2 {
+			t.Fatalf("expected 2 entries in msgCache after second eviction, got %d", got)
 		}
-		if _, ok := r.msgCache[newestKey]; ok {
+		if r.hasMsgCacheEntry(newestKey) {
 			t.Fatal("expected least recently accessed entry to be evicted")
 		}
-		if _, ok := r.msgCache[newerKey]; !ok {
+		if !r.hasMsgCacheEntry(newerKey) {
 			t.Fatal("expected recently accessed entry to be retained")
 		}
-		if _, ok := r.msgCache[fourthKey]; !ok {
+		if !r.hasMsgCacheEntry(fourthKey) {
 			t.Fatal("expected fourth entry to be present")
 		}
 	})
