@@ -224,7 +224,7 @@ func (c *Client) fetchChecksum(ctx context.Context, url, name, ua string) (strin
 }
 
 func parseChecksums(text, name string) (string, bool) {
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue

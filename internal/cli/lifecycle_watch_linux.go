@@ -135,9 +135,7 @@ func (w *linuxLifecycleWatcher) startNetlink(ctx context.Context) (func() error,
 		return nil
 	}
 
-	w.wg.Add(1)
-	go func() {
-		defer w.wg.Done()
+	w.wg.Go(func() {
 		defer func() {
 			_ = unix.Close(nlFD)
 			_ = unix.Close(wakeR)
@@ -205,7 +203,7 @@ func (w *linuxLifecycleWatcher) startNetlink(ctx context.Context) (func() error,
 				}
 			}
 		}
-	}()
+	})
 
 	return stopFn, nil
 }
@@ -233,13 +231,13 @@ func systemDBusAddress() string {
 	if addr == "" {
 		return defaultSystemDBusPath
 	}
-	for _, entry := range strings.Split(addr, ";") {
+	for entry := range strings.SplitSeq(addr, ";") {
 		entry = strings.TrimSpace(entry)
 		rest, ok := strings.CutPrefix(entry, "unix:")
 		if !ok {
 			continue
 		}
-		for _, kv := range strings.Split(rest, ",") {
+		for kv := range strings.SplitSeq(rest, ",") {
 			if p, ok := strings.CutPrefix(kv, "path="); ok {
 				return p
 			}
@@ -307,9 +305,7 @@ func (w *linuxLifecycleWatcher) startLogindDBus(ctx context.Context, socketPath 
 		return err
 	}
 
-	w.wg.Add(1)
-	go func() {
-		defer w.wg.Done()
+	w.wg.Go(func() {
 		defer func() { _ = closeFn() }()
 
 		for {
@@ -324,7 +320,7 @@ func (w *linuxLifecycleWatcher) startLogindDBus(ctx context.Context, socketPath 
 				sendLifecycleEvent(w.events, ev)
 			}
 		}
-	}()
+	})
 
 	return closeFn, nil
 }

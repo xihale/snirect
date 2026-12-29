@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -119,13 +120,7 @@ func classifyCertFailure(certs []*x509.Certificate, host, targetSNI string, igno
 		}
 	}
 
-	hasServerAuth := false
-	for _, eku := range leaf.ExtKeyUsage {
-		if eku == x509.ExtKeyUsageServerAuth {
-			hasServerAuth = true
-			break
-		}
-	}
+	hasServerAuth := slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
 	if !hasServerAuth {
 		return CategoryCertUntrusted,
 			"certificate is missing serverAuth extended key usage",

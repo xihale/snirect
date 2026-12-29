@@ -38,15 +38,15 @@ func IsSnirectPACURL(rawURL string) bool {
 // Enabled is Yes.
 func IsMacOSAutoProxyEnabled(output string) bool {
 	var hasURL, enabled bool
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "URL:") {
-			val := strings.TrimSpace(strings.TrimPrefix(line, "URL:"))
+		if after, ok := strings.CutPrefix(line, "URL:"); ok {
+			val := strings.TrimSpace(after)
 			if strings.Contains(val, "http://127.0.0.1") {
 				hasURL = true
 			}
-		} else if strings.HasPrefix(line, "Enabled:") {
-			val := strings.TrimSpace(strings.TrimPrefix(line, "Enabled:"))
+		} else if after, ok := strings.CutPrefix(line, "Enabled:"); ok {
+			val := strings.TrimSpace(after)
 			if strings.EqualFold(val, "Yes") {
 				enabled = true
 			}
@@ -59,7 +59,7 @@ func IsMacOSAutoProxyEnabled(output string) bool {
 // filtering blank lines, disabled services prefixed with '*', and the header note.
 func parseMacOSNetworkServices(output string) []string {
 	var interfaces []string
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "*") || strings.Contains(line, "An asterisk") {
 			continue
