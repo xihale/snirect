@@ -178,6 +178,98 @@ class SnirectProxyServiceTest {
     }
 
     @Test
+    fun runningProxy_debouncesRapidNetworkHandoverEvents() {
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
+
+            val networkCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
+            val wifi = mock(Network::class.java)
+            val cellular = mock(Network::class.java)
+
+            // Initial onAvailable establishes the active network without triggering a reset.
+            networkCallback.onAvailable(wifi)
+            assertEquals(0, networkChangeCount.get())
+
+            // Rapid break-before-make handover (onLost -> onAvailable) coalesces into one reset.
+            networkCallback.onLost(wifi)
+            networkCallback.onAvailable(cellular)
+
+            // Debounce window (300ms) prevents immediate synchronous invocation.
+            Thread.sleep(50L)
+            assertEquals(0, networkChangeCount.get())
+
+            // Single coalesced reset fires once the debounce window elapses.
+            assertTrue(waitUntil { networkChangeCount.get() == 1 })
+
+            // Confirm no duplicate second reset fires after another debounce window.
+            Thread.sleep(450L)
+            assertEquals(1, networkChangeCount.get())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun runningProxy_wakeCancelsPendingDebouncedNetworkChange() {
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
+
+            val networkCallback = Shadows.shadowOf(connectivityManager).networkCallbacks.single()
+            val idleReceiver = findDeviceIdleReceiver()
+            assertNotNull(idleReceiver)
+
+            val wifi = mock(Network::class.java)
+            val cellular = mock(Network::class.java)
+
+            // Initial onAvailable establishes the active network without triggering a reset.
+            networkCallback.onAvailable(wifi)
+
+            // Enter Doze mode.
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(true)
+            idleReceiver!!.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { sleepCount.get() == 1 })
+
+            // Queue a debounced network change and immediately exit Doze before the 300ms timer fires.
+            networkCallback.onAvailable(cellular)
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(false)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { wakeCount.get() == 1 })
+
+            // Wait past the 300ms debounce window; wake must have cancelled the queued network reset.
+            Thread.sleep(450L)
+            assertEquals(0, networkChangeCount.get())
+
+            // Subsequent network changes after wake still schedule and fire normally.
+            networkCallback.onLost(cellular)
+            assertTrue(waitUntil { networkChangeCount.get() == 1 })
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
     fun stopProxy_unregistersMonitorsAndSuppressesLateEvents() {
         val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
         val service = controller.get()
