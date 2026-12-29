@@ -52,33 +52,7 @@ data class ConfigSnapshot(
     val customRulesJson: String = "",
     val excludeDomains: List<String> = emptyList(),
     val ruleUpdateUrls: List<String> = emptyList()
-) {
-    internal fun toAndroidSettingsSnapshot(): AndroidSettingsSnapshot = AndroidSettingsSnapshot(
-        nameservers = nameservers,
-        bootstrapDns = bootstrapDns,
-        checkHostname = checkHostname,
-        mtu = mtu,
-        logLevel = logLevel,
-        activateOnStartup = activateOnStartup,
-        activateOnBoot = activateOnBoot,
-        skipCertCheck = skipCertCheck,
-        language = language,
-        filterMode = filterMode,
-        whitelistPackages = whitelistPackages,
-        autoBlacklistEnabled = autoBlacklistEnabled,
-        autoExcludedPackages = autoExcludedPackages,
-        bypassLan = bypassLan,
-        ipv6Mode = ipv6Mode,
-        autoUpdateCheck = autoUpdateCheck,
-        updateCheckInterval = updateCheckInterval,
-        runMode = runMode,
-        proxyHost = proxyHost,
-        proxyPort = proxyPort,
-        customRulesJson = customRulesJson,
-        excludeDomains = excludeDomains,
-        ruleUpdateUrls = ruleUpdateUrls
-    )
-}
+)
 
 class ConfigRepository internal constructor(
     private val dataStore: DataStore<Preferences>,
@@ -370,7 +344,7 @@ class ConfigRepository internal constructor(
      */
     suspend fun exportBackupJson(): String {
         val prefs = dataStore.data.first()
-        val snapshot = readSnapshot(prefs)
+        val snapshot = decodeConfigSnapshot(prefs)
         return SettingsBackupCodec.encode(snapshot)
     }
 
@@ -407,7 +381,7 @@ class ConfigRepository internal constructor(
 
         var vpnChanged = false
         dataStore.edit { prefs ->
-            val before = readSnapshot(prefs)
+            val before = decodeConfigSnapshot(prefs)
 
             if (applyGeneral) {
                 val g = validated.general
@@ -521,7 +495,7 @@ class ConfigRepository internal constructor(
         var vpnChanged = false
 
         dataStore.edit { prefs ->
-            val before = readSnapshot(prefs)
+            val before = decodeConfigSnapshot(prefs)
             vpnChanged = before.nameservers != defaultNameservers ||
                 before.bootstrapDns != defaultBootstrapDns ||
                 before.checkHostname != true ||
@@ -570,9 +544,6 @@ class ConfigRepository internal constructor(
         if (vpnChanged) VpnStatusManager.markPendingChanges()
         return vpnChanged
     }
-
-    private fun readSnapshot(prefs: Preferences): AndroidSettingsSnapshot =
-        decodeConfigSnapshot(prefs).toAndroidSettingsSnapshot()
 
     private fun decodeConfigSnapshot(prefs: Preferences): ConfigSnapshot = ConfigSnapshot(
         nameservers = decodeCommaList(prefs[KEY_NAMESERVERS], DEFAULT_NAMESERVERS),

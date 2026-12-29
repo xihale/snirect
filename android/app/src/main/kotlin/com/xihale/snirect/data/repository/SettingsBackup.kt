@@ -219,32 +219,6 @@ internal data class ValidatedAndroidBackup(
     }
 }
 
-internal data class AndroidSettingsSnapshot(
-    val nameservers: List<String>,
-    val bootstrapDns: List<String>,
-    val checkHostname: Boolean,
-    val mtu: Int,
-    val logLevel: String,
-    val activateOnStartup: Boolean,
-    val activateOnBoot: Boolean,
-    val skipCertCheck: Boolean,
-    val language: String,
-    val filterMode: Int,
-    val whitelistPackages: Set<String>,
-    val autoBlacklistEnabled: Boolean,
-    val autoExcludedPackages: Set<String>,
-    val bypassLan: Boolean,
-    val ipv6Mode: Int,
-    val autoUpdateCheck: Boolean,
-    val updateCheckInterval: Int,
-    val runMode: String = ConfigRepository.MODE_VPN,
-    val proxyHost: String = ConfigRepository.DEFAULT_PROXY_HOST,
-    val proxyPort: Int = ConfigRepository.DEFAULT_PROXY_PORT,
-    val customRulesJson: String = "",
-    val excludeDomains: List<String> = emptyList(),
-    val ruleUpdateUrls: List<String> = emptyList()
-)
-
 /**
  * Pure JVM codec and validator for cross-platform Snirect JSON backups (`schema_version: 1`).
  */
@@ -282,7 +256,7 @@ object SettingsBackupCodec {
         explicitNulls = false
     }
 
-    internal fun encode(snapshot: AndroidSettingsSnapshot, exportedAt: String = Instant.now().toString()): String {
+    internal fun encode(snapshot: ConfigSnapshot, exportedAt: String = Instant.now().toString()): String {
         val doc = SettingsBackupDocument(
             schemaVersion = CURRENT_SCHEMA_VERSION,
             platform = "android",
