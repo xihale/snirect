@@ -95,7 +95,7 @@ func (b *stdBackend) exchangeHedged(ctx context.Context, m *dns.Msg) (*dns.Msg, 
 			return
 		}
 		hedged = true
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if i == primaryIdx {
 				continue
 			}
@@ -478,18 +478,18 @@ func parseUpstream(addr string, timeout time.Duration, dialer *net.Dialer, resol
 		}, timeout)
 		return &dohUpstream{addr: addr, client: &http.Client{Timeout: timeout, Transport: transport}, dialer: dialer}, nil
 	}
-	if strings.HasPrefix(addr, "tls://") {
+	if after, ok := strings.CutPrefix(addr, "tls://"); ok {
 		return &dnsUpstream{
-			addr:    ensureHostPort(strings.TrimPrefix(addr, "tls://"), "853"),
+			addr:    ensureHostPort(after, "853"),
 			network: "tcp-tls",
 			timeout: timeout,
 			dialer:  dialer,
 			resolve: resolve,
 		}, nil
 	}
-	if strings.HasPrefix(addr, "tcp://") {
+	if after, ok := strings.CutPrefix(addr, "tcp://"); ok {
 		return &dnsUpstream{
-			addr:    ensureHostPort(strings.TrimPrefix(addr, "tcp://"), "53"),
+			addr:    ensureHostPort(after, "53"),
 			network: "tcp",
 			timeout: timeout,
 			dialer:  dialer,

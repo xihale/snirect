@@ -22,7 +22,7 @@ func normalizeHost(s string) string {
 	if s[0] <= ' ' || s[n-1] <= ' ' {
 		return normalizeHostSlow(orig)
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		c := s[i]
 		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
 			return normalizeHostSlow(orig)

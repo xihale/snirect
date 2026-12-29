@@ -138,7 +138,7 @@ func ParseWindowsProxyMode(autoConfigOut, enableOut, serverOut string) ProxyMode
 // Server points to a local loopback host with a non-zero port.
 func IsMacOSGlobalProxyEnabled(output string) bool {
 	var enabled, loopbackServer, hasPort bool
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(line, "Enabled:"):
@@ -166,7 +166,7 @@ func IsMacOSGlobalProxyEnabled(output string) bool {
 // and ProxyServer is non-empty.
 func IsWindowsGlobalProxyEnabled(enableOut, serverOut string) bool {
 	enabled := false
-	for _, line := range strings.Split(enableOut, "\n") {
+	for line := range strings.SplitSeq(enableOut, "\n") {
 		fields := strings.Fields(line)
 		for i, f := range fields {
 			if strings.EqualFold(f, "ProxyEnable") && i+2 < len(fields) {
@@ -180,7 +180,7 @@ func IsWindowsGlobalProxyEnabled(enableOut, serverOut string) bool {
 	if !enabled {
 		return false
 	}
-	for _, line := range strings.Split(serverOut, "\n") {
+	for line := range strings.SplitSeq(serverOut, "\n") {
 		fields := strings.Fields(line)
 		for i, f := range fields {
 			if strings.EqualFold(f, "ProxyServer") && i+2 < len(fields) {

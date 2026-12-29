@@ -24,6 +24,14 @@ var (
 	configResetNowFn     = time.Now
 )
 
+func isTerminalReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	return color.IsTerminal(f)
+}
+
 func isTerminalWriter(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	if !ok {
@@ -214,7 +222,7 @@ func printConfigTo(w io.Writer, cfg *config.Config) {
 		return
 	}
 
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			fmt.Fprintln(w)

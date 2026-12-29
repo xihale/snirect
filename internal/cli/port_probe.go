@@ -63,7 +63,7 @@ func probeUnix(ctx context.Context, port int) portProbe {
 	// lsof -F emits one record per line, prefixed by a field tag: 'p' = PID,
 	// 'c' = command. A single LISTEN entry yields one p/c pair.
 	var pid, comm string
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		if len(line) == 0 {
 			continue
 		}
@@ -91,7 +91,7 @@ func probeWindows(ctx context.Context, port int) portProbe {
 	// A LISTENING row looks like:  TCP  127.0.0.1:8080   0.0.0.0:0  LISTENING  1234
 	needle := fmt.Sprintf(":%d", port)
 	var pid string
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		fields := strings.Fields(strings.TrimSpace(line))
 		if len(fields) < 5 || fields[3] != "LISTENING" {
 			continue

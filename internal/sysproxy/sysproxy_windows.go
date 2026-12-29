@@ -204,7 +204,7 @@ func clearGlobalProxyPlatform() error {
 }
 
 func notifyProxyChange() {
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		procInternetSetOption.Call(0, uintptr(INTERNET_OPTION_SETTINGS_CHANGED), 0, 0)
 		procInternetSetOption.Call(0, uintptr(INTERNET_OPTION_REFRESH), 0, 0)
 		if i < 2 {
