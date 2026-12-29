@@ -11,7 +11,7 @@ import org.junit.Test
 
 class SettingsBackupCodecTest {
 
-    private fun sampleSnapshot() = AndroidSettingsSnapshot(
+    private fun sampleSnapshot() = ConfigSnapshot(
         nameservers = listOf("https://dns.alidns.com/dns-query", "tls://223.5.5.5"),
         bootstrapDns = listOf("tls://223.5.5.5", "1.1.1.1"),
         checkHostname = false,
@@ -29,6 +29,7 @@ class SettingsBackupCodecTest {
         ipv6Mode = ConfigRepository.IPV6_MODE_FULL_V6,
         autoUpdateCheck = false,
         updateCheckInterval = ConfigRepository.UPDATE_INTERVAL_WEEKLY,
+        lastUpdateCheck = 1_700_000_000_000L,
         runMode = ConfigRepository.MODE_PROXY,
         proxyHost = "0.0.0.0",
         proxyPort = 9090,
