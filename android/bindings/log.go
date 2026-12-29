@@ -123,6 +123,7 @@ func runLogPump(ch <-chan string, deliver func(string), maxLines, maxBytes int, 
 		}
 
 		timer.Reset(window)
+	batchLoop:
 		for len(batch) < maxLines && batchBytes < maxBytes {
 			select {
 			case msg, ok := <-ch:
@@ -141,7 +142,7 @@ func runLogPump(ch <-chan string, deliver func(string), maxLines, maxBytes int, 
 					batchBytes = len(msg)
 					if strings.HasPrefix(msg, logErrorPrefix) || len(batch) >= maxLines || batchBytes >= maxBytes {
 						flush()
-						break
+						break batchLoop
 					}
 					timer.Reset(window)
 					continue
@@ -151,14 +152,11 @@ func runLogPump(ch <-chan string, deliver func(string), maxLines, maxBytes int, 
 				if strings.HasPrefix(msg, logErrorPrefix) {
 					timer.Stop()
 					flush()
-					break
+					break batchLoop
 				}
 			case <-timer.C:
 				flush()
-				break
-			}
-			if len(batch) == 0 {
-				break
+				break batchLoop
 			}
 		}
 		if len(batch) > 0 {
