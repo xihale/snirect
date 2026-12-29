@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -93,20 +94,32 @@ func TestResolver_FlushCache_ClearsPositiveNegativeAutoECSAndForgetsSingleflight
 	r.autoECSNetMu.Unlock()
 
 	// Start an in-flight lookup for inflight.example.com that blocks in backend.
-	firstDone := make(chan string, 1)
+	type firstResult struct {
+		ip  string
+		err error
+	}
+	firstDone := make(chan firstResult, 1)
 	go func() {
 		ip, err := r.Resolve(context.Background(), "inflight.example.com", nil)
-		if err == nil {
-			firstDone <- ip
-		} else {
-			firstDone <- ""
-		}
+		firstDone <- firstResult{ip: ip, err: err}
 	}()
 
 	<-backend.started
 
 	// FlushCache while the first singleflight lookup is active.
 	r.FlushCache()
+
+	// The flushed in-flight lookup must be cancelled promptly without waiting
+	// for backend.release.
+	select {
+	case res := <-firstDone:
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("expected flushed in-flight lookup to fail with context.Canceled, got ip=%q err=%v", res.ip, res.err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(backend.release)
+		t.Fatal("flushed in-flight lookup was not cancelled promptly by FlushCache")
+	}
 
 	// Positive, negative, and system cache entries must all be cleared.
 	if _, _, ok := r.getCacheEntry("pos.example.com", miekgdns.TypeA); ok {
@@ -127,9 +140,9 @@ func TestResolver_FlushCache_ClearsPositiveNegativeAutoECSAndForgetsSingleflight
 		t.Fatalf("expected auto-ECS entries to be nil after FlushCache, got v4=%v v6=%v", ecs4, ecs6)
 	}
 
-	// Because FlushCache forgot the active singleflight key, a second Resolve
-	// for inflight.example.com must start a new backend query immediately and
-	// return the fresh IP without waiting for call 1.
+	// Because FlushCache forgot the active singleflight key and rotated the
+	// flight epoch, a second Resolve for inflight.example.com must start a new
+	// backend query immediately and populate the fresh cache entry.
 	ip2, err := r.Resolve(context.Background(), "inflight.example.com", nil)
 	if err != nil {
 		t.Fatalf("second Resolve after FlushCache failed: %v", err)
@@ -137,15 +150,237 @@ func TestResolver_FlushCache_ClearsPositiveNegativeAutoECSAndForgetsSingleflight
 	if ip2 != "198.51.100.2" {
 		t.Fatalf("expected fresh IP 198.51.100.2, got %q", ip2)
 	}
-
-	// Release the stale first lookup and ensure it does not overwrite the fresh cache entry.
-	close(backend.release)
-	if ip1 := <-firstDone; ip1 != "198.51.100.1" {
-		t.Fatalf("unexpected first lookup result: %q", ip1)
-	}
 	if cached, ok := r.getCache("inflight.example.com", miekgdns.TypeA); !ok || cached != "198.51.100.2" {
-		t.Fatalf("stale in-flight lookup overwrote cache: cached=%q ok=%v", cached, ok)
+		t.Fatalf("expected fresh cache entry 198.51.100.2, got cached=%q ok=%v", cached, ok)
 	}
+}
+
+func TestResolver_CloseIdleConnections_CancelsActiveFlightsAndKeepsCache(t *testing.T) {
+	var calls atomic.Int32
+	var block atomic.Bool
+	block.Store(true)
+	started := make(chan string, 4)
+
+	backend := &funcContextBackend{
+		fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+			calls.Add(1)
+			q := m.Question[0]
+			if block.Load() {
+				started <- q.Name
+				<-ctx.Done()
+				return nil, "", ctx.Err()
+			}
+			resp := new(miekgdns.Msg)
+			resp.SetReply(m)
+			if q.Qtype == miekgdns.TypeTXT {
+				resp.Answer = append(resp.Answer, &miekgdns.TXT{
+					Hdr: miekgdns.RR_Header{Name: q.Name, Rrtype: miekgdns.TypeTXT, Class: miekgdns.ClassINET, Ttl: 60},
+					Txt: []string{"ok"},
+				})
+			} else {
+				resp.Answer = append(resp.Answer, &miekgdns.A{
+					Hdr: miekgdns.RR_Header{Name: q.Name, Rrtype: miekgdns.TypeA, Class: miekgdns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("198.51.100.9").To4(),
+				})
+			}
+			return resp, "mock:53", nil
+		},
+	}
+
+	sysStarted := make(chan struct{}, 2)
+	r := &Resolver{
+		Config:  &config.Config{Timeout: config.TimeoutConfig{DNS: 5}},
+		backend: backend,
+		cache:   make(map[dnsCacheKey]*cacheEntry),
+		systemLookup: func(ctx context.Context, host string) ([]string, error) {
+			if block.Load() {
+				sysStarted <- struct{}{}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []string{"198.51.100.10"}, nil
+		},
+	}
+	defer r.Close()
+
+	// Seed a cached entry that must survive CloseIdleConnections (OnSleep path).
+	r.setCache("cached.example.com", "203.0.113.10", miekgdns.TypeA, 300)
+
+	lookupErrCh := make(chan error, 1)
+	go func() {
+		_, _, _, err := r.LookupRecord(context.Background(), "sleep-a.example.com", miekgdns.TypeA)
+		lookupErrCh <- err
+	}()
+
+	txtReq := new(miekgdns.Msg)
+	txtReq.SetQuestion("sleep-txt.example.com.", miekgdns.TypeTXT)
+	exchangeErrCh := make(chan error, 1)
+	go func() {
+		_, err := r.ExchangeCached(context.Background(), txtReq)
+		exchangeErrCh <- err
+	}()
+
+	sysErrCh := make(chan error, 1)
+	go func() {
+		_, err := r.resolveSystem(context.Background(), "sleep-sys.example.com", "sleep-sys.example.com")
+		sysErrCh <- err
+	}()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for backend flight %d/2 to start", i+1)
+		}
+	}
+	select {
+	case <-sysStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for system flight to start")
+	}
+
+	r.CloseIdleConnections()
+
+	for name, ch := range map[string]chan error{
+		"LookupRecord":   lookupErrCh,
+		"ExchangeCached": exchangeErrCh,
+		"resolveSystem":  sysErrCh,
+	} {
+		select {
+		case err := <-ch:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s: expected context.Canceled after CloseIdleConnections, got %v", name, err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("%s did not cancel promptly after CloseIdleConnections", name)
+		}
+	}
+
+	// Cached entry must remain intact after CloseIdleConnections.
+	if cached, ok := r.getCache("cached.example.com", miekgdns.TypeA); !ok || cached != "203.0.113.10" {
+		t.Fatalf("expected cached entry to survive CloseIdleConnections, got cached=%q ok=%v", cached, ok)
+	}
+
+	// Subsequent lookups on the rotated epoch must succeed.
+	block.Store(false)
+	ip, _, rcode, err := r.LookupRecord(context.Background(), "sleep-a.example.com", miekgdns.TypeA)
+	if err != nil || rcode != miekgdns.RcodeSuccess || ip != "198.51.100.9" {
+		t.Fatalf("LookupRecord after CloseIdleConnections failed: ip=%q rcode=%d err=%v", ip, rcode, err)
+	}
+	reply, err := r.ExchangeCached(context.Background(), txtReq)
+	if err != nil || reply == nil || len(reply.Answer) == 0 {
+		t.Fatalf("ExchangeCached after CloseIdleConnections failed: reply=%v err=%v", reply, err)
+	}
+	sysIP, err := r.resolveSystem(context.Background(), "sleep-sys.example.com", "sleep-sys.example.com")
+	if err != nil || sysIP != "198.51.100.10" {
+		t.Fatalf("resolveSystem after CloseIdleConnections failed: ip=%q err=%v", sysIP, err)
+	}
+}
+
+func TestResolver_Singleflight_CallerCancelKeepsPeerRunning(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var backendCalls atomic.Int32
+	var backendCanceled atomic.Bool
+
+	backend := &funcContextBackend{
+		fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+			if backendCalls.Add(1) == 1 {
+				close(started)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				backendCanceled.Store(true)
+				return nil, "", ctx.Err()
+			}
+			resp := new(miekgdns.Msg)
+			resp.SetReply(m)
+			resp.Answer = append(resp.Answer, &miekgdns.A{
+				Hdr: miekgdns.RR_Header{
+					Name:   m.Question[0].Name,
+					Rrtype: miekgdns.TypeA,
+					Class:  miekgdns.ClassINET,
+					Ttl:    60,
+				},
+				A: net.ParseIP("198.51.100.42").To4(),
+			})
+			return resp, "mock:53", nil
+		},
+	}
+
+	r := &Resolver{
+		Config:  &config.Config{Timeout: config.TimeoutConfig{DNS: 5}},
+		backend: backend,
+		cache:   make(map[dnsCacheKey]*cacheEntry),
+	}
+	defer r.Close()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, _, _, err := r.LookupRecord(ctx1, "shared.example.com", miekgdns.TypeA)
+		err1Ch <- err
+	}()
+
+	<-started
+
+	type peerResult struct {
+		ip  string
+		err error
+	}
+	peerCh := make(chan peerResult, 1)
+	go func() {
+		ip, _, _, err := r.LookupRecord(context.Background(), "shared.example.com", miekgdns.TypeA)
+		peerCh <- peerResult{ip: ip, err: err}
+	}()
+
+	// Give peer goroutine time to join the singleflight key.
+	time.Sleep(25 * time.Millisecond)
+
+	// Cancelling caller 1 must return context.Canceled to caller 1 without
+	// cancelling the shared upstream flight for caller 2.
+	cancel1()
+	select {
+	case err := <-err1Ch:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller 1 expected context.Canceled, got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("caller 1 did not return promptly after cancellation")
+	}
+
+	if backendCanceled.Load() {
+		t.Fatal("shared singleflight backend was unexpectedly cancelled by individual caller cancel")
+	}
+
+	close(release)
+	select {
+	case res := <-peerCh:
+		if res.err != nil || res.ip != "198.51.100.42" {
+			t.Fatalf("peer caller failed: ip=%q err=%v", res.ip, res.err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("peer caller did not receive shared result after release")
+	}
+
+	if got := backendCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 shared backend call, got %d", got)
+	}
+}
+
+type funcContextBackend struct {
+	fn func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, string, error)
+}
+
+func (f *funcContextBackend) Exchange(m *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+	return f.fn(context.Background(), m)
+}
+
+func (f *funcContextBackend) ExchangeContext(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+	return f.fn(ctx, m)
 }
 
 type trackingRoundTripper struct {

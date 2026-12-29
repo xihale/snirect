@@ -1352,6 +1352,251 @@ func TestHandleDNS_CloseCancelsInFlightQueries(t *testing.T) {
 	})
 }
 
+func TestHandleDNS_LifecycleHooksCancelInFlightQueries(t *testing.T) {
+	hooks := []struct {
+		name string
+		call func()
+	}{
+		{name: "OnSleep", call: OnSleep},
+		{name: "OnWake", call: OnWake},
+		{name: "OnNetworkChange", call: OnNetworkChange},
+	}
+
+	for _, tc := range hooks {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan string, 8)
+			var block atomic.Bool
+			block.Store(true)
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+
+			primaryAddr, _ := startTestTCPDNSServer(t, func(req *dns.Msg) *dns.Msg {
+				if len(req.Question) > 0 {
+					started <- req.Question[0].Name
+				}
+				if block.Load() {
+					<-release
+					return nil
+				}
+				resp := new(dns.Msg)
+				resp.SetReply(req)
+				if len(req.Question) > 0 && req.Question[0].Qtype == dns.TypeA {
+					resp.Answer = append(resp.Answer, &dns.A{
+						Hdr: dns.RR_Header{
+							Name:   req.Question[0].Name,
+							Rrtype: dns.TypeA,
+							Class:  dns.ClassINET,
+							Ttl:    60,
+						},
+						A: net.ParseIP("198.51.100.77").To4(),
+					})
+				}
+				return resp
+			})
+
+			var secondaryHits atomic.Int32
+			secondaryAddr, _ := startTestTCPDNSServer(t, func(req *dns.Msg) *dns.Msg {
+				secondaryHits.Add(1)
+				<-release
+				return nil
+			})
+
+			cfg := &coreconfig.Config{
+				DNS: coreconfig.DNSConfig{
+					Nameserver: []string{"tcp://" + primaryAddr, "tcp://" + secondaryAddr},
+				},
+				Timeout: coreconfig.TimeoutConfig{DNS: 5},
+			}
+
+			resolver := coredns.NewResolver(cfg, nil)
+			defer resolver.Close()
+
+			srv := proxy.NewProxyServer(cfg, rules.NewRules(), nil, resolver)
+			b, err := newNetstackBridge(newNoopTunFile(), srv, 1500, cfg, resolver, rules.NewRules())
+			if err != nil {
+				t.Fatalf("newNetstackBridge: %v", err)
+			}
+			defer b.Close()
+
+			appState.mu.Lock()
+			prevEngine := appState.engine
+			appState.engine = engineParts{proxyServer: srv, bridge: b}
+			appState.mu.Unlock()
+			t.Cleanup(func() {
+				appState.mu.Lock()
+				appState.engine = prevEngine
+				appState.mu.Unlock()
+			})
+
+			srcIP := [4]byte{10, 0, 0, 1}
+			dstIP := [4]byte{8, 8, 8, 8}
+
+			// 1. LookupRecord path (single-question TypeA)
+			qA := new(dns.Msg)
+			qA.SetQuestion("hook-a.example.", dns.TypeA)
+			wireA, err := qA.Pack()
+			if err != nil {
+				t.Fatalf("pack A: %v", err)
+			}
+
+			// 2. ExchangeCached path (single-question ClassINET TypeTXT)
+			qTXT := new(dns.Msg)
+			qTXT.SetQuestion("hook-txt.example.", dns.TypeTXT)
+			wireTXT, err := qTXT.Pack()
+			if err != nil {
+				t.Fatalf("pack TXT: %v", err)
+			}
+
+			// 3. ExchangeContext path (non-ClassINET query)
+			qChaos := new(dns.Msg)
+			qChaos.Id = dns.Id()
+			qChaos.RecursionDesired = true
+			qChaos.Question = []dns.Question{{
+				Name:   "version.bind.",
+				Qtype:  dns.TypeTXT,
+				Qclass: dns.ClassCHAOS,
+			}}
+			wireChaos, err := qChaos.Pack()
+			if err != nil {
+				t.Fatalf("pack CHAOS: %v", err)
+			}
+
+			injectPacket(b, buildIPv4UDPPacket(srcIP, dstIP, 57001, 53, wireA))
+			injectPacket(b, buildIPv4UDPPacket(srcIP, dstIP, 57002, 53, wireTXT))
+			injectPacket(b, buildIPv4UDPPacket(srcIP, dstIP, 57003, 53, wireChaos))
+
+			for i := 0; i < 3; i++ {
+				select {
+				case <-started:
+				case <-time.After(time.Second):
+					t.Fatalf("timed out waiting for stalled query %d/3", i+1)
+				}
+			}
+			if got := len(b.dnsSem); got != 3 {
+				t.Fatalf("expected 3 held dnsSem slots before %s, got %d", tc.name, got)
+			}
+
+			hookStart := time.Now()
+			tc.call()
+
+			// All 3 dnsSem slots must be released promptly.
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for len(b.dnsSem) != 0 && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if got := len(b.dnsSem); got != 0 {
+				t.Fatalf("dnsSem did not release promptly after %s: len=%d", tc.name, got)
+			}
+			if elapsed := time.Since(hookStart); elapsed >= 500*time.Millisecond {
+				t.Fatalf("dnsSem release after %s took %v, want < 500ms", tc.name, elapsed)
+			}
+
+			// Wait past the 200ms hedge delay to ensure neither SERVFAIL replies
+			// nor secondary hedged retries fire after the lifecycle hook.
+			quietCtx, quietCancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+			defer quietCancel()
+			if pkt := b.ep.ReadContext(quietCtx); pkt != nil {
+				pkt.DecRef()
+				t.Fatalf("unexpected outbound DNS reply (e.g. SERVFAIL) after %s", tc.name)
+			}
+			if got := secondaryHits.Load(); got != 0 {
+				t.Fatalf("expected 0 secondary hedged retries after %s, got %d", tc.name, got)
+			}
+
+			// Subsequent queries must still succeed on the rotated epoch.
+			block.Store(false)
+			qAfter := new(dns.Msg)
+			qAfter.SetQuestion("after-hook.example.", dns.TypeA)
+			wireAfter, err := qAfter.Pack()
+			if err != nil {
+				t.Fatalf("pack after-hook: %v", err)
+			}
+			injectPacket(b, buildIPv4UDPPacket(srcIP, dstIP, 57004, 53, wireAfter))
+
+			readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer readCancel()
+			pkt := b.ep.ReadContext(readCtx)
+			if pkt == nil {
+				t.Fatalf("timed out waiting for DNS reply to subsequent query after %s", tc.name)
+			}
+			raw := pkt.ToView().AsSlice()
+			pkt.DecRef()
+			// Strip IPv4 (20B) + UDP (8B) headers.
+			if len(raw) <= 28 {
+				t.Fatalf("subsequent DNS reply packet too short: %d bytes", len(raw))
+			}
+			var reply dns.Msg
+			if err := reply.Unpack(raw[28:]); err != nil {
+				t.Fatalf("unpack subsequent DNS reply: %v", err)
+			}
+			if reply.Rcode != dns.RcodeSuccess || len(reply.Answer) == 0 {
+				t.Fatalf("subsequent DNS query after %s failed: rcode=%d answers=%d", tc.name, reply.Rcode, len(reply.Answer))
+			}
+		})
+	}
+
+	t.Run("bridge_without_proxyServer", func(t *testing.T) {
+		started := make(chan struct{}, 2)
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		addr, _ := startTestTCPDNSServer(t, func(req *dns.Msg) *dns.Msg {
+			started <- struct{}{}
+			<-release
+			return nil
+		})
+		cfg := &coreconfig.Config{
+			DNS:     coreconfig.DNSConfig{Nameserver: []string{"tcp://" + addr}},
+			Timeout: coreconfig.TimeoutConfig{DNS: 5},
+		}
+		resolver := coredns.NewResolver(cfg, nil)
+		defer resolver.Close()
+
+		b, err := newNetstackBridge(newNoopTunFile(), nil, 1500, cfg, resolver, rules.NewRules())
+		if err != nil {
+			t.Fatalf("newNetstackBridge: %v", err)
+		}
+		defer b.Close()
+
+		appState.mu.Lock()
+		prevEngine := appState.engine
+		appState.engine = engineParts{bridge: b}
+		appState.mu.Unlock()
+		t.Cleanup(func() {
+			appState.mu.Lock()
+			appState.engine = prevEngine
+			appState.mu.Unlock()
+		})
+
+		q := new(dns.Msg)
+		q.SetQuestion("bridge-only.example.", dns.TypeA)
+		wire, _ := q.Pack()
+		conn := &captureDNSConn{req: wire}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b.handleDNS(conn)
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for bridge-only stalled query")
+		}
+
+		OnNetworkChange()
+
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("bridge-only handleDNS did not exit promptly after OnNetworkChange")
+		}
+		if len(conn.resp) != 0 {
+			t.Fatalf("expected no SERVFAIL reply for bridge-only query, got %d bytes", len(conn.resp))
+		}
+	})
+}
+
 func BenchmarkUDP53Burst(b *testing.B) {
 	const burstSize = 192
 
