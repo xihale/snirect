@@ -192,6 +192,19 @@ func TestConfigResetCmd_ConfirmationBackupAndPACPreservation(t *testing.T) {
 			t.Fatalf("expected isTerminalReader(%s) to be false", os.DevNull)
 		}
 	})
+
+	t.Run("non-file reader and typed-nil file are not interactive terminals", func(t *testing.T) {
+		if isTerminalReader(nil) {
+			t.Fatal("expected isTerminalReader(nil) to be false")
+		}
+		if isTerminalReader(strings.NewReader("input")) {
+			t.Fatal("expected isTerminalReader(strings.NewReader) to be false")
+		}
+		var nilFile *os.File
+		if isTerminalReader(nilFile) {
+			t.Fatal("expected isTerminalReader((*os.File)(nil)) to be false")
+		}
+	})
 }
 
 func TestPrintConfigTo_NonTTYProducesValidPlainTOML(t *testing.T) {
