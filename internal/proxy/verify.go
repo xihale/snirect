@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/xihale/snirect/internal/logger"
@@ -207,12 +208,7 @@ func matchCertHostname(leaf *x509.Certificate, host, targetSNI string, policy ru
 
 // hasServerAuthEKU checks if the certificate has serverAuth extended key usage.
 func hasServerAuthEKU(cert *x509.Certificate) bool {
-	for _, eku := range cert.ExtKeyUsage {
-		if eku == x509.ExtKeyUsageServerAuth {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
 }
 
 // verifyCertificateChain validates the certificate chain up to a trusted root.

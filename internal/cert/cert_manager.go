@@ -269,11 +269,7 @@ func (cm *CertificateManager) SignLeafCert(hosts []string) ([]byte, any, error) 
 func (cm *CertificateManager) SetMaxCacheSize(n int) {
 	cm.cacheMu.Lock()
 	defer cm.cacheMu.Unlock()
-	if n <= 0 {
-		cm.maxCacheSize = 0
-	} else {
-		cm.maxCacheSize = n
-	}
+	cm.maxCacheSize = max(n, 0)
 	limit := cm.cacheLimit()
 	if cm.cacheOrder != nil {
 		for cm.cacheOrder.Len() > limit {
@@ -301,7 +297,7 @@ func (cm *CertificateManager) evictOneLocked() bool {
 	if n == 0 {
 		return false
 	}
-	for i := 0; i < n; i++ {
+	for range n {
 		front := cm.cacheOrder.Front()
 		entry := front.Value.(*cachedCert)
 		if entry.used.Swap(false) {

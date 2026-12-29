@@ -95,9 +95,7 @@ func InspectTrust(certPath string) TrustReport {
 
 	var wg sync.WaitGroup
 	if certExists {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			installed, err := checkCertStatusFn(certPath)
 			switch {
 			case err != nil:
@@ -109,7 +107,7 @@ func InspectTrust(certPath string) TrustReport {
 			default:
 				sysTrust.State = TrustNotInstalled
 			}
-		}()
+		})
 	}
 
 	wg.Add(2)

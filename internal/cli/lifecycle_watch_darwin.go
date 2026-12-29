@@ -96,9 +96,7 @@ func (w *darwinLifecycleWatcher) startRouteSocket(ctx context.Context) (func() e
 		return nil
 	}
 
-	w.wg.Add(1)
-	go func() {
-		defer w.wg.Done()
+	w.wg.Go(func() {
 		defer func() {
 			_ = unix.Close(rtFD)
 			_ = unix.Close(wakeR)
@@ -155,7 +153,7 @@ func (w *darwinLifecycleWatcher) startRouteSocket(ctx context.Context) (func() e
 				}
 			}
 		}
-	}()
+	})
 
 	return stopFn, nil
 }

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -503,18 +504,15 @@ func findLinuxNSSStores() ([]linuxNSSStore, error) {
 	nativeNSSDir := filepath.Join(home, ".pki", "nssdb")
 	nativeParentPresent := dirExists(nativeNSSDir) || dirExists(filepath.Join(home, ".pki"))
 	if !nativeParentPresent {
-		for _, appDir := range []string{
+		if slices.ContainsFunc([]string{
 			filepath.Join(home, ".config", "google-chrome"),
 			filepath.Join(home, ".config", "chromium"),
 			filepath.Join(home, ".config", "microsoft-edge"),
 			filepath.Join(home, ".config", "BraveSoftware"),
 			filepath.Join(home, ".local", "share", "Steam"),
 			filepath.Join(home, ".steam"),
-		} {
-			if dirExists(appDir) {
-				nativeParentPresent = true
-				break
-			}
+		}, dirExists) {
+			nativeParentPresent = true
 		}
 	}
 	addStore("~/.pki/nssdb", nativeNSSDir, nativeParentPresent)
