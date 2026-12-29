@@ -121,9 +121,9 @@ fun HelpScreen(navController: NavController, viewModel: MainViewModel? = null) {
         if (!isVerifying) {
             isVerifying = true
             coroutineScope.launch {
-                val installed = viewModel?.scanCertStatus()
+                val installed = viewModel?.scanCertStatus(forceRefresh = true)
                     ?: withContext(Dispatchers.IO) {
-                        SnirectClient.from(context).isCaCertificateInstalled()
+                        SnirectClient.from(context).isCaCertificateInstalled(forceRefresh = true)
                     }
                 isVerifying = false
                 isVerified = installed
@@ -145,8 +145,8 @@ fun HelpScreen(navController: NavController, viewModel: MainViewModel? = null) {
             val fromSettings = awaitingSettingsReturn
             awaitingSettingsReturn = false
             coroutineScope.launch {
-                val installed = viewModel?.scanCertStatus() ?: withContext(Dispatchers.IO) {
-                    SnirectClient.from(context).isCaCertificateInstalled()
+                val installed = viewModel?.scanCertStatus(forceRefresh = true) ?: withContext(Dispatchers.IO) {
+                    SnirectClient.from(context).isCaCertificateInstalled(forceRefresh = true)
                 }
                 isVerified = installed
                 if (installed) {

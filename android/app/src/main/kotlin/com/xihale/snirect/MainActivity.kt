@@ -63,6 +63,9 @@ import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.EngineLogParser
 import java.util.Collections
 import java.util.EnumMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -298,6 +301,9 @@ class MainViewModel(
 
     private var notificationPermissionRequested = false
     private var pendingStartMode: String = ConfigRepository.MODE_VPN
+    private val certScanLock = Any()
+    private var activeCertScan: Deferred<Boolean>? = null
+    private var activeCertScanForceRefresh: Boolean = false
 
     init {
         // ktlib's EngineState flow (via VpnStatusManager) is the single source
@@ -309,26 +315,52 @@ class MainViewModel(
         refreshCertStatus()
     }
 
-    /** Scan once; later Home visits reuse [isCertInstalled]. */
+    /** Scan once; later Home visits and concurrent callers reuse the active or completed scan. */
     fun ensureCertStatus() {
         if (isCertInstalled != null) return
+        val inFlight = synchronized(certScanLock) { activeCertScan?.isActive == true }
+        if (inFlight) return
         refreshCertStatus()
     }
 
-    fun refreshCertStatus() {
-        viewModelScope.launch { scanCertStatus() }
+    fun refreshCertStatus(forceRefresh: Boolean = false) {
+        getOrStartCertScan(forceRefresh = forceRefresh)
     }
 
     /** Walks AndroidCAStore and publishes the result. Used by Help after install. */
-    suspend fun scanCertStatus(): Boolean {
-        val installed = runCatching {
-            MainActivity.clientProvider(appContext).isCaCertificateInstalled()
-        }.getOrElse { e ->
-            AppLogger.e("CA cert check failed", e)
-            false
+    suspend fun scanCertStatus(forceRefresh: Boolean = false): Boolean =
+        getOrStartCertScan(forceRefresh = forceRefresh).await()
+
+    private fun getOrStartCertScan(forceRefresh: Boolean): Deferred<Boolean> = synchronized(certScanLock) {
+        val existing = activeCertScan
+        if (existing != null && existing.isActive && (!forceRefresh || activeCertScanForceRefresh)) {
+            existing
+        } else {
+            val created = viewModelScope.async {
+                val installed = try {
+                    MainActivity.clientProvider(appContext)
+                        .isCaCertificateInstalled(forceRefresh = forceRefresh)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLogger.e("CA cert check failed", e)
+                    false
+                }
+                isCertInstalled = installed
+                installed
+            }
+            activeCertScan = created
+            activeCertScanForceRefresh = forceRefresh
+            created.invokeOnCompletion {
+                synchronized(certScanLock) {
+                    if (activeCertScan === created) {
+                        activeCertScan = null
+                        activeCertScanForceRefresh = false
+                    }
+                }
+            }
+            created
         }
-        isCertInstalled = installed
-        return installed
     }
 
     /**
