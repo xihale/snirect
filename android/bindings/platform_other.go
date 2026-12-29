@@ -23,11 +23,11 @@ func newTunFile(fd int) (tunFile, error) {
 	return nil, fmt.Errorf("newTunFile is android-only")
 }
 
-// bypassDialer returns a plain outbound proxy dialer off-Android (no
-// VpnService.protect to call). Unreachable in practice; exists for host
-// type-checking and keepalive profile tests.
+// bypassDialer returns a plain outbound proxy dialer with keepalive disabled
+// off-Android (no VpnService.protect to call). Unreachable in practice; exists
+// for host type-checking and keepalive profile tests.
 func bypassDialer(cb EngineCallbacks) *net.Dialer {
-	return keepalive.NewOutboundDialer(30 * time.Second)
+	return keepalive.NewNoKeepAliveDialer(30 * time.Second)
 }
 
 // dnsBypassDialer returns a plain DNS dialer with keepalive disabled

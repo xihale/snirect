@@ -41,11 +41,11 @@ func newTunFile(fd int) (tunFile, error) {
 }
 
 // bypassDialer returns a *net.Dialer whose outbound proxy sockets are routed
-// through VpnService.protect(fd) so they escape the VPN's own TUN, using the
-// long-idle keepalive profile to avoid frequent radio wakeups while keeping
-// dead-peer detection on long-lived tunnels.
+// through VpnService.protect(fd) so they escape the VPN's own TUN, with TCP
+// keepalive disabled to avoid mobile radio wakeups (relying on
+// androidIdleTimeout and lifecycle hooks to tear down idle tunnels).
 func bypassDialer(cb EngineCallbacks) *net.Dialer {
-	return newProtectedDialer(cb, keepalive.NewOutboundDialer(30*time.Second))
+	return newProtectedDialer(cb, keepalive.NewNoKeepAliveDialer(30*time.Second))
 }
 
 // dnsBypassDialer returns a *net.Dialer whose DNS upstream sockets are routed
