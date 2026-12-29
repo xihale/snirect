@@ -93,4 +93,48 @@ class EngineLogParserTest {
 
         assertTrue(recorded.isEmpty())
     }
+
+    @Test
+    fun parseBatch_splitsNewlineDelimitedBatchesAndSkipsEmptyLines() {
+        val batch = listOf(
+            "[DEBUG] [dns] query host=example.com",
+            "[INFO] [proxy] forward host=example.com",
+            "",
+            "[WARN] [rules] fallback policy=direct",
+            "[ERROR] [upstream] dial failed"
+        ).joinToString("\n")
+
+        assertEquals(
+            listOf(
+                LogLevel.DEBUG to "[dns] query host=example.com",
+                LogLevel.INFO to "[proxy] forward host=example.com",
+                LogLevel.WARN to "[rules] fallback policy=direct",
+                LogLevel.ERROR to "[upstream] dial failed"
+            ),
+            EngineLogParser.parseBatch(batch)
+        )
+    }
+
+    @Test
+    fun logStatus_dispatchesNewlineDelimitedBatchInOrder() {
+        val recorded = mutableListOf<Pair<LogLevel, String>>()
+        val logError: (String) -> Unit = { recorded.add(LogLevel.ERROR to it) }
+        val logWarn: (String) -> Unit = { recorded.add(LogLevel.WARN to it) }
+        val logDebug: (String) -> Unit = { recorded.add(LogLevel.DEBUG to it) }
+        val logInfo: (String) -> Unit = { recorded.add(LogLevel.INFO to it) }
+
+        val batch = "[INFO] line-1\n[DEBUG] line-2\n[WARN] line-3\n[ERROR] line-4\nplain-5"
+        EngineLogParser.logStatus(batch, false, logError, logWarn, logDebug, logInfo)
+
+        assertEquals(
+            listOf(
+                LogLevel.INFO to "line-1",
+                LogLevel.DEBUG to "line-2",
+                LogLevel.WARN to "line-3",
+                LogLevel.ERROR to "line-4",
+                LogLevel.INFO to "plain-5"
+            ),
+            recorded
+        )
+    }
 }

@@ -1,14 +1,22 @@
 package com.xihale.snirect
 
+import com.xihale.snirect.data.model.LogEntry
+import com.xihale.snirect.data.model.LogLevel
 import com.xihale.snirect.util.AppLogger
+import com.xihale.snirect.util.AsyncLogDispatcher
 import com.xihale.snirect.util.CoalescingLogWriter
 import com.xihale.snirect.util.RotatingLogFileWriter
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Delayed
+import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -192,5 +200,171 @@ class AppLoggerRotationTest {
             "[upstream] dial host=<redacted> via <ip> and <ip> fd=<redacted>",
             AppLogger.sanitize("[upstream] dial host=foo.bar via 10.0.0.1 and [fe80::1] fd=7")
         )
+    }
+
+    @Test
+    fun asyncDispatcher_offloadsSanitizeBufferAndPersistencePreservingPrivacy() {
+        val dir = tempFolder.newFolder("logs-async-privacy")
+        val rotating = RotatingLogFileWriter(dir = dir)
+        val workerName = "test-snirect-log-writer"
+        val executor = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, workerName).apply { isDaemon = true }
+        }
+        try {
+            val callerThreadName = Thread.currentThread().name
+            val sinkThreads = CopyOnWriteArrayList<String>()
+            val logcatRecords = CopyOnWriteArrayList<Pair<LogLevel, String>>()
+            val bufferRecords = CopyOnWriteArrayList<List<LogEntry>>()
+            val done = CountDownLatch(1)
+
+            val dispatcher = AsyncLogDispatcher(
+                executor = executor,
+                minLevelProvider = { LogLevel.DEBUG },
+                logcatSink = { level, sanitized, _ ->
+                    sinkThreads.add(Thread.currentThread().name)
+                    logcatRecords.add(level to sanitized)
+                },
+                bufferSink = { entries ->
+                    sinkThreads.add(Thread.currentThread().name)
+                    bufferRecords.add(entries)
+                },
+                writerProvider = {
+                    CoalescingLogWriter(
+                        writer = rotating,
+                        scheduleIdleFlush = { delayMs, task ->
+                            executor.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+                        }
+                    )
+                }
+            )
+
+            val rawBatch = listOf(
+                "[DEBUG] [dns] query host=secret.example.com addr=192.168.1.10 fd=42",
+                "[ERROR] [upstream] dial failed host=api.example.com via [2001:db8::1]"
+            ).joinToString("\n")
+            dispatcher.enqueueRawBatch(rawBatch)
+            executor.execute { done.countDown() }
+
+            assertTrue("Timed out waiting for async log batch", done.await(3, TimeUnit.SECONDS))
+
+            // All work ran on the single background writer thread, never on the caller thread.
+            assertTrue(sinkThreads.isNotEmpty())
+            for (threadName in sinkThreads) {
+                assertNotEquals(callerThreadName, threadName)
+                assertEquals(workerName, threadName)
+            }
+
+            // Logcat received scrubbed values; in-app buffer received single batch with raw values.
+            assertEquals(2, logcatRecords.size)
+            assertEquals(
+                LogLevel.DEBUG to "[dns] query host=<redacted> addr=<redacted> fd=<redacted>",
+                logcatRecords[0]
+            )
+            assertEquals(
+                LogLevel.ERROR to "[upstream] dial failed host=<redacted> via <ip>",
+                logcatRecords[1]
+            )
+
+            assertEquals("Batch should deliver to buffer in a single call", 1, bufferRecords.size)
+            assertEquals(2, bufferRecords.single().size)
+            assertEquals(
+                "[dns] query host=secret.example.com addr=192.168.1.10 fd=42",
+                bufferRecords.single()[0].message
+            )
+            assertEquals(
+                "[upstream] dial failed host=api.example.com via [2001:db8::1]",
+                bufferRecords.single()[1].message
+            )
+
+            // ERROR entry flushed immediately to disk with unscrubbed content.
+            val fileContent = File(dir, AppLogger.LOG_FILE_NAME).readText()
+            assertTrue(fileContent.contains("host=secret.example.com"))
+            assertTrue(fileContent.contains("host=api.example.com"))
+            assertTrue(fileContent.contains("[2001:db8::1]"))
+            assertTrue("ERROR should trigger immediate disk flush", rotating.flushCount >= 1)
+        } finally {
+            executor.shutdownNow()
+            rotating.closeQuietly()
+        }
+    }
+
+    @Test
+    fun asyncDispatcher_respectsMinLevelFilteringInBatches() {
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val recorded = CopyOnWriteArrayList<Pair<LogLevel, String>>()
+            val done = CountDownLatch(2)
+            val dispatcher = AsyncLogDispatcher(
+                executor = executor,
+                minLevelProvider = { LogLevel.WARN },
+                logcatSink = { level, msg, _ ->
+                    recorded.add(level to msg)
+                    done.countDown()
+                },
+                bufferSink = {}
+            )
+
+            dispatcher.enqueueRawBatch(
+                "[DEBUG] skipped-debug\n[INFO] skipped-info\n[WARN] kept-warn\n[ERROR] kept-error"
+            )
+            assertTrue(done.await(3, TimeUnit.SECONDS))
+            assertEquals(
+                listOf(LogLevel.WARN to "kept-warn", LogLevel.ERROR to "kept-error"),
+                recorded.toList()
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun asyncDispatcher_boundedQueueDropsOldestAndEmitsRateLimitedOverflowWarning() {
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val blockWorker = CountDownLatch(1)
+            val workerBlocked = CountDownLatch(1)
+            val logcatRecords = CopyOnWriteArrayList<Pair<LogLevel, String>>()
+            val fakeNanos = AtomicLong(1_000_000_000L)
+
+            val dispatcher = AsyncLogDispatcher(
+                executor = executor,
+                maxQueueSize = 3,
+                minLevelProvider = { LogLevel.DEBUG },
+                logcatSink = { level, msg, _ ->
+                    logcatRecords.add(level to msg)
+                },
+                bufferSink = {},
+                nanoTimeProvider = { fakeNanos.get() },
+                dropReportIntervalNanos = 10_000_000_000L
+            )
+
+            // Block the single worker thread so subsequent enqueues saturate the 3-item queue.
+            executor.execute {
+                workerBlocked.countDown()
+                blockWorker.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(workerBlocked.await(3, TimeUnit.SECONDS))
+
+            for (i in 0 until 6) {
+                dispatcher.enqueueSingle(LogLevel.INFO, "msg-$i")
+            }
+
+            // Release the worker and enqueue a flush sentinel to wait for drain completion.
+            val drainDone = CountDownLatch(1)
+            blockWorker.countDown()
+            executor.execute { drainDone.countDown() }
+            assertTrue(drainDone.await(3, TimeUnit.SECONDS))
+
+            val messages = logcatRecords.map { it.second }
+            assertTrue(
+                "Expected rate-limited overflow warning in $messages",
+                messages.any { it.contains("Android log worker queue overflow: dropped") }
+            )
+            // Oldest items (msg-0..msg-2) were dropped; newest 3 (msg-3..msg-5) were preserved.
+            assertFalse("Oldest item msg-0 should have been dropped", messages.contains("msg-0"))
+            assertTrue("Newest item msg-5 should be preserved", messages.contains("msg-5"))
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }
