@@ -488,7 +488,7 @@ fun DiagnosticsScreen(navController: NavController, repository: ConfigRepository
                                 try {
                                     val client = SnirectClient.from(context)
                                     val caInstalled = runCatching {
-                                        client.isCaCertificateInstalled()
+                                        client.isCaCertificateInstalled(forceRefresh = true)
                                     }.getOrDefault(false)
                                     val recentLogs = MainActivity.logSnapshot.entries
                                         .takeLast(100)

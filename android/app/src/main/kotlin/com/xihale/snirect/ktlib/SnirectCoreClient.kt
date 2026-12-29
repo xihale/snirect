@@ -42,7 +42,9 @@ import kotlinx.serialization.json.putJsonArray
  */
 class SnirectClient private constructor(
     private val dataDir: String,
-    private val callbackDispatcher: CoroutineDispatcher
+    private val callbackDispatcher: CoroutineDispatcher,
+    initializeBridge: Boolean = true,
+    private val caCertInstalledProvider: () -> Boolean = SnirectCoreBridge::isCaCertificateInstalled
 ) {
     private val stateLock = Any()
 
@@ -58,7 +60,9 @@ class SnirectClient private constructor(
     private val callbackScope = CoroutineScope(SupervisorJob() + callbackDispatcher)
 
     init {
-        SnirectCoreBridge.initialize(dataDir)
+        if (initializeBridge) {
+            SnirectCoreBridge.initialize(dataDir)
+        }
     }
 
     /**
@@ -179,9 +183,25 @@ class SnirectClient private constructor(
         SnirectCoreBridge.getCaCertificate()
     }
 
-    /** See [caCertificate]: RSA keygen on first run — IO only. */
-    suspend fun isCaCertificateInstalled(): Boolean = withContext(Dispatchers.IO) {
-        SnirectCoreBridge.isCaCertificateInstalled()
+    /**
+     * Checks whether Snirect's root CA is trusted by Android. Positive results
+     * are cached process-wide for [dataDir]; negative results are never cached
+     * so newly installed certificates are detected on the next check. Pass
+     * [forceRefresh] = `true` to bypass the cache for explicit verification.
+     */
+    suspend fun isCaCertificateInstalled(forceRefresh: Boolean = false): Boolean {
+        if (!forceRefresh && cachedInstalledDataDir == dataDir) {
+            return true
+        }
+        val installed = withContext(Dispatchers.IO) {
+            caCertInstalledProvider()
+        }
+        if (installed) {
+            cachedInstalledDataDir = dataDir
+        } else if (cachedInstalledDataDir == dataDir) {
+            cachedInstalledDataDir = null
+        }
+        return installed
     }
 
     /** Looks up the latest GitHub release. Does not download or install. */
@@ -272,6 +292,9 @@ class SnirectClient private constructor(
         @Volatile
         private var sharedDataDir: String? = null
 
+        @Volatile
+        private var cachedInstalledDataDir: String? = null
+
         fun from(context: Context): SnirectClient = fromDataDir(context.filesDir.absolutePath)
 
         fun fromDataDir(dataDir: String): SnirectClient {
@@ -291,6 +314,21 @@ class SnirectClient private constructor(
                     sharedDataDir = dataDir
                 }
             }
+        }
+
+        internal fun createForTest(
+            dataDir: String,
+            callbackDispatcher: CoroutineDispatcher,
+            caCertInstalledProvider: () -> Boolean
+        ): SnirectClient = SnirectClient(
+            dataDir = dataDir,
+            callbackDispatcher = callbackDispatcher,
+            initializeBridge = false,
+            caCertInstalledProvider = caCertInstalledProvider
+        )
+
+        internal fun resetCaCertInstalledCacheForTest() {
+            cachedInstalledDataDir = null
         }
     }
 }
@@ -354,20 +392,37 @@ internal object SnirectCoreBridge {
 
         val keyStore = KeyStore.getInstance("AndroidCAStore")
         keyStore.load(null)
-        val aliases = keyStore.aliases()
-        while (aliases.hasMoreElements()) {
-            val alias = aliases.nextElement()
-            val installed = keyStore.getCertificate(alias) as? X509Certificate ?: continue
-            if (
-                installed.issuerX500Principal == caCertificate.subjectX500Principal &&
-                installed.publicKey == caCertificate.publicKey
-            ) {
+        return isCaCertificateInstalledInKeyStore(
+            caCertificate = caCertificate,
+            aliases = keyStore.aliases().toList(),
+            certificateForAlias = { alias -> keyStore.getCertificate(alias) as? X509Certificate }
+        )
+    }
+
+    internal fun isCaCertificateInstalledInKeyStore(
+        caCertificate: X509Certificate,
+        aliases: Iterable<String>,
+        certificateForAlias: (String) -> X509Certificate?
+    ): Boolean {
+        val (userAliases, otherAliases) = aliases.partition { it.startsWith("user:") }
+        for (alias in userAliases) {
+            val installed = certificateForAlias(alias) ?: continue
+            if (matchesCaCertificate(installed, caCertificate)) {
                 return true
             }
         }
-
+        for (alias in otherAliases) {
+            val installed = certificateForAlias(alias) ?: continue
+            if (matchesCaCertificate(installed, caCertificate)) {
+                return true
+            }
+        }
         return false
     }
+
+    private fun matchesCaCertificate(installed: X509Certificate, caCertificate: X509Certificate): Boolean =
+        installed.issuerX500Principal == caCertificate.subjectX500Principal &&
+            installed.publicKey == caCertificate.publicKey
 
     fun startEngine(
         tunFd: Long,
