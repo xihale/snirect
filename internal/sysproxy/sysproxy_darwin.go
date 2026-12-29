@@ -47,9 +47,9 @@ func isCertInstalled(certPath string) bool {
 		return false
 	}
 
-	installedCerts := strings.Split(string(output), "-----END CERTIFICATE-----")
+	installedCerts := strings.SplitSeq(string(output), "-----END CERTIFICATE-----")
 
-	for _, installedCert := range installedCerts {
+	for installedCert := range installedCerts {
 		if strings.TrimSpace(installedCert) == "" {
 			continue
 		}

@@ -2,10 +2,12 @@ package core
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -384,5 +386,122 @@ func TestHasIPLiteralBootstrap(t *testing.T) {
 				t.Errorf("hasIPLiteralBootstrap(%v) = %v, want %v", tc.servers, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestApplyMemoryTuning_RunsOnce(t *testing.T) {
+	prevOnce := memoryTuneOnce
+	prevFn := setMemoryLimitFn
+	memoryTuneOnce = new(sync.Once)
+
+	var calls atomic.Int32
+	var gotLimit atomic.Int64
+	setMemoryLimitFn = func(limit int64) int64 {
+		calls.Add(1)
+		gotLimit.Store(limit)
+		return limit
+	}
+	t.Cleanup(func() {
+		memoryTuneOnce = prevOnce
+		setMemoryLimitFn = prevFn
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			applyMemoryTuning()
+		}()
+	}
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("setMemoryLimitFn called %d times, want 1", got)
+	}
+	if got := gotLimit.Load(); got != androidMemoryLimitBytes {
+		t.Fatalf("memory limit = %d, want %d", got, androidMemoryLimitBytes)
+	}
+	if androidMemoryLimitBytes != 64<<20 {
+		t.Fatalf("androidMemoryLimitBytes = %d, want 64 MiB (%d)", androidMemoryLimitBytes, 64<<20)
+	}
+}
+
+func TestStartProxyEngine_AppliesMemoryLimitAndCapsCertCache(t *testing.T) {
+	prevOnce := memoryTuneOnce
+	prevLimit := debug.SetMemoryLimit(-1)
+	memoryTuneOnce = new(sync.Once)
+	t.Cleanup(func() {
+		StopEngine()
+		memoryTuneOnce = prevOnce
+		debug.SetMemoryLimit(prevLimit)
+	})
+
+	SetDataDir(t.TempDir())
+	port := pickFreePort(t)
+	cfgBytes, err := json.Marshal(Config{
+		NameServers:  []string{"1.1.1.1"},
+		ProxyAddress: "127.0.0.1",
+		ProxyPort:    port,
+		LogLevel:     "error",
+	})
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	cb := newTestEngineCallbacks()
+	StartProxyEngine(string(cfgBytes), cb)
+
+	select {
+	case <-cb.startedCh:
+	case reason := <-cb.errorCh:
+		t.Fatalf("StartProxyEngine failed unexpectedly: %s", reason)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for StartProxyEngine")
+	}
+
+	if got := debug.SetMemoryLimit(-1); got != androidMemoryLimitBytes {
+		t.Fatalf("debug.SetMemoryLimit(-1) = %d, want %d", got, androidMemoryLimitBytes)
+	}
+
+	appState.mu.Lock()
+	cm := appState.engine.certManager
+	appState.mu.Unlock()
+	if cm == nil {
+		t.Fatal("expected engine CertificateManager to be initialized")
+	}
+
+	firstHost := "host-0.example.test"
+	firstCert, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: firstHost})
+	if err != nil {
+		t.Fatalf("GetCertificate(%s): %v", firstHost, err)
+	}
+
+	var lastHost string
+	var lastCert *tls.Certificate
+	for i := 1; i <= androidCertCacheSize; i++ {
+		lastHost = fmt.Sprintf("host-%d.example.test", i)
+		lastCert, err = cm.GetCertificate(&tls.ClientHelloInfo{ServerName: lastHost})
+		if err != nil {
+			t.Fatalf("GetCertificate(%s): %v", lastHost, err)
+		}
+	}
+
+	// Most recently added host should still be cached.
+	cachedLast, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: lastHost})
+	if err != nil {
+		t.Fatalf("re-fetch %s: %v", lastHost, err)
+	}
+	if cachedLast != lastCert {
+		t.Fatalf("expected %s to remain cached within androidCertCacheSize (%d)", lastHost, androidCertCacheSize)
+	}
+
+	// Oldest host must have been evicted once cache exceeded androidCertCacheSize (128).
+	reloadedFirst, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: firstHost})
+	if err != nil {
+		t.Fatalf("re-fetch %s: %v", firstHost, err)
+	}
+	if reloadedFirst == firstCert {
+		t.Fatalf("expected %s to be evicted after inserting %d hosts (cap=%d)", firstHost, androidCertCacheSize+1, androidCertCacheSize)
 	}
 }

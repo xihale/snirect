@@ -239,6 +239,22 @@ func TestSetOutput_UsesAsyncBufferedWriterAndDrainsOnTransition(t *testing.T) {
 	}
 }
 
+func TestDefaultIsTerminalFn_DevNullAndNil(t *testing.T) {
+	if isTerminalFn(nil) {
+		t.Fatal("expected default isTerminalFn(nil) to be false")
+	}
+
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if isTerminalFn(f) {
+		t.Fatalf("expected default isTerminalFn(%s) to be false", os.DevNull)
+	}
+}
+
 func TestConsoleHandler_TTYVsNonTTYDetection(t *testing.T) {
 	prevStdout := os.Stdout
 	prevIsTerminal := isTerminalFn

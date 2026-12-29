@@ -167,11 +167,9 @@ func gatherStatusWithConfig(appDir string, cfg *config.Config, cfgErr error) sta
 		if stats != nil {
 			return
 		}
-		probeWg.Add(1)
-		go func() {
-			defer probeWg.Done()
+		probeWg.Go(func() {
 			portRes = probeProxyPortFn(v.configPort)
-		}()
+		})
 	}()
 
 	wg.Wait()

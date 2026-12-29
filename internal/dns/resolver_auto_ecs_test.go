@@ -7,10 +7,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -46,7 +48,7 @@ func (b *blockingRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 
 func TestResolver_AutoECSCancelOnClose(t *testing.T) {
 	rt := &blockingRoundTripper{started: make(chan struct{}, 8)}
-	r := NewResolver(&config.Config{ECS: "auto"}, nil, withAutoECSTransport(rt))
+	r := NewResolver(&config.Config{ECS: "auto", IPv6: true}, nil, withAutoECSTransport(rt))
 
 	// Wait for all 6 concurrent Auto-ECS probes (3 IPv4 + 3 IPv6) to enter RoundTrip.
 	deadline := time.After(2 * time.Second)
@@ -148,7 +150,7 @@ func TestResolver_AutoECSRacesEndpoints(t *testing.T) {
 	})
 
 	start := time.Now()
-	r := NewResolver(&config.Config{ECS: "auto"}, nil, withAutoECSTransport(rt))
+	r := NewResolver(&config.Config{ECS: "auto", IPv6: true}, nil, withAutoECSTransport(rt))
 	defer func() { _ = r.Close() }()
 
 	done := make(chan struct{})
@@ -242,7 +244,7 @@ func TestResolver_AutoECSStatusAndBodyLimit(t *testing.T) {
 		}
 	})
 
-	r := NewResolver(&config.Config{ECS: "auto"}, nil, withAutoECSTransport(rt))
+	r := NewResolver(&config.Config{ECS: "auto", IPv6: true}, nil, withAutoECSTransport(rt))
 	defer func() { _ = r.Close() }()
 	r.autoECSWg.Wait()
 
@@ -425,4 +427,283 @@ func TestResolver_AutoECSFailureDoesNotFlushCache(t *testing.T) {
 	if backend.queries != 1 {
 		t.Fatalf("expected cache entry to remain intact (1 backend query), got %d", backend.queries)
 	}
+}
+
+func TestResolver_AutoECSIPv6Gating(t *testing.T) {
+	t.Run("IPv6 disabled skips IPv6 probes", func(t *testing.T) {
+		var mu sync.Mutex
+		var requestedURLs []string
+
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			requestedURLs = append(requestedURLs, req.URL.String())
+			mu.Unlock()
+
+			switch req.URL.String() {
+			case "https://v4.ident.me", "https://api4.ipify.org", "https://ifconfig.me/ip":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("203.0.113.10\n")),
+					Request:    req,
+				}, nil
+			default:
+				return nil, errors.New("unexpected probe url: " + req.URL.String())
+			}
+		})
+
+		r := NewResolver(&config.Config{ECS: "auto", IPv6: false}, nil, withAutoECSTransport(rt))
+		defer func() { _ = r.Close() }()
+		r.autoECSWg.Wait()
+
+		mu.Lock()
+		urls := append([]string(nil), requestedURLs...)
+		mu.Unlock()
+
+		for _, u := range urls {
+			if strings.Contains(u, "v6.ident.me") || strings.Contains(u, "api6.ipify.org") || strings.Contains(u, "ifconfig.co/ip") {
+				t.Fatalf("unexpected IPv6 probe request when IPv6 is disabled: %s", u)
+			}
+		}
+
+		r.autoECSNetMu.RLock()
+		got4 := r.autoECSNet4
+		got6 := r.autoECSNet6
+		r.autoECSNetMu.RUnlock()
+
+		if got4 == nil || got4.String() != "203.0.113.0/24" {
+			t.Fatalf("expected autoECSNet4=203.0.113.0/24, got %v", got4)
+		}
+		if got6 != nil {
+			t.Fatalf("expected autoECSNet6=nil when IPv6 is disabled, got %v", got6)
+		}
+	})
+
+	t.Run("IPv6 enabled probes both IPv4 and IPv6", func(t *testing.T) {
+		var v4Probed, v6Probed atomic.Bool
+
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "https://v4.ident.me", "https://api4.ipify.org", "https://ifconfig.me/ip":
+				v4Probed.Store(true)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("203.0.113.11")),
+					Request:    req,
+				}, nil
+			case "https://v6.ident.me", "https://api6.ipify.org", "https://ifconfig.co/ip":
+				v6Probed.Store(true)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("2001:db8:abcd::2")),
+					Request:    req,
+				}, nil
+			default:
+				return nil, errors.New("unexpected probe url: " + req.URL.String())
+			}
+		})
+
+		r := NewResolver(&config.Config{ECS: "auto", IPv6: true}, nil, withAutoECSTransport(rt))
+		defer func() { _ = r.Close() }()
+		r.autoECSWg.Wait()
+
+		if !v4Probed.Load() || !v6Probed.Load() {
+			t.Fatalf("expected both IPv4 and IPv6 probes when IPv6=true, got v4=%v v6=%v", v4Probed.Load(), v6Probed.Load())
+		}
+
+		r.autoECSNetMu.RLock()
+		got4 := r.autoECSNet4
+		got6 := r.autoECSNet6
+		r.autoECSNetMu.RUnlock()
+
+		if got4 == nil || got4.String() != "203.0.113.0/24" {
+			t.Fatalf("expected autoECSNet4=203.0.113.0/24, got %v", got4)
+		}
+		if got6 == nil || got6.String() != "2001:db8:abcd::/48" {
+			t.Fatalf("expected autoECSNet6=2001:db8:abcd::/48, got %v", got6)
+		}
+	})
+}
+
+func TestResolver_AutoECSCustomDialer(t *testing.T) {
+	var serverHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		serverHits.Add(1)
+		_, _ = io.WriteString(w, "203.0.113.88\n")
+	}))
+	defer srv.Close()
+
+	t.Run("rejecting custom dialer blocks probe", func(t *testing.T) {
+		var dialControlCalls atomic.Int32
+		rejectErr := errors.New("dial blocked by custom dialer")
+		customDialer := &net.Dialer{
+			Timeout: 2 * time.Second,
+			Control: func(network, address string, c syscall.RawConn) error {
+				dialControlCalls.Add(1)
+				return rejectErr
+			},
+		}
+
+		r := NewResolver(&config.Config{ECS: "auto"}, nil, WithDisableAutoECS(), WithDialer(customDialer))
+		defer func() { _ = r.Close() }()
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		r.detectPublicIP(4, []string{srv.URL}, &wg)
+		wg.Wait()
+
+		if dialControlCalls.Load() == 0 {
+			t.Fatalf("expected custom dialer Control hook to be called")
+		}
+		if serverHits.Load() != 0 {
+			t.Fatalf("expected 0 server hits when custom dialer rejects dials, got %d", serverHits.Load())
+		}
+		r.autoECSNetMu.RLock()
+		got4 := r.autoECSNet4
+		r.autoECSNetMu.RUnlock()
+		if got4 != nil {
+			t.Fatalf("expected autoECSNet4=nil when custom dialer fails, got %v", got4)
+		}
+	})
+
+	t.Run("allowing custom dialer routes probe", func(t *testing.T) {
+		var dialControlCalls atomic.Int32
+		customDialer := &net.Dialer{
+			Timeout: 2 * time.Second,
+			Control: func(network, address string, c syscall.RawConn) error {
+				dialControlCalls.Add(1)
+				return nil
+			},
+		}
+
+		r := NewResolver(&config.Config{ECS: "auto"}, nil, WithDisableAutoECS(), WithDialer(customDialer))
+		defer func() { _ = r.Close() }()
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		r.detectPublicIP(4, []string{srv.URL}, &wg)
+		wg.Wait()
+
+		if dialControlCalls.Load() == 0 {
+			t.Fatalf("expected custom dialer Control hook to be called")
+		}
+		if serverHits.Load() != 1 {
+			t.Fatalf("expected 1 server hit through custom dialer, got %d", serverHits.Load())
+		}
+		r.autoECSNetMu.RLock()
+		got4 := r.autoECSNet4
+		r.autoECSNetMu.RUnlock()
+		if got4 == nil || got4.String() != "203.0.113.0/24" {
+			t.Fatalf("expected autoECSNet4=203.0.113.0/24, got %v", got4)
+		}
+	})
+}
+
+func TestResolver_AutoECSEphemeralTransportNoProxyAndNoIdleSockets(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		proxyHits.Add(1)
+		http.Error(w, "proxy should not be used", http.StatusBadGateway)
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("http_proxy", proxySrv.URL)
+	t.Setenv("https_proxy", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	t.Run("ignores HTTP_PROXY for non-loopback target", func(t *testing.T) {
+		var mu sync.Mutex
+		var dialedAddrs []string
+		customDialer := &net.Dialer{
+			Timeout: 2 * time.Second,
+			Control: func(network, address string, c syscall.RawConn) error {
+				mu.Lock()
+				dialedAddrs = append(dialedAddrs, address)
+				mu.Unlock()
+				return errors.New("abort dial after inspecting address")
+			},
+		}
+
+		r := NewResolver(&config.Config{ECS: "auto"}, nil, WithDisableAutoECS(), WithDialer(customDialer))
+		defer func() { _ = r.Close() }()
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		r.detectPublicIP(4, []string{"http://198.51.100.1:80/ip"}, &wg)
+		wg.Wait()
+
+		if proxyHits.Load() != 0 {
+			t.Fatalf("expected 0 requests to HTTP_PROXY server, got %d", proxyHits.Load())
+		}
+		mu.Lock()
+		addrs := append([]string(nil), dialedAddrs...)
+		mu.Unlock()
+		if len(addrs) == 0 {
+			t.Fatalf("expected dial attempt to target host")
+		}
+		for _, addr := range addrs {
+			if addr != "198.51.100.1:80" {
+				t.Fatalf("expected direct dial to 198.51.100.1:80 (Proxy: nil), got %q", addr)
+			}
+		}
+	})
+
+	t.Run("leaves zero open or idle sockets after completion and Close", func(t *testing.T) {
+		var openConns atomic.Int32
+		var idleTransitions atomic.Int32
+
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			_, _ = io.WriteString(w, "203.0.113.99\n")
+		}))
+		srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				openConns.Add(1)
+			case http.StateIdle:
+				idleTransitions.Add(1)
+			case http.StateClosed, http.StateHijacked:
+				openConns.Add(-1)
+			}
+		}
+		srv.Start()
+		defer srv.Close()
+
+		r := NewResolver(&config.Config{ECS: "auto"}, nil, WithDisableAutoECS())
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		r.detectPublicIP(4, []string{srv.URL}, &wg)
+		wg.Wait()
+
+		r.autoECSNetMu.RLock()
+		got4 := r.autoECSNet4
+		r.autoECSNetMu.RUnlock()
+		if got4 == nil || got4.String() != "203.0.113.0/24" {
+			t.Fatalf("expected autoECSNet4=203.0.113.0/24, got %v", got4)
+		}
+
+		// Wait briefly for the server to observe the peer TCP FIN after DisableKeepAlives close.
+		deadline := time.Now().Add(1 * time.Second)
+		for openConns.Load() != 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := openConns.Load(); got != 0 {
+			t.Fatalf("expected 0 open sockets after detectPublicIP completion, got %d", got)
+		}
+		if got := idleTransitions.Load(); got != 0 {
+			t.Fatalf("expected 0 keep-alive idle transitions with DisableKeepAlives, got %d", got)
+		}
+
+		if err := r.Close(); err != nil {
+			t.Fatalf("Close() returned error: %v", err)
+		}
+		if got := openConns.Load(); got != 0 {
+			t.Fatalf("expected 0 open sockets after Resolver.Close(), got %d", got)
+		}
+		if got := proxyHits.Load(); got != 0 {
+			t.Fatalf("expected 0 requests to HTTP_PROXY server, got %d", got)
+		}
+	})
 }

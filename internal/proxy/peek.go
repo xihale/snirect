@@ -33,10 +33,7 @@ func growPeekBuf(buf []byte, extra int) []byte {
 	if cap(buf) >= need {
 		return buf
 	}
-	newCap := cap(buf) * 2
-	if newCap < need {
-		newCap = need
-	}
+	newCap := max(cap(buf)*2, need)
 	nb := make([]byte, len(buf), newCap)
 	copy(nb, buf)
 	return nb

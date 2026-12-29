@@ -212,7 +212,7 @@ func newNetstackBridge(f tunFile, proxyServer *proxy.ProxyServer, mtu int, cfg *
 // UDP :53 (→ resolver backend), and UDP :443 (→ rate-limited ICMP Port Unreachable).
 func (b *netstackBridge) installForwarders() {
 	// TCP: every flow is handed directly in process to ProxyServer.
-	tcpFwd := tcp.NewForwarder(b.stk, 0, 10000, func(r *tcp.ForwarderRequest) {
+	tcpFwd := tcp.NewForwarder(b.stk, androidTCPReceiveWindow, androidTCPMaxInFlight, func(r *tcp.ForwarderRequest) {
 		defer func() {
 			if rec := recover(); rec != nil {
 				LogError("netstack: tcp forwarder panic: %v", rec)

@@ -182,8 +182,8 @@ func parseLogTimestamp(plain string, now time.Time) (time.Time, bool) {
 				val = rest[1 : 1+end]
 			}
 		} else {
-			if end := strings.IndexByte(rest, ' '); end >= 0 {
-				val = rest[:end]
+			if before, _, ok := strings.Cut(rest, " "); ok {
+				val = before
 			} else {
 				val = rest
 			}
@@ -625,10 +625,7 @@ func findTailStartOffset(f *os.File, size int64, lines int) (int64, error) {
 	newlinesFound := 0
 	pos := end
 	for pos > 0 {
-		readSize := chunkSize
-		if pos < readSize {
-			readSize = pos
-		}
+		readSize := min(pos, chunkSize)
 		pos -= readSize
 		n, err := f.ReadAt(buf[:readSize], pos)
 		if err != nil && !errors.Is(err, io.EOF) {
