@@ -73,13 +73,17 @@ import com.xihale.snirect.ui.components.SettingsGroup
 import com.xihale.snirect.ui.theme.SnirectSpacing
 import com.xihale.snirect.util.AppLogger
 import com.xihale.snirect.util.CustomRuleEntry
-import com.xihale.snirect.util.CustomRulesOverlay
 import com.xihale.snirect.util.CustomRulesOverlayCodec
+import com.xihale.snirect.util.ParsedCustomRulesState
 import com.xihale.snirect.util.RuleValidator
 import java.net.URI
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun RulesScreen(navController: NavController, repository: ConfigRepository) {
@@ -88,6 +92,7 @@ fun RulesScreen(navController: NavController, repository: ConfigRepository) {
     val scope = rememberCoroutineScope()
 
     var customRulesJson by remember { mutableStateOf("") }
+    var parsedOverlayState by remember { mutableStateOf(ParsedCustomRulesState()) }
     var excludeDomains by remember { mutableStateOf<List<String>>(emptyList()) }
     var ruleUpdateUrls by remember { mutableStateOf<List<String>>(emptyList()) }
     var syncMetadata by remember { mutableStateOf(RuleSyncMetadata()) }
@@ -97,23 +102,28 @@ fun RulesScreen(navController: NavController, repository: ConfigRepository) {
     var upstreamError by remember { mutableStateOf<String?>(null) }
     var showResetUpstreamDialog by remember { mutableStateOf(false) }
 
+    var mutatingCustomRules by remember { mutableStateOf(false) }
     var ruleActionError by remember { mutableStateOf<String?>(null) }
     var showRuleDialog by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<CustomRuleEntry?>(null) }
 
     var showExcludeDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) { repository.customRulesJson.collect { customRulesJson = it } }
+    LaunchedEffect(Unit) {
+        repository.customRulesJson.collectLatest { raw ->
+            customRulesJson = raw
+            parsedOverlayState = withContext(Dispatchers.Default) {
+                CustomRulesOverlayCodec.parseState(raw)
+            }
+        }
+    }
     LaunchedEffect(Unit) { repository.excludeDomains.collect { excludeDomains = it } }
     LaunchedEffect(Unit) { repository.ruleUpdateUrls.collect { ruleUpdateUrls = it } }
     LaunchedEffect(Unit) { repository.lastRuleSyncMetadata.collect { syncMetadata = it } }
 
-    val parsedOverlayResult = remember(customRulesJson) {
-        runCatching { CustomRulesOverlayCodec.parse(customRulesJson) }
-    }
-    val overlay = parsedOverlayResult.getOrElse { CustomRulesOverlay() }
-    val customEntries = remember(overlay) { overlay.toEntries() }
-    val overlayParseError = parsedOverlayResult.exceptionOrNull()?.message
+    val overlay = parsedOverlayState.overlay
+    val customEntries = parsedOverlayState.entries
+    val overlayParseError = parsedOverlayState.parseError
 
     val isUpstreamBusy = syncingUpstream || resettingUpstream
 
@@ -149,6 +159,8 @@ fun RulesScreen(navController: NavController, repository: ConfigRepository) {
                     nextExcludeDomains = nextExcludeDomains,
                     persist = persist
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLogger.e(errorLogTag, e)
                 ruleActionError = formatRuleErrorMessage(e)
@@ -374,19 +386,46 @@ fun RulesScreen(navController: NavController, repository: ConfigRepository) {
                         SegmentedRowContainer(showTopDivider = item.showTopDivider) {
                             CustomRuleRow(
                                 entry = item.entry,
+                                deleteEnabled = !mutatingCustomRules,
                                 onEdit = {
+                                    if (mutatingCustomRules) return@CustomRuleRow
                                     ruleActionError = null
                                     editingRule = item.entry
                                     showRuleDialog = true
                                 },
                                 onDelete = {
-                                    val nextOverlay = overlay.deleteRule(item.entry.pattern)
-                                    val nextJson = CustomRulesOverlayCodec.encode(nextOverlay)
-                                    launchRuleMutation(
-                                        errorLogTag = "delete custom rule failed",
-                                        nextCustomRulesJson = nextJson,
-                                        persist = { repository.setCustomRulesJson(nextJson) }
-                                    )
+                                    if (mutatingCustomRules) return@CustomRuleRow
+                                    mutatingCustomRules = true
+                                    ruleActionError = null
+                                    val snapshotOverlay = overlay
+                                    val targetPattern = item.entry.pattern
+                                    scope.launch {
+                                        try {
+                                            val (nextState, nextJson) = withContext(Dispatchers.Default) {
+                                                val nextOverlay = snapshotOverlay.deleteRule(targetPattern)
+                                                val encoded = CustomRulesOverlayCodec.encode(nextOverlay)
+                                                val state = ParsedCustomRulesState(
+                                                    overlay = nextOverlay,
+                                                    entries = nextOverlay.toEntries(),
+                                                    parseError = null
+                                                )
+                                                state to encoded
+                                            }
+                                            applyRulesAndPersist(
+                                                nextCustomRulesJson = nextJson,
+                                                persist = { repository.setCustomRulesJson(nextJson) }
+                                            )
+                                            customRulesJson = nextJson
+                                            parsedOverlayState = nextState
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            AppLogger.e("delete custom rule failed", e)
+                                            ruleActionError = formatRuleErrorMessage(e)
+                                        } finally {
+                                            mutatingCustomRules = false
+                                        }
+                                    }
                                 }
                             )
                         }
@@ -397,6 +436,7 @@ fun RulesScreen(navController: NavController, repository: ConfigRepository) {
                             addButtonLabel = stringResource(R.string.rules_action_add_custom),
                             shape = bottomCardShape,
                             onAddClick = {
+                                if (mutatingCustomRules) return@SegmentedSectionFooter
                                 ruleActionError = null
                                 editingRule = null
                                 showRuleDialog = true
@@ -513,13 +553,30 @@ fun RulesScreen(navController: NavController, repository: ConfigRepository) {
             initial = editingRule,
             onDismiss = { showRuleDialog = false },
             onSave = { entry ->
-                val nextOverlay = overlay.upsertRule(editingRule?.pattern, entry)
-                val nextJson = CustomRulesOverlayCodec.encode(nextOverlay)
-                applyRulesAndPersist(
-                    nextCustomRulesJson = nextJson,
-                    persist = { repository.setCustomRulesJson(nextJson) }
-                )
-                showRuleDialog = false
+                mutatingCustomRules = true
+                try {
+                    val snapshotOverlay = overlay
+                    val originalPattern = editingRule?.pattern
+                    val (nextState, nextJson) = withContext(Dispatchers.Default) {
+                        val nextOverlay = snapshotOverlay.upsertRule(originalPattern, entry)
+                        val encoded = CustomRulesOverlayCodec.encode(nextOverlay)
+                        val state = ParsedCustomRulesState(
+                            overlay = nextOverlay,
+                            entries = nextOverlay.toEntries(),
+                            parseError = null
+                        )
+                        state to encoded
+                    }
+                    applyRulesAndPersist(
+                        nextCustomRulesJson = nextJson,
+                        persist = { repository.setCustomRulesJson(nextJson) }
+                    )
+                    customRulesJson = nextJson
+                    parsedOverlayState = nextState
+                    showRuleDialog = false
+                } finally {
+                    mutatingCustomRules = false
+                }
             }
         )
     }
@@ -542,7 +599,12 @@ fun RulesScreen(navController: NavController, repository: ConfigRepository) {
 }
 
 @Composable
-private fun CustomRuleRow(entry: CustomRuleEntry, onEdit: () -> Unit, onDelete: () -> Unit) {
+private fun CustomRuleRow(
+    entry: CustomRuleEntry,
+    deleteEnabled: Boolean = true,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -586,7 +648,7 @@ private fun CustomRuleRow(entry: CustomRuleEntry, onEdit: () -> Unit, onDelete: 
                 )
             }
         }
-        IconButton(onClick = onDelete) {
+        IconButton(onClick = onDelete, enabled = deleteEnabled) {
             Icon(
                 imageVector = Icons.Outlined.Delete,
                 contentDescription = stringResource(R.string.action_remove),
@@ -886,6 +948,8 @@ private fun AsyncFormDialog(
                     scope.launch {
                         try {
                             onConfirm()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             AppLogger.e(errorLogTag, e)
                             submitError = formatRuleErrorMessage(e)

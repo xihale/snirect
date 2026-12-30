@@ -2,12 +2,10 @@ package core
 
 import (
 	"context"
-	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net"
-	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -615,36 +613,14 @@ func OnNetworkChange() {
 	}
 }
 
-// readExistingCACertificate reads caPath directly without opening or parsing
-// keyPath when a valid PEM CERTIFICATE and non-empty key file already exist on
-// disk. Returns (nil, false) on any missing, empty, or invalid file so the
-// caller falls back to cert.NewCertificateManager for generation or repair.
-func readExistingCACertificate(caPath, keyPath string) ([]byte, bool) {
-	keyInfo, err := os.Stat(keyPath)
-	if err != nil || keyInfo.IsDir() || keyInfo.Size() == 0 {
-		return nil, false
-	}
-	certPEM, err := os.ReadFile(caPath)
-	if err != nil {
-		return nil, false
-	}
-	block, _ := pem.Decode(certPEM)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return nil, false
-	}
-	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-		return nil, false
-	}
-	return certPEM, true
-}
-
 // GetCACertificate returns the root CA PEM, loading it on demand if the engine
 // isn't running. Used by the app's CA-export/install flow.
 //
 // When the engine is stopped and a valid ca.crt + ca.key pair already exists on
-// disk, GetCACertificate reads ca.crt directly without parsing ca.key. It falls
-// back to cert.NewCertificateManager only when either file is missing or invalid
-// so first-run CA generation and corrupt-file recovery still work.
+// disk, GetCACertificate reads ca.crt directly via cert.LoadCACertPEM without
+// parsing ca.key. It falls back to cert.NewCertificateManager only when either
+// file is missing or invalid so first-run CA generation and corrupt-file
+// recovery still work.
 func GetCACertificate() []byte {
 	LogDebug("CORE: GetCACertificate called")
 	caPath, keyPath := getCAPaths()
@@ -654,7 +630,7 @@ func GetCACertificate() []byte {
 	appState.mu.Unlock()
 
 	if cm == nil {
-		if pemBytes, ok := readExistingCACertificate(caPath, keyPath); ok {
+		if pemBytes, err := cert.LoadCACertPEM(caPath, keyPath); err == nil {
 			LogDebug("CORE: Returning existing PEM cert from %s", caPath)
 			return pemBytes
 		}

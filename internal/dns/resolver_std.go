@@ -1015,6 +1015,7 @@ const (
 	dohIdleConnTimeout     = 90 * time.Second
 	dohDefaultTLSTimeout   = 5 * time.Second
 	dohMaxErrorBodyDrain   = 4096
+	dohMaxResponseBytes    = 65535
 	dohTLSSessionCacheSize = 64
 )
 
@@ -1170,9 +1171,16 @@ func (u *dohUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 		return nil, fmt.Errorf("doh status code: %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	if resp.ContentLength > dohMaxResponseBytes {
+		return nil, fmt.Errorf("doh response too large: %d bytes (max %d)", resp.ContentLength, dohMaxResponseBytes)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, dohMaxResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(body) > dohMaxResponseBytes {
+		return nil, fmt.Errorf("doh response too large: exceeds %d bytes", dohMaxResponseBytes)
 	}
 
 	reply := new(dns.Msg)

@@ -40,6 +40,14 @@ data class BackupPreview(
 )
 
 /**
+ * Validated backup payload and its UI preview prepared off the main thread for reuse on import confirmation.
+ */
+class PreparedBackupImport internal constructor(
+    val preview: BackupPreview,
+    internal val validated: ValidatedAndroidBackup
+)
+
+/**
  * Outcome of an applied backup import.
  */
 data class BackupImportResult(
@@ -151,6 +159,7 @@ internal data class ValidatedGeneralSettings(
     val proxyHost: String? = null,
     val proxyPort: Int? = null,
     val customRulesJson: String? = null,
+    val customRuleCount: Int = 0,
     val excludeDomains: List<String>? = null,
     val ruleUpdateUrls: List<String>? = null
 ) {
@@ -195,28 +204,22 @@ internal data class ValidatedAndroidBackup(
     val general: ValidatedGeneralSettings,
     val appFilters: ValidatedAppFilterLists
 ) {
-    fun toPreview(): BackupPreview {
-        val customRuleCount = general.customRulesJson
-            ?.takeIf { it.isNotBlank() }
-            ?.let { runCatching { CustomRulesOverlayCodec.parse(it).toEntries().size }.getOrDefault(0) }
-            ?: 0
-        return BackupPreview(
-            schemaVersion = schemaVersion,
-            sourcePlatform = sourcePlatform,
-            hasGeneralSettings = !general.isEmpty,
-            hasAppFilterLists = !appFilters.isEmpty,
-            nameserverCount = general.nameservers?.size ?: 0,
-            bootstrapDnsCount = general.bootstrapDns?.size ?: 0,
-            whitelistPackageCount = appFilters.whitelistPackages?.size ?: 0,
-            autoExcludedPackageCount = appFilters.autoExcludedPackages?.size ?: 0,
-            customRuleCount = customRuleCount,
-            excludeDomainCount = general.excludeDomains?.size ?: 0,
-            runMode = general.runMode,
-            proxyHost = general.proxyHost,
-            proxyPort = general.proxyPort,
-            ruleUpdateUrlCount = general.ruleUpdateUrls?.size ?: 0
-        )
-    }
+    fun toPreview(): BackupPreview = BackupPreview(
+        schemaVersion = schemaVersion,
+        sourcePlatform = sourcePlatform,
+        hasGeneralSettings = !general.isEmpty,
+        hasAppFilterLists = !appFilters.isEmpty,
+        nameserverCount = general.nameservers?.size ?: 0,
+        bootstrapDnsCount = general.bootstrapDns?.size ?: 0,
+        whitelistPackageCount = appFilters.whitelistPackages?.size ?: 0,
+        autoExcludedPackageCount = appFilters.autoExcludedPackages?.size ?: 0,
+        customRuleCount = general.customRuleCount,
+        excludeDomainCount = general.excludeDomains?.size ?: 0,
+        runMode = general.runMode,
+        proxyHost = general.proxyHost,
+        proxyPort = general.proxyPort,
+        ruleUpdateUrlCount = general.ruleUpdateUrls?.size ?: 0
+    )
 }
 
 /**
@@ -249,6 +252,14 @@ object SettingsBackupCodec {
         ConfigRepository.MODE_PROXY
     )
 
+    private data class ValidatedCustomRules(val normalizedJson: String, val ruleCount: Int)
+
+    @Volatile
+    internal var onEncodeForTest: (() -> Unit)? = null
+
+    @Volatile
+    internal var onParseAndValidateForTest: (() -> Unit)? = null
+
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
@@ -256,7 +267,40 @@ object SettingsBackupCodec {
         explicitNulls = false
     }
 
+    internal fun utf8ByteLengthBounded(text: String, maxBytes: Int): Int {
+        var bytes = 0
+        var index = 0
+        val length = text.length
+        while (index < length) {
+            val ch = text[index]
+            val code = ch.code
+            val charBytes = when {
+                code < 0x80 -> 1
+
+                code < 0x800 -> 2
+
+                Character.isHighSurrogate(ch) &&
+                    index + 1 < length &&
+                    Character.isLowSurrogate(text[index + 1]) -> {
+                    index++
+                    4
+                }
+
+                Character.isSurrogate(ch) -> 1
+
+                else -> 3
+            }
+            bytes += charBytes
+            if (bytes > maxBytes) {
+                return bytes
+            }
+            index++
+        }
+        return bytes
+    }
+
     internal fun encode(snapshot: ConfigSnapshot, exportedAt: String = Instant.now().toString()): String {
+        onEncodeForTest?.invoke()
         val doc = SettingsBackupDocument(
             schemaVersion = CURRENT_SCHEMA_VERSION,
             platform = "android",
@@ -294,11 +338,12 @@ object SettingsBackupCodec {
     }
 
     internal fun parseAndValidate(jsonText: String): ValidatedAndroidBackup {
-        val byteSize = jsonText.toByteArray(Charsets.UTF_8).size
+        onParseAndValidateForTest?.invoke()
+        val byteSize = utf8ByteLengthBounded(jsonText, MAX_BACKUP_BYTES)
         if (byteSize > MAX_BACKUP_BYTES) {
             throw BackupValidationException(
                 error = BackupValidationError.FileTooLarge,
-                message = "Backup file exceeds the 1 MiB size limit ($byteSize bytes)."
+                message = "Backup file exceeds the 1 MiB size limit (>$MAX_BACKUP_BYTES bytes)."
             )
         }
         if (jsonText.isBlank()) {
@@ -424,7 +469,7 @@ object SettingsBackupCodec {
         val validatedAutoExcluded = android?.autoExcludedPackages?.let {
             validatePackageList(it, "auto_excluded_packages")
         }
-        val validatedCustomRulesJson = android?.customRulesJson?.let {
+        val validatedCustomRules = android?.customRulesJson?.let {
             validateCustomRulesJson(it)
         }
         val validatedExcludeDomains = android?.excludeDomains?.let {
@@ -490,7 +535,8 @@ object SettingsBackupCodec {
             runMode = validatedRunMode,
             proxyHost = validatedProxyHost,
             proxyPort = validatedProxyPort,
-            customRulesJson = validatedCustomRulesJson,
+            customRulesJson = validatedCustomRules?.normalizedJson,
+            customRuleCount = validatedCustomRules?.ruleCount ?: 0,
             excludeDomains = validatedExcludeDomains,
             ruleUpdateUrls = validatedRuleUpdateUrls
         )
@@ -628,9 +674,9 @@ object SettingsBackupCodec {
         return result
     }
 
-    private fun validateCustomRulesJson(raw: String): String {
+    private fun validateCustomRulesJson(raw: String): ValidatedCustomRules {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return ""
+        if (trimmed.isEmpty()) return ValidatedCustomRules(normalizedJson = "", ruleCount = 0)
         val parsed = try {
             CustomRulesOverlayCodec.parse(trimmed)
         } catch (e: OverlayParseException) {
@@ -640,7 +686,10 @@ object SettingsBackupCodec {
                 cause = e
             )
         }
-        return CustomRulesOverlayCodec.encode(parsed)
+        return ValidatedCustomRules(
+            normalizedJson = CustomRulesOverlayCodec.encode(parsed),
+            ruleCount = parsed.toEntries().size
+        )
     }
 
     private fun validateExcludeDomains(entries: List<String>): List<String> {

@@ -1,5 +1,6 @@
 package com.xihale.snirect.util
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -133,6 +134,28 @@ data class CustomRulesOverlay(
             (preservedIgnoreExpiry == null || preservedIgnoreExpiry.isEmpty()) &&
             (preservedExclude == null || preservedExclude.isEmpty())
 
+    /**
+     * Counts distinct patterns across [alterHostname] and [hosts] without
+     * allocating a union [Set] or [CustomRuleEntry] list.
+     */
+    val ruleCount: Int
+        get() {
+            if (alterHostname.isEmpty()) return hosts.size
+            if (hosts.isEmpty()) return alterHostname.size
+            val (smaller, larger) = if (alterHostname.size <= hosts.size) {
+                alterHostname to hosts
+            } else {
+                hosts to alterHostname
+            }
+            var count = larger.size
+            for (key in smaller.keys) {
+                if (!larger.containsKey(key)) {
+                    count++
+                }
+            }
+            return count
+        }
+
     fun toEntries(): List<CustomRuleEntry> {
         val allPatterns = (alterHostname.keys + hosts.keys).toSortedSet()
         return allPatterns.map { pattern ->
@@ -191,14 +214,24 @@ data class CustomRulesOverlay(
 
 class OverlayParseException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
+data class ParsedCustomRulesState(
+    val overlay: CustomRulesOverlay = CustomRulesOverlay(),
+    val entries: List<CustomRuleEntry> = emptyList(),
+    val parseError: String? = null
+)
+
 object CustomRulesOverlayCodec {
     private val ALLOWED_KEYS = setOf("alter_hostname", "hosts", "cert_verify", "ignore_expiry", "exclude")
+
+    @Volatile
+    internal var onParseForTest: (() -> Unit)? = null
 
     private val json = Json {
         prettyPrint = false
     }
 
     fun parse(rawJson: String): CustomRulesOverlay {
+        onParseForTest?.invoke()
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) return CustomRulesOverlay()
 
@@ -319,5 +352,30 @@ object CustomRulesOverlayCodec {
             }
         }
         return obj.toString()
+    }
+
+    fun parseState(rawJson: String): ParsedCustomRulesState = try {
+        val overlay = parse(rawJson)
+        ParsedCustomRulesState(
+            overlay = overlay,
+            entries = overlay.toEntries(),
+            parseError = null
+        )
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        ParsedCustomRulesState(
+            overlay = CustomRulesOverlay(),
+            entries = emptyList(),
+            parseError = e.message
+        )
+    }
+
+    fun parseRuleCount(rawJson: String): Int = try {
+        parse(rawJson).ruleCount
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        0
     }
 }
