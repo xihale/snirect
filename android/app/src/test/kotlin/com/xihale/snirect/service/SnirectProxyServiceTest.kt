@@ -14,6 +14,7 @@ import com.xihale.snirect.data.repository.dataStore
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ktlib.SnirectEngineConfig
+import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +38,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -246,22 +248,33 @@ class SnirectProxyServiceTest {
             // Initial onAvailable establishes the active network without triggering a reset.
             networkCallback.onAvailable(wifi)
 
-            // Enter Doze mode.
+            // Queue a debounced network change and enter Doze before the 300ms timer fires.
+            networkCallback.onAvailable(cellular)
             Shadows.shadowOf(powerManager).setIsDeviceIdleMode(true)
             idleReceiver!!.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
             assertTrue(waitUntil { sleepCount.get() == 1 })
 
-            // Queue a debounced network change and immediately exit Doze before the 300ms timer fires.
-            networkCallback.onAvailable(cellular)
+            // Wait past the 300ms debounce window; sleep must have cancelled the queued reset.
+            Thread.sleep(450L)
+            assertEquals(0, networkChangeCount.get())
+
+            // Network callbacks during Doze are suppressed.
+            networkCallback.onAvailable(wifi)
+            Thread.sleep(450L)
+            assertEquals(0, networkChangeCount.get())
+
+            // Exit Doze to start the 2500ms post-wake cooldown window.
             Shadows.shadowOf(powerManager).setIsDeviceIdleMode(false)
             idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
             assertTrue(waitUntil { wakeCount.get() == 1 })
 
-            // Wait past the 300ms debounce window; wake must have cancelled the queued network reset.
+            // Network callbacks within the post-wake cooldown are suppressed while updating baseline.
+            networkCallback.onAvailable(cellular)
             Thread.sleep(450L)
             assertEquals(0, networkChangeCount.get())
 
-            // Subsequent network changes after wake still schedule and fire normally.
+            // Advance monotonic clock past the wake cooldown; subsequent network changes fire normally.
+            ShadowSystemClock.advanceBy(Duration.ofMillis(DefaultNetworkMonitor.DEFAULT_WAKE_COOLDOWN_MS))
             networkCallback.onLost(cellular)
             assertTrue(waitUntil { networkChangeCount.get() == 1 })
         } finally {

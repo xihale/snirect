@@ -11,6 +11,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import android.system.OsConstants
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -202,6 +203,7 @@ class SnirectVpnService :
                 powerManager?.isDeviceIdleMode == true
             },
             onSleep = {
+                defaultNetworkMonitor.recordSleep()
                 if (!lifecycle.isDestroyed && lifecycle.isRunning) {
                     lifecycle.serviceScope.launch {
                         runCatching {
@@ -213,7 +215,7 @@ class SnirectVpnService :
                 }
             },
             onWake = {
-                defaultNetworkMonitor.cancelPendingNetworkChange()
+                defaultNetworkMonitor.recordWake()
                 if (!lifecycle.isDestroyed && lifecycle.isRunning) {
                     lifecycle.serviceScope.launch {
                         runCatching {
@@ -785,6 +787,8 @@ internal class DefaultNetworkMonitor(
     private val notifyNetworkChange: () -> Unit,
     private val logWarning: (String) -> Unit = {},
     private val debounceMs: Long = DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS,
+    private val wakeCooldownMs: Long = DEFAULT_WAKE_COOLDOWN_MS,
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime,
     private val scheduleDebounce: (Long, () -> Unit) -> () -> Unit = { _, block ->
         block()
         val noop: () -> Unit = {}
@@ -794,12 +798,17 @@ internal class DefaultNetworkMonitor(
     companion object {
         /** Aligned with `defaultNetworkDebounce` in `internal/cli/lifecycle_watch.go`. */
         internal const val DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS = 300L
+
+        /** Aligned with `defaultWakeCooldownInterval` in `DefaultPathChangeCoalescer.swift`. */
+        internal const val DEFAULT_WAKE_COOLDOWN_MS = 2_500L
     }
 
     private val lock = Any()
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var activeNetwork: Network? = null
     private var hasReceivedInitialAvailable: Boolean = false
+    private var isDeviceIdle: Boolean = false
+    private var lastWakeElapsedMs: Long? = null
     private var pendingNotificationCancel: (() -> Unit)? = null
     private var pendingNotificationGeneration: Long = 0L
 
@@ -823,12 +832,37 @@ internal class DefaultNetworkMonitor(
                 callback = cb
                 activeNetwork = null
                 hasReceivedInitialAvailable = false
+                isDeviceIdle = false
+                lastWakeElapsedMs = null
                 true
             } catch (t: Throwable) {
                 logWarning("VPN: Failed to register default network callback: ${t.message}")
                 false
             }
         }
+    }
+
+    fun recordSleep() {
+        val cancel = synchronized(lock) {
+            isDeviceIdle = true
+            pendingNotificationGeneration++
+            val current = pendingNotificationCancel
+            pendingNotificationCancel = null
+            current
+        }
+        cancel?.invoke()
+    }
+
+    fun recordWake() {
+        val cancel = synchronized(lock) {
+            isDeviceIdle = false
+            lastWakeElapsedMs = nowMs()
+            pendingNotificationGeneration++
+            val current = pendingNotificationCancel
+            pendingNotificationCancel = null
+            current
+        }
+        cancel?.invoke()
     }
 
     fun cancelPendingNetworkChange() {
@@ -850,6 +884,8 @@ internal class DefaultNetworkMonitor(
             callback = null
             activeNetwork = null
             hasReceivedInitialAvailable = false
+            isDeviceIdle = false
+            lastWakeElapsedMs = null
             current to pendingCancel
         }
         cancel?.invoke()
@@ -869,8 +905,10 @@ internal class DefaultNetworkMonitor(
             if (!hasReceivedInitialAvailable) {
                 hasReceivedInitialAvailable = true
                 false
+            } else if (prev == network) {
+                false
             } else {
-                prev != network
+                !isNotificationSuppressedLocked(nowMs())
             }
         }
         safeSetUnderlyingNetworks(arrayOf(network))
@@ -880,28 +918,30 @@ internal class DefaultNetworkMonitor(
     }
 
     private fun handleNetworkLost(source: ConnectivityManager.NetworkCallback, network: Network) {
-        val lostActive = synchronized(lock) {
+        val shouldNotify = synchronized(lock) {
             if (callback !== source) return
             if (activeNetwork != network) return
             activeNetwork = null
-            true
+            !isNotificationSuppressedLocked(nowMs())
         }
-        if (lostActive) {
-            safeSetUnderlyingNetworks(null)
+        safeSetUnderlyingNetworks(null)
+        if (shouldNotify) {
             scheduleNetworkChangeNotification()
         }
     }
 
     private fun scheduleNetworkChangeNotification() {
         if (debounceMs <= 0L) {
-            val shouldNotify = synchronized(lock) { callback != null }
+            val shouldNotify = synchronized(lock) {
+                callback != null && !isNotificationSuppressedLocked(nowMs())
+            }
             if (shouldNotify) {
                 notifyNetworkChange()
             }
             return
         }
         val (previousCancel, generation) = synchronized(lock) {
-            if (callback == null) return
+            if (callback == null || isNotificationSuppressedLocked(nowMs())) return
             val prev = pendingNotificationCancel
             pendingNotificationCancel = null
             pendingNotificationGeneration++
@@ -912,7 +952,10 @@ internal class DefaultNetworkMonitor(
         val cancel = try {
             scheduleDebounce(debounceMs) {
                 val shouldFire = synchronized(lock) {
-                    if (callback == null || pendingNotificationGeneration != generation) {
+                    if (callback == null ||
+                        pendingNotificationGeneration != generation ||
+                        isNotificationSuppressedLocked(nowMs())
+                    ) {
                         false
                     } else {
                         pendingNotificationCancel = null
@@ -929,7 +972,10 @@ internal class DefaultNetworkMonitor(
         }
 
         val cancelImmediately = synchronized(lock) {
-            if (callback == null || pendingNotificationGeneration != generation) {
+            if (callback == null ||
+                pendingNotificationGeneration != generation ||
+                isNotificationSuppressedLocked(nowMs())
+            ) {
                 true
             } else {
                 pendingNotificationCancel = cancel
@@ -939,6 +985,15 @@ internal class DefaultNetworkMonitor(
         if (cancelImmediately) {
             cancel()
         }
+    }
+
+    private fun isNotificationSuppressedLocked(now: Long): Boolean = isDeviceIdle || isWithinWakeCooldownLocked(now)
+
+    private fun isWithinWakeCooldownLocked(now: Long): Boolean {
+        val wakeAt = lastWakeElapsedMs ?: return false
+        if (wakeCooldownMs <= 0L) return false
+        val elapsed = now - wakeAt
+        return elapsed in 0L until wakeCooldownMs
     }
 
     private fun safeSetUnderlyingNetworks(networks: Array<Network>?) {

@@ -146,6 +146,7 @@ class SnirectProxyService :
                 powerManager?.isDeviceIdleMode == true
             },
             onSleep = {
+                defaultNetworkMonitor.recordSleep()
                 if (!lifecycle.isDestroyed && lifecycle.isRunning) {
                     lifecycle.serviceScope.launch {
                         runCatching {
@@ -157,7 +158,7 @@ class SnirectProxyService :
                 }
             },
             onWake = {
-                defaultNetworkMonitor.cancelPendingNetworkChange()
+                defaultNetworkMonitor.recordWake()
                 if (!lifecycle.isDestroyed && lifecycle.isRunning) {
                     lifecycle.serviceScope.launch {
                         runCatching {
