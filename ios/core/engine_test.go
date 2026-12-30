@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -1203,6 +1204,80 @@ func TestStartProxyInjectsNoKeepAliveOutboundDialer(t *testing.T) {
 	wantTimeout := iosDialTimeoutSec * time.Second
 	if d.Timeout != wantTimeout {
 		t.Fatalf("expected Timeout == %v, got %v", wantTimeout, d.Timeout)
+	}
+}
+
+func TestStartProxyConfiguresMobileCacheSizes(t *testing.T) {
+	eng := &coreEngine{}
+	setTestDataDir(t, eng)
+
+	rawStart := eng.startProxy("{}")
+	var startResp startProxyResponse
+	if err := json.Unmarshal([]byte(rawStart), &startResp); err != nil || !startResp.OK {
+		t.Fatalf("startProxy failed: raw=%s err=%v", rawStart, err)
+	}
+	defer eng.stopProxy()
+
+	eng.mu.Lock()
+	ps := eng.proxyServer
+	eng.mu.Unlock()
+	if ps == nil {
+		t.Fatal("expected proxyServer to be initialized")
+	}
+
+	if iosCertCacheSize != 128 {
+		t.Fatalf("iosCertCacheSize = %d, want 128", iosCertCacheSize)
+	}
+	if iosSessionCacheSize != 128 {
+		t.Fatalf("iosSessionCacheSize = %d, want 128", iosSessionCacheSize)
+	}
+	if got := ps.CertVerifyCacheSize(); got != iosCertCacheSize {
+		t.Fatalf("CertVerifyCacheSize() = %d, want %d", got, iosCertCacheSize)
+	}
+	if got := ps.SessionCacheSize(); got != iosSessionCacheSize {
+		t.Fatalf("SessionCacheSize() = %d, want %d", got, iosSessionCacheSize)
+	}
+	if got := ps.IdleTimeout(); got != iosIdleTimeout {
+		t.Fatalf("IdleTimeout() = %v, want %v", got, iosIdleTimeout)
+	}
+}
+
+func TestApplyMemoryTuningSetsLimitAndGCPercentOnce(t *testing.T) {
+	prevOnce := memoryTuneOnce
+	prevLimit := debug.SetMemoryLimit(64 << 20)
+	prevGC := debug.SetGCPercent(50)
+	memoryTuneOnce = new(sync.Once)
+	t.Cleanup(func() {
+		memoryTuneOnce = prevOnce
+		debug.SetMemoryLimit(prevLimit)
+		debug.SetGCPercent(prevGC)
+	})
+
+	if iosMemoryLimitBytes != 24<<20 {
+		t.Fatalf("iosMemoryLimitBytes = %d, want 24 MiB (%d)", iosMemoryLimitBytes, 24<<20)
+	}
+	if iosGCPercent != 100 {
+		t.Fatalf("iosGCPercent = %d, want 100", iosGCPercent)
+	}
+
+	applyMemoryTuning()
+
+	if got := debug.SetMemoryLimit(-1); got != iosMemoryLimitBytes {
+		t.Fatalf("runtime memory limit = %d, want %d", got, iosMemoryLimitBytes)
+	}
+	if got := debug.SetGCPercent(75); got != iosGCPercent {
+		t.Fatalf("runtime GC percent = %d, want %d", got, iosGCPercent)
+	}
+
+	// Subsequent calls must be no-ops due to memoryTuneOnce.
+	debug.SetMemoryLimit(32 << 20)
+	applyMemoryTuning()
+
+	if got := debug.SetMemoryLimit(-1); got != 32<<20 {
+		t.Fatalf("second applyMemoryTuning overwrote memory limit: got %d, want %d", got, 32<<20)
+	}
+	if got := debug.SetGCPercent(prevGC); got != 75 {
+		t.Fatalf("second applyMemoryTuning overwrote GC percent: got %d, want 75", got)
 	}
 }
 
