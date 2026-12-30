@@ -79,6 +79,16 @@ func waitForCount(t *testing.T, counter *atomic.Int32, want int32, label string)
 }
 
 func TestRunProxyLoop_DispatchesLifecycleEventsAndSignals(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
 	srv := &fakeLifecycleProxy{}
 	proxyErr := make(chan error, 1)
 	stopSig := make(chan os.Signal, 1)
@@ -139,6 +149,16 @@ func TestRunProxyLoop_DispatchesLifecycleEventsAndSignals(t *testing.T) {
 }
 
 func TestRunProxyLoop_DebouncesNetworkChangeBursts(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
 	srv := &fakeLifecycleProxy{}
 	proxyErr := make(chan error, 1)
 	stopSig := make(chan os.Signal, 1)
@@ -274,6 +294,16 @@ func TestRunProxyLoop_SleepCancelsPendingDebounceAndSuppressesNetworkChanges(t *
 }
 
 func TestRunProxyLoop_WakeCancelsPendingDebounceAndCoalescesCooldownBursts(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
 	srv := &fakeLifecycleProxy{}
 	proxyErr := make(chan error, 1)
 	stopSig := make(chan os.Signal, 1)
@@ -428,6 +458,16 @@ func (r *spyLifecycleResolver) CloseIdleConnections() { r.closeIdleCalls.Add(1) 
 func (r *spyLifecycleResolver) FlushCache()           { r.flushCalls.Add(1) }
 
 func TestRunProxyLoop_RealProxyServer_LifecycleHooksAndZeroIdleWakeups(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
 	tmp := t.TempDir()
 	cm, err := cert.NewCertificateManager(tmp+"/root.crt", tmp+"/root.key")
 	if err != nil {
@@ -507,6 +547,16 @@ func TestRunProxyLoop_RealProxyServer_LifecycleHooksAndZeroIdleWakeups(t *testin
 }
 
 func TestRunProxyLoop_RealProxyServer_SleepAndWakeCoalescing(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
 	tmp := t.TempDir()
 	cm, err := cert.NewCertificateManager(tmp+"/root.crt", tmp+"/root.key")
 	if err != nil {
@@ -990,5 +1040,202 @@ func TestRunProxy_AsyncStartupSync_CancelStopsInFlightSyncCleanly(t *testing.T) 
 	}
 	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
 		t.Fatalf("expected no cache file written after canceled sync, stat err = %v", err)
+	}
+}
+
+type testFingerprintState struct {
+	fp  networkFingerprint
+	err error
+}
+
+func TestRunProxyLoop_GatesNetworkResetsOnFingerprint(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+
+	var state atomic.Pointer[testFingerprintState]
+	var probeCalls atomic.Int32
+	setState := func(fp networkFingerprint, err error) {
+		state.Store(&testFingerprintState{fp: fp, err: err})
+	}
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		probeCalls.Add(1)
+		s := state.Load()
+		return s.fp, s.err
+	}
+
+	baseline := networkFingerprint{
+		IPv4: defaultRouteState{Interface: "wlan0", SourceIP: "192.168.1.10"},
+		IPv6: defaultRouteState{Interface: "wlan0", SourceIP: "2001:db8::10"},
+		DNS:  []string{"ns:1.1.1.1", "search:home.arpa"},
+	}
+	setState(baseline, nil)
+
+	srv := &fakeLifecycleProxy{}
+	proxyErr := make(chan error, 1)
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	events := make(chan LifecycleEvent, 16)
+
+	const debounce = 20 * time.Millisecond
+	done := make(chan error, 1)
+	var loopExited atomic.Bool
+	go func() {
+		defer loopExited.Store(true)
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, debounce, 0)
+	}()
+	t.Cleanup(func() {
+		if !loopExited.Load() {
+			select {
+			case stopSig <- syscall.SIGTERM:
+			default:
+			}
+			<-done
+		}
+	})
+
+	// Initial baseline must be captured on startup.
+	waitForCount(t, &probeCalls, 1, "initial baseline fingerprint capture")
+
+	// 1. Identical fingerprint suppresses OnNetworkChange (e.g., Docker/WSL churn).
+	events <- EventNetworkChange
+	waitForCount(t, &probeCalls, 2, "probe after unchanged network event")
+	time.Sleep(2 * debounce)
+	if got := srv.networkCalls.Load(); got != 0 {
+		t.Fatalf("expected unchanged fingerprint to suppress OnNetworkChange, got %d calls", got)
+	}
+
+	// 2. Changed egress IP invokes OnNetworkChange once.
+	changedIP := baseline
+	changedIP.IPv4.SourceIP = "192.168.1.25"
+	setState(changedIP, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 1, "OnNetworkChange after egress IP change")
+
+	// 3. Repeat event with same committed IP is suppressed.
+	events <- EventNetworkChange
+	waitForCount(t, &probeCalls, 4, "probe after repeat IP event")
+	time.Sleep(2 * debounce)
+	if got := srv.networkCalls.Load(); got != 1 {
+		t.Fatalf("expected unchanged committed IP to suppress OnNetworkChange, got %d calls", got)
+	}
+
+	// 4. Changed egress interface invokes OnNetworkChange once.
+	changedIface := changedIP
+	changedIface.IPv4.Interface = "utun3"
+	setState(changedIface, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 2, "OnNetworkChange after egress interface change")
+
+	// 5. Changed DNS servers invokes OnNetworkChange once.
+	changedDNS := changedIface
+	changedDNS.DNS = []string{"ns:9.9.9.9", "search:corp.example"}
+	setState(changedDNS, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 3, "OnNetworkChange after DNS server change")
+
+	// 6. Offline transition (loss of all default routes) invokes OnNetworkChange once.
+	offline := networkFingerprint{DNS: changedDNS.DNS}
+	if !offline.Offline() {
+		t.Fatal("expected empty IPv4/IPv6 fingerprint to report Offline() == true")
+	}
+	setState(offline, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 4, "OnNetworkChange after offline transition")
+
+	// 7. Recovery transition (return of default route, even to the previous IP/interface)
+	// invokes OnNetworkChange once.
+	setState(changedDNS, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 5, "OnNetworkChange after offline recovery")
+
+	// 8. Fingerprint collection error fails open and invokes OnNetworkChange.
+	setState(networkFingerprint{}, errors.New("netlink query failed"))
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 6, "OnNetworkChange fail-open on fingerprint error")
+
+	// Restore valid state; because error invalidated baseline, next event commits cleanly.
+	setState(changedDNS, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 7, "OnNetworkChange after recovering from fingerprint error")
+
+	// 9. EventWake bypasses fingerprint suppression even when fingerprint is unchanged.
+	events <- EventWake
+	waitForCount(t, &srv.wakeCalls, 1, "OnWake bypasses fingerprint suppression")
+
+	// 10. EventNetworkForceReset (Linux netlink ENOBUFS) bypasses fingerprint suppression
+	// even when the fingerprint is identical to the last committed state.
+	events <- EventNetworkForceReset
+	waitForCount(t, &srv.networkCalls, 8, "OnNetworkChange on EventNetworkForceReset with unchanged fingerprint")
+
+	stopSig <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runProxyLoop() error = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runProxyLoop did not exit on SIGTERM")
+	}
+}
+
+func TestParseResolvConfAndFingerprintHelpers(t *testing.T) {
+	raw := []byte(`
+# comment line
+; semicolon comment
+nameserver 1.1.1.1 # inline comment
+nameserver 2606:4700:4700::1111
+search Example.COM corp.local
+domain Corp.Local
+options edns0
+`)
+	got := parseResolvConf(raw)
+	want := []string{
+		"ns:1.1.1.1",
+		"ns:2606:4700:4700::1111",
+		"search:example.com,corp.local",
+		"domain:corp.local",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("parseResolvConf() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("parseResolvConf()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	a := networkFingerprint{
+		IPv4: defaultRouteState{Interface: "eth0", SourceIP: "192.0.2.10"},
+		DNS:  []string{"ns:1.1.1.1"},
+	}
+	b := networkFingerprint{
+		IPv4: defaultRouteState{Interface: "eth0", SourceIP: "192.0.2.10"},
+		DNS:  []string{"ns:1.1.1.1"},
+	}
+	if !a.Equal(b) {
+		t.Fatal("expected identical fingerprints to be equal")
+	}
+	if a.Offline() {
+		t.Fatal("expected fingerprint with IPv4 route not to be offline")
+	}
+	if !strings.Contains(a.String(), "eth0/192.0.2.10") {
+		t.Fatalf("unexpected fingerprint String(): %q", a.String())
+	}
+	if got := (networkFingerprint{}).String(); !strings.HasPrefix(got, "offline") {
+		t.Fatalf("expected offline prefix for empty fingerprint, got %q", got)
+	}
+}
+
+func TestComputeNetworkFingerprint_LocalSmoke(t *testing.T) {
+	fp1, err := computeNetworkFingerprint()
+	if err != nil {
+		t.Fatalf("computeNetworkFingerprint() first call error = %v", err)
+	}
+	fp2, err := computeNetworkFingerprint()
+	if err != nil {
+		t.Fatalf("computeNetworkFingerprint() second call error = %v", err)
+	}
+	if !fp1.Equal(fp2) {
+		t.Fatalf("expected deterministic back-to-back fingerprints, got %q vs %q", fp1.String(), fp2.String())
 	}
 }

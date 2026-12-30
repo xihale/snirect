@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -13,6 +16,74 @@ import (
 	"github.com/xihale/snirect/internal/logger"
 	"golang.org/x/sys/windows"
 )
+
+func isNoRouteError(err error) bool {
+	return errors.Is(err, windows.WSAENETUNREACH) ||
+		errors.Is(err, windows.WSAEHOSTUNREACH) ||
+		errors.Is(err, windows.WSAEAFNOSUPPORT) ||
+		errors.Is(err, windows.WSAEADDRNOTAVAIL) ||
+		errors.Is(err, windows.WSAENETDOWN) ||
+		errors.Is(err, windows.WSAEHOSTDOWN) ||
+		errors.Is(err, windows.WSAEPROTONOSUPPORT)
+}
+
+func readSystemDNSConfig(activeIfaces ...string) ([]string, error) {
+	if len(activeIfaces) == 0 {
+		return nil, nil
+	}
+
+	var bufLen uint32 = 16 * 1024
+	var buf []byte
+	var lastErr error
+	for range 4 {
+		if bufLen == 0 {
+			return nil, nil
+		}
+		buf = make([]byte, bufLen)
+		lastErr = windows.GetAdaptersAddresses(
+			windows.AF_UNSPEC,
+			0,
+			0,
+			(*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])),
+			&bufLen,
+		)
+		if lastErr == nil {
+			break
+		}
+		if errors.Is(lastErr, windows.ERROR_BUFFER_OVERFLOW) {
+			continue
+		}
+		return nil, lastErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	if len(buf) == 0 {
+		return nil, nil
+	}
+
+	var entries []string
+	for aa := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])); aa != nil; aa = aa.Next {
+		if aa.OperStatus != windows.IfOperStatusUp || aa.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK {
+			continue
+		}
+		friendlyName := windows.UTF16PtrToString(aa.FriendlyName)
+		if !slices.Contains(activeIfaces, friendlyName) {
+			continue
+		}
+		if suffix := strings.TrimSpace(strings.ToLower(windows.UTF16PtrToString(aa.DnsSuffix))); suffix != "" {
+			entries = append(entries, "suffix:"+friendlyName+":"+suffix)
+		}
+		for dns := aa.FirstDnsServerAddress; dns != nil; dns = dns.Next {
+			rawIP := dns.Address.IP()
+			if ip, ok := netip.AddrFromSlice(rawIP); ok {
+				entries = append(entries, "ns:"+friendlyName+":"+ip.Unmap().String())
+			}
+		}
+	}
+	slices.Sort(entries)
+	return slices.Compact(entries), nil
+}
 
 const (
 	deviceNotifyCallback   = 2
