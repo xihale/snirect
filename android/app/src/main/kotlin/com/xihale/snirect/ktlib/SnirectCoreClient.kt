@@ -130,6 +130,11 @@ class SnirectClient private constructor(
         }
     }
 
+    /** Drains idle DNS pools and frees unused Go heap memory when entering Light Doze. */
+    suspend fun onLightSleep() = withContext(Dispatchers.IO) {
+        SnirectCoreBridge.onLightSleep()
+    }
+
     /** Quiesces idle DNS pools and cancels stalled dials when entering sleep. */
     suspend fun onSleep() = withContext(Dispatchers.IO) {
         SnirectCoreBridge.onSleep()
@@ -453,6 +458,11 @@ internal object SnirectCoreBridge {
     fun stopEngine() {
         requireInitialized()
         Core.stopEngine()
+    }
+
+    fun onLightSleep() {
+        requireInitialized()
+        Core.onLightSleep()
     }
 
     fun onSleep() {

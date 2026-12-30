@@ -132,10 +132,15 @@ class SnirectProxyService :
     internal val deviceIdleMonitor by lazy {
         DeviceIdleMonitor(
             registerReceiver = { receiver ->
+                val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+                    }
+                }
                 ContextCompat.registerReceiver(
                     this,
                     receiver,
-                    IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+                    filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 )
             },
@@ -144,6 +149,21 @@ class SnirectProxyService :
             },
             isDeviceIdleMode = {
                 powerManager?.isDeviceIdleMode == true
+            },
+            isDeviceLightIdleMode = {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    powerManager?.isDeviceLightIdleMode == true
+            },
+            onLightSleep = {
+                if (!lifecycle.isDestroyed && lifecycle.isRunning) {
+                    lifecycle.serviceScope.launch {
+                        runCatching {
+                            snirectClient.onLightSleep()
+                        }.onFailure { e ->
+                            AppLogger.w("Proxy: onLightSleep failed: ${e.message}")
+                        }
+                    }
+                }
             },
             onSleep = {
                 defaultNetworkMonitor.recordSleep()

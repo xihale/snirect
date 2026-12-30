@@ -28,6 +28,10 @@ public final class Core {
         throw new UnsupportedOperationException("core.aar stub");
     }
 
+    public static void onLightSleep() {
+        throw new UnsupportedOperationException("core.aar stub");
+    }
+
     public static void onSleep() {
         throw new UnsupportedOperationException("core.aar stub");
     }

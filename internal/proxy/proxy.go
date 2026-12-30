@@ -326,6 +326,20 @@ func (s *ProxyServer) withQuiesceEpoch(ctx context.Context) (context.Context, co
 	}
 }
 
+// OnLightSleep drains idle DNS connection pools without cancelling active dials,
+// cancelling quiesce-scoped tunnels, closing active hijacked connections, or
+// flushing the DNS cache.
+func (s *ProxyServer) OnLightSleep() {
+	if s == nil {
+		return
+	}
+	if s.Resolver != nil {
+		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+	}
+}
+
 // OnSleep cancels in-flight outbound dials, cancels active quiesce-scoped
 // tunnel contexts, closes active hijacked connections, and quiesces idle DNS
 // pools without closing the local proxy listener.

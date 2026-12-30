@@ -528,6 +528,29 @@ func StopEngine() {
 	LogInfo("CORE: Stopped")
 }
 
+// OnLightSleep notifies the running engine that the host device is entering
+// light idle mode. It drains idle DNS pools and returns unused Go heap memory
+// without interrupting active connections or in-flight TUN DNS queries.
+// It is a safe no-op when no engine is running.
+func OnLightSleep() {
+	appState.mu.Lock()
+	ps := appState.engine.proxyServer
+	bridge := appState.engine.bridge
+	freeOSMemory := appState.freeOSMemory
+	appState.mu.Unlock()
+	if ps == nil && bridge == nil {
+		return
+	}
+	LogDebug("CORE: OnLightSleep")
+	if ps != nil {
+		ps.OnLightSleep()
+	}
+	if freeOSMemory == nil {
+		freeOSMemory = debug.FreeOSMemory
+	}
+	freeOSMemory()
+}
+
 // OnSleep notifies the running engine that the host device is entering sleep.
 // It is a safe no-op when no engine is running.
 func OnSleep() {
