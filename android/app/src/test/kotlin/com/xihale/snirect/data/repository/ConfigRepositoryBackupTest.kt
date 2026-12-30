@@ -2,6 +2,11 @@ package com.xihale.snirect.data.repository
 
 import android.content.Context
 import com.xihale.snirect.service.VpnStatusManager
+import com.xihale.snirect.util.CustomRulesOverlayCodec
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -283,5 +288,159 @@ class ConfigRepositoryBackupTest {
         } catch (e: BackupValidationException) {
             assertEquals(BackupValidationError.SelectedSectionsUnavailable, e.error)
         }
+    }
+
+    @Test
+    fun backupCodecOperations_executeOnInjectedCpuDispatcher() = runTest {
+        val workerThreadName = "test-backup-cpu-worker"
+        val workerDispatcher = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, workerThreadName).apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+        val encodeThreads = CopyOnWriteArrayList<String>()
+        val parseThreads = CopyOnWriteArrayList<String>()
+        SettingsBackupCodec.onEncodeForTest = { encodeThreads.add(Thread.currentThread().name) }
+        SettingsBackupCodec.onParseAndValidateForTest = { parseThreads.add(Thread.currentThread().name) }
+        try {
+            val context: Context = RuntimeEnvironment.getApplication()
+            val offloadedRepo = ConfigRepository(context, cpuDispatcher = workerDispatcher)
+            val callerThread = Thread.currentThread().name
+
+            val exported = offloadedRepo.exportBackupJson()
+            assertEquals(listOf(workerThreadName), encodeThreads)
+            assertFalse(encodeThreads.contains(callerThread))
+
+            offloadedRepo.previewBackupJson(exported)
+            val prepared = offloadedRepo.prepareBackupImport(exported)
+            offloadedRepo.importBackupJson(exported)
+            assertEquals(listOf(workerThreadName, workerThreadName, workerThreadName), parseThreads)
+            assertFalse(parseThreads.contains(callerThread))
+
+            parseThreads.clear()
+            offloadedRepo.importPreparedBackup(prepared)
+            assertTrue("importPreparedBackup must not re-parse backup JSON", parseThreads.isEmpty())
+        } finally {
+            SettingsBackupCodec.onEncodeForTest = null
+            SettingsBackupCodec.onParseAndValidateForTest = null
+            workerDispatcher.close()
+        }
+    }
+
+    @Test
+    fun prepareAndImportPreparedBackup_parsesBackupAndCustomRulesOnce() = runTest {
+        val rulesJson =
+            """{"alter_hostname":{"*.alpha.example":"front.alpha.example","*.beta.example":""},""" +
+                """"hosts":{"*.alpha.example":"104.18.0.1","*.gamma.example":"104.18.0.2"}}"""
+        repository.setMtu(1390)
+        repository.setCustomRulesJson(rulesJson)
+        repository.setExcludeDomains(listOf("skip.example.com"))
+        val exported = repository.exportBackupJson()
+        repository.resetToDefaults()
+
+        val backupParseCount = AtomicInteger(0)
+        val customRulesParseCount = AtomicInteger(0)
+        SettingsBackupCodec.onParseAndValidateForTest = { backupParseCount.incrementAndGet() }
+        CustomRulesOverlayCodec.onParseForTest = { customRulesParseCount.incrementAndGet() }
+        try {
+            val prepared = repository.prepareBackupImport(exported)
+            assertEquals(3, prepared.preview.customRuleCount)
+            assertEquals(1, prepared.preview.excludeDomainCount)
+            assertEquals(1, backupParseCount.get())
+            assertEquals(1, customRulesParseCount.get())
+
+            val result = repository.importPreparedBackup(prepared)
+            assertTrue(result.restoredGeneralSettings)
+            assertTrue(result.restoredAppFilterLists)
+            assertEquals(1, backupParseCount.get())
+            assertEquals(1, customRulesParseCount.get())
+            assertEquals(1390, repository.mtu.first())
+            assertEquals(rulesJson, repository.customRulesJson.first())
+            assertEquals(listOf("skip.example.com"), repository.excludeDomains.first())
+        } finally {
+            SettingsBackupCodec.onParseAndValidateForTest = null
+            CustomRulesOverlayCodec.onParseForTest = null
+        }
+    }
+
+    @Test
+    fun benchmark_preparedImportReuseIsFasterThanDoubleParseOnNearOneMiBPayload() = runTest {
+        val payload = buildNearOneMiBBackupPayload()
+        val payloadBytes = SettingsBackupCodec.utf8ByteLengthBounded(payload, SettingsBackupCodec.MAX_BACKUP_BYTES)
+        assertTrue("Expected near-1 MiB payload (>= 800 KiB), got $payloadBytes bytes", payloadBytes >= 800_000)
+        assertTrue(
+            "Expected payload <= 1 MiB, got $payloadBytes bytes",
+            payloadBytes <= SettingsBackupCodec.MAX_BACKUP_BYTES
+        )
+
+        // Warm up JIT for both paths.
+        repeat(2) {
+            repository.previewBackupJson(payload)
+            repository.importBackupJson(payload)
+            val prepared = repository.prepareBackupImport(payload)
+            repository.importPreparedBackup(prepared)
+        }
+
+        val iterations = 5
+        var doubleParseNanos = 0L
+        var preparedReuseNanos = 0L
+        repeat(iterations) {
+            val doubleStart = System.nanoTime()
+            repository.previewBackupJson(payload)
+            repository.importBackupJson(payload)
+            doubleParseNanos += System.nanoTime() - doubleStart
+
+            val preparedStart = System.nanoTime()
+            val prepared = repository.prepareBackupImport(payload)
+            repository.importPreparedBackup(prepared)
+            preparedReuseNanos += System.nanoTime() - preparedStart
+        }
+
+        println(
+            "Backup import benchmark ($payloadBytes bytes, $iterations iters): " +
+                "doubleParse=${doubleParseNanos / 1_000_000}ms, " +
+                "preparedReuse=${preparedReuseNanos / 1_000_000}ms"
+        )
+        assertTrue(
+            "Expected prepared reuse (${preparedReuseNanos / 1_000_000}ms) " +
+                "to be faster than double parse (${doubleParseNanos / 1_000_000}ms)",
+            preparedReuseNanos < doubleParseNanos
+        )
+    }
+
+    private fun buildNearOneMiBBackupPayload(): String {
+        val alterEntries = (1..6500).joinToString(",") { i ->
+            "\"rule-$i.sub.example.com\":\"front-$i.edge.example.com\""
+        }
+        val hostEntries = (1..6500).joinToString(",") { i ->
+            "\"rule-$i.sub.example.com\":\"104.18.${(i / 250) % 256}.${i % 250 + 1}\""
+        }
+        val customRulesJson = """{"alter_hostname":{$alterEntries},"hosts":{$hostEntries}}"""
+        val whitelistPackages = (1..2500).map { i -> "com.example.largeapp.package$i" }.toSet()
+        val excludeDomains = (1..2500).map { i -> "exclude-$i.internal.example.com" }
+        val snapshot = ConfigSnapshot(
+            nameservers = listOf("https://dns.alidns.com/dns-query", "tls://223.5.5.5"),
+            bootstrapDns = listOf("tls://223.5.5.5", "1.1.1.1"),
+            checkHostname = true,
+            mtu = 1420,
+            logLevel = "info",
+            activateOnStartup = true,
+            activateOnBoot = false,
+            skipCertCheck = false,
+            language = "en",
+            filterMode = ConfigRepository.FILTER_MODE_WHITELIST,
+            whitelistPackages = whitelistPackages,
+            autoBlacklistEnabled = true,
+            autoExcludedPackages = setOf("com.bank.app"),
+            bypassLan = true,
+            ipv6Mode = ConfigRepository.IPV6_MODE_EXCLUDE_V6,
+            autoUpdateCheck = true,
+            updateCheckInterval = ConfigRepository.UPDATE_INTERVAL_DAILY,
+            runMode = ConfigRepository.MODE_VPN,
+            proxyHost = ConfigRepository.DEFAULT_PROXY_HOST,
+            proxyPort = ConfigRepository.DEFAULT_PROXY_PORT,
+            customRulesJson = customRulesJson,
+            excludeDomains = excludeDomains,
+            ruleUpdateUrls = listOf("https://rules.example.com/cealing.json")
+        )
+        return SettingsBackupCodec.encode(snapshot, exportedAt = "2026-12-29T00:00:00Z")
     }
 }

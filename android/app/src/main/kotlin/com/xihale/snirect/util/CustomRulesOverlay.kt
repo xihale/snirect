@@ -194,11 +194,15 @@ class OverlayParseException(message: String, cause: Throwable? = null) : Excepti
 object CustomRulesOverlayCodec {
     private val ALLOWED_KEYS = setOf("alter_hostname", "hosts", "cert_verify", "ignore_expiry", "exclude")
 
+    @Volatile
+    internal var onParseForTest: (() -> Unit)? = null
+
     private val json = Json {
         prettyPrint = false
     }
 
     fun parse(rawJson: String): CustomRulesOverlay {
+        onParseForTest?.invoke()
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) return CustomRulesOverlay()
 
