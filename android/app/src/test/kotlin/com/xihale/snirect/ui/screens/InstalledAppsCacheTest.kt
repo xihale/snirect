@@ -12,6 +12,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -463,6 +465,296 @@ class InstalledAppsCacheTest {
         assertTrue(full.includesSystemApps)
         assertEquals(275, full.apps.size)
         assertEquals(275, labelCalls.get())
+    }
+
+    @Test
+    fun load_largeFixture250Apps_resolvesLabelsInParallelWithBoundedConcurrency() = runTest {
+        val totalApps = 250
+        val perCallDelayMs = 4L
+        val infos = (1..totalApps).map { i ->
+            appInfo("com.example.app%03d".format(i), system = i > 50)
+        }
+
+        val activeWorkers = AtomicInteger(0)
+        val maxConcurrency = AtomicInteger(0)
+        val labelCalls = AtomicInteger(0)
+
+        `when`(
+            packageManager.queryIntentActivities(
+                any(Intent::class.java),
+                any(PackageManager.ResolveInfoFlags::class.java)
+            )
+        ).thenReturn(emptyList())
+        `when`(packageManager.getInstalledApplications(any(PackageManager.ApplicationInfoFlags::class.java)))
+            .thenReturn(infos)
+        `when`(packageManager.getApplicationLabel(any(ApplicationInfo::class.java))).thenAnswer { invocation ->
+            val current = activeWorkers.incrementAndGet()
+            maxConcurrency.accumulateAndGet(current, ::maxOf)
+            try {
+                Thread.sleep(perCallDelayMs)
+                labelCalls.incrementAndGet()
+                val info = invocation.getArgument<ApplicationInfo>(0)
+                val suffix = info.packageName.substringAfterLast('.')
+                if (suffix.endsWith("0")) suffix.uppercase() else suffix
+            } finally {
+                activeWorkers.decrementAndGet()
+            }
+        }
+
+        val startNanos = System.nanoTime()
+        val snapshot = InstalledAppsCache.load(context, includeSystemApps = true)
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+
+        assertEquals(totalApps, snapshot.apps.size)
+        assertEquals(totalApps, labelCalls.get())
+        assertTrue(
+            "Expected parallel label resolution (maxConcurrency=${maxConcurrency.get()})",
+            maxConcurrency.get() >= 2
+        )
+        assertTrue(
+            "Expected bounded concurrency <= ${InstalledAppsCache.LABEL_RESOLVE_CONCURRENCY} " +
+                "(was ${maxConcurrency.get()})",
+            maxConcurrency.get() <= InstalledAppsCache.LABEL_RESOLVE_CONCURRENCY
+        )
+        val sequentialFloorMs = totalApps * perCallDelayMs
+        assertTrue(
+            "Expected parallel load (${elapsedMs}ms) to be significantly faster than sequential (${sequentialFloorMs}ms)",
+            elapsedMs < (sequentialFloorMs * 3) / 4
+        )
+        val expectedOrder = snapshot.apps.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+        assertEquals(expectedOrder.map { it.packageName }, snapshot.apps.map { it.packageName })
+    }
+
+    @Test
+    fun load_warmReadDoesNotBlockDuringInFlightSystemUpgrade() = runTest {
+        val userApp = appInfo("com.example.user", system = false)
+        val systemApp = appInfo("com.android.system", system = true)
+
+        `when`(
+            packageManager.queryIntentActivities(
+                any(Intent::class.java),
+                any(PackageManager.ResolveInfoFlags::class.java)
+            )
+        ).thenReturn(emptyList())
+        `when`(packageManager.getInstalledApplications(any(PackageManager.ApplicationInfoFlags::class.java)))
+            .thenReturn(listOf(userApp, systemApp))
+        `when`(packageManager.getApplicationLabel(userApp)).thenReturn("User App")
+
+        val partial = InstalledAppsCache.load(context, includeSystemApps = false)
+        assertFalse(partial.includesSystemApps)
+
+        val enteredSystemLabel = CountDownLatch(1)
+        val allowUpgradeFinish = CountDownLatch(1)
+        `when`(packageManager.getApplicationLabel(systemApp)).thenAnswer {
+            enteredSystemLabel.countDown()
+            allowUpgradeFinish.await(5, TimeUnit.SECONDS)
+            "System App"
+        }
+
+        val upgradeJob = launch(Dispatchers.Default) {
+            InstalledAppsCache.load(context, includeSystemApps = true)
+        }
+        assertTrue("Upgrade did not reach system label resolution", enteredSystemLabel.await(5, TimeUnit.SECONDS))
+
+        // Warm user-only read must return immediately without blocking on the in-flight upgrade.
+        val warmRead = withContext(Dispatchers.Default) {
+            withTimeout(2_000) {
+                InstalledAppsCache.load(context, includeSystemApps = false)
+            }
+        }
+        assertSame(partial, warmRead)
+
+        allowUpgradeFinish.countDown()
+        upgradeJob.join()
+
+        val upgraded = InstalledAppsCache.peek()
+        assertNotNull(upgraded)
+        assertTrue(upgraded!!.includesSystemApps)
+        assertEquals(2, upgraded.apps.size)
+    }
+
+    @Test
+    fun resolvePackages_cachesResolvedEntries_doesNotCacheMisses_andClearsOnInvalidate() = runTest {
+        val installed = appInfo("com.example.installed", system = false)
+        val newlyInstalled = appInfo("com.example.newly", system = false)
+
+        `when`(
+            packageManager.getApplicationInfo(
+                eq("com.example.installed"),
+                any(PackageManager.ApplicationInfoFlags::class.java)
+            )
+        ).thenReturn(installed)
+        `when`(
+            packageManager.getApplicationInfo(
+                eq("com.example.newly"),
+                any(PackageManager.ApplicationInfoFlags::class.java)
+            )
+        ).thenThrow(PackageManager.NameNotFoundException("not installed yet"))
+        `when`(packageManager.getApplicationLabel(installed)).thenReturn("Installed")
+
+        val first = InstalledAppsCache.resolvePackages(
+            context,
+            setOf("com.example.installed", "com.example.newly")
+        )
+        assertEquals(1, first.size)
+        assertEquals("Installed", first["com.example.installed"]?.label)
+        assertNull(first["com.example.newly"])
+
+        // Simulate com.example.newly getting installed later.
+        `when`(
+            packageManager.getApplicationInfo(
+                eq("com.example.newly"),
+                any(PackageManager.ApplicationInfoFlags::class.java)
+            )
+        ).thenReturn(newlyInstalled)
+        `when`(packageManager.getApplicationLabel(newlyInstalled)).thenReturn("Newly Installed")
+
+        // Second call reuses cached "com.example.installed" and resolves "com.example.newly".
+        val second = InstalledAppsCache.resolvePackages(
+            context,
+            setOf("com.example.installed", "com.example.newly")
+        )
+        assertEquals(2, second.size)
+        assertEquals("Installed", second["com.example.installed"]?.label)
+        assertEquals("Newly Installed", second["com.example.newly"]?.label)
+        verify(packageManager, times(1)).getApplicationInfo(
+            eq("com.example.installed"),
+            any(PackageManager.ApplicationInfoFlags::class.java)
+        )
+        verify(packageManager, times(2)).getApplicationInfo(
+            eq("com.example.newly"),
+            any(PackageManager.ApplicationInfoFlags::class.java)
+        )
+
+        // invalidate() clears the per-package cache.
+        InstalledAppsCache.invalidate()
+        val afterInvalidate = InstalledAppsCache.resolvePackages(context, setOf("com.example.installed"))
+        assertEquals("Installed", afterInvalidate["com.example.installed"]?.label)
+        verify(packageManager, times(2)).getApplicationInfo(
+            eq("com.example.installed"),
+            any(PackageManager.ApplicationInfoFlags::class.java)
+        )
+    }
+
+    @Test
+    fun resolvePackages_manyUncachedPackages_resolvesInParallelAndCachesHits() = runTest {
+        val packages = (1..16).map { "com.example.pkg$it" }.toSet()
+        val activeWorkers = AtomicInteger(0)
+        val maxConcurrency = AtomicInteger(0)
+
+        `when`(
+            packageManager.getApplicationInfo(
+                anyString(),
+                any(PackageManager.ApplicationInfoFlags::class.java)
+            )
+        ).thenAnswer { invocation ->
+            val pkg = invocation.getArgument<String>(0)
+            appInfo(pkg, system = false)
+        }
+        `when`(packageManager.getApplicationLabel(any(ApplicationInfo::class.java))).thenAnswer { invocation ->
+            val current = activeWorkers.incrementAndGet()
+            maxConcurrency.accumulateAndGet(current, ::maxOf)
+            try {
+                Thread.sleep(5)
+                "Label ${invocation.getArgument<ApplicationInfo>(0).packageName}"
+            } finally {
+                activeWorkers.decrementAndGet()
+            }
+        }
+
+        val first = InstalledAppsCache.resolvePackages(context, packages)
+        assertEquals(packages.size, first.size)
+        assertTrue(
+            "Expected parallel resolution in resolvePackages (maxConcurrency=${maxConcurrency.get()})",
+            maxConcurrency.get() >= 2
+        )
+        assertTrue(
+            "Expected bounded concurrency <= ${InstalledAppsCache.LABEL_RESOLVE_CONCURRENCY}",
+            maxConcurrency.get() <= InstalledAppsCache.LABEL_RESOLVE_CONCURRENCY
+        )
+
+        val second = InstalledAppsCache.resolvePackages(context, packages)
+        assertEquals(first, second)
+        verify(packageManager, times(packages.size)).getApplicationInfo(
+            anyString(),
+            any(PackageManager.ApplicationInfoFlags::class.java)
+        )
+    }
+
+    @Test
+    fun load_invalidationDuringInFlightQuery_preventsStaleCommit() = runTest {
+        val appA = appInfo("com.example.alpha", system = false)
+        val enteredLabel = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+
+        `when`(
+            packageManager.queryIntentActivities(
+                any(Intent::class.java),
+                any(PackageManager.ResolveInfoFlags::class.java)
+            )
+        ).thenReturn(emptyList())
+        `when`(packageManager.getInstalledApplications(any(PackageManager.ApplicationInfoFlags::class.java)))
+            .thenReturn(listOf(appA))
+        `when`(packageManager.getApplicationLabel(appA)).thenAnswer {
+            enteredLabel.countDown()
+            allowFinish.await(5, TimeUnit.SECONDS)
+            "Stale Alpha"
+        }
+
+        var staleResult: InstalledAppsCache.Snapshot? = null
+        val loadJob = launch(Dispatchers.Default) {
+            staleResult = InstalledAppsCache.load(context, includeSystemApps = true)
+        }
+        assertTrue("Query did not reach label resolution", enteredLabel.await(5, TimeUnit.SECONDS))
+
+        InstalledAppsCache.invalidate()
+        allowFinish.countDown()
+        loadJob.join()
+
+        assertNotNull(staleResult)
+        assertNull("Stale in-flight query must not commit after invalidate()", InstalledAppsCache.peek())
+
+        `when`(packageManager.getApplicationLabel(appA)).thenReturn("Fresh Alpha")
+        val fresh = InstalledAppsCache.load(context, includeSystemApps = true)
+        assertEquals(listOf("Fresh Alpha"), fresh.apps.map { it.label })
+        assertSame(fresh, InstalledAppsCache.peek())
+    }
+
+    @Test
+    fun load_invalidationDuringInFlightSystemUpgrade_preventsStaleCommit() = runTest {
+        val userApp = appInfo("com.example.user", system = false)
+        val systemApp = appInfo("com.android.system", system = true)
+
+        `when`(
+            packageManager.queryIntentActivities(
+                any(Intent::class.java),
+                any(PackageManager.ResolveInfoFlags::class.java)
+            )
+        ).thenReturn(emptyList())
+        `when`(packageManager.getInstalledApplications(any(PackageManager.ApplicationInfoFlags::class.java)))
+            .thenReturn(listOf(userApp, systemApp))
+        `when`(packageManager.getApplicationLabel(userApp)).thenReturn("User App")
+
+        InstalledAppsCache.load(context, includeSystemApps = false)
+
+        val enteredSystemLabel = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        `when`(packageManager.getApplicationLabel(systemApp)).thenAnswer {
+            enteredSystemLabel.countDown()
+            allowFinish.await(5, TimeUnit.SECONDS)
+            "Stale System"
+        }
+
+        val upgradeJob = launch(Dispatchers.Default) {
+            InstalledAppsCache.load(context, includeSystemApps = true)
+        }
+        assertTrue("Upgrade did not reach system label resolution", enteredSystemLabel.await(5, TimeUnit.SECONDS))
+
+        InstalledAppsCache.invalidate()
+        allowFinish.countDown()
+        upgradeJob.join()
+
+        assertNull("Stale system upgrade must not commit after invalidate()", InstalledAppsCache.peek())
     }
 
     private fun appInfo(pkg: String, system: Boolean): ApplicationInfo = ApplicationInfo().apply {

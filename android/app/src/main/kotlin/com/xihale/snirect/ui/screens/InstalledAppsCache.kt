@@ -11,10 +11,14 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.graphics.drawable.toBitmap
 import androidx.core.net.toUri
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -27,7 +31,10 @@ import kotlinx.coroutines.withContext
  */
 object InstalledAppsCache {
     internal const val ICON_CACHE_MAX_ENTRIES = 64
+    internal const val LABEL_RESOLVE_CONCURRENCY = 4
+    private const val PARALLEL_THRESHOLD = 8
     private const val ICON_SIZE_PX = 96
+    private val APP_LABEL_COMPARATOR: Comparator<AppItem> = compareBy(String.CASE_INSENSITIVE_ORDER) { it.label }
 
     data class Snapshot(
         val apps: List<AppItem>,
@@ -37,11 +44,20 @@ object InstalledAppsCache {
 
     private data class QueryResult(val snapshot: Snapshot, val pendingSystemApps: List<ApplicationInfo>?)
 
+    private sealed interface LoadPlan {
+        data class Hit(val snapshot: Snapshot) : LoadPlan
+        data class Upgrade(val base: Snapshot, val pending: List<ApplicationInfo>, val generation: Long) : LoadPlan
+        data class Query(val generation: Long) : LoadPlan
+    }
+
     private val mutex = Mutex()
+    private val stateLock = Any()
+    private var generation = 0L
 
     @Volatile private var snapshot: Snapshot? = null
 
     @Volatile private var pendingSystemApps: List<ApplicationInfo>? = null
+    private val resolvedPackageCache = ConcurrentHashMap<String, AppItem>()
     private val iconCache = LruCache<String, ImageBitmap>(ICON_CACHE_MAX_ENTRIES)
 
     fun peek(): Snapshot? = snapshot
@@ -49,33 +65,79 @@ object InstalledAppsCache {
     fun peekIcon(packageName: String): ImageBitmap? = iconCache.get(packageName)
 
     fun invalidate() {
-        snapshot = null
-        pendingSystemApps = null
-        iconCache.evictAll()
+        synchronized(stateLock) {
+            generation++
+            snapshot = null
+            pendingSystemApps = null
+            resolvedPackageCache.clear()
+            iconCache.evictAll()
+        }
     }
 
-    suspend fun load(context: Context, includeSystemApps: Boolean = true): Snapshot = mutex.withLock {
-        val existing = snapshot
-        if (existing != null && (!includeSystemApps || existing.includesSystemApps)) {
-            return existing
+    suspend fun load(context: Context, includeSystemApps: Boolean = true): Snapshot {
+        val fastHit = snapshot
+        if (fastHit != null && (!includeSystemApps || fastHit.includesSystemApps)) {
+            return fastHit
         }
 
-        val pending = pendingSystemApps
-        if (existing != null && !existing.includesSystemApps && includeSystemApps && pending != null) {
-            val systemApps = withContext(Dispatchers.IO) {
-                resolveAppItems(context.packageManager, pending, isSystem = true)
+        val plan = mutex.withLock {
+            synchronized(stateLock) {
+                val existing = snapshot
+                if (existing != null && (!includeSystemApps || existing.includesSystemApps)) {
+                    LoadPlan.Hit(existing)
+                } else {
+                    val pending = pendingSystemApps
+                    if (existing != null && !existing.includesSystemApps && includeSystemApps && pending != null) {
+                        LoadPlan.Upgrade(existing, pending, generation)
+                    } else {
+                        LoadPlan.Query(generation)
+                    }
+                }
             }
-            val mergedApps = (existing.apps + systemApps).sortedBy { it.label.lowercase() }
-            val upgraded = existing.copy(apps = mergedApps, includesSystemApps = true)
-            snapshot = upgraded
-            pendingSystemApps = null
-            return upgraded
         }
 
-        val result = withContext(Dispatchers.IO) { query(context, includeSystemApps) }
-        snapshot = result.snapshot
-        pendingSystemApps = result.pendingSystemApps
-        result.snapshot
+        return when (plan) {
+            is LoadPlan.Hit -> plan.snapshot
+
+            is LoadPlan.Upgrade -> {
+                val systemApps = withContext(Dispatchers.IO) {
+                    resolveAppItems(context.packageManager, plan.pending, isSystem = true)
+                }
+                val mergedApps = (plan.base.apps + systemApps).sortedWith(APP_LABEL_COMPARATOR)
+                val upgraded = plan.base.copy(apps = mergedApps, includesSystemApps = true)
+                commitLoadResult(plan.generation, upgraded, pending = null)
+            }
+
+            is LoadPlan.Query -> {
+                val result = withContext(Dispatchers.IO) { query(context, includeSystemApps) }
+                commitLoadResult(plan.generation, result.snapshot, result.pendingSystemApps)
+            }
+        }
+    }
+
+    private suspend fun commitLoadResult(
+        startGeneration: Long,
+        candidate: Snapshot,
+        pending: List<ApplicationInfo>?
+    ): Snapshot = mutex.withLock {
+        synchronized(stateLock) {
+            if (generation != startGeneration) {
+                candidate
+            } else {
+                val current = snapshot
+                when {
+                    current != null && current.includesSystemApps -> current
+
+                    current != null && !candidate.includesSystemApps -> current
+
+                    else -> {
+                        snapshot = candidate
+                        pendingSystemApps = pending
+                        candidate
+                    }
+                }
+            }
+        }
     }
 
     suspend fun loadIcon(context: Context, packageName: String): ImageBitmap? {
@@ -106,41 +168,77 @@ object InstalledAppsCache {
 
         val warm = peek()
         val cachedHits: Map<String, AppItem>
-        val remaining: Set<String>
+        val remaining: List<String>
         if (warm != null) {
             val byPackage = warm.apps.associateBy { it.packageName }
             if (warm.includesSystemApps) {
                 return packages.mapNotNull { pkg -> byPackage[pkg]?.let { pkg to it } }.toMap()
             }
-            cachedHits = packages.mapNotNull { pkg -> byPackage[pkg]?.let { pkg to it } }.toMap()
-            remaining = packages - cachedHits.keys
-            if (remaining.isEmpty()) return cachedHits
+            val hits = HashMap<String, AppItem>(packages.size)
+            val misses = ArrayList<String>()
+            for (pkg in packages) {
+                val cached = byPackage[pkg] ?: resolvedPackageCache[pkg]
+                if (cached != null) {
+                    hits[pkg] = cached
+                } else {
+                    misses.add(pkg)
+                }
+            }
+            if (misses.isEmpty()) return hits
+            cachedHits = hits
+            remaining = misses
         } else {
-            cachedHits = emptyMap()
-            remaining = packages
+            val hits = HashMap<String, AppItem>(packages.size)
+            val misses = ArrayList<String>()
+            for (pkg in packages) {
+                val cached = resolvedPackageCache[pkg]
+                if (cached != null) {
+                    hits[pkg] = cached
+                } else {
+                    misses.add(pkg)
+                }
+            }
+            if (misses.isEmpty()) return hits
+            cachedHits = hits
+            remaining = misses
         }
 
+        val startGeneration = synchronized(stateLock) { generation }
         val resolved = withContext(Dispatchers.IO) {
             val pm = context.packageManager
-            buildMap(remaining.size) {
-                for (pkg in remaining) {
-                    try {
-                        val info = getApplicationInfoNoMeta(pm, pkg)
-                        put(
-                            pkg,
-                            AppItem(
-                                packageName = info.packageName,
-                                label = pm.getApplicationLabel(info).toString(),
-                                isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                            )
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: PackageManager.NameNotFoundException) {
-                        // Package may have been uninstalled; caller falls back to packageName.
-                    } catch (_: Exception) {
-                        // Defensive fallback to packageName.
+            val entries = mapBoundedParallel(remaining) { pkg ->
+                try {
+                    currentCoroutineContext().ensureActive()
+                    val info = getApplicationInfoNoMeta(pm, pkg)
+                    currentCoroutineContext().ensureActive()
+                    pkg to AppItem(
+                        packageName = info.packageName,
+                        label = pm.getApplicationLabel(info).toString(),
+                        isSystem = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: PackageManager.NameNotFoundException) {
+                    // Package may have been uninstalled; caller falls back to packageName.
+                    null
+                } catch (_: Exception) {
+                    // Defensive fallback to packageName.
+                    null
+                }
+            }
+            buildMap(entries.size) {
+                for (entry in entries) {
+                    if (entry != null) {
+                        put(entry.first, entry.second)
                     }
+                }
+            }
+        }
+
+        if (resolved.isNotEmpty()) {
+            synchronized(stateLock) {
+                if (generation == startGeneration) {
+                    resolvedPackageCache.putAll(resolved)
                 }
             }
         }
@@ -163,7 +261,7 @@ object InstalledAppsCache {
         if (!includeSystemApps) {
             return QueryResult(
                 snapshot = Snapshot(
-                    apps = userApps.sortedBy { it.label.lowercase() },
+                    apps = userApps.sortedWith(APP_LABEL_COMPARATOR),
                     browserPackages = browsers,
                     includesSystemApps = false
                 ),
@@ -172,7 +270,7 @@ object InstalledAppsCache {
         }
 
         val systemApps = resolveAppItems(pm, systemInfos, isSystem = true)
-        val apps = (userApps + systemApps).sortedBy { it.label.lowercase() }
+        val apps = (userApps + systemApps).sortedWith(APP_LABEL_COMPARATOR)
         return QueryResult(
             snapshot = Snapshot(
                 apps = apps,
@@ -187,13 +285,43 @@ object InstalledAppsCache {
         pm: PackageManager,
         infos: List<ApplicationInfo>,
         isSystem: Boolean
-    ): List<AppItem> = infos.map { info ->
+    ): List<AppItem> = mapBoundedParallel(infos) { info ->
         currentCoroutineContext().ensureActive()
         AppItem(
             packageName = info.packageName,
             label = pm.getApplicationLabel(info).toString(),
             isSystem = isSystem
         )
+    }
+
+    private suspend fun <T, R> mapBoundedParallel(items: List<T>, transform: suspend (T) -> R): List<R> {
+        if (items.isEmpty()) return emptyList()
+        if (items.size <= PARALLEL_THRESHOLD) {
+            return items.map { item ->
+                currentCoroutineContext().ensureActive()
+                transform(item)
+            }
+        }
+
+        val results = arrayOfNulls<Any?>(items.size)
+        val nextIndex = AtomicInteger(0)
+        val workerCount = minOf(LABEL_RESOLVE_CONCURRENCY, items.size)
+
+        coroutineScope {
+            repeat(workerCount) {
+                launch(Dispatchers.IO) {
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val idx = nextIndex.getAndIncrement()
+                        if (idx >= items.size) break
+                        results[idx] = transform(items[idx])
+                    }
+                }
+            }
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        return List(items.size) { results[it] as R }
     }
 
     private fun queryIntentActivitiesMatchAll(pm: PackageManager, intent: Intent): List<ResolveInfo> =
