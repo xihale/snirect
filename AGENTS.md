@@ -6,7 +6,7 @@ For repository architecture, module index, and entry points, see `CODEMAP.md`. F
 
 ## Local CI Verification Commands
 
-Before committing or opening a pull request, run the relevant local verification checks matching `.github/workflows/ci.yml` (`lint`, `test`, `build`, `changes`, and `changes`-gated `android-unit-tests` jobs) and `.github/workflows/docs-hygiene.yml` (`merge-conflict-check`):
+Before committing or opening a pull request, run the relevant local verification checks matching `.github/workflows/ci.yml` (`lint`, `test`, `build`, `changes`, and `changes`-gated `android-unit-tests` jobs) and `.github/workflows/docs-hygiene.yml` (`merge-conflict-check` and `docs-drift-check`):
 
 ```bash
 # Check Go formatting (must produce empty output)
@@ -53,6 +53,9 @@ make lint-scripts
 
 # Scan tracked files for unresolved Git merge conflict markers
 make check-merge-conflict
+
+# Check documentation drift (CLI commands, Android backup fields, README links, site cards, privacy wording)
+make check-docs
 
 # Run release tag validator unit tests
 make test-scripts
@@ -112,7 +115,7 @@ GOTOOLCHAIN=go1.26.2 golangci-lint run --timeout=5m
 
 ## Pre-commit Hooks
 
-This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `go-vet-cross`, `golangci-lint`, `actionlint`, `shellcheck`, `test-validate-release-tag`, `android-spotless`, and `check-merge-conflict`) that run automatically on Go, GitHub Actions workflow, shell script, Android Kotlin and formatting/Gradle config (`android/**/*.kt`, `android/.editorconfig`, `android/build.gradle`, `android/app/build.gradle`), and tracked text file changes without network fetches on each commit.
+This repository provides a lightweight `.pre-commit-config.yaml` with local system hooks (`gofmt`, `go vet`, `go-vet-cross`, `golangci-lint`, `actionlint`, `shellcheck`, `test-validate-release-tag`, `android-spotless`, `check-merge-conflict`, and `check-docs`) that run automatically on Go, GitHub Actions workflow, shell script, Android Kotlin and formatting/Gradle config (`android/**/*.kt`, `android/.editorconfig`, `android/build.gradle`, `android/app/build.gradle`), documentation and site (`docs/`, `README.md`, `README.en.md`, `site/DESIGN.md`, `site/*.html`), and tracked text file changes without network fetches on each commit.
 
 ### Prerequisites
 
@@ -140,17 +143,17 @@ pre-commit run --all-files
   - `test` (`ubuntu-latest`): `make test` and `make test-scripts`.
   - `build` (`ubuntu-latest`): `make check-ios-deps`, `make crossAll`, `make check-cli-static`, and `GOOS=android GOARCH=arm64 go build ./android/bindings/...`.
   - `changes` (`ubuntu-latest`): detects changed files against the base commit and sets `outputs.android=true` when edits touch `android/`, `go.mod`, `go.sum`, `.github/workflows/ci.yml`, `.github/actions/setup-android-sdk/`, or `scripts/git_version.sh` (defaulting to `android=true` on `workflow_dispatch`, force pushes, or unavailable base commits).
-  - `android-unit-tests` (`ubuntu-latest`): runs when `needs.changes.outputs.android == 'true'`; uses `.github/actions/setup-android-sdk` (Temurin JDK 17, `gradle/actions/setup-gradle@v4` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), followed by `./gradlew spotlessCheck` and `./gradlew lintDebug` in `android/` (uploading lint reports on Android Lint failure).
-  - `ios-unit-tests` (`macos-15`): Go setup with module caching, `make test-ios-go` (Go race tests across `./ios/core` and its repository dependencies), SHA-256-verified SwiftLint (`0.65.1`) running `make lint-ios` in strict mode, and `make test-ios` (builds the `ios-arm64-simulator` slice of `SnirectCoreGo.xcframework` and runs `xcodebuild test -scheme SnirectApp-Package` for `SnirectCoreTests` and `SnirectTests`).
+  - `android-unit-tests` (`ubuntu-latest`): runs when `needs.changes.outputs.android == 'true'`; uses `.github/actions/setup-android-sdk` (Temurin JDK 17, `gradle/actions/setup-gradle@v6.5.0` caching, Android SDK license acceptance, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), followed by `./gradlew spotlessCheck` and `./gradlew lintDebug` in `android/` (uploading lint reports on Android Lint failure).
 - **`.github/workflows/docs-hygiene.yml`** runs on `ubuntu-latest` with read-only permissions (`contents: read`) and **no `paths-ignore`** on all pushes to `main`, pull requests targeting `main`, and `workflow_dispatch` (concurrency group `docs-hygiene-${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}`):
   - `merge-conflict-check` (`ubuntu-latest`): runs `make check-merge-conflict` (`./scripts/check_merge_conflicts.sh`) to fail fast if any tracked file contains unresolved Git merge conflict markers, including on documentation-only pull requests.
+  - `docs-drift-check` (`ubuntu-latest`): sets up Go (`go-version-file: 'go.mod'`) with cached `GOMODCACHE` and `GOCACHE` and runs `make check-docs` to catch documentation drift (CLI commands, Android backup fields, README internal links and link parity, site terminal cards, and rule-sync privacy wording) on all pushes and pull requests, including documentation-only PRs.
 - **`.github/workflows/release-android.yml`** runs on `android-v*` tags and `workflow_dispatch`:
   - Validates Android signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) at the start of the `build` job before SDK/NDK/Gradle setup: `android-v*` tag releases require all four secrets (with valid base64 keystore), partial secret configurations fail on all triggers, and `workflow_dispatch` runs with all four secrets omitted run as unsigned dry-runs (`-unsigned.apk` filenames, skipping `apksigner verify` and `publish`).
   - On tag runs, validates `GITHUB_REF_NAME` immediately after checkout via `scripts/validate_release_tag.sh android` (emitting `RELEASE_VERSION` and `IS_PRERELEASE`), pins `VERSION_NAME="${RELEASE_VERSION}"` into `make app` (`-PversionName`), and verifies staged APKs with `aapt2 dump badging` so `versionName` matches `RELEASE_VERSION`.
   - Runs Go unit tests (`make test`), invokes `.github/actions/setup-android-sdk` (JDK 17, Gradle caching, SDK licenses, and `./gradlew testDebugUnitTest` with Kotlin `allWarningsAsErrors = true`), and runs `./gradlew spotlessCheck` and `./gradlew lintDebug` before installing the NDK and assembling `arm64` and `x86_64` release APKs (requiring exactly one APK per ABI and rejecting `*-unsigned.apk` when signing is enabled), verifying signed APKs with `apksigner verify` and confirming both ABIs exist in `dist/` before checksums, artifact upload, and publishing via `.github/workflows/reusable-publish-release.yml`.
 - **`.github/workflows/release-cli.yml`** runs on `v*` tags and `workflow_dispatch`:
   - On tag runs, validates `GITHUB_REF_NAME` immediately after checkout via `scripts/validate_release_tag.sh cli`, pins `VERSION="${GITHUB_REF_NAME}"` into `make release-cli`, verifies Linux CLI static ELF linkage via `make check-cli-static` and `./dist/snirect-linux-amd64 version` matches `snirect ${GITHUB_REF_NAME}` before artifact upload, publishes via `.github/workflows/reusable-publish-release.yml`, and runs `aur-sync` only when `IS_PRERELEASE` is `false`.
-- **`.github/workflows/release-ios.yml`** runs on `ios-v*` tags and `workflow_dispatch`:
+- **`.github/workflows/release-ios.yml`** runs on `workflow_dispatch` (with optional `tag` input defaulting to `ios-v0.1.0-beta.1`; `publish` only runs when `github.ref` starts with `refs/tags/`):
   - Runs on `macos-15` with read-only permissions on `build` (`contents: read`): executes `make test-ios-go` (Go race tests across all repository packages linked into `./ios/core`), `make check-ios-deps`, SHA-256-verified SwiftLint (`0.65.1`) via `make lint-ios`, and `make test-ios` before installing `xtool` and packaging the unsigned `arm64` IPA via `./scripts/package_ios_ipa.sh`, then publishes via `.github/workflows/reusable-publish-release.yml`.
 - **Shared workflow building blocks**:
   - `.github/actions/setup-android-sdk/action.yml`: composite action shared by `ci.yml` and `release-android.yml` to configure Temurin JDK 17, Gradle, Android SDK licenses (via `accept_licenses.sh`, exporting `ANDROID_HOME` and `sdkmanager`), and optionally run `./gradlew testDebugUnitTest`.
@@ -159,7 +162,7 @@ pre-commit run --all-files
 ## Guardrails
 
 - Do not weaken linter rules in `.golangci.yml` or `.swiftlint.yml`, disable `warningsAsErrors = true` in `android/app/build.gradle`, drop `--strict` from `make lint-ios`, or remove `-race` from `make test` in `Makefile`.
-- Preserve `.github/workflows/ci.yml` `paths-ignore` filters (`**/*.md`, `docs/**`, `LICENSE*`, `ios/**`) so documentation-only and iOS-only changes do not trigger heavy Go or Android builds, and keep `.github/workflows/docs-hygiene.yml` free of `paths-ignore` so conflict-marker checks always run on every push to `main` and pull request targeting `main`.
+- Preserve `.github/workflows/ci.yml` `paths-ignore` filters (`**/*.md`, `docs/**`, `LICENSE*`, `ios/**`) so documentation-only and iOS-only changes do not trigger heavy Go or Android builds, and keep `.github/workflows/docs-hygiene.yml` free of `paths-ignore` so conflict-marker and doc-drift checks always run on every push to `main` and pull request targeting `main`.
 - Keep `AGENTS.md`, `docs/build.md`, `.github/workflows/ci.yml`, `.github/workflows/docs-hygiene.yml`, and `.github/workflows/release-ios.yml` aligned whenever CI triggers or checks change.
 
 ## Key Invariants

@@ -243,7 +243,7 @@ check-cli-static:
 
 check-docs:
 	@echo ">>> 检查文档漂移（CLI 命令、Android 备份字段、README 链接、站点卡片）..."
-	go test -count=1 ./internal/cli -run 'Test(CLIDocsMatchRegisteredCommands|AndroidBackupDocsMatchSettingsBackup|ReadmeInternalLinksResolve|SiteTerminalCardsMatchCLIOutput|RuleSyncPrivacyWordingConsistent)'
+	go test -count=1 ./internal/cli -run 'Test(CLIDocsMatchRegisteredCommands|AndroidBackupDocsMatchSettingsBackup|ReadmeInternalLinksResolve|ReadmeDocLinksParity|SiteTerminalCardsMatchCLIOutput|RuleSyncPrivacyWordingConsistent)'
 
 check-ios-deps:
 	@echo ">>> 检查 $(IOS_CORE_PKG) zero-gVisor 依赖约束..."

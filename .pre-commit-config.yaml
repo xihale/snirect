@@ -78,5 +78,5 @@ repos:
         description: Verify CLI commands, Android backup fields, and README internal links match docs
         entry: make check-docs
         language: system
-        files: ^(docs/|internal/cli/|android/app/src/main/kotlin/com/xihale/snirect/data/repository/SettingsBackup\.kt$|README(\.en)?\.md$|site/.*\.html$)
+        files: ^(docs/|internal/cli/|android/app/src/main/kotlin/com/xihale/snirect/data/repository/SettingsBackup\.kt$|README(\.en)?\.md$|site/(DESIGN\.md|.*\.html)$)
         pass_filenames: false
