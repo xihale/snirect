@@ -1,60 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<issues format="6" by="lint 9.0.0" type="baseline" client="gradle" dependencies="false" name="AGP (9.0.0)" variant="all" version="9.0.0">
-
-    <issue
-        id="InlinedApi"
-        message="Field requires API level 30 (current min is 26): `android.Manifest.permission#QUERY_ALL_PACKAGES`"
-        errorLine1="                context, Manifest.permission.QUERY_ALL_PACKAGES"
-        errorLine2="                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/AppWhitelistScreen.kt"
-            line="102"
-            column="26"/>
-    </issue>
-
-    <issue
-        id="InlinedApi"
-        message="Field requires API level 30 (current min is 26): `android.Manifest.permission#QUERY_ALL_PACKAGES`"
-        errorLine1="                context, Manifest.permission.QUERY_ALL_PACKAGES"
-        errorLine2="                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/AppWhitelistScreen.kt"
-            line="116"
-            column="26"/>
-    </issue>
-
-    <issue
-        id="InlinedApi"
-        message="Field requires API level 30 (current min is 26): `android.Manifest.permission#QUERY_ALL_PACKAGES`"
-        errorLine1="                context, Manifest.permission.QUERY_ALL_PACKAGES"
-        errorLine2="                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/AutoExcludeScreen.kt"
-            line="272"
-            column="26"/>
-    </issue>
-
-    <issue
-        id="InlinedApi"
-        message="Field requires API level 30 (current min is 26): `android.Manifest.permission#QUERY_ALL_PACKAGES`"
-        errorLine1="                context, Manifest.permission.QUERY_ALL_PACKAGES"
-        errorLine2="                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/AutoExcludeScreen.kt"
-            line="282"
-            column="26"/>
-    </issue>
-
-    <issue
-        id="NewApi"
-        message="Field requires API level 29 (current min is 26): `android.provider.MediaStore.Downloads#EXTERNAL_CONTENT_URI`"
-        errorLine1="            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)"
-        errorLine2="                                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/HelpScreen.kt"
-            line="698"
-            column="39"/>
-    </issue>
+<issues format="6" by="lint 9.5.3" type="baseline" client="gradle" dependencies="false" name="AGP (9.5.3)" variant="all" version="9.5.3">
 
     <issue
         id="UnusedAttribute"
@@ -63,7 +8,7 @@
         errorLine2="        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/AndroidManifest.xml"
-            line="24"
+            line="30"
             column="9"/>
     </issue>
 
@@ -74,7 +19,7 @@
         errorLine2="            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/AndroidManifest.xml"
-            line="37"
+            line="43"
             column="13"/>
     </issue>
 
@@ -85,7 +30,7 @@
         errorLine2="            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/AndroidManifest.xml"
-            line="35"
+            line="41"
             column="13"/>
     </issue>
 
@@ -96,7 +41,7 @@
         errorLine2="                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/kotlin/com/xihale/snirect/ui/screens/AutoExcludeScreen.kt"
-            line="77"
+            line="94"
             column="21"/>
     </issue>
 
@@ -107,19 +52,8 @@
         errorLine2="                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/kotlin/com/xihale/snirect/ui/screens/AutoExcludeScreen.kt"
-            line="165"
+            line="182"
             column="29"/>
-    </issue>
-
-    <issue
-        id="LocalContextGetResourceValueCall"
-        message="Querying resource values using LocalContext.current"
-        errorLine1="                                        context.startActivity(Intent.createChooser(shareIntent, context.getString(R.string.diag_export_share)))"
-        errorLine2="                                                                                                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/DiagnosticsScreen.kt"
-            line="288"
-            column="97"/>
     </issue>
 
     <issue
@@ -129,95 +63,18 @@
         errorLine2="                                                                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/kotlin/com/xihale/snirect/ui/screens/LogsScreen.kt"
-            line="159"
+            line="185"
             column="68"/>
     </issue>
 
     <issue
         id="LocalContextGetResourceValueCall"
         message="Querying resource values using LocalContext.current"
-        errorLine1="                            Toast.makeText(context, context.getString(R.string.toast_log_copied), Toast.LENGTH_SHORT).show()"
-        errorLine2="                                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
+        errorLine1="                                context.getString(R.string.toast_log_copied),"
+        errorLine2="                                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/kotlin/com/xihale/snirect/ui/screens/LogsScreen.kt"
-            line="281"
-            column="53"/>
-    </issue>
-
-    <issue
-        id="LocalContextGetResourceValueCall"
-        message="Querying resource values using LocalContext.current"
-        errorLine1="                    context.getString(R.string.backup_export_success),"
-        errorLine2="                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/SettingsScreen.kt"
-            line="133"
-            column="21"/>
-    </issue>
-
-    <issue
-        id="LocalContextGetResourceValueCall"
-        message="Querying resource values using LocalContext.current"
-        errorLine1="                    context.getString(R.string.backup_export_failed, e.message ?: e.toString()),"
-        errorLine2="                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/SettingsScreen.kt"
-            line="140"
-            column="21"/>
-    </issue>
-
-    <issue
-        id="LocalContextGetResourceValueCall"
-        message="Querying resource values using LocalContext.current"
-        errorLine1="                importErrorMessage = e.message ?: context.getString(R.string.backup_read_failed)"
-        errorLine2="                                                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/SettingsScreen.kt"
-            line="162"
-            column="51"/>
-    </issue>
-
-    <issue
-        id="LocalContextGetResourceValueCall"
-        message="Querying resource values using LocalContext.current"
-        errorLine1="                importErrorMessage = e.message ?: context.getString(R.string.backup_read_failed)"
-        errorLine2="                                                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/SettingsScreen.kt"
-            line="165"
-            column="51"/>
-    </issue>
-
-    <issue
-        id="LocalContextGetResourceValueCall"
-        message="Querying resource values using LocalContext.current"
-        errorLine1="                                    context.getString(R.string.backup_import_success),"
-        errorLine2="                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/SettingsScreen.kt"
-            line="695"
-            column="37"/>
-    </issue>
-
-    <issue
-        id="LocalContextGetResourceValueCall"
-        message="Querying resource values using LocalContext.current"
-        errorLine1="                                importErrorMessage = e.message ?: context.getString(R.string.backup_read_failed)"
-        errorLine2="                                                                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/SettingsScreen.kt"
-            line="700"
-            column="67"/>
-    </issue>
-
-    <issue
-        id="LocalContextGetResourceValueCall"
-        message="Querying resource values using LocalContext.current"
-        errorLine1="                                context.getString(R.string.reset_defaults_success),"
-        errorLine2="                                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/kotlin/com/xihale/snirect/ui/screens/SettingsScreen.kt"
-            line="763"
+            line="315"
             column="33"/>
     </issue>
 
@@ -228,7 +85,7 @@
         errorLine2="    ~~~~~~~~">
         <location
             file="src/main/kotlin/com/xihale/snirect/ui/components/SettingsComponents.kt"
-            line="99"
+            line="130"
             column="5"/>
     </issue>
 
@@ -239,7 +96,7 @@
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="72"
+            line="88"
             column="5"/>
     </issue>
 
@@ -250,7 +107,7 @@
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="116"
+            line="132"
             column="5"/>
     </issue>
 
@@ -261,7 +118,7 @@
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="226"
+            line="253"
             column="5"/>
     </issue>
 
@@ -272,7 +129,7 @@
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="265"
+            line="320"
             column="5"/>
     </issue>
 
@@ -283,7 +140,7 @@
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="266"
+            line="322"
             column="5"/>
     </issue>
 
@@ -294,41 +151,8 @@
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="267"
+            line="323"
             column="5"/>
-    </issue>
-
-    <issue
-        id="PluralsCandidate"
-        message="Formatting %d followed by words (&quot;upstreams&quot;): This should probably be a plural rather than a string"
-        errorLine1="    &lt;string name=&quot;backup_import_section_general_desc&quot;>DNS (%1$d upstreams), IPv6, MTU, log level, and app preferences&lt;/string>"
-        errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/res/values/strings.xml"
-            line="282"
-            column="5"/>
-    </issue>
-
-    <issue
-        id="PluralsCandidate"
-        message="Formatting %d followed by words (&quot;selected&quot;): This should probably be a plural rather than a string"
-        errorLine1="    &lt;string name=&quot;backup_import_section_filters_desc&quot;>Filter mode, %1$d selected apps, %2$d auto-excluded apps&lt;/string>"
-        errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/res/values/strings.xml"
-            line="284"
-            column="5"/>
-    </issue>
-
-    <issue
-        id="ChromeOsAbiSupport"
-        message="Missing x86_64 ABI support for ChromeOS"
-        errorLine1="            abiFilters appAbi"
-        errorLine2="                       ~~~~~~">
-        <location
-            file="build.gradle"
-            line="74"
-            column="24"/>
     </issue>
 
     <issue
@@ -338,7 +162,7 @@
         errorLine2="                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
             file="src/main/AndroidManifest.xml"
-            line="9"
+            line="13"
             column="22"/>
     </issue>
 
@@ -400,7 +224,7 @@
         errorLine2="                                 ~~~~~~">
         <location
             file="src/main/res/values-zh/strings.xml"
-            line="20"
+            line="29"
             column="34"/>
     </issue>
 
@@ -411,7 +235,7 @@
         errorLine2="                                 ~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="20"
+            line="29"
             column="34"/>
     </issue>
 
@@ -422,7 +246,7 @@
         errorLine2="                             ~~~~~~~">
         <location
             file="src/main/res/values-zh/strings.xml"
-            line="130"
+            line="149"
             column="30"/>
     </issue>
 
@@ -433,7 +257,7 @@
         errorLine2="                             ~~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="130"
+            line="149"
             column="30"/>
     </issue>
 
@@ -444,7 +268,7 @@
         errorLine2="                                           ~~~~~~~">
         <location
             file="src/main/res/values-zh/strings.xml"
-            line="159"
+            line="182"
             column="44"/>
     </issue>
 
@@ -455,7 +279,7 @@
         errorLine2="                                           ~~~~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="159"
+            line="182"
             column="44"/>
     </issue>
 
@@ -466,7 +290,7 @@
         errorLine2="                                           ~~~~~~~">
         <location
             file="src/main/res/values-zh/strings.xml"
-            line="160"
+            line="183"
             column="44"/>
     </issue>
 
@@ -477,7 +301,7 @@
         errorLine2="                                           ~~~~~~~~~~~~~~">
         <location
             file="src/main/res/values/strings.xml"
-            line="160"
+            line="183"
             column="44"/>
     </issue>
 
