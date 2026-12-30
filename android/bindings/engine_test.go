@@ -2,17 +2,22 @@ package core
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xihale/snirect/internal/cert"
 )
 
 type testEngineCallbacks struct {
@@ -503,5 +508,74 @@ func TestStartProxyEngine_AppliesMemoryLimitAndCapsCertCache(t *testing.T) {
 	}
 	if reloadedFirst == firstCert {
 		t.Fatalf("expected %s to be evicted after inserting %d hosts (cap=%d)", firstHost, androidCertCacheSize+1, androidCertCacheSize)
+	}
+}
+
+func TestGetCACertificate_ColdReadUsesCertOnlyPathAndFallsBackOnMissingKey(t *testing.T) {
+	dir := withTempDataDir(t)
+	caPath := filepath.Join(dir, "ca.crt")
+	keyPath := filepath.Join(dir, "ca.key")
+
+	// Pre-populate a valid CA pair.
+	cm, err := cert.NewCertificateManager(caPath, keyPath)
+	if err != nil {
+		t.Fatalf("NewCertificateManager: %v", err)
+	}
+	_ = cm.Close()
+
+	wantPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatalf("read ca.crt: %v", err)
+	}
+
+	// Cold call should return the exact on-disk PEM without needing an engine.
+	if got := GetCACertificate(); !bytes.Equal(got, wantPEM) {
+		t.Fatalf("GetCACertificate() cold read did not match on-disk ca.crt")
+	}
+
+	// Removing ca.key must trigger fallback to cert.NewCertificateManager and
+	// regenerate a fresh valid CA pair.
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatalf("remove ca.key: %v", err)
+	}
+	regenerated := GetCACertificate()
+	if len(regenerated) == 0 {
+		t.Fatalf("GetCACertificate() returned empty PEM after missing key fallback")
+	}
+	if _, err := os.Stat(keyPath); err != nil {
+		t.Fatalf("expected fallback to regenerate ca.key: %v", err)
+	}
+}
+
+func BenchmarkGetCACertificate_Cold(b *testing.B) {
+	dir := b.TempDir()
+	caPath := filepath.Join(dir, "ca.crt")
+	keyPath := filepath.Join(dir, "ca.key")
+
+	cm, err := cert.NewCertificateManager(caPath, keyPath)
+	if err != nil {
+		b.Fatalf("NewCertificateManager: %v", err)
+	}
+	_ = cm.Close()
+
+	appState.mu.Lock()
+	prevDir := appState.dataDir
+	prevCM := appState.engine.certManager
+	appState.dataDir = dir
+	appState.engine.certManager = nil
+	appState.mu.Unlock()
+	b.Cleanup(func() {
+		appState.mu.Lock()
+		appState.dataDir = prevDir
+		appState.engine.certManager = prevCM
+		appState.mu.Unlock()
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := GetCACertificate(); len(got) == 0 {
+			b.Fatal("GetCACertificate returned empty PEM")
+		}
 	}
 }

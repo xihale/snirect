@@ -42,6 +42,36 @@ type CertificateManager struct {
 	maxCacheSize int // 0 uses maxCertCacheSize
 }
 
+// LoadCACertPEM reads and validates an existing root CA certificate PEM file
+// without reading or parsing the CA private key. It verifies that caKeyPath
+// exists and is a non-empty regular file via os.Stat, reads caCertPath, checks
+// for a CERTIFICATE PEM block that parses with x509.ParseCertificate, and
+// returns the original PEM bytes without re-encoding.
+func LoadCACertPEM(caCertPath, caKeyPath string) ([]byte, error) {
+	keyInfo, err := os.Stat(caKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat CA key %s: %w", caKeyPath, err)
+	}
+	if keyInfo.IsDir() || keyInfo.Size() == 0 {
+		return nil, fmt.Errorf("invalid CA key file %s", caKeyPath)
+	}
+
+	certPEM, err := os.ReadFile(caCertPath)
+	if err != nil {
+		return nil, fmt.Errorf("read CA certificate %s: %w", caCertPath, err)
+	}
+
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("failed to parse certificate PEM")
+	}
+	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+		return nil, err
+	}
+
+	return certPEM, nil
+}
+
 // NewCertificateManager creates a new CertificateManager, loading existing CA files or generating new ones.
 func NewCertificateManager(caCertPath, caKeyPath string) (*CertificateManager, error) {
 	cm := &CertificateManager{}

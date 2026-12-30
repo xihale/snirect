@@ -392,11 +392,25 @@ internal object SnirectCoreBridge {
 
         val keyStore = KeyStore.getInstance("AndroidCAStore")
         keyStore.load(null)
-        return isCaCertificateInstalledInKeyStore(
-            caCertificate = caCertificate,
-            aliases = keyStore.aliases().toList(),
-            certificateForAlias = { alias -> keyStore.getCertificate(alias) as? X509Certificate }
-        )
+        return isCaCertificateInstalledInKeyStore(caCertificate, keyStore)
+    }
+
+    internal fun isCaCertificateInstalledInKeyStore(caCertificate: X509Certificate, keyStore: KeyStore): Boolean {
+        if (keyStore.getCertificateAlias(caCertificate) != null) {
+            return true
+        }
+        val aliases = keyStore.aliases()
+        while (aliases.hasMoreElements()) {
+            val alias = aliases.nextElement()
+            if (alias.startsWith("system:")) {
+                continue
+            }
+            val installed = keyStore.getCertificate(alias) as? X509Certificate ?: continue
+            if (matchesCaCertificate(installed, caCertificate)) {
+                return true
+            }
+        }
+        return false
     }
 
     internal fun isCaCertificateInstalledInKeyStore(

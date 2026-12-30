@@ -1,6 +1,7 @@
 package cert
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -642,4 +643,151 @@ func TestCertManager_ClockConcurrentAccessAndEviction(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+}
+
+func TestLoadCACertPEM(t *testing.T) {
+	t.Run("reads valid cert without opening or parsing key", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		caCertPath := tmpDir + "/root.crt"
+		caKeyPath := tmpDir + "/root.key"
+
+		cm, err := NewCertificateManager(caCertPath, caKeyPath)
+		if err != nil {
+			t.Fatalf("NewCertificateManager failed: %v", err)
+		}
+		defer cm.Close()
+
+		wantPEM, err := os.ReadFile(caCertPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", caCertPath, err)
+		}
+
+		// Replace key contents with non-PEM sentinel bytes to prove LoadCACertPEM
+		// never reads or parses the private key.
+		sentinelKey := []byte("unparseable-key-sentinel")
+		if err := os.WriteFile(caKeyPath, sentinelKey, 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", caKeyPath, err)
+		}
+
+		gotPEM, err := LoadCACertPEM(caCertPath, caKeyPath)
+		if err != nil {
+			t.Fatalf("LoadCACertPEM failed: %v", err)
+		}
+		if !bytes.Equal(gotPEM, wantPEM) {
+			t.Fatalf("LoadCACertPEM returned different bytes than on-disk PEM")
+		}
+	})
+
+	t.Run("missing key returns error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		caCertPath := tmpDir + "/root.crt"
+		caKeyPath := tmpDir + "/root.key"
+
+		cm, err := NewCertificateManager(caCertPath, caKeyPath)
+		if err != nil {
+			t.Fatalf("NewCertificateManager failed: %v", err)
+		}
+		defer cm.Close()
+
+		if err := os.Remove(caKeyPath); err != nil {
+			t.Fatalf("Remove(%s): %v", caKeyPath, err)
+		}
+		if _, err := LoadCACertPEM(caCertPath, caKeyPath); err == nil {
+			t.Fatal("expected error when caKeyPath is missing")
+		}
+	})
+
+	t.Run("empty key returns error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		caCertPath := tmpDir + "/root.crt"
+		caKeyPath := tmpDir + "/root.key"
+
+		cm, err := NewCertificateManager(caCertPath, caKeyPath)
+		if err != nil {
+			t.Fatalf("NewCertificateManager failed: %v", err)
+		}
+		defer cm.Close()
+
+		if err := os.WriteFile(caKeyPath, nil, 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", caKeyPath, err)
+		}
+		if _, err := LoadCACertPEM(caCertPath, caKeyPath); err == nil {
+			t.Fatal("expected error when caKeyPath is empty")
+		}
+	})
+
+	t.Run("corrupt cert PEM returns error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		caCertPath := tmpDir + "/root.crt"
+		caKeyPath := tmpDir + "/root.key"
+
+		if err := os.WriteFile(caCertPath, []byte("not-a-pem"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", caCertPath, err)
+		}
+		if err := os.WriteFile(caKeyPath, []byte("non-empty"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", caKeyPath, err)
+		}
+		if _, err := LoadCACertPEM(caCertPath, caKeyPath); err == nil {
+			t.Fatal("expected error for corrupt certificate PEM")
+		}
+	})
+
+	t.Run("non-certificate PEM block returns error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		caCertPath := tmpDir + "/root.crt"
+		caKeyPath := tmpDir + "/root.key"
+
+		badBlock := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("dummy")})
+		if err := os.WriteFile(caCertPath, badBlock, 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", caCertPath, err)
+		}
+		if err := os.WriteFile(caKeyPath, []byte("non-empty"), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", caKeyPath, err)
+		}
+		if _, err := LoadCACertPEM(caCertPath, caKeyPath); err == nil {
+			t.Fatal("expected error for non-CERTIFICATE PEM block")
+		}
+	})
+}
+
+func BenchmarkLoadCACertPEM(b *testing.B) {
+	tmpDir := b.TempDir()
+	caCertPath := tmpDir + "/root.crt"
+	caKeyPath := tmpDir + "/root.key"
+
+	cm, err := NewCertificateManager(caCertPath, caKeyPath)
+	if err != nil {
+		b.Fatalf("NewCertificateManager: %v", err)
+	}
+	defer cm.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := LoadCACertPEM(caCertPath, caKeyPath); err != nil {
+			b.Fatalf("LoadCACertPEM: %v", err)
+		}
+	}
+}
+
+func BenchmarkNewCertificateManager_LoadExisting(b *testing.B) {
+	tmpDir := b.TempDir()
+	caCertPath := tmpDir + "/root.crt"
+	caKeyPath := tmpDir + "/root.key"
+
+	cm, err := NewCertificateManager(caCertPath, caKeyPath)
+	if err != nil {
+		b.Fatalf("NewCertificateManager: %v", err)
+	}
+	defer cm.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		loaded, err := NewCertificateManager(caCertPath, caKeyPath)
+		if err != nil {
+			b.Fatalf("NewCertificateManager: %v", err)
+		}
+		_ = loaded.Close()
+	}
 }
