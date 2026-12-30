@@ -908,10 +908,11 @@ func TestResolver_Standard_DualStack_AAAASlightlySlower(t *testing.T) {
 	}
 }
 
-// TestResolver_Standard_StalledAAAA_FallbackAndCachePopulation verifies that a
-// stalled AAAA (500ms) with a fast A (10ms) returns IPv4 in under 100ms, and
-// populates the AAAA cache once the background lookup completes.
-func TestResolver_Standard_StalledAAAA_FallbackAndCachePopulation(t *testing.T) {
+// TestResolver_Standard_StalledAAAA_FallbackAndCancelsLoser verifies that a
+// stalled AAAA (500ms) with a fast A (10ms) returns IPv4 in under 100ms,
+// cancels the abandoned AAAA flight promptly instead of letting it run to
+// completion, and does not write cancelled errors into the AAAA cache.
+func TestResolver_Standard_StalledAAAA_FallbackAndCancelsLoser(t *testing.T) {
 	backend := &parallelTestBackend{
 		aaaaDelay: 500 * time.Millisecond,
 		aDelay:    10 * time.Millisecond,
@@ -941,36 +942,21 @@ func TestResolver_Standard_StalledAAAA_FallbackAndCachePopulation(t *testing.T) 
 		t.Fatalf("expected stalled-AAAA fallback < 100ms, took %v", elapsed)
 	}
 
-	// Wait for the background AAAA lookup to finish and populate the cache.
+	// The abandoned AAAA lookup must cancel promptly rather than running the full 500ms delay.
 	backend.waitCompleted(2)
-	deadline := time.Now().Add(200 * time.Millisecond)
-	for {
-		if cachedIP, ok := r.getCache("stalled.example.com", miekgdns.TypeAAAA); ok {
-			if cachedIP != "2001:db8::99" {
-				t.Fatalf("expected cached AAAA 2001:db8::99, got %s", cachedIP)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("expected background AAAA lookup to populate cache")
-		}
-		time.Sleep(5 * time.Millisecond)
+	totalElapsed := time.Since(start)
+	if totalElapsed >= 300*time.Millisecond {
+		t.Fatalf("expected abandoned AAAA flight to cancel promptly (< 300ms), took %v", totalElapsed)
 	}
 
-	// Subsequent resolveStandard should hit the AAAA cache directly without new queries.
-	ip2, _, err := r.resolveStandard(context.Background(), "stalled.example.com", nil)
-	if err != nil {
-		t.Fatalf("second resolveStandard error: %v", err)
-	}
-	if ip2 != "2001:db8::99" {
-		t.Fatalf("expected cached IPv6 2001:db8::99, got %s", ip2)
+	// Cancelled AAAA flight must not populate positive or negative cache.
+	if cachedIP, neg, ok := r.getCacheEntry("stalled.example.com", miekgdns.TypeAAAA); ok {
+		t.Fatalf("expected cancelled AAAA flight not to be cached, got ip=%q neg=%v", cachedIP, neg)
 	}
 
-	backend.mu.Lock()
-	aaaaCalls, aCalls := backend.aaaaCalls, backend.aCalls
-	backend.mu.Unlock()
-	if aaaaCalls != 1 || aCalls != 1 {
-		t.Fatalf("expected 1 AAAA and 1 A call total, got AAAA=%d A=%d", aaaaCalls, aCalls)
+	// Winning A record must still be cached.
+	if cachedIP, ok := r.getCache("stalled.example.com", miekgdns.TypeA); !ok || cachedIP != "192.0.2.99" {
+		t.Fatalf("expected winning A record 192.0.2.99 in cache, got ip=%q ok=%v", cachedIP, ok)
 	}
 }
 
