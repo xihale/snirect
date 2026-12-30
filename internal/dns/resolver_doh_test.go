@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,7 +47,12 @@ func assertDoHTransportConfig(t *testing.T, tr *http.Transport, wantTLSTimeout t
 		t.Errorf("TLSClientConfig.ClientSessionCache = nil, want non-nil")
 	}
 	if tr.DialContext == nil {
-		t.Errorf("DialContext = nil, want non-nil")
+		t.Errorf("DialContext = nil, want non-nil fail-closed rejector")
+	} else if _, err := tr.DialContext(context.Background(), "tcp", "127.0.0.1:80"); err == nil {
+		t.Errorf("DialContext(tcp, 127.0.0.1:80) = nil error, want plaintext dial rejection")
+	}
+	if tr.DialTLSContext == nil {
+		t.Errorf("DialTLSContext = nil, want non-nil")
 	}
 }
 
@@ -101,6 +108,9 @@ func TestNewDoHTransport_SharedConfig(t *testing.T) {
 			t.Fatalf("expected *dohUpstream, got %T", up)
 		}
 		defer doh.Close()
+		if doh.client.CheckRedirect == nil {
+			t.Errorf("CheckRedirect = nil, want non-nil")
+		}
 		tr, ok := doh.client.Transport.(*http.Transport)
 		if !ok {
 			t.Fatalf("expected *http.Transport, got %T", doh.client.Transport)
@@ -115,13 +125,16 @@ func TestNewDoHTransport_SharedConfig(t *testing.T) {
 		}
 		doh := up.(*dohUpstream)
 		defer doh.Close()
+		if doh.client.CheckRedirect == nil {
+			t.Errorf("CheckRedirect = nil, want non-nil")
+		}
 		tr := doh.client.Transport.(*http.Transport)
 		assertDoHTransportConfig(t, tr, 5*time.Second)
 	})
 
 	t.Run("lazy ExchangeContext fallback uses shared helper", func(t *testing.T) {
 		respIP := net.ParseIP("192.0.2.11").To4()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			writeDoHOKResponse(w, r, respIP)
 		}))
 		defer srv.Close()
@@ -133,6 +146,24 @@ func TestNewDoHTransport_SharedConfig(t *testing.T) {
 		}
 		defer u.Close()
 
+		// First call triggers lazy initialization of CheckRedirect and Transport
+		// (fails certificate verification against self-signed test server).
+		if _, err := u.ExchangeContext(context.Background(), makeDoHQuery("lazy-init.example.com")); err == nil {
+			t.Fatalf("expected TLS verification error before trusting test cert")
+		}
+		if u.client.CheckRedirect == nil {
+			t.Errorf("CheckRedirect = nil after lazy init, want non-nil")
+		}
+		tr, ok := u.client.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("expected *http.Transport after lazy init, got %T", u.client.Transport)
+		}
+		assertDoHTransportConfig(t, tr, 4*time.Second)
+
+		pool := x509.NewCertPool()
+		pool.AddCert(srv.Certificate())
+		tr.TLSClientConfig.RootCAs = pool
+
 		reply, err := u.ExchangeContext(context.Background(), makeDoHQuery("lazy.example.com"))
 		if err != nil {
 			t.Fatalf("ExchangeContext: %v", err)
@@ -140,11 +171,6 @@ func TestNewDoHTransport_SharedConfig(t *testing.T) {
 		if reply == nil || len(reply.Answer) == 0 {
 			t.Fatalf("expected non-empty reply, got %v", reply)
 		}
-		tr, ok := u.client.Transport.(*http.Transport)
-		if !ok {
-			t.Fatalf("expected *http.Transport after lazy init, got %T", u.client.Transport)
-		}
-		assertDoHTransportConfig(t, tr, 4*time.Second)
 	})
 }
 
@@ -546,6 +572,209 @@ func TestDoHUpstream_TLSSessionResumption(t *testing.T) {
 	}
 }
 
+func TestDoHUpstream_BlocksRedirects(t *testing.T) {
+	canaryIP := net.ParseIP("127.0.0.2").To4()
+
+	var httpHits atomic.Int64
+	httpCanary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		writeDoHOKResponse(w, r, canaryIP)
+	}))
+	defer httpCanary.Close()
+
+	var httpsTargetHits atomic.Int64
+	httpsCanary := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpsTargetHits.Add(1)
+		writeDoHOKResponse(w, r, canaryIP)
+	}))
+	defer httpsCanary.Close()
+
+	statuses := []int{
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	}
+
+	targets := []struct {
+		name string
+		url  string
+		hits *atomic.Int64
+	}{
+		{name: "plaintext_http", url: httpCanary.URL + "/canary", hits: &httpHits},
+		{name: "second_https", url: httpsCanary.URL + "/dns-query", hits: &httpsTargetHits},
+	}
+
+	for _, target := range targets {
+		for _, status := range statuses {
+			name := fmt.Sprintf("%s_%d", target.name, status)
+			t.Run(name, func(t *testing.T) {
+				target.hits.Store(0)
+				var primaryHits atomic.Int64
+				primary := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					primaryHits.Add(1)
+					w.Header().Set("Location", target.url)
+					w.WriteHeader(status)
+				}))
+				defer primary.Close()
+
+				up, err := parseUpstream(primary.URL+"/dns-query", 3*time.Second, nil, nil)
+				if err != nil {
+					t.Fatalf("parseUpstream: %v", err)
+				}
+				doh := up.(*dohUpstream)
+				defer doh.Close()
+
+				tr := doh.client.Transport.(*http.Transport)
+				pool := x509.NewCertPool()
+				pool.AddCert(primary.Certificate())
+				pool.AddCert(httpsCanary.Certificate())
+				tr.TLSClientConfig.RootCAs = pool
+
+				reply, err := doh.ExchangeContext(context.Background(), makeDoHQuery("redirect.example.com"))
+				if err == nil {
+					t.Fatalf("expected error on HTTP %d redirect to %s, got reply %v", status, target.url, reply)
+				}
+				if got := primaryHits.Load(); got != 1 {
+					t.Errorf("primary HTTPS hits = %d, want 1", got)
+				}
+				if got := target.hits.Load(); got != 0 {
+					t.Errorf("redirect target %s hits = %d, want 0", target.name, got)
+				}
+			})
+		}
+	}
+
+	t.Run("lazy_init_blocks_redirect", func(t *testing.T) {
+		httpHits.Store(0)
+		var primaryHits atomic.Int64
+		primary := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			primaryHits.Add(1)
+			w.Header().Set("Location", httpCanary.URL+"/canary")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}))
+		defer primary.Close()
+
+		// Construct dohUpstream directly without parseUpstream and with CheckRedirect unset.
+		client := primary.Client()
+		client.Timeout = 3 * time.Second
+		client.CheckRedirect = nil
+		doh := &dohUpstream{
+			addr:   primary.URL + "/dns-query",
+			client: client,
+		}
+		defer doh.Close()
+
+		reply, err := doh.ExchangeContext(context.Background(), makeDoHQuery("lazy-redirect.example.com"))
+		if err == nil {
+			t.Fatalf("expected error on lazy-init HTTP 307 redirect, got reply %v", reply)
+		}
+		if got := primaryHits.Load(); got != 1 {
+			t.Errorf("primary HTTPS hits = %d, want 1", got)
+		}
+		if got := httpHits.Load(); got != 0 {
+			t.Errorf("plaintext redirect target hits = %d, want 0", got)
+		}
+	})
+}
+
+func TestDoHTransport_RejectsPlaintextDial(t *testing.T) {
+	var httpHits atomic.Int64
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		writeDoHOKResponse(w, r, net.ParseIP("127.0.0.2").To4())
+	}))
+	defer plainSrv.Close()
+
+	tr := newDoHTransport(nil, 2*time.Second)
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+	resp, err := client.Get(plainSrv.URL + "/canary")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("expected cleartext HTTP request via DoH transport to fail")
+	}
+	if !strings.Contains(err.Error(), "cleartext HTTP connections are disabled") {
+		t.Errorf("unexpected error = %v, want cleartext disabled message", err)
+	}
+	if got := httpHits.Load(); got != 0 {
+		t.Errorf("plaintext server hits = %d, want 0", got)
+	}
+}
+
+func TestDoHUpstream_ExchangeContext_RejectsNonTLSResponse(t *testing.T) {
+	respMsg := makeDNSResponse(miekgdns.TypeA, []string{"127.0.0.2"}, 300)
+	packed, err := respMsg.Pack()
+	if err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+
+	t.Run("rejects http upstream URL before dialing", func(t *testing.T) {
+		called := false
+		doh := &dohUpstream{
+			addr: "http://127.0.0.1/dns-query",
+			client: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					called = true
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(bytes.NewReader(packed)),
+						Request:    req,
+					}, nil
+				}),
+			},
+		}
+		if _, err := doh.ExchangeContext(context.Background(), makeDoHQuery("plain.example.com")); err == nil {
+			t.Fatal("expected error for http:// DoH upstream")
+		}
+		if called {
+			t.Error("expected transport not to be called for http:// DoH upstream")
+		}
+	})
+
+	t.Run("rejects response with nil TLS state", func(t *testing.T) {
+		doh := &dohUpstream{
+			addr: "https://127.0.0.1/dns-query",
+			client: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(bytes.NewReader(packed)),
+						Request:    req,
+						TLS:        nil,
+					}, nil
+				}),
+			},
+		}
+		if _, err := doh.ExchangeContext(context.Background(), makeDoHQuery("notls.example.com")); err == nil {
+			t.Fatal("expected error when resp.TLS == nil")
+		}
+	})
+
+	t.Run("rejects response whose request URL scheme is not https", func(t *testing.T) {
+		httpURL, _ := url.Parse("http://127.0.0.1/canary")
+		doh := &dohUpstream{
+			addr: "https://127.0.0.1/dns-query",
+			client: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					cloned := req.Clone(req.Context())
+					cloned.URL = httpURL
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(bytes.NewReader(packed)),
+						Request:    cloned,
+						TLS:        &tls.ConnectionState{Version: tls.VersionTLS13},
+					}, nil
+				}),
+			},
+		}
+		if _, err := doh.ExchangeContext(context.Background(), makeDoHQuery("wrongscheme.example.com")); err == nil {
+			t.Fatal("expected error when resp.Request.URL.Scheme is not https")
+		}
+	})
+}
+
 type countingReadCloser struct {
 	r      io.Reader
 	readN  atomic.Int64
@@ -651,12 +880,14 @@ func TestDoHUpstream_ResponseSizeLimit(t *testing.T) {
 		u := &dohUpstream{
 			addr: "https://doh.example.test/dns-query",
 			client: &http.Client{
-				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					return &http.Response{
 						StatusCode:    http.StatusOK,
 						Header:        http.Header{"Content-Type": []string{"application/dns-message"}},
 						ContentLength: dohMaxResponseBytes + 1,
 						Body:          body,
+						Request:       req,
+						TLS:           &tls.ConnectionState{Version: tls.VersionTLS13},
 					}, nil
 				}),
 			},
@@ -682,12 +913,14 @@ func TestDoHUpstream_ResponseSizeLimit(t *testing.T) {
 		u := &dohUpstream{
 			addr: "https://doh.example.test/dns-query",
 			client: &http.Client{
-				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					return &http.Response{
 						StatusCode:    http.StatusOK,
 						Header:        http.Header{"Content-Type": []string{"application/dns-message"}},
 						ContentLength: -1,
 						Body:          body,
+						Request:       req,
+						TLS:           &tls.ConnectionState{Version: tls.VersionTLS13},
 					}, nil
 				}),
 			},

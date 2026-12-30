@@ -440,7 +440,7 @@ func TestResolver_CloseIdleConnections_DrainsTCPPoolAndDoHClient(t *testing.T) {
 	}()
 
 	// 2. Local DoH server.
-	dohSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	dohSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req miekgdns.Msg
 		body := make([]byte, r.ContentLength)
 		_, _ = r.Body.Read(body)
