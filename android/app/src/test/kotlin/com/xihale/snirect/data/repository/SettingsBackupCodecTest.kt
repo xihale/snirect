@@ -1,5 +1,7 @@
 package com.xihale.snirect.data.repository
 
+import com.xihale.snirect.util.CustomRulesOverlayCodec
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -298,6 +300,60 @@ class SettingsBackupCodecTest {
         } catch (e: BackupValidationException) {
             assertEquals(BackupValidationError.FileTooLarge, e.error)
             assertTrue(e.message!!.contains("1 MiB"))
+        }
+    }
+
+    @Test
+    fun utf8ByteLengthBounded_matchesToByteArrayForAsciiMultiByteAndSurrogatePairs() {
+        val samples = listOf(
+            "",
+            "ascii-only-1234567890",
+            "café naïve résumé Ω λ",
+            "中文测试 日本語 한국어 €",
+            "🚀🎉🔒🌍",
+            "mixed ASCII + café + 中文 + 🚀🎉",
+            "\uD83D",
+            "\uDE80",
+            "\uD83Da",
+            "a\uD83D\uDE80b\uD83Dc"
+        )
+
+        for (sample in samples) {
+            val expected = sample.toByteArray(Charsets.UTF_8).size
+            val actual = SettingsBackupCodec.utf8ByteLengthBounded(sample, Int.MAX_VALUE)
+            assertEquals("UTF-8 byte length mismatch for '$sample'", expected, actual)
+        }
+
+        // Stops counting as soon as maxBytes is exceeded (at most one 4-byte code point past maxBytes).
+        val repeatedEmoji = "🚀".repeat(100)
+        val bounded = SettingsBackupCodec.utf8ByteLengthBounded(repeatedEmoji, 10)
+        assertTrue("Expected > 10 bytes, got $bounded", bounded > 10)
+        assertTrue("Expected early stop <= 14 bytes, got $bounded", bounded <= 14)
+
+        // Multi-byte UTF-8 payload whose char count is below MAX_BACKUP_BYTES but UTF-8 byte count exceeds it.
+        val cjkPadding = "中".repeat((SettingsBackupCodec.MAX_BACKUP_BYTES / 3) + 10)
+        val oversizedMultiByte = """{"schema_version":1,"shared":{"ipv6":true},"pad":"$cjkPadding"}"""
+        assertTrue(oversizedMultiByte.length < SettingsBackupCodec.MAX_BACKUP_BYTES)
+        try {
+            SettingsBackupCodec.parseAndValidate(oversizedMultiByte)
+            fail("Expected BackupValidationException for multi-byte oversized payload")
+        } catch (e: BackupValidationException) {
+            assertEquals(BackupValidationError.FileTooLarge, e.error)
+        }
+    }
+
+    @Test
+    fun parseAndValidateAndToPreview_parsesCustomRulesJsonOnce() {
+        val encoded = SettingsBackupCodec.encode(sampleSnapshot(), exportedAt = "2026-12-22T00:00:00Z")
+        val customRulesParseCount = AtomicInteger(0)
+        CustomRulesOverlayCodec.onParseForTest = { customRulesParseCount.incrementAndGet() }
+        try {
+            val validated = SettingsBackupCodec.parseAndValidate(encoded)
+            val preview = validated.toPreview()
+            assertEquals(1, preview.customRuleCount)
+            assertEquals(1, customRulesParseCount.get())
+        } finally {
+            CustomRulesOverlayCodec.onParseForTest = null
         }
     }
 }

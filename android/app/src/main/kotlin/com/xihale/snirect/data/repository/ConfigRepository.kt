@@ -11,10 +11,13 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.xihale.snirect.service.VpnStatusManager
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
@@ -56,9 +59,14 @@ data class ConfigSnapshot(
 
 class ConfigRepository internal constructor(
     private val dataStore: DataStore<Preferences>,
-    private val onCollectionParse: ((Preferences.Key<String>) -> Unit)? = null
+    private val onCollectionParse: ((Preferences.Key<String>) -> Unit)? = null,
+    private val cpuDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) {
-    constructor(context: Context) : this(context.dataStore)
+    constructor(
+        context: Context,
+        cpuDispatcher: CoroutineDispatcher = Dispatchers.Default
+    ) : this(context.dataStore, cpuDispatcher = cpuDispatcher)
+
     constructor(
         context: Context,
         onCollectionParse: ((Preferences.Key<String>) -> Unit)?
@@ -345,14 +353,39 @@ class ConfigRepository internal constructor(
     suspend fun exportBackupJson(): String {
         val prefs = dataStore.data.first()
         val snapshot = decodeConfigSnapshot(prefs)
-        return SettingsBackupCodec.encode(snapshot)
+        return withContext(cpuDispatcher) {
+            SettingsBackupCodec.encode(snapshot)
+        }
+    }
+
+    /**
+     * Parses and validates a backup JSON string on [cpuDispatcher] and returns a [PreparedBackupImport]
+     * whose preview can be shown to the user and whose validated payload can be passed to
+     * [importPreparedBackup] without re-parsing.
+     * Throws [BackupValidationException] if the file is malformed, oversized, unsupported, or invalid.
+     */
+    suspend fun prepareBackupImport(jsonText: String): PreparedBackupImport = withContext(cpuDispatcher) {
+        val validated = SettingsBackupCodec.parseAndValidate(jsonText)
+        PreparedBackupImport(
+            preview = validated.toPreview(),
+            validated = validated
+        )
     }
 
     /**
      * Parses and validates a backup JSON string without modifying any stored preferences.
      * Throws [BackupValidationException] if the file is malformed, oversized, unsupported, or invalid.
      */
-    fun previewBackupJson(jsonText: String): BackupPreview = SettingsBackupCodec.parseAndValidate(jsonText).toPreview()
+    suspend fun previewBackupJson(jsonText: String): BackupPreview = prepareBackupImport(jsonText).preview
+
+    /**
+     * Atomically imports selected sections from a previously validated [PreparedBackupImport]
+     * without re-parsing the backup payload.
+     */
+    suspend fun importPreparedBackup(
+        prepared: PreparedBackupImport,
+        options: BackupImportOptions = BackupImportOptions()
+    ): BackupImportResult = applyValidatedBackup(prepared.validated, options)
 
     /**
      * Validates and atomically imports selected sections from a JSON backup string.
@@ -362,7 +395,16 @@ class ConfigRepository internal constructor(
         jsonText: String,
         options: BackupImportOptions = BackupImportOptions()
     ): BackupImportResult {
-        val validated = SettingsBackupCodec.parseAndValidate(jsonText)
+        val validated = withContext(cpuDispatcher) {
+            SettingsBackupCodec.parseAndValidate(jsonText)
+        }
+        return applyValidatedBackup(validated, options)
+    }
+
+    private suspend fun applyValidatedBackup(
+        validated: ValidatedAndroidBackup,
+        options: BackupImportOptions
+    ): BackupImportResult {
         if (!options.importGeneralSettings && !options.importAppFilterLists) {
             throw BackupValidationException(
                 error = BackupValidationError.NoSectionsSelected,

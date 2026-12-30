@@ -84,6 +84,7 @@ import com.xihale.snirect.data.repository.BackupPreview
 import com.xihale.snirect.data.repository.BackupValidationError
 import com.xihale.snirect.data.repository.BackupValidationException
 import com.xihale.snirect.data.repository.ConfigRepository
+import com.xihale.snirect.data.repository.PreparedBackupImport
 import com.xihale.snirect.data.repository.SettingsBackupCodec
 import com.xihale.snirect.ktlib.AppUpdate
 import com.xihale.snirect.ktlib.SnirectClient
@@ -167,8 +168,7 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     var showProxyHostDialog by remember { mutableStateOf(false) }
     var showProxyPortDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
-    var pendingImportJson by remember { mutableStateOf<String?>(null) }
-    var pendingImportPreview by remember { mutableStateOf<BackupPreview?>(null) }
+    var pendingImport by remember { mutableStateOf<PreparedBackupImport?>(null) }
     var importGeneralChecked by remember { mutableStateOf(true) }
     var importFiltersChecked by remember { mutableStateOf(true) }
     var importErrorMessage by remember { mutableStateOf<String?>(null) }
@@ -219,11 +219,10 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                 val jsonText = withContext(Dispatchers.IO) {
                     readBoundedUtf8Text(context, uri, SettingsBackupCodec.MAX_BACKUP_BYTES)
                 }
-                val preview = repository.previewBackupJson(jsonText)
-                pendingImportJson = jsonText
-                pendingImportPreview = preview
-                importGeneralChecked = preview.hasGeneralSettings
-                importFiltersChecked = preview.hasAppFilterLists
+                val prepared = repository.prepareBackupImport(jsonText)
+                pendingImport = prepared
+                importGeneralChecked = prepared.preview.hasGeneralSettings
+                importFiltersChecked = prepared.preview.hasAppFilterLists
             } catch (e: CancellationException) {
                 throw e
             } catch (e: BackupValidationException) {
@@ -938,9 +937,9 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     }
 
     // Selective Import Preview Dialog
-    val preview = pendingImportPreview
-    val importPayload = pendingImportJson
-    if (preview != null && importPayload != null) {
+    val preparedImport = pendingImport
+    if (preparedImport != null) {
+        val preview = preparedImport.preview
         val isRestoring = backupOpState == BackupOperationState.Restoring
         val canConfirmImport = !isRestoring && (
             (importGeneralChecked && preview.hasGeneralSettings) ||
@@ -952,8 +951,7 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
         AlertDialog(
             onDismissRequest = {
                 if (!isRestoring) {
-                    pendingImportPreview = null
-                    pendingImportJson = null
+                    pendingImport = null
                 }
             },
             properties = DialogProperties(
@@ -1084,7 +1082,6 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                     enabled = canConfirmImport,
                     onClick = {
                         if (backupOpState != BackupOperationState.Idle) return@Button
-                        val payload = importPayload
                         val options = BackupImportOptions(
                             importGeneralSettings = importGeneralChecked && preview.hasGeneralSettings,
                             importAppFilterLists = importFiltersChecked && preview.hasAppFilterLists
@@ -1092,7 +1089,7 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                         backupOpState = BackupOperationState.Restoring
                         scope.launch {
                             try {
-                                val result = repository.importBackupJson(payload, options)
+                                val result = repository.importPreparedBackup(preparedImport, options)
                                 if (result.restoredGeneralSettings) {
                                     val snapshot = repository.readConfigSnapshot()
                                     runCatching {
@@ -1104,8 +1101,7 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                                         AppLogger.w("hot-reload after backup import skipped: ${e.message}")
                                     }
                                 }
-                                pendingImportPreview = null
-                                pendingImportJson = null
+                                pendingImport = null
                                 Toast.makeText(
                                     context,
                                     resources.getString(R.string.backup_import_success),
@@ -1115,13 +1111,11 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                                 throw e
                             } catch (e: BackupValidationException) {
                                 AppLogger.w("settings import apply validation failed: ${e.message}")
-                                pendingImportPreview = null
-                                pendingImportJson = null
+                                pendingImport = null
                                 importErrorMessage = e.error.toLocalizedMessage(resources)
                             } catch (e: Exception) {
                                 AppLogger.e("settings import failed", e)
-                                pendingImportPreview = null
-                                pendingImportJson = null
+                                pendingImport = null
                                 importErrorMessage = resources.getString(R.string.backup_import_failed_generic)
                             } finally {
                                 backupOpState = BackupOperationState.Idle
@@ -1146,8 +1140,7 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
                 TextButton(
                     enabled = !isRestoring,
                     onClick = {
-                        pendingImportPreview = null
-                        pendingImportJson = null
+                        pendingImport = null
                     }
                 ) {
                     Text(stringResource(R.string.action_cancel))
