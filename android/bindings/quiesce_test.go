@@ -118,3 +118,68 @@ func TestOnSleep_ReleasesOSMemoryAfterProxyQuiesceAndNoOpsWhenStopped(t *testing
 		t.Fatalf("expected freeOSMemory calls to remain 1 after wake/network change, got %d", got)
 	}
 }
+
+func TestOnLightSleep_ReleasesOSMemoryAfterProxyQuiesceAndPreservesDNSFlights(t *testing.T) {
+	appState.mu.Lock()
+	prevEngine := appState.engine
+	prevFree := appState.freeOSMemory
+	appState.engine = engineParts{}
+	appState.mu.Unlock()
+	t.Cleanup(func() {
+		appState.mu.Lock()
+		appState.engine = prevEngine
+		appState.freeOSMemory = prevFree
+		appState.mu.Unlock()
+	})
+
+	var freeCalls atomic.Int32
+	var idleAtFree atomic.Int32
+	res := &quiesceMockResolver{}
+
+	appState.mu.Lock()
+	appState.freeOSMemory = func() {
+		idleAtFree.Store(res.idleCalls.Load())
+		freeCalls.Add(1)
+	}
+	appState.mu.Unlock()
+
+	// Stopped engine: OnLightSleep must be a no-op and must not call freeOSMemory.
+	OnLightSleep()
+	if got := freeCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 freeOSMemory calls when stopped, got %d", got)
+	}
+
+	ps := proxy.NewProxyServer(&config.Config{}, rules.NewRules(), nil, res)
+	bridge := &netstackBridge{}
+	dnsCtx := bridge.dnsFlightContext()
+
+	appState.mu.Lock()
+	appState.engine.proxyServer = ps
+	appState.engine.bridge = bridge
+	appState.mu.Unlock()
+
+	// Running engine: OnLightSleep calls ps.OnLightSleep() first, then freeOSMemory(),
+	// without flushing DNS cache or resetting in-flight TUN DNS queries.
+	OnLightSleep()
+	if got := res.idleCalls.Load(); got != 1 {
+		t.Fatalf("after OnLightSleep: idle=%d, want 1", got)
+	}
+	if got := res.flushCalls.Load(); got != 0 {
+		t.Fatalf("after OnLightSleep: flush=%d, want 0", got)
+	}
+	if got := freeCalls.Load(); got != 1 {
+		t.Fatalf("after OnLightSleep: freeOSMemory calls=%d, want 1", got)
+	}
+	if got := idleAtFree.Load(); got != 1 {
+		t.Fatalf("expected ps.OnLightSleep() to complete before freeOSMemory(): idle seen in hook=%d, want 1", got)
+	}
+	if err := dnsCtx.Err(); err != nil {
+		t.Fatalf("OnLightSleep must not reset in-flight TUN DNS queries, got %v", err)
+	}
+
+	// Deep Doze (OnSleep) still resets in-flight TUN DNS queries.
+	OnSleep()
+	if err := dnsCtx.Err(); err == nil {
+		t.Fatal("expected OnSleep to reset in-flight TUN DNS queries")
+	}
+}

@@ -185,13 +185,18 @@ class SnirectVpnService :
         )
     }
 
-    private val deviceIdleMonitor by lazy {
+    internal val deviceIdleMonitor by lazy {
         DeviceIdleMonitor(
             registerReceiver = { receiver ->
+                val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+                    }
+                }
                 ContextCompat.registerReceiver(
                     this,
                     receiver,
-                    IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+                    filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 )
             },
@@ -200,6 +205,21 @@ class SnirectVpnService :
             },
             isDeviceIdleMode = {
                 powerManager?.isDeviceIdleMode == true
+            },
+            isDeviceLightIdleMode = {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    powerManager?.isDeviceLightIdleMode == true
+            },
+            onLightSleep = {
+                if (!lifecycle.isDestroyed && lifecycle.isRunning) {
+                    lifecycle.serviceScope.launch {
+                        runCatching {
+                            snirectClient.onLightSleep()
+                        }.onFailure { e ->
+                            AppLogger.w("VPN: onLightSleep failed: ${e.message}")
+                        }
+                    }
+                }
             },
             onSleep = {
                 if (!lifecycle.isDestroyed && lifecycle.isRunning) {
@@ -951,22 +971,31 @@ internal class DefaultNetworkMonitor(
 }
 
 /**
- * Manages the dynamic [PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED]
- * [BroadcastReceiver] lifecycle for [SnirectVpnService], deduplicating
- * deep Doze transitions and guarding registration/unregistration against
- * OEM/framework exceptions.
+ * Manages the dynamic [PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED] and (on
+ * API 33+) [PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED]
+ * [BroadcastReceiver] lifecycle for [SnirectVpnService] and
+ * [SnirectProxyService], deduplicating Light/Deep Doze transitions and
+ * guarding registration/unregistration against OEM/framework exceptions.
  */
 internal class DeviceIdleMonitor(
     private val registerReceiver: (BroadcastReceiver) -> Unit,
     private val unregisterReceiver: (BroadcastReceiver) -> Unit,
     private val isDeviceIdleMode: () -> Boolean,
+    private val isDeviceLightIdleMode: () -> Boolean = { false },
+    private val onLightSleep: () -> Unit = {},
     private val onSleep: () -> Unit,
     private val onWake: () -> Unit,
     private val logWarning: (String) -> Unit = {}
 ) {
+    private enum class IdleState {
+        ACTIVE,
+        LIGHT_IDLE,
+        DEEP_IDLE
+    }
+
     private val lock = Any()
     private var receiver: BroadcastReceiver? = null
-    private var lastIdle: Boolean = false
+    private var lastState: IdleState = IdleState.ACTIVE
 
     val isRegistered: Boolean
         get() = synchronized(lock) { receiver != null }
@@ -977,10 +1006,15 @@ internal class DeviceIdleMonitor(
             val r = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     val action = intent?.action
-                    if (action != null && action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) {
+                    val isLightAction = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        action == PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED
+                    if (action != null &&
+                        action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED &&
+                        !isLightAction
+                    ) {
                         return
                     }
-                    handleIdleModeChanged(this)
+                    handleIdleModeChanged(this, isLightAction)
                 }
             }
             return try {
@@ -998,7 +1032,7 @@ internal class DeviceIdleMonitor(
         val r = synchronized(lock) {
             val current = receiver ?: return
             receiver = null
-            lastIdle = false
+            lastState = IdleState.ACTIVE
             current
         }
         try {
@@ -1008,23 +1042,45 @@ internal class DeviceIdleMonitor(
         }
     }
 
-    private fun handleIdleModeChanged(source: BroadcastReceiver) {
-        val idle = try {
+    private fun handleIdleModeChanged(source: BroadcastReceiver, isLightAction: Boolean) {
+        val ignored = synchronized(lock) {
+            receiver !== source || (isLightAction && lastState == IdleState.DEEP_IDLE)
+        }
+        if (ignored) return
+
+        val deepIdle = try {
             isDeviceIdleMode()
         } catch (t: Throwable) {
             logWarning("VPN: Failed to read device idle mode: ${t.message}")
             return
         }
-        val enteredIdle = synchronized(lock) {
-            if (receiver !== source) return
-            if (idle == lastIdle) return
-            lastIdle = idle
-            idle
-        }
-        if (enteredIdle) {
-            onSleep()
+        val lightIdle = if (deepIdle) {
+            false
         } else {
-            onWake()
+            try {
+                isDeviceLightIdleMode()
+            } catch (t: Throwable) {
+                logWarning("VPN: Failed to read device light idle mode: ${t.message}")
+                return
+            }
+        }
+        val newState = when {
+            deepIdle -> IdleState.DEEP_IDLE
+            lightIdle -> IdleState.LIGHT_IDLE
+            else -> IdleState.ACTIVE
+        }
+        val previousState = synchronized(lock) {
+            if (receiver !== source) return
+            if (isLightAction && lastState == IdleState.DEEP_IDLE) return
+            if (newState == lastState) return
+            val prev = lastState
+            lastState = newState
+            prev
+        }
+        when {
+            newState == IdleState.DEEP_IDLE -> onSleep()
+            previousState == IdleState.DEEP_IDLE -> onWake()
+            previousState == IdleState.ACTIVE && newState == IdleState.LIGHT_IDLE -> onLightSleep()
         }
     }
 }

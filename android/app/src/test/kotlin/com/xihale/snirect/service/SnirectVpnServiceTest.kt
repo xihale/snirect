@@ -511,6 +511,184 @@ class SnirectVpnServiceTest {
     }
 
     @Test
+    fun deviceIdleMonitor_handlesLightDozeMaintenanceAndDeepDozeEscalation() {
+        var registeredReceiver: BroadcastReceiver? = null
+        var deepIdle = false
+        var lightIdle = false
+        var lightSleepCount = 0
+        var sleepCount = 0
+        var wakeCount = 0
+
+        val monitor = DeviceIdleMonitor(
+            registerReceiver = { receiver -> registeredReceiver = receiver },
+            unregisterReceiver = {},
+            isDeviceIdleMode = { deepIdle },
+            isDeviceLightIdleMode = { lightIdle },
+            onLightSleep = { lightSleepCount++ },
+            onSleep = { sleepCount++ },
+            onWake = { wakeCount++ }
+        )
+
+        val deepIntent = mock(Intent::class.java).also {
+            `when`(it.action).thenReturn(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        val lightIntent = mock(Intent::class.java).also {
+            `when`(it.action).thenReturn(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+        }
+
+        assertTrue(monitor.register())
+        val receiver = registeredReceiver!!
+
+        // Active -> Light Doze invokes onLightSleep once.
+        lightIdle = true
+        receiver.onReceive(null, lightIntent)
+        assertEquals(1, lightSleepCount)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Duplicate Light Doze broadcast is suppressed.
+        receiver.onReceive(null, lightIntent)
+        assertEquals(1, lightSleepCount)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Maintenance window (Light Doze -> Active) must not invoke onWake.
+        lightIdle = false
+        receiver.onReceive(null, lightIntent)
+        assertEquals(1, lightSleepCount)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Duplicate Active broadcast is suppressed.
+        receiver.onReceive(null, lightIntent)
+        assertEquals(1, lightSleepCount)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Re-entering Light Doze after maintenance window invokes onLightSleep again.
+        lightIdle = true
+        receiver.onReceive(null, lightIntent)
+        assertEquals(2, lightSleepCount)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Escalation from Light Doze -> Deep Doze invokes onSleep once.
+        deepIdle = true
+        lightIdle = false
+        receiver.onReceive(null, deepIntent)
+        assertEquals(2, lightSleepCount)
+        assertEquals(1, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Light Doze broadcasts while already in Deep Doze are ignored.
+        deepIdle = false
+        lightIdle = false
+        receiver.onReceive(null, lightIntent)
+        assertEquals(2, lightSleepCount)
+        assertEquals(1, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Duplicate Deep Doze broadcast is suppressed.
+        deepIdle = true
+        receiver.onReceive(null, deepIntent)
+        assertEquals(2, lightSleepCount)
+        assertEquals(1, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Exiting Deep Doze invokes onWake once.
+        deepIdle = false
+        lightIdle = false
+        receiver.onReceive(null, deepIntent)
+        assertEquals(2, lightSleepCount)
+        assertEquals(1, sleepCount)
+        assertEquals(1, wakeCount)
+
+        // Duplicate Deep Doze exit is suppressed.
+        receiver.onReceive(null, deepIntent)
+        assertEquals(2, lightSleepCount)
+        assertEquals(1, sleepCount)
+        assertEquals(1, wakeCount)
+    }
+
+    @Test
+    fun deviceIdleMonitor_guardsLightIdleModeReadException() {
+        val warnings = mutableListOf<String>()
+        var registeredReceiver: BroadcastReceiver? = null
+        var lightSleepCount = 0
+        var sleepCount = 0
+        var wakeCount = 0
+
+        val monitor = DeviceIdleMonitor(
+            registerReceiver = { receiver -> registeredReceiver = receiver },
+            unregisterReceiver = {},
+            isDeviceIdleMode = { false },
+            isDeviceLightIdleMode = { throw SecurityException("light idle denied") },
+            onLightSleep = { lightSleepCount++ },
+            onSleep = { sleepCount++ },
+            onWake = { wakeCount++ },
+            logWarning = { warnings.add(it) }
+        )
+
+        val lightIntent = mock(Intent::class.java).also {
+            `when`(it.action).thenReturn(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+        }
+        assertTrue(monitor.register())
+        registeredReceiver!!.onReceive(null, lightIntent)
+        assertEquals(0, lightSleepCount)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+        assertEquals(1, warnings.size)
+    }
+
+    @Test
+    @Config(sdk = [30])
+    fun deviceIdleMonitor_preApi33_ignoresLightDozeAndPreservesDeepDoze() {
+        var registeredReceiver: BroadcastReceiver? = null
+        var deepIdle = false
+        var lightIdle = false
+        var lightSleepCount = 0
+        var sleepCount = 0
+        var wakeCount = 0
+
+        val monitor = DeviceIdleMonitor(
+            registerReceiver = { receiver -> registeredReceiver = receiver },
+            unregisterReceiver = {},
+            isDeviceIdleMode = { deepIdle },
+            isDeviceLightIdleMode = { lightIdle },
+            onLightSleep = { lightSleepCount++ },
+            onSleep = { sleepCount++ },
+            onWake = { wakeCount++ }
+        )
+
+        val deepIntent = mock(Intent::class.java).also {
+            `when`(it.action).thenReturn(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        val lightIntent = mock(Intent::class.java).also {
+            `when`(it.action).thenReturn("android.os.action.DEVICE_LIGHT_IDLE_MODE_CHANGED")
+        }
+
+        assertTrue(monitor.register())
+        val receiver = registeredReceiver!!
+
+        // Pre-API 33 ignores Light Doze broadcast action.
+        lightIdle = true
+        receiver.onReceive(null, lightIntent)
+        assertEquals(0, lightSleepCount)
+        assertEquals(0, sleepCount)
+        assertEquals(0, wakeCount)
+
+        // Deep Doze transitions continue to work as before.
+        lightIdle = false
+        deepIdle = true
+        receiver.onReceive(null, deepIntent)
+        assertEquals(1, sleepCount)
+        deepIdle = false
+        receiver.onReceive(null, deepIntent)
+        assertEquals(1, wakeCount)
+        assertEquals(0, lightSleepCount)
+    }
+
+    @Test
     fun notificationChannel_isRegisteredWithLowImportance() {
         VpnNotificationHelper.ensureNotificationChannel(app)
 
