@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 
+	"github.com/ebitengine/purego"
 	"github.com/xihale/snirect/internal/logger"
 	"golang.org/x/sys/unix"
 )
@@ -35,33 +38,97 @@ func readSystemDNSConfig(_ ...string) ([]string, error) {
 	return parseResolvConf(data), nil
 }
 
+const (
+	ioKitFrameworkPath          = "/System/Library/Frameworks/IOKit.framework/IOKit"
+	coreFoundationFrameworkPath = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+)
+
+var (
+	darwinPowerCallbackOnce sync.Once
+	darwinPowerCallbackAddr uintptr
+	darwinPowerNextID       atomic.Uintptr
+	darwinPowerHandlers     sync.Map // map[uintptr]func(uint32, uintptr)
+)
+
+func registerDarwinPowerCallback(handler func(messageType uint32, messageArgument uintptr)) (refcon uintptr, cbAddr uintptr, unregister func()) {
+	darwinPowerCallbackOnce.Do(func() {
+		darwinPowerCallbackAddr = purego.NewCallback(func(refcon uintptr, _ uint32, messageType uint32, messageArgument uintptr) {
+			if fn, ok := darwinPowerHandlers.Load(refcon); ok {
+				fn.(func(uint32, uintptr))(messageType, messageArgument)
+			}
+		})
+	})
+
+	id := darwinPowerNextID.Add(1)
+	darwinPowerHandlers.Store(id, handler)
+	return id, darwinPowerCallbackAddr, func() {
+		darwinPowerHandlers.Delete(id)
+	}
+}
+
 type darwinLifecycleWatcher struct {
-	events    chan LifecycleEvent
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
-	stopRoute func() error
+	events          chan LifecycleEvent
+	cancel          context.CancelFunc
+	closed          atomic.Bool
+	wg              sync.WaitGroup
+	closeOnce       sync.Once
+	closers         []func() error
+	postWaitClosers []func() error
 }
 
 func startLifecycleWatcher(ctx context.Context) (lifecycleWatcher, error) {
+	return startDarwinLifecycleWatcher(ctx, nil, nil)
+}
+
+func startDarwinLifecycleWatcher(
+	ctx context.Context,
+	startRouteFn func(context.Context, *darwinLifecycleWatcher) (func() error, error),
+	startPowerFn func(*darwinLifecycleWatcher) (func() error, func() error, error),
+) (lifecycleWatcher, error) {
 	watchCtx, cancel := context.WithCancel(ctx)
 	w := &darwinLifecycleWatcher{
 		events: make(chan LifecycleEvent, 16),
 		cancel: cancel,
 	}
 
-	stopRoute, err := w.startRouteSocket(watchCtx)
-	if err != nil {
+	if startRouteFn == nil {
+		startRouteFn = func(c context.Context, dw *darwinLifecycleWatcher) (func() error, error) {
+			return dw.startRouteSocket(c)
+		}
+	}
+	if startPowerFn == nil {
+		startPowerFn = func(dw *darwinLifecycleWatcher) (func() error, func() error, error) {
+			return dw.startPowerNotifications()
+		}
+	}
+
+	var errs []error
+	started := 0
+
+	if stopRoute, err := startRouteFn(watchCtx, w); err != nil {
+		logger.Control().Warn("macOS PF_ROUTE network watcher failed to initialize", "error", err)
+		errs = append(errs, fmt.Errorf("darwin PF_ROUTE watcher: %w", err))
+	} else {
+		w.closers = append(w.closers, stopRoute)
+		started++
+	}
+
+	if stopPower, cleanupPower, err := startPowerFn(w); err != nil {
+		logger.Control().Warn("macOS IOKit power watcher failed to initialize", "error", err)
+		errs = append(errs, fmt.Errorf("darwin IOKit power watcher: %w", err))
+	} else {
+		w.closers = append(w.closers, stopPower)
+		if cleanupPower != nil {
+			w.postWaitClosers = append(w.postWaitClosers, cleanupPower)
+		}
+		started++
+	}
+
+	if started == 0 {
 		cancel()
 		close(w.events)
-		return nil, fmt.Errorf("darwin PF_ROUTE watcher: %w", err)
+		return nil, errors.Join(errs...)
 	}
-	w.stopRoute = stopRoute
-
-	// Native IOKit sleep/wake registration requires CGO; in pure-Go builds we
-	// avoid polling and rely on PF_ROUTE interface/route transitions (which
-	// macOS also emits as interfaces tear down and reassociate across sleep).
-	logger.Control().Debug("macOS PF_ROUTE network watcher active; pure-Go build uses route transitions without power polling")
 
 	go func() {
 		<-watchCtx.Done()
@@ -78,14 +145,130 @@ func (w *darwinLifecycleWatcher) Events() <-chan LifecycleEvent {
 func (w *darwinLifecycleWatcher) Close() error {
 	var closeErr error
 	w.closeOnce.Do(func() {
+		w.closed.Store(true)
 		w.cancel()
-		if w.stopRoute != nil {
-			closeErr = w.stopRoute()
+
+		var errs []error
+		for _, fn := range w.closers {
+			if err := fn(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		w.wg.Wait()
+		for _, fn := range w.postWaitClosers {
+			if err := fn(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		close(w.events)
+		closeErr = errors.Join(errs...)
 	})
 	return closeErr
+}
+
+func (w *darwinLifecycleWatcher) startPowerNotifications() (func() error, func() error, error) {
+	bindings, err := loadDarwinPowerBindings()
+	if err != nil {
+		return nil, nil, err
+	}
+	return startDarwinPowerLoop(w.events, &w.closed, &w.wg, bindings, registerDarwinPowerCallback)
+}
+
+func loadDarwinPowerBindings() (darwinPowerBindings, error) {
+	iokitLib, err := purego.Dlopen(ioKitFrameworkPath, purego.RTLD_LAZY|purego.RTLD_LOCAL)
+	if err != nil {
+		return darwinPowerBindings{}, fmt.Errorf("dlopen IOKit: %w", err)
+	}
+
+	cfLib, err := purego.Dlopen(coreFoundationFrameworkPath, purego.RTLD_LAZY|purego.RTLD_LOCAL)
+	if err != nil {
+		_ = purego.Dlclose(iokitLib)
+		return darwinPowerBindings{}, fmt.Errorf("dlopen CoreFoundation: %w", err)
+	}
+
+	closeLibs := func() {
+		_ = purego.Dlclose(cfLib)
+		_ = purego.Dlclose(iokitLib)
+	}
+
+	var b darwinPowerBindings
+	b.closeLibs = closeLibs
+
+	if err := registerSymbol(&b.registerForSystemPower, iokitLib, "IORegisterForSystemPower"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+	if err := registerSymbol(&b.deregisterForSystemPower, iokitLib, "IODeregisterForSystemPower"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+	if err := registerSymbol(&b.allowPowerChange, iokitLib, "IOAllowPowerChange"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+	if err := registerSymbol(&b.serviceClose, iokitLib, "IOServiceClose"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+	if err := registerSymbol(&b.notificationPortGetRunLoopSource, iokitLib, "IONotificationPortGetRunLoopSource"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+	if err := registerSymbol(&b.notificationPortDestroy, iokitLib, "IONotificationPortDestroy"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+
+	if err := registerSymbol(&b.runLoopGetCurrent, cfLib, "CFRunLoopGetCurrent"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+	if err := registerSymbol(&b.runLoopAddSource, cfLib, "CFRunLoopAddSource"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+	if err := registerSymbol(&b.runLoopRemoveSource, cfLib, "CFRunLoopRemoveSource"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+	if err := registerSymbol(&b.runLoopRun, cfLib, "CFRunLoopRun"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+	if err := registerSymbol(&b.runLoopStop, cfLib, "CFRunLoopStop"); err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, err
+	}
+
+	modeSym, err := purego.Dlsym(cfLib, "kCFRunLoopDefaultMode")
+	if err != nil {
+		closeLibs()
+		return darwinPowerBindings{}, fmt.Errorf("dlsym kCFRunLoopDefaultMode: %w", err)
+	}
+	b.defaultRunLoopMode = derefUintptr(modeSym)
+	if b.defaultRunLoopMode == 0 {
+		closeLibs()
+		return darwinPowerBindings{}, errors.New("kCFRunLoopDefaultMode resolved to nil")
+	}
+
+	return b, nil
+}
+
+func registerSymbol(fptr any, lib uintptr, name string) error {
+	sym, err := purego.Dlsym(lib, name)
+	if err != nil {
+		return fmt.Errorf("dlsym %s: %w", name, err)
+	}
+	purego.RegisterFunc(fptr, sym)
+	return nil
+}
+
+// derefUintptr reads a pointer-sized global variable exported by a C library
+// (such as CoreFoundation's kCFRunLoopDefaultMode CFStringRef) from its dlsym
+// address.
+func derefUintptr(symAddr uintptr) uintptr {
+	ptr := *(*unsafe.Pointer)(unsafe.Pointer(&symAddr))
+	return *(*uintptr)(ptr)
 }
 
 func (w *darwinLifecycleWatcher) startRouteSocket(ctx context.Context) (func() error, error) {

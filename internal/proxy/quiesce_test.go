@@ -1128,3 +1128,100 @@ func TestProxyServer_HandleTransparentConn_QuiesceClosesGitHubUpstream(t *testin
 	}
 	assertQuiesceDrained(t, ps, "HandleTransparentConn/OnNetworkChange")
 }
+
+func TestProxyServer_OnLightSleep_DrainsIdleDNSWithoutDisruptingActiveTraffic(t *testing.T) {
+	// Nil receiver must be a safe no-op.
+	(*ProxyServer)(nil).OnLightSleep()
+
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	res := &quiesceTrackingResolver{}
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			Address: "127.0.0.1",
+			Port:    0,
+			PACHost: "127.0.0.1",
+		},
+		Timeout: config.TimeoutConfig{Dial: 5},
+	}
+	ps := NewProxyServer(cfg, rules.NewRules(), &mockCertificateManager{}, res)
+	ps.SetIdleTimeout(5 * time.Minute)
+	if err := ps.Listen(); err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	go func() { _ = ps.Serve() }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = ps.Shutdown(ctx)
+	}()
+
+	conn, err := net.DialTimeout("tcp", ps.listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+
+	target := upLn.Addr().String()
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 Connection Established, got %d", resp.StatusCode)
+	}
+
+	dialCtx, dialCancel := ps.withDialEpoch(context.Background())
+	defer dialCancel()
+	quiesceCtx, quiesceCancel := ps.withQuiesceEpoch(context.Background())
+	defer quiesceCancel()
+
+	ps.OnLightSleep()
+
+	if res.idleCount.Load() != 1 || res.flushCount.Load() != 0 {
+		t.Fatalf("after OnLightSleep: idle=%d flush=%d, want 1 and 0", res.idleCount.Load(), res.flushCount.Load())
+	}
+	if err := dialCtx.Err(); err != nil {
+		t.Fatalf("OnLightSleep must not cancel dial epoch, got %v", err)
+	}
+	if err := quiesceCtx.Err(); err != nil {
+		t.Fatalf("OnLightSleep must not cancel quiesce epoch, got %v", err)
+	}
+
+	// Active hijacked tunnel must remain open and pass data cleanly.
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	const payload = "ping-through-light-doze\n"
+	if _, err := io.WriteString(conn, payload); err != nil {
+		t.Fatalf("write after OnLightSleep failed: %v", err)
+	}
+	got, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read after OnLightSleep failed: %v", err)
+	}
+	if got != payload {
+		t.Fatalf("echo mismatch after OnLightSleep: got %q, want %q", got, payload)
+	}
+}

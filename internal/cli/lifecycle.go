@@ -373,7 +373,7 @@ func RunProxy(cmd *cobra.Command, opts RunOptions) error {
 		}()
 	}
 
-	runErr := runProxyLoopWithSync(env.Server, proxyErr, sig, reloadSig, watcher.Events(), syncReload, parentCtx.Done(), onReload, events, defaultNetworkDebounce)
+	runErr := runProxyLoopWithSync(env.Server, proxyErr, sig, reloadSig, watcher.Events(), syncReload, parentCtx.Done(), onReload, events, defaultNetworkDebounce, defaultWakeCooldown)
 
 	watchCancel()
 	syncWG.Wait()
@@ -395,8 +395,9 @@ func runProxyLoop(
 	onReload func(),
 	events <-chan LifecycleEvent,
 	networkDebounce time.Duration,
+	wakeCooldown time.Duration,
 ) error {
-	return runProxyLoopWithSync(srv, proxyErr, stopSig, reloadSig, fileReload, nil, nil, onReload, events, networkDebounce)
+	return runProxyLoopWithSync(srv, proxyErr, stopSig, reloadSig, fileReload, nil, nil, onReload, events, networkDebounce, wakeCooldown)
 }
 
 func runProxyLoopWithSync(
@@ -410,16 +411,23 @@ func runProxyLoopWithSync(
 	onReload func(),
 	events <-chan LifecycleEvent,
 	networkDebounce time.Duration,
+	wakeCooldown time.Duration,
 ) error {
 	var netDebounceTimer *time.Timer
 	var netDebounceC <-chan time.Time
 	var forceNetReset bool
+	var asleep bool
+	var wakeCooldownUntil time.Time
 	stopNetDebounce := func() {
+		forceNetReset = false
 		if netDebounceTimer != nil {
 			netDebounceTimer.Stop()
 			netDebounceTimer = nil
 			netDebounceC = nil
 		}
+	}
+	isWithinWakeCooldown := func() bool {
+		return wakeCooldown > 0 && !wakeCooldownUntil.IsZero() && time.Now().Before(wakeCooldownUntil)
 	}
 	defer stopNetDebounce()
 
@@ -521,14 +529,32 @@ func runProxyLoopWithSync(
 			}
 			switch ev {
 			case EventSleep:
+				stopNetDebounce()
+				asleep = true
+				wakeCooldownUntil = time.Time{}
 				logger.Control().Info("system preparing for sleep, quiescing DNS pools and in-flight dials")
 				srv.OnSleep()
 			case EventWake:
+				stopNetDebounce()
+				asleep = false
+				if wakeCooldown > 0 {
+					wakeCooldownUntil = time.Now().Add(wakeCooldown)
+				} else {
+					wakeCooldownUntil = time.Time{}
+				}
 				logger.Control().Info("system resumed from sleep, resetting DNS pools and in-flight dials")
 				srv.OnWake()
 			case EventNetworkChange:
+				if asleep || isWithinWakeCooldown() {
+					stopNetDebounce()
+					continue
+				}
 				scheduleNetworkChange(false)
 			case EventNetworkForceReset:
+				if asleep || isWithinWakeCooldown() {
+					stopNetDebounce()
+					continue
+				}
 				scheduleNetworkChange(true)
 			}
 		case <-netDebounceC:
@@ -536,6 +562,9 @@ func runProxyLoopWithSync(
 			netDebounceC = nil
 			shouldForce := forceNetReset
 			forceNetReset = false
+			if asleep || isWithinWakeCooldown() {
+				continue
+			}
 			handleNetworkChange(shouldForce)
 		}
 	}

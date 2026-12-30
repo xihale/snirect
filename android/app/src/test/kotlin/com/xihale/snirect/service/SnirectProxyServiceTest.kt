@@ -14,6 +14,7 @@ import com.xihale.snirect.data.repository.dataStore
 import com.xihale.snirect.ktlib.EngineState
 import com.xihale.snirect.ktlib.SnirectClient
 import com.xihale.snirect.ktlib.SnirectEngineConfig
+import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +38,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -48,6 +50,7 @@ class SnirectProxyServiceTest {
     private lateinit var powerManager: PowerManager
 
     private val networkChangeCount = AtomicInteger(0)
+    private val lightSleepCount = AtomicInteger(0)
     private val sleepCount = AtomicInteger(0)
     private val wakeCount = AtomicInteger(0)
 
@@ -58,6 +61,7 @@ class SnirectProxyServiceTest {
         powerManager = app.getSystemService(Context.POWER_SERVICE) as PowerManager
 
         networkChangeCount.set(0)
+        lightSleepCount.set(0)
         sleepCount.set(0)
         wakeCount.set(0)
 
@@ -69,6 +73,10 @@ class SnirectProxyServiceTest {
                 networkChangeCount.incrementAndGet()
                 Unit
             }.`when`(mockClient).onNetworkChange()
+            doAnswer {
+                lightSleepCount.incrementAndGet()
+                Unit
+            }.`when`(mockClient).onLightSleep()
             doAnswer {
                 sleepCount.incrementAndGet()
                 Unit
@@ -178,6 +186,101 @@ class SnirectProxyServiceTest {
     }
 
     @Test
+    fun runningProxy_forwardsLightDozeAndDeepDozeTransitions() {
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
+
+            val wrapper = findDeviceIdleReceiverWrapper()
+            assertNotNull(wrapper)
+            assertTrue(wrapper!!.intentFilter.hasAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertTrue(wrapper.intentFilter.hasAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED))
+            val idleReceiver = wrapper.broadcastReceiver
+
+            // Active -> Light Doze invokes onLightSleep without onSleep or onWake.
+            Shadows.shadowOf(powerManager).setIsDeviceLightIdleMode(true)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { lightSleepCount.get() == 1 })
+            assertEquals(0, sleepCount.get())
+            assertEquals(0, wakeCount.get())
+
+            // Maintenance window (Light Doze -> Active) must not invoke onWake.
+            Shadows.shadowOf(powerManager).setIsDeviceLightIdleMode(false)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED))
+            Thread.sleep(50L)
+            assertEquals(1, lightSleepCount.get())
+            assertEquals(0, sleepCount.get())
+            assertEquals(0, wakeCount.get())
+
+            // Light Doze -> Deep Doze -> Active invokes onLightSleep, onSleep, onWake once each.
+            Shadows.shadowOf(powerManager).setIsDeviceLightIdleMode(true)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { lightSleepCount.get() == 2 })
+
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(true)
+            Shadows.shadowOf(powerManager).setIsDeviceLightIdleMode(false)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { sleepCount.get() == 1 })
+            assertEquals(0, wakeCount.get())
+
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(false)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { wakeCount.get() == 1 })
+            assertEquals(1, sleepCount.get())
+            assertEquals(2, lightSleepCount.get())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    @Config(sdk = [30])
+    fun runningProxy_preApi33_skipsLightDozeRegistrationAndPreservesDeepDoze() {
+        Shadows.shadowOf(app).grantPermissions("${app.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
+        val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
+        val service = controller.get()
+        try {
+            service.onStartCommand(
+                Intent(app, SnirectProxyService::class.java).setAction(SnirectProxyService.ACTION_START),
+                0,
+                1
+            )
+            assertTrue(
+                waitUntil {
+                    service.defaultNetworkMonitor.isRegistered && service.deviceIdleMonitor.isRegistered
+                }
+            )
+
+            val wrapper = findDeviceIdleReceiverWrapper()
+            assertNotNull(wrapper)
+            assertTrue(wrapper!!.intentFilter.hasAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertFalse(wrapper.intentFilter.hasAction("android.os.action.DEVICE_LIGHT_IDLE_MODE_CHANGED"))
+
+            val idleReceiver = wrapper.broadcastReceiver
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(true)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { sleepCount.get() == 1 })
+
+            Shadows.shadowOf(powerManager).setIsDeviceIdleMode(false)
+            idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            assertTrue(waitUntil { wakeCount.get() == 1 })
+            assertEquals(0, lightSleepCount.get())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
     fun runningProxy_debouncesRapidNetworkHandoverEvents() {
         val controller = Robolectric.buildService(SnirectProxyService::class.java).create()
         val service = controller.get()
@@ -246,22 +349,33 @@ class SnirectProxyServiceTest {
             // Initial onAvailable establishes the active network without triggering a reset.
             networkCallback.onAvailable(wifi)
 
-            // Enter Doze mode.
+            // Queue a debounced network change and enter Doze before the 300ms timer fires.
+            networkCallback.onAvailable(cellular)
             Shadows.shadowOf(powerManager).setIsDeviceIdleMode(true)
             idleReceiver!!.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
             assertTrue(waitUntil { sleepCount.get() == 1 })
 
-            // Queue a debounced network change and immediately exit Doze before the 300ms timer fires.
-            networkCallback.onAvailable(cellular)
+            // Wait past the 300ms debounce window; sleep must have cancelled the queued reset.
+            Thread.sleep(450L)
+            assertEquals(0, networkChangeCount.get())
+
+            // Network callbacks during Doze are suppressed.
+            networkCallback.onAvailable(wifi)
+            Thread.sleep(450L)
+            assertEquals(0, networkChangeCount.get())
+
+            // Exit Doze to start the 2500ms post-wake cooldown window.
             Shadows.shadowOf(powerManager).setIsDeviceIdleMode(false)
             idleReceiver.onReceive(app, Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
             assertTrue(waitUntil { wakeCount.get() == 1 })
 
-            // Wait past the 300ms debounce window; wake must have cancelled the queued network reset.
+            // Network callbacks within the post-wake cooldown are suppressed while updating baseline.
+            networkCallback.onAvailable(cellular)
             Thread.sleep(450L)
             assertEquals(0, networkChangeCount.get())
 
-            // Subsequent network changes after wake still schedule and fire normally.
+            // Advance monotonic clock past the wake cooldown; subsequent network changes fire normally.
+            ShadowSystemClock.advanceBy(Duration.ofMillis(DefaultNetworkMonitor.DEFAULT_WAKE_COOLDOWN_MS))
             networkCallback.onLost(cellular)
             assertTrue(waitUntil { networkChangeCount.get() == 1 })
         } finally {
@@ -626,11 +740,12 @@ class SnirectProxyServiceTest {
         .filter { it.method.name == "startProxyEngine" }
         .map { it.getArgument(0) }
 
-    private fun findDeviceIdleReceiver(): BroadcastReceiver? = Shadows.shadowOf(app).registeredReceivers
+    private fun findDeviceIdleReceiver(): BroadcastReceiver? = findDeviceIdleReceiverWrapper()?.broadcastReceiver
+
+    private fun findDeviceIdleReceiverWrapper() = Shadows.shadowOf(app).registeredReceivers
         .firstOrNull { wrapper ->
             wrapper.intentFilter?.hasAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) == true
         }
-        ?.broadcastReceiver
 
     private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs

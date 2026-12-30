@@ -41,7 +41,10 @@ func (e LifecycleEvent) String() string {
 	}
 }
 
-const defaultNetworkDebounce = 300 * time.Millisecond
+const (
+	defaultNetworkDebounce = 300 * time.Millisecond
+	defaultWakeCooldown    = 2500 * time.Millisecond
+)
 
 // defaultRouteState identifies the active default egress interface and local
 // source IP for an address family. Both fields are empty when no default route
