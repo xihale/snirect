@@ -31,7 +31,10 @@ func (e LifecycleEvent) String() string {
 	}
 }
 
-const defaultNetworkDebounce = 300 * time.Millisecond
+const (
+	defaultNetworkDebounce = 300 * time.Millisecond
+	defaultWakeCooldown    = 2500 * time.Millisecond
+)
 
 // lifecycleWatcher emits OS power and network events until closed or until its
 // context is cancelled.

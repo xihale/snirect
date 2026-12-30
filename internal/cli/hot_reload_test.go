@@ -267,7 +267,7 @@ func TestLiveHotReload_FileWatcherSIGHUPAndInvalidFiles(t *testing.T) {
 		}
 	}
 	go func() {
-		loopDone <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, watcher.Events(), onReload, nil, 0)
+		loopDone <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, watcher.Events(), onReload, nil, 0, 0)
 	}()
 	defer func() {
 		stopSig <- syscall.SIGTERM
@@ -631,7 +631,7 @@ func TestLiveHotReload_CustomPACFileWatcher(t *testing.T) {
 		}
 	}
 	go func() {
-		loopDone <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, watcher.Events(), onReload, nil, 0)
+		loopDone <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, watcher.Events(), onReload, nil, 0, 0)
 	}()
 	defer func() {
 		stopSig <- syscall.SIGTERM
