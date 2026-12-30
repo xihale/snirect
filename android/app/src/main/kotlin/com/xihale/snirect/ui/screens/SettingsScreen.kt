@@ -105,6 +105,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -136,7 +137,7 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     var autoExcludedPackages by remember { mutableStateOf(setOf<String>()) }
     var bypassLan by remember { mutableStateOf(true) }
     var nameservers by remember { mutableStateOf<List<String>>(emptyList()) }
-    var customRulesJson by remember { mutableStateOf("") }
+    var customRuleCount by remember { mutableIntStateOf(0) }
     var excludeDomains by remember { mutableStateOf<List<String>>(emptyList()) }
     var autoUpdateCheck by remember { mutableStateOf(true) }
     var updateCheckInterval by remember { mutableIntStateOf(ConfigRepository.UPDATE_INTERVAL_DAILY) }
@@ -158,7 +159,13 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
     LaunchedEffect(Unit) { repository.autoExcludedPackages.collect { autoExcludedPackages = it } }
     LaunchedEffect(Unit) { repository.bypassLan.collect { bypassLan = it } }
     LaunchedEffect(Unit) { repository.nameservers.collect { nameservers = it } }
-    LaunchedEffect(Unit) { repository.customRulesJson.collect { customRulesJson = it } }
+    LaunchedEffect(Unit) {
+        repository.customRulesJson.collectLatest { raw ->
+            customRuleCount = withContext(Dispatchers.Default) {
+                CustomRulesOverlayCodec.parseRuleCount(raw)
+            }
+        }
+    }
     LaunchedEffect(Unit) { repository.excludeDomains.collect { excludeDomains = it } }
     LaunchedEffect(Unit) { repository.autoUpdateCheck.collect { autoUpdateCheck = it } }
     LaunchedEffect(Unit) { repository.updateCheckInterval.collect { updateCheckInterval = it } }
@@ -429,9 +436,6 @@ fun SettingsScreen(navController: NavController, repository: ConfigRepository) {
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerLow, thickness = 1.dp)
 
-                val customRuleCount = remember(customRulesJson) {
-                    runCatching { CustomRulesOverlayCodec.parse(customRulesJson).toEntries().size }.getOrDefault(0)
-                }
                 val rulesSubtitle = if (customRuleCount == 0 && excludeDomains.isEmpty()) {
                     stringResource(R.string.setting_rules_desc)
                 } else {

@@ -187,4 +187,101 @@ class CustomRulesOverlayTest {
             }
         }
     }
+
+    @Test
+    fun ruleCount_matchesToEntriesSizeForEmptyDisjointOverlappingAndLargeSets() {
+        val empty = CustomRulesOverlay()
+        assertEquals(0, empty.ruleCount)
+        assertEquals(empty.toEntries().size, empty.ruleCount)
+
+        val alterOnly = CustomRulesOverlay(
+            alterHostname = mapOf("a.example.com" to "cdn.a.example.com", "b.example.com" to "")
+        )
+        assertEquals(2, alterOnly.ruleCount)
+        assertEquals(alterOnly.toEntries().size, alterOnly.ruleCount)
+
+        val hostsOnly = CustomRulesOverlay(
+            hosts = mapOf("c.example.com" to "104.18.0.1", "d.example.com" to "104.18.0.2")
+        )
+        assertEquals(2, hostsOnly.ruleCount)
+        assertEquals(hostsOnly.toEntries().size, hostsOnly.ruleCount)
+
+        val disjoint = CustomRulesOverlay(
+            alterHostname = mapOf("a.example.com" to "cdn.a.example.com"),
+            hosts = mapOf("b.example.com" to "104.18.0.1", "c.example.com" to "104.18.0.2")
+        )
+        assertEquals(3, disjoint.ruleCount)
+        assertEquals(disjoint.toEntries().size, disjoint.ruleCount)
+
+        val overlapping = CustomRulesOverlay(
+            alterHostname = mapOf(
+                "shared.example.com" to "cdn.shared.example.com",
+                "sni-only.example.com" to ""
+            ),
+            hosts = mapOf(
+                "shared.example.com" to "104.18.0.1",
+                "host-only.example.com" to "104.18.0.2",
+                "host-only-2.example.com" to "104.18.0.3"
+            )
+        )
+        assertEquals(4, overlapping.ruleCount)
+        assertEquals(overlapping.toEntries().size, overlapping.ruleCount)
+
+        val largeAlter = buildMap {
+            for (i in 0 until 800) {
+                put("rule-$i.example.com", "cdn-$i.example.com")
+            }
+        }
+        val largeHosts = buildMap {
+            for (i in 400 until 1200) {
+                put("rule-$i.example.com", "104.18.${i / 256}.${i % 256}")
+            }
+        }
+        val largeOverlay = CustomRulesOverlay(alterHostname = largeAlter, hosts = largeHosts)
+        assertEquals(1200, largeOverlay.ruleCount)
+        assertEquals(largeOverlay.toEntries().size, largeOverlay.ruleCount)
+    }
+
+    @Test
+    fun parseRuleCount_countsDistinctRulesAndFallsBackToZeroOnInvalidJson() {
+        assertEquals(0, CustomRulesOverlayCodec.parseRuleCount(""))
+        assertEquals(0, CustomRulesOverlayCodec.parseRuleCount("   "))
+        assertEquals(0, CustomRulesOverlayCodec.parseRuleCount("{not valid"))
+        assertEquals(0, CustomRulesOverlayCodec.parseRuleCount("""{"unknown_key": {}}"""))
+
+        val raw = """
+            {
+              "alter_hostname": {"shared.example.com": "cdn.example.com", "sni.example.com": ""},
+              "hosts": {"shared.example.com": "104.18.0.1", "host.example.com": "104.18.0.2"},
+              "cert_verify": {"pinned.example.com": ["pinned.example.com"]},
+              "ignore_expiry": {"legacy.example.com": true},
+              "exclude": ["bypass.example.com"]
+            }
+        """.trimIndent()
+        assertEquals(3, CustomRulesOverlayCodec.parseRuleCount(raw))
+    }
+
+    @Test
+    fun parseState_returnsParsedOverlayEntriesAndErrorState() {
+        val emptyState = CustomRulesOverlayCodec.parseState("")
+        assertTrue(emptyState.overlay.isEmpty)
+        assertTrue(emptyState.entries.isEmpty())
+        assertNull(emptyState.parseError)
+
+        val validJson = """
+            {
+              "alter_hostname": {"b.example.com": "cdn.b.example.com", "a.example.com": ""},
+              "hosts": {"b.example.com": "104.18.0.1", "c.example.com": "104.18.0.2"}
+            }
+        """.trimIndent()
+        val validState = CustomRulesOverlayCodec.parseState(validJson)
+        assertNull(validState.parseError)
+        assertEquals(3, validState.overlay.ruleCount)
+        assertEquals(listOf("a.example.com", "b.example.com", "c.example.com"), validState.entries.map { it.pattern })
+
+        val invalidState = CustomRulesOverlayCodec.parseState("""{"unknown_key": {}}""")
+        assertTrue(invalidState.overlay.isEmpty)
+        assertTrue(invalidState.entries.isEmpty())
+        assertEquals("Unknown field 'unknown_key' in custom rules JSON", invalidState.parseError)
+    }
 }
