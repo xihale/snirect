@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"golang.org/x/sync/singleflight"
 )
 
 type dnsBackend interface {
@@ -82,58 +81,102 @@ type msgCacheEntry struct {
 func (e *msgCacheEntry) expiresAtTime() time.Time { return e.expiresAt }
 func (e *msgCacheEntry) lastAccessedNano() int64  { return e.lastAccessed.Load() }
 
+type singleflightFlight struct {
+	cancel  context.CancelFunc
+	done    chan struct{}
+	waiters int
+	val     any
+	err     error
+}
+
 type trackedSingleflight struct {
-	group  singleflight.Group
-	mu     sync.Mutex
-	active map[string]int
+	mu      sync.Mutex
+	flights map[string]*singleflightFlight
 }
 
-func (t *trackedSingleflight) track(key string) {
-	t.mu.Lock()
-	if t.active == nil {
-		t.active = make(map[string]int)
+func (t *trackedSingleflight) do(
+	ctx context.Context,
+	key string,
+	newFlightCtx func() (context.Context, context.CancelFunc),
+	fn func(flightCtx context.Context) (any, error),
+) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	t.active[key]++
-	t.mu.Unlock()
-}
-
-func (t *trackedSingleflight) untrack(key string) {
-	t.mu.Lock()
-	if n := t.active[key]; n <= 1 {
-		delete(t.active, key)
-	} else {
-		t.active[key] = n - 1
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	t.mu.Unlock()
-}
 
-func (t *trackedSingleflight) doChan(key string, fn func() (any, error)) <-chan singleflight.Result {
-	return t.group.DoChan(key, func() (any, error) {
-		t.track(key)
-		defer t.untrack(key)
-		return fn()
-	})
+	t.mu.Lock()
+	flight := t.flights[key]
+	if flight == nil {
+		var (
+			flightCtx context.Context
+			cancel    context.CancelFunc
+		)
+		if newFlightCtx != nil {
+			flightCtx, cancel = newFlightCtx()
+		} else {
+			flightCtx, cancel = context.WithCancel(context.Background())
+		}
+		flight = &singleflightFlight{
+			cancel: cancel,
+			done:   make(chan struct{}),
+		}
+		if t.flights == nil {
+			t.flights = make(map[string]*singleflightFlight)
+		}
+		t.flights[key] = flight
+		go func() {
+			defer func() {
+				flight.cancel()
+				t.mu.Lock()
+				if t.flights[key] == flight {
+					delete(t.flights, key)
+				}
+				t.mu.Unlock()
+				close(flight.done)
+			}()
+			flight.val, flight.err = fn(flightCtx)
+		}()
+	}
+	flight.waiters++
+	t.mu.Unlock()
+
+	select {
+	case <-flight.done:
+		t.mu.Lock()
+		flight.waiters--
+		t.mu.Unlock()
+		return flight.val, flight.err
+	case <-ctx.Done():
+		var cancel context.CancelFunc
+		t.mu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 {
+			if t.flights[key] == flight {
+				delete(t.flights, key)
+			}
+			cancel = flight.cancel
+		}
+		t.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return nil, ctx.Err()
+	}
 }
 
 func (t *trackedSingleflight) forget(key string) {
-	t.group.Forget(key)
+	t.mu.Lock()
+	delete(t.flights, key)
+	t.mu.Unlock()
 }
 
 func (t *trackedSingleflight) forgetAll() {
 	t.mu.Lock()
-	if len(t.active) == 0 {
-		t.mu.Unlock()
-		return
-	}
-	keys := make([]string, 0, len(t.active))
-	for k := range t.active {
-		keys = append(keys, k)
-	}
+	clear(t.flights)
 	t.mu.Unlock()
-
-	for _, k := range keys {
-		t.group.Forget(k)
-	}
 }
 
 type ipRecord struct {
@@ -492,54 +535,53 @@ func (r *Resolver) resolveSystem(ctx context.Context, host, target string) (stri
 		return "", err
 	}
 
-	ch := r.systemSF.doChan(target, func() (any, error) {
-		epoch := r.cacheEpoch.Load()
-		if ip, neg, ok := r.getCacheEntry(target, 0); ok {
-			if neg {
-				return nil, fmt.Errorf("dns: could not resolve %s: %w", host, errNegativeCacheHit)
+	val, err := r.systemSF.do(
+		ctx,
+		target,
+		func() (context.Context, context.CancelFunc) {
+			return r.newFlightContext(ctx)
+		},
+		func(flightCtx context.Context) (any, error) {
+			epoch := r.cacheEpoch.Load()
+			if ip, neg, ok := r.getCacheEntry(target, 0); ok {
+				if neg {
+					return nil, fmt.Errorf("dns: could not resolve %s: %w", host, errNegativeCacheHit)
+				}
+				return ip, nil
 			}
-			return ip, nil
-		}
-		flightCtx, cancel := r.newFlightContext(ctx)
-		defer cancel()
 
-		lookup := r.systemLookup
-		if lookup == nil {
-			lookup = net.DefaultResolver.LookupHost
-		}
-		ips, err := lookup(flightCtx, target)
-		if err != nil {
-			if isCacheableSystemDNSError(err) && r.cacheEpoch.Load() == epoch {
-				r.setNegativeCacheWithRcode(target, 0, r.negCacheTTL(), dns.RcodeNameError)
+			lookup := r.systemLookup
+			if lookup == nil {
+				lookup = net.DefaultResolver.LookupHost
 			}
-			return nil, fmt.Errorf("dns: could not resolve %s: %w", host, err)
-		}
+			ips, err := lookup(flightCtx, target)
+			if err != nil {
+				if isCacheableSystemDNSError(err) && r.cacheEpoch.Load() == epoch {
+					r.setNegativeCacheWithRcode(target, 0, r.negCacheTTL(), dns.RcodeNameError)
+				}
+				return nil, fmt.Errorf("dns: could not resolve %s: %w", host, err)
+			}
 
-		ipv6 := r.Config != nil && r.Config.IPv6
-		selectedIP, err := selectSystemIP(ips, ipv6)
-		if err != nil {
+			ipv6 := r.Config != nil && r.Config.IPv6
+			selectedIP, err := selectSystemIP(ips, ipv6)
+			if err != nil {
+				if r.cacheEpoch.Load() == epoch {
+					r.setNegativeCacheWithRcode(target, 0, r.negCacheTTL(), dns.RcodeSuccess)
+				}
+				return nil, fmt.Errorf("dns: could not resolve %s: %w", host, err)
+			}
+			logger.DNS().Debug("dns system resolved", "host", host, "ip", selectedIP)
+			// System resolver doesn't expose TTL, use a conservative default (5m)
 			if r.cacheEpoch.Load() == epoch {
-				r.setNegativeCacheWithRcode(target, 0, r.negCacheTTL(), dns.RcodeSuccess)
+				r.setCache(target, selectedIP, 0, 300)
 			}
-			return nil, fmt.Errorf("dns: could not resolve %s: %w", host, err)
-		}
-		logger.DNS().Debug("dns system resolved", "host", host, "ip", selectedIP)
-		// System resolver doesn't expose TTL, use a conservative default (5m)
-		if r.cacheEpoch.Load() == epoch {
-			r.setCache(target, selectedIP, 0, 300)
-		}
-		return selectedIP, nil
-	})
-
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return "", res.Err
-		}
-		return res.Val.(string), nil
+			return selectedIP, nil
+		},
+	)
+	if err != nil {
+		return "", err
 	}
+	return val.(string), nil
 }
 
 func selectSystemIP(ips []string, ipv6 bool) (string, error) {
@@ -605,19 +647,27 @@ func (r *Resolver) resolveStandard(ctx context.Context, target string, clientIP 
 		return r.lookupType(ctx, target, dns.TypeA, clientIP)
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return "", 0, err
 	}
+
+	aaaaCtx, cancelAAAA := context.WithCancel(ctx)
+	defer cancelAAAA()
+	aCtx, cancelA := context.WithCancel(ctx)
+	defer cancelA()
 
 	aaaaCh := make(chan typeLookupResult, 1)
 	aCh := make(chan typeLookupResult, 1)
 
 	go func() {
-		ip, ttl, err := r.lookupType(ctx, target, dns.TypeAAAA, clientIP)
+		ip, ttl, err := r.lookupType(aaaaCtx, target, dns.TypeAAAA, clientIP)
 		aaaaCh <- typeLookupResult{ip: ip, ttl: ttl, err: err}
 	}()
 	go func() {
-		ip, ttl, err := r.lookupType(ctx, target, dns.TypeA, clientIP)
+		ip, ttl, err := r.lookupType(aCtx, target, dns.TypeA, clientIP)
 		aCh <- typeLookupResult{ip: ip, ttl: ttl, err: err}
 	}()
 
@@ -867,42 +917,38 @@ func (r *Resolver) ExchangeCached(ctx context.Context, req *dns.Msg) (*dns.Msg, 
 	}
 
 	sfKey := sfMsgLookupKey(target, qType)
-	ch := r.lookupSF.doChan(sfKey, func() (any, error) {
-		epoch := r.cacheEpoch.Load()
-		if entry, ok := r.getMsgCacheEntry(target, qType); ok {
-			return msgFlightResult{msg: entry.msg, cachedAt: entry.cachedAt}, nil
-		}
+	val, err := r.lookupSF.do(
+		ctx,
+		sfKey,
+		func() (context.Context, context.CancelFunc) {
+			return r.newFlightContext(ctx)
+		},
+		func(flightCtx context.Context) (any, error) {
+			epoch := r.cacheEpoch.Load()
+			if entry, ok := r.getMsgCacheEntry(target, qType); ok {
+				return msgFlightResult{msg: entry.msg, cachedAt: entry.cachedAt}, nil
+			}
 
-		// Detached bounded timeout prevents one caller's cancellation from aborting peers,
-		// while remaining bound to the resolver's resettable flight epoch.
-		flightCtx, cancel := r.newFlightContext(ctx)
-		defer cancel()
+			reply, _, err := r.exchangeBackend(flightCtx, req.Copy())
+			if err != nil {
+				return nil, err
+			}
+			if reply == nil {
+				return nil, fmt.Errorf("empty dns reply")
+			}
 
-		reply, _, err := r.exchangeBackend(flightCtx, req.Copy())
-		if err != nil {
-			return nil, err
-		}
-		if reply == nil {
-			return nil, fmt.Errorf("empty dns reply")
-		}
-
-		now := time.Now()
-		if ttl, cacheable := r.cacheableMsgTTL(reply); cacheable && r.cacheEpoch.Load() == epoch {
-			r.putMsgCacheEntry(dnsCacheKey{host: target, qType: qType}, reply, now, ttl)
-		}
-		return msgFlightResult{msg: reply, cachedAt: now}, nil
-	})
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return nil, res.Err
-		}
-		flight := res.Val.(msgFlightResult)
-		return cloneCachedMsg(flight.msg, req, flight.cachedAt, time.Now()), nil
+			now := time.Now()
+			if ttl, cacheable := r.cacheableMsgTTL(reply); cacheable && r.cacheEpoch.Load() == epoch {
+				r.putMsgCacheEntry(dnsCacheKey{host: target, qType: qType}, reply, now, ttl)
+			}
+			return msgFlightResult{msg: reply, cachedAt: now}, nil
+		},
+	)
+	if err != nil {
+		return nil, err
 	}
+	flight := val.(msgFlightResult)
+	return cloneCachedMsg(flight.msg, req, flight.cachedAt, time.Now()), nil
 }
 
 func (r *Resolver) cacheableMsgTTL(reply *dns.Msg) (time.Duration, bool) {
@@ -1025,46 +1071,42 @@ func (r *Resolver) lookupTypeEntry(ctx context.Context, target string, qType uin
 	}
 
 	sfKey := sfLookupKey(target, qType)
-	ch := r.lookupSF.doChan(sfKey, func() (any, error) {
-		epoch := r.cacheEpoch.Load()
-		if ip, ttl, neg, rcode, ok := r.getCacheEntryWithTTL(target, qType); ok {
-			return lookupResult{ip: ip, ttl: ttl, negative: neg, rcode: rcode}, nil
-		}
-
-		// Detached bounded timeout prevents one caller's cancellation from aborting peers,
-		// while remaining bound to the resolver's resettable flight epoch.
-		flightCtx, cancel := r.newFlightContext(ctx)
-		defer cancel()
-
-		records, addr, err := r.queryDNS(flightCtx, target, qType, clientIP)
-		if err != nil {
-			var negErr *negativeDNSError
-			if errors.As(err, &negErr) {
-				if r.cacheEpoch.Load() == epoch {
-					r.setNegativeCacheWithRcode(target, qType, negErr.ttl, negErr.rcode)
-				}
-				return lookupResult{negative: true, rcode: negErr.rcode, negErr: negErr}, nil
+	val, err := r.lookupSF.do(
+		ctx,
+		sfKey,
+		func() (context.Context, context.CancelFunc) {
+			return r.newFlightContext(ctx)
+		},
+		func(flightCtx context.Context) (any, error) {
+			epoch := r.cacheEpoch.Load()
+			if ip, ttl, neg, rcode, ok := r.getCacheEntryWithTTL(target, qType); ok {
+				return lookupResult{ip: ip, ttl: ttl, negative: neg, rcode: rcode}, nil
 			}
-			return nil, err
-		}
-		first := records[0]
-		ttl := normalizeCacheTTL(first.ttl)
-		logger.DNS().Debug("dns query resolved", "target", target, "ip", first.ip, "type", dns.TypeToString[qType], "ttl", ttl, "upstream", addr)
-		if r.cacheEpoch.Load() == epoch {
-			r.setCache(target, first.ip, qType, ttl)
-		}
-		return lookupResult{ip: first.ip, ttl: ttl, rcode: dns.RcodeSuccess}, nil
-	})
 
-	select {
-	case <-ctx.Done():
-		return lookupResult{}, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return lookupResult{}, res.Err
-		}
-		return res.Val.(lookupResult), nil
+			records, addr, err := r.queryDNS(flightCtx, target, qType, clientIP)
+			if err != nil {
+				var negErr *negativeDNSError
+				if errors.As(err, &negErr) {
+					if r.cacheEpoch.Load() == epoch {
+						r.setNegativeCacheWithRcode(target, qType, negErr.ttl, negErr.rcode)
+					}
+					return lookupResult{negative: true, rcode: negErr.rcode, negErr: negErr}, nil
+				}
+				return nil, err
+			}
+			first := records[0]
+			ttl := normalizeCacheTTL(first.ttl)
+			logger.DNS().Debug("dns query resolved", "target", target, "ip", first.ip, "type", dns.TypeToString[qType], "ttl", ttl, "upstream", addr)
+			if r.cacheEpoch.Load() == epoch {
+				r.setCache(target, first.ip, qType, ttl)
+			}
+			return lookupResult{ip: first.ip, ttl: ttl, rcode: dns.RcodeSuccess}, nil
+		},
+	)
+	if err != nil {
+		return lookupResult{}, err
 	}
+	return val.(lookupResult), nil
 }
 
 func (r *Resolver) buildMessage(target string, qType uint16, clientIP net.IP) *dns.Msg {

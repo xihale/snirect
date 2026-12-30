@@ -24,10 +24,50 @@ import (
 )
 
 const (
-	defaultSystemDBusPath = "/run/dbus/system_bus_socket"
-	dbusHandshakeTimeout  = 5 * time.Second
-	maxDBusMessageSize    = 1 << 20 // 1 MiB safety cap
+	defaultSystemDBusPath     = "/run/dbus/system_bus_socket"
+	dbusHandshakeTimeout      = 5 * time.Second
+	maxDBusMessageSize        = 1 << 20 // 1 MiB safety cap
+	linuxResolvConfPath       = "/etc/resolv.conf"
+	systemdResolvedResolvPath = "/run/systemd/resolve/resolv.conf"
 )
+
+var (
+	// netlinkPollFn and netlinkRecvfromFn are overridden in Linux unit tests
+	// to verify poll error and ENOBUFS handling deterministically.
+	netlinkPollFn     = unix.Poll
+	netlinkRecvfromFn = unix.Recvfrom
+)
+
+func isNoRouteError(err error) bool {
+	return errors.Is(err, unix.ENETUNREACH) ||
+		errors.Is(err, unix.EHOSTUNREACH) ||
+		errors.Is(err, unix.EAFNOSUPPORT) ||
+		errors.Is(err, unix.EADDRNOTAVAIL) ||
+		errors.Is(err, unix.ENETDOWN) ||
+		errors.Is(err, unix.EHOSTDOWN) ||
+		errors.Is(err, unix.EPROTONOSUPPORT)
+}
+
+func readSystemDNSConfig(_ ...string) ([]string, error) {
+	var entries []string
+	data, err := os.ReadFile(linuxResolvConfPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	} else {
+		entries = append(entries, parseResolvConf(data)...)
+	}
+
+	// When systemd-resolved manages /etc/resolv.conf via the 127.0.0.53 stub,
+	// upstream DNS server switches are reflected in /run/systemd/resolve/resolv.conf.
+	if resolvedData, rerr := os.ReadFile(systemdResolvedResolvPath); rerr == nil {
+		for _, entry := range parseResolvConf(resolvedData) {
+			entries = append(entries, "resolved:"+entry)
+		}
+	}
+	return entries, nil
+}
 
 type linuxLifecycleWatcher struct {
 	events    chan LifecycleEvent
@@ -135,6 +175,9 @@ func (w *linuxLifecycleWatcher) startNetlink(ctx context.Context) (func() error,
 		return nil
 	}
 
+	pollFn := netlinkPollFn
+	recvfromFn := netlinkRecvfromFn
+
 	w.wg.Go(func() {
 		defer func() {
 			_ = unix.Close(nlFD)
@@ -155,7 +198,7 @@ func (w *linuxLifecycleWatcher) startNetlink(ctx context.Context) (func() error,
 			pollFDs[0].Revents = 0
 			pollFDs[1].Revents = 0
 
-			_, err := unix.Poll(pollFDs, -1)
+			_, err := pollFn(pollFDs, -1)
 			if err != nil {
 				if errors.Is(err, unix.EINTR) {
 					continue
@@ -166,28 +209,33 @@ func (w *linuxLifecycleWatcher) startNetlink(ctx context.Context) (func() error,
 			if pollFDs[1].Revents != 0 {
 				return
 			}
-			if pollFDs[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
-				// Drain any pending ENOBUFS/error state before deciding whether to exit.
-				if _, _, rerr := unix.Recvfrom(nlFD, buf, 0); errors.Is(rerr, unix.ENOBUFS) {
-					sendLifecycleEvent(w.events, EventNetworkChange)
+			if pollFDs[0].Revents&(unix.POLLHUP|unix.POLLNVAL) != 0 {
+				logger.Control().Warn("Linux NETLINK_ROUTE socket hung up or invalid; stopping netlink watcher", "revents", pollFDs[0].Revents)
+				return
+			}
+			if pollFDs[0].Revents&unix.POLLERR != 0 {
+				// Drain pending ENOBUFS overflow state; exit cleanly on any
+				// other socket error to prevent a unix.Poll busy-spin.
+				_, _, rerr := recvfromFn(nlFD, buf, 0)
+				if errors.Is(rerr, unix.ENOBUFS) {
+					sendLifecycleEvent(w.events, EventNetworkForceReset)
 					continue
 				}
-				if pollFDs[0].Revents&unix.POLLNVAL != 0 {
-					return
-				}
+				logger.Control().Warn("Linux NETLINK_ROUTE socket error; stopping netlink watcher", "revents", pollFDs[0].Revents, "error", rerr)
+				return
 			}
 			if pollFDs[0].Revents&unix.POLLIN == 0 {
 				continue
 			}
 
 			for {
-				n, _, rerr := unix.Recvfrom(nlFD, buf, 0)
+				n, _, rerr := recvfromFn(nlFD, buf, 0)
 				if rerr != nil {
 					if errors.Is(rerr, unix.EAGAIN) || errors.Is(rerr, unix.EWOULDBLOCK) {
 						break
 					}
 					if errors.Is(rerr, unix.ENOBUFS) {
-						sendLifecycleEvent(w.events, EventNetworkChange)
+						sendLifecycleEvent(w.events, EventNetworkForceReset)
 						break
 					}
 					if errors.Is(rerr, unix.EINTR) {

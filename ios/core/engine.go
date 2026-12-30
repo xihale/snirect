@@ -29,7 +29,7 @@ import (
 
 const (
 	iosMemoryLimitBytes = 24 << 20 // 24 MiB soft cap under iOS 50 MiB NEPacketTunnelProvider jetsam limit
-	iosGCPercent        = 50
+	iosGCPercent        = 100
 	iosDNSCacheSize     = 512
 	iosMaxConns         = 64
 	iosBufferSize       = 16384
@@ -41,7 +41,7 @@ const (
 	certServerTTL       = 5 * time.Minute
 )
 
-var memoryTuneOnce sync.Once
+var memoryTuneOnce = new(sync.Once)
 
 func applyMemoryTuning() {
 	memoryTuneOnce.Do(func() {
@@ -392,6 +392,7 @@ func (e *coreEngine) startProxy(configJSON string) string {
 	ps := proxy.NewProxyServer(coreCfg, loadedRules, ca, resolver)
 	ps.SetOutboundDialer(keepalive.NewNoKeepAliveDialer(iosDialTimeoutSec * time.Second))
 	ps.SetSessionCacheSize(iosSessionCacheSize)
+	ps.SetCertVerifyCacheSize(iosCertCacheSize)
 	ps.SetIdleTimeout(iosIdleTimeout)
 	if err := ps.Listen(); err != nil {
 		_ = ca.Close()

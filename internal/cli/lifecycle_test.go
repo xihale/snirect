@@ -79,6 +79,16 @@ func waitForCount(t *testing.T, counter *atomic.Int32, want int32, label string)
 }
 
 func TestRunProxyLoop_DispatchesLifecycleEventsAndSignals(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
 	srv := &fakeLifecycleProxy{}
 	proxyErr := make(chan error, 1)
 	stopSig := make(chan os.Signal, 1)
@@ -87,7 +97,7 @@ func TestRunProxyLoop_DispatchesLifecycleEventsAndSignals(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, 20*time.Millisecond)
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, 20*time.Millisecond, 0)
 	}()
 
 	// SIGHUP must call OnReload (not OnNetworkChange, which closes active
@@ -132,13 +142,23 @@ func TestRunProxyLoop_DispatchesLifecycleEventsAndSignals(t *testing.T) {
 
 	// Verify proxyErr propagation.
 	proxyErr <- errors.New("listener closed")
-	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, nil, 20*time.Millisecond)
+	err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, nil, 20*time.Millisecond, 0)
 	if err == nil {
 		t.Fatal("expected error when proxyErr fires")
 	}
 }
 
 func TestRunProxyLoop_DebouncesNetworkChangeBursts(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
 	srv := &fakeLifecycleProxy{}
 	proxyErr := make(chan error, 1)
 	stopSig := make(chan os.Signal, 1)
@@ -148,7 +168,7 @@ func TestRunProxyLoop_DebouncesNetworkChangeBursts(t *testing.T) {
 	const debounce = 40 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, debounce)
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, debounce, 0)
 	}()
 
 	// Rapid burst of 10 network-change events must coalesce into a single call.
@@ -187,6 +207,154 @@ func TestRunProxyLoop_DebouncesNetworkChangeBursts(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("runProxyLoop did not exit on SIGINT")
+	}
+}
+
+func TestRunProxyLoop_SleepCancelsPendingDebounceAndSuppressesNetworkChanges(t *testing.T) {
+	if defaultWakeCooldown != 2500*time.Millisecond {
+		t.Fatalf("defaultWakeCooldown = %v, want 2.5s", defaultWakeCooldown)
+	}
+
+	t.Run("debounced network change before and during sleep", func(t *testing.T) {
+		srv := &fakeLifecycleProxy{}
+		proxyErr := make(chan error, 1)
+		stopSig := make(chan os.Signal, 1)
+		reloadSig := make(chan os.Signal, 1)
+		events := make(chan LifecycleEvent, 16)
+
+		const debounce = 60 * time.Millisecond
+		const cooldown = 80 * time.Millisecond
+		done := make(chan error, 1)
+		go func() {
+			done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, debounce, cooldown)
+		}()
+
+		// Interface teardown emits EventNetworkChange shortly before EventSleep.
+		events <- EventNetworkChange
+		time.Sleep(10 * time.Millisecond)
+		events <- EventSleep
+		waitForCount(t, &srv.sleepCalls, 1, "OnSleep on EventSleep")
+
+		// Wait past the original debounce window; pending timer must have been cancelled.
+		time.Sleep(2 * debounce)
+		if got := srv.networkCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 OnNetworkChange calls after EventNetworkChange -> EventSleep, got %d", got)
+		}
+
+		// Further EventNetworkChange events while asleep must be suppressed.
+		events <- EventNetworkChange
+		events <- EventNetworkChange
+		time.Sleep(2 * debounce)
+		if got := srv.networkCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 OnNetworkChange calls while asleep, got %d", got)
+		}
+
+		stopSig <- syscall.SIGTERM
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("expected nil error on SIGTERM, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("runProxyLoop did not exit on SIGTERM")
+		}
+	})
+
+	t.Run("zero-debounce network change suppressed while asleep", func(t *testing.T) {
+		srv := &fakeLifecycleProxy{}
+		proxyErr := make(chan error, 1)
+		stopSig := make(chan os.Signal, 1)
+		reloadSig := make(chan os.Signal, 1)
+		events := make(chan LifecycleEvent, 8)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, 0, 80*time.Millisecond)
+		}()
+
+		events <- EventSleep
+		waitForCount(t, &srv.sleepCalls, 1, "OnSleep on EventSleep")
+
+		events <- EventNetworkChange
+		time.Sleep(30 * time.Millisecond)
+		if got := srv.networkCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 OnNetworkChange calls while asleep with zero debounce, got %d", got)
+		}
+
+		stopSig <- syscall.SIGTERM
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("expected nil error on SIGTERM, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("runProxyLoop did not exit on SIGTERM")
+		}
+	})
+}
+
+func TestRunProxyLoop_WakeCancelsPendingDebounceAndCoalescesCooldownBursts(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
+	srv := &fakeLifecycleProxy{}
+	proxyErr := make(chan error, 1)
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	events := make(chan LifecycleEvent, 16)
+
+	const debounce = 40 * time.Millisecond
+	const cooldown = 120 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, debounce, cooldown)
+	}()
+
+	// EventWake arriving while a debounce timer is armed must cancel it.
+	events <- EventNetworkChange
+	time.Sleep(10 * time.Millisecond)
+	events <- EventWake
+	waitForCount(t, &srv.wakeCalls, 1, "OnWake on EventWake")
+
+	// Post-wake DHCP/routing EventNetworkChange bursts within cooldown must be suppressed.
+	for range 3 {
+		events <- EventNetworkChange
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Wait past the cooldown and debounce windows; still zero OnNetworkChange calls.
+	time.Sleep(cooldown + debounce)
+	if got := srv.wakeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 OnWake call, got %d", got)
+	}
+	if got := srv.networkCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 OnNetworkChange calls during post-wake cooldown, got %d", got)
+	}
+
+	// After cooldown expires, a real network switch must still trigger one debounced OnNetworkChange.
+	events <- EventNetworkChange
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 1, "OnNetworkChange after wake cooldown expiry")
+	time.Sleep(2 * debounce)
+	if got := srv.networkCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 OnNetworkChange call after cooldown, got %d", got)
+	}
+
+	stopSig <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil error on SIGTERM, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runProxyLoop did not exit on SIGTERM")
 	}
 }
 
@@ -258,7 +426,7 @@ func TestStartLifecycleWatcherSafe_ShutdownAndGracefulDegradation(t *testing.T) 
 
 		done := make(chan error, 1)
 		go func() {
-			done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, evCh, 20*time.Millisecond)
+			done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, evCh, 20*time.Millisecond, 0)
 		}()
 
 		reloadSig <- syscall.SIGHUP
@@ -290,6 +458,16 @@ func (r *spyLifecycleResolver) CloseIdleConnections() { r.closeIdleCalls.Add(1) 
 func (r *spyLifecycleResolver) FlushCache()           { r.flushCalls.Add(1) }
 
 func TestRunProxyLoop_RealProxyServer_LifecycleHooksAndZeroIdleWakeups(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
 	tmp := t.TempDir()
 	cm, err := cert.NewCertificateManager(tmp+"/root.crt", tmp+"/root.key")
 	if err != nil {
@@ -323,7 +501,7 @@ func TestRunProxyLoop_RealProxyServer_LifecycleHooksAndZeroIdleWakeups(t *testin
 
 	done := make(chan error, 1)
 	go func() {
-		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, 20*time.Millisecond)
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, 20*time.Millisecond, 0)
 	}()
 
 	// Idle window: zero lifecycle callbacks must fire without OS events.
@@ -368,6 +546,95 @@ func TestRunProxyLoop_RealProxyServer_LifecycleHooksAndZeroIdleWakeups(t *testin
 	}
 }
 
+func TestRunProxyLoop_RealProxyServer_SleepAndWakeCoalescing(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+	var fpSeq atomic.Int32
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		n := fpSeq.Add(1)
+		return networkFingerprint{
+			IPv4: defaultRouteState{Interface: "eth0", SourceIP: fmt.Sprintf("192.0.2.%d", n)},
+		}, nil
+	}
+
+	tmp := t.TempDir()
+	cm, err := cert.NewCertificateManager(tmp+"/root.crt", tmp+"/root.key")
+	if err != nil {
+		t.Fatalf("NewCertificateManager: %v", err)
+	}
+	defer cm.Close()
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{
+			Address: "127.0.0.1",
+			Port:    0,
+		},
+	}
+
+	res := &spyLifecycleResolver{}
+	srv := proxy.NewProxyServer(cfg, &rules.Rules{}, cm, res)
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	proxyErr := make(chan error, 1)
+	go func() { proxyErr <- srv.Serve() }()
+	defer func() {
+		sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer scancel()
+		_ = srv.Shutdown(sctx)
+	}()
+
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	events := make(chan LifecycleEvent, 16)
+
+	const debounce = 40 * time.Millisecond
+	const cooldown = 120 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, debounce, cooldown)
+	}()
+
+	// Scenario 1: EventNetworkChange -> EventSleep must preserve DNS cache
+	// (CloseIdleConnections=1, FlushCache=0).
+	events <- EventNetworkChange
+	time.Sleep(10 * time.Millisecond)
+	events <- EventSleep
+	waitForCount(t, &res.closeIdleCalls, 1, "CloseIdleConnections on EventSleep")
+	time.Sleep(2 * debounce)
+	if gotClose, gotFlush := res.closeIdleCalls.Load(), res.flushCalls.Load(); gotClose != 1 || gotFlush != 0 {
+		t.Fatalf("after EventNetworkChange -> EventSleep: got closeIdle=%d flush=%d, want 1 and 0", gotClose, gotFlush)
+	}
+
+	// Scenario 2: EventWake -> EventNetworkChange burst within cooldown must not
+	// double-reset (CloseIdleConnections=2, FlushCache=1).
+	events <- EventWake
+	waitForCount(t, &res.closeIdleCalls, 2, "CloseIdleConnections on EventWake")
+	waitForCount(t, &res.flushCalls, 1, "FlushCache on EventWake")
+	events <- EventNetworkChange
+	time.Sleep(15 * time.Millisecond)
+	events <- EventNetworkChange
+	time.Sleep(cooldown + debounce)
+	if gotClose, gotFlush := res.closeIdleCalls.Load(), res.flushCalls.Load(); gotClose != 2 || gotFlush != 1 {
+		t.Fatalf("after EventWake -> cooldown burst: got closeIdle=%d flush=%d, want 2 and 1", gotClose, gotFlush)
+	}
+
+	// Scenario 3: EventNetworkChange after cooldown expires triggers a normal reset.
+	events <- EventNetworkChange
+	waitForCount(t, &res.closeIdleCalls, 3, "CloseIdleConnections after cooldown")
+	waitForCount(t, &res.flushCalls, 2, "FlushCache after cooldown")
+
+	stopSig <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil error on SIGTERM, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runProxyLoop did not exit on SIGTERM")
+	}
+}
+
 func TestProxyEnvCleanup_FlushesShutdownLogs(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "shutdown.log")
 	logger.SetConsoleEnabled(false)
@@ -385,7 +652,7 @@ func TestProxyEnvCleanup_FlushesShutdownLogs(t *testing.T) {
 	reloadSig := make(chan os.Signal, 1)
 
 	stopSig <- syscall.SIGTERM
-	if err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, nil, 0); err != nil {
+	if err := runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, nil, 0, 0); err != nil {
 		t.Fatalf("runProxyLoop() error = %v", err)
 	}
 
@@ -773,5 +1040,202 @@ func TestRunProxy_AsyncStartupSync_CancelStopsInFlightSyncCleanly(t *testing.T) 
 	}
 	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
 		t.Fatalf("expected no cache file written after canceled sync, stat err = %v", err)
+	}
+}
+
+type testFingerprintState struct {
+	fp  networkFingerprint
+	err error
+}
+
+func TestRunProxyLoop_GatesNetworkResetsOnFingerprint(t *testing.T) {
+	origFP := networkFingerprintFn
+	t.Cleanup(func() { networkFingerprintFn = origFP })
+
+	var state atomic.Pointer[testFingerprintState]
+	var probeCalls atomic.Int32
+	setState := func(fp networkFingerprint, err error) {
+		state.Store(&testFingerprintState{fp: fp, err: err})
+	}
+	networkFingerprintFn = func() (networkFingerprint, error) {
+		probeCalls.Add(1)
+		s := state.Load()
+		return s.fp, s.err
+	}
+
+	baseline := networkFingerprint{
+		IPv4: defaultRouteState{Interface: "wlan0", SourceIP: "192.168.1.10"},
+		IPv6: defaultRouteState{Interface: "wlan0", SourceIP: "2001:db8::10"},
+		DNS:  []string{"ns:1.1.1.1", "search:home.arpa"},
+	}
+	setState(baseline, nil)
+
+	srv := &fakeLifecycleProxy{}
+	proxyErr := make(chan error, 1)
+	stopSig := make(chan os.Signal, 1)
+	reloadSig := make(chan os.Signal, 1)
+	events := make(chan LifecycleEvent, 16)
+
+	const debounce = 20 * time.Millisecond
+	done := make(chan error, 1)
+	var loopExited atomic.Bool
+	go func() {
+		defer loopExited.Store(true)
+		done <- runProxyLoop(srv, proxyErr, stopSig, reloadSig, nil, nil, events, debounce, 0)
+	}()
+	t.Cleanup(func() {
+		if !loopExited.Load() {
+			select {
+			case stopSig <- syscall.SIGTERM:
+			default:
+			}
+			<-done
+		}
+	})
+
+	// Initial baseline must be captured on startup.
+	waitForCount(t, &probeCalls, 1, "initial baseline fingerprint capture")
+
+	// 1. Identical fingerprint suppresses OnNetworkChange (e.g., Docker/WSL churn).
+	events <- EventNetworkChange
+	waitForCount(t, &probeCalls, 2, "probe after unchanged network event")
+	time.Sleep(2 * debounce)
+	if got := srv.networkCalls.Load(); got != 0 {
+		t.Fatalf("expected unchanged fingerprint to suppress OnNetworkChange, got %d calls", got)
+	}
+
+	// 2. Changed egress IP invokes OnNetworkChange once.
+	changedIP := baseline
+	changedIP.IPv4.SourceIP = "192.168.1.25"
+	setState(changedIP, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 1, "OnNetworkChange after egress IP change")
+
+	// 3. Repeat event with same committed IP is suppressed.
+	events <- EventNetworkChange
+	waitForCount(t, &probeCalls, 4, "probe after repeat IP event")
+	time.Sleep(2 * debounce)
+	if got := srv.networkCalls.Load(); got != 1 {
+		t.Fatalf("expected unchanged committed IP to suppress OnNetworkChange, got %d calls", got)
+	}
+
+	// 4. Changed egress interface invokes OnNetworkChange once.
+	changedIface := changedIP
+	changedIface.IPv4.Interface = "utun3"
+	setState(changedIface, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 2, "OnNetworkChange after egress interface change")
+
+	// 5. Changed DNS servers invokes OnNetworkChange once.
+	changedDNS := changedIface
+	changedDNS.DNS = []string{"ns:9.9.9.9", "search:corp.example"}
+	setState(changedDNS, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 3, "OnNetworkChange after DNS server change")
+
+	// 6. Offline transition (loss of all default routes) invokes OnNetworkChange once.
+	offline := networkFingerprint{DNS: changedDNS.DNS}
+	if !offline.Offline() {
+		t.Fatal("expected empty IPv4/IPv6 fingerprint to report Offline() == true")
+	}
+	setState(offline, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 4, "OnNetworkChange after offline transition")
+
+	// 7. Recovery transition (return of default route, even to the previous IP/interface)
+	// invokes OnNetworkChange once.
+	setState(changedDNS, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 5, "OnNetworkChange after offline recovery")
+
+	// 8. Fingerprint collection error fails open and invokes OnNetworkChange.
+	setState(networkFingerprint{}, errors.New("netlink query failed"))
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 6, "OnNetworkChange fail-open on fingerprint error")
+
+	// Restore valid state; because error invalidated baseline, next event commits cleanly.
+	setState(changedDNS, nil)
+	events <- EventNetworkChange
+	waitForCount(t, &srv.networkCalls, 7, "OnNetworkChange after recovering from fingerprint error")
+
+	// 9. EventWake bypasses fingerprint suppression even when fingerprint is unchanged.
+	events <- EventWake
+	waitForCount(t, &srv.wakeCalls, 1, "OnWake bypasses fingerprint suppression")
+
+	// 10. EventNetworkForceReset (Linux netlink ENOBUFS) bypasses fingerprint suppression
+	// even when the fingerprint is identical to the last committed state.
+	events <- EventNetworkForceReset
+	waitForCount(t, &srv.networkCalls, 8, "OnNetworkChange on EventNetworkForceReset with unchanged fingerprint")
+
+	stopSig <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runProxyLoop() error = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runProxyLoop did not exit on SIGTERM")
+	}
+}
+
+func TestParseResolvConfAndFingerprintHelpers(t *testing.T) {
+	raw := []byte(`
+# comment line
+; semicolon comment
+nameserver 1.1.1.1 # inline comment
+nameserver 2606:4700:4700::1111
+search Example.COM corp.local
+domain Corp.Local
+options edns0
+`)
+	got := parseResolvConf(raw)
+	want := []string{
+		"ns:1.1.1.1",
+		"ns:2606:4700:4700::1111",
+		"search:example.com,corp.local",
+		"domain:corp.local",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("parseResolvConf() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("parseResolvConf()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	a := networkFingerprint{
+		IPv4: defaultRouteState{Interface: "eth0", SourceIP: "192.0.2.10"},
+		DNS:  []string{"ns:1.1.1.1"},
+	}
+	b := networkFingerprint{
+		IPv4: defaultRouteState{Interface: "eth0", SourceIP: "192.0.2.10"},
+		DNS:  []string{"ns:1.1.1.1"},
+	}
+	if !a.Equal(b) {
+		t.Fatal("expected identical fingerprints to be equal")
+	}
+	if a.Offline() {
+		t.Fatal("expected fingerprint with IPv4 route not to be offline")
+	}
+	if !strings.Contains(a.String(), "eth0/192.0.2.10") {
+		t.Fatalf("unexpected fingerprint String(): %q", a.String())
+	}
+	if got := (networkFingerprint{}).String(); !strings.HasPrefix(got, "offline") {
+		t.Fatalf("expected offline prefix for empty fingerprint, got %q", got)
+	}
+}
+
+func TestComputeNetworkFingerprint_LocalSmoke(t *testing.T) {
+	fp1, err := computeNetworkFingerprint()
+	if err != nil {
+		t.Fatalf("computeNetworkFingerprint() first call error = %v", err)
+	}
+	fp2, err := computeNetworkFingerprint()
+	if err != nil {
+		t.Fatalf("computeNetworkFingerprint() second call error = %v", err)
+	}
+	if !fp1.Equal(fp2) {
+		t.Fatalf("expected deterministic back-to-back fingerprints, got %q vs %q", fp1.String(), fp2.String())
 	}
 }

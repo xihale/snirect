@@ -11,6 +11,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import android.system.OsConstants
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -185,13 +186,18 @@ class SnirectVpnService :
         )
     }
 
-    private val deviceIdleMonitor by lazy {
+    internal val deviceIdleMonitor by lazy {
         DeviceIdleMonitor(
             registerReceiver = { receiver ->
+                val filter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+                    }
+                }
                 ContextCompat.registerReceiver(
                     this,
                     receiver,
-                    IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+                    filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 )
             },
@@ -201,7 +207,23 @@ class SnirectVpnService :
             isDeviceIdleMode = {
                 powerManager?.isDeviceIdleMode == true
             },
+            isDeviceLightIdleMode = {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    powerManager?.isDeviceLightIdleMode == true
+            },
+            onLightSleep = {
+                if (!lifecycle.isDestroyed && lifecycle.isRunning) {
+                    lifecycle.serviceScope.launch {
+                        runCatching {
+                            snirectClient.onLightSleep()
+                        }.onFailure { e ->
+                            AppLogger.w("VPN: onLightSleep failed: ${e.message}")
+                        }
+                    }
+                }
+            },
             onSleep = {
+                defaultNetworkMonitor.recordSleep()
                 if (!lifecycle.isDestroyed && lifecycle.isRunning) {
                     lifecycle.serviceScope.launch {
                         runCatching {
@@ -213,7 +235,7 @@ class SnirectVpnService :
                 }
             },
             onWake = {
-                defaultNetworkMonitor.cancelPendingNetworkChange()
+                defaultNetworkMonitor.recordWake()
                 if (!lifecycle.isDestroyed && lifecycle.isRunning) {
                     lifecycle.serviceScope.launch {
                         runCatching {
@@ -785,6 +807,8 @@ internal class DefaultNetworkMonitor(
     private val notifyNetworkChange: () -> Unit,
     private val logWarning: (String) -> Unit = {},
     private val debounceMs: Long = DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS,
+    private val wakeCooldownMs: Long = DEFAULT_WAKE_COOLDOWN_MS,
+    private val nowMs: () -> Long = SystemClock::elapsedRealtime,
     private val scheduleDebounce: (Long, () -> Unit) -> () -> Unit = { _, block ->
         block()
         val noop: () -> Unit = {}
@@ -794,12 +818,17 @@ internal class DefaultNetworkMonitor(
     companion object {
         /** Aligned with `defaultNetworkDebounce` in `internal/cli/lifecycle_watch.go`. */
         internal const val DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS = 300L
+
+        /** Aligned with `defaultWakeCooldownInterval` in `DefaultPathChangeCoalescer.swift`. */
+        internal const val DEFAULT_WAKE_COOLDOWN_MS = 2_500L
     }
 
     private val lock = Any()
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var activeNetwork: Network? = null
     private var hasReceivedInitialAvailable: Boolean = false
+    private var isDeviceIdle: Boolean = false
+    private var lastWakeElapsedMs: Long? = null
     private var pendingNotificationCancel: (() -> Unit)? = null
     private var pendingNotificationGeneration: Long = 0L
 
@@ -823,12 +852,37 @@ internal class DefaultNetworkMonitor(
                 callback = cb
                 activeNetwork = null
                 hasReceivedInitialAvailable = false
+                isDeviceIdle = false
+                lastWakeElapsedMs = null
                 true
             } catch (t: Throwable) {
                 logWarning("VPN: Failed to register default network callback: ${t.message}")
                 false
             }
         }
+    }
+
+    fun recordSleep() {
+        val cancel = synchronized(lock) {
+            isDeviceIdle = true
+            pendingNotificationGeneration++
+            val current = pendingNotificationCancel
+            pendingNotificationCancel = null
+            current
+        }
+        cancel?.invoke()
+    }
+
+    fun recordWake() {
+        val cancel = synchronized(lock) {
+            isDeviceIdle = false
+            lastWakeElapsedMs = nowMs()
+            pendingNotificationGeneration++
+            val current = pendingNotificationCancel
+            pendingNotificationCancel = null
+            current
+        }
+        cancel?.invoke()
     }
 
     fun cancelPendingNetworkChange() {
@@ -850,6 +904,8 @@ internal class DefaultNetworkMonitor(
             callback = null
             activeNetwork = null
             hasReceivedInitialAvailable = false
+            isDeviceIdle = false
+            lastWakeElapsedMs = null
             current to pendingCancel
         }
         cancel?.invoke()
@@ -869,8 +925,10 @@ internal class DefaultNetworkMonitor(
             if (!hasReceivedInitialAvailable) {
                 hasReceivedInitialAvailable = true
                 false
+            } else if (prev == network) {
+                false
             } else {
-                prev != network
+                !isNotificationSuppressedLocked(nowMs())
             }
         }
         safeSetUnderlyingNetworks(arrayOf(network))
@@ -880,28 +938,30 @@ internal class DefaultNetworkMonitor(
     }
 
     private fun handleNetworkLost(source: ConnectivityManager.NetworkCallback, network: Network) {
-        val lostActive = synchronized(lock) {
+        val shouldNotify = synchronized(lock) {
             if (callback !== source) return
             if (activeNetwork != network) return
             activeNetwork = null
-            true
+            !isNotificationSuppressedLocked(nowMs())
         }
-        if (lostActive) {
-            safeSetUnderlyingNetworks(null)
+        safeSetUnderlyingNetworks(null)
+        if (shouldNotify) {
             scheduleNetworkChangeNotification()
         }
     }
 
     private fun scheduleNetworkChangeNotification() {
         if (debounceMs <= 0L) {
-            val shouldNotify = synchronized(lock) { callback != null }
+            val shouldNotify = synchronized(lock) {
+                callback != null && !isNotificationSuppressedLocked(nowMs())
+            }
             if (shouldNotify) {
                 notifyNetworkChange()
             }
             return
         }
         val (previousCancel, generation) = synchronized(lock) {
-            if (callback == null) return
+            if (callback == null || isNotificationSuppressedLocked(nowMs())) return
             val prev = pendingNotificationCancel
             pendingNotificationCancel = null
             pendingNotificationGeneration++
@@ -912,7 +972,10 @@ internal class DefaultNetworkMonitor(
         val cancel = try {
             scheduleDebounce(debounceMs) {
                 val shouldFire = synchronized(lock) {
-                    if (callback == null || pendingNotificationGeneration != generation) {
+                    if (callback == null ||
+                        pendingNotificationGeneration != generation ||
+                        isNotificationSuppressedLocked(nowMs())
+                    ) {
                         false
                     } else {
                         pendingNotificationCancel = null
@@ -929,7 +992,10 @@ internal class DefaultNetworkMonitor(
         }
 
         val cancelImmediately = synchronized(lock) {
-            if (callback == null || pendingNotificationGeneration != generation) {
+            if (callback == null ||
+                pendingNotificationGeneration != generation ||
+                isNotificationSuppressedLocked(nowMs())
+            ) {
                 true
             } else {
                 pendingNotificationCancel = cancel
@@ -939,6 +1005,15 @@ internal class DefaultNetworkMonitor(
         if (cancelImmediately) {
             cancel()
         }
+    }
+
+    private fun isNotificationSuppressedLocked(now: Long): Boolean = isDeviceIdle || isWithinWakeCooldownLocked(now)
+
+    private fun isWithinWakeCooldownLocked(now: Long): Boolean {
+        val wakeAt = lastWakeElapsedMs ?: return false
+        if (wakeCooldownMs <= 0L) return false
+        val elapsed = now - wakeAt
+        return elapsed in 0L until wakeCooldownMs
     }
 
     private fun safeSetUnderlyingNetworks(networks: Array<Network>?) {
@@ -951,22 +1026,31 @@ internal class DefaultNetworkMonitor(
 }
 
 /**
- * Manages the dynamic [PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED]
- * [BroadcastReceiver] lifecycle for [SnirectVpnService], deduplicating
- * deep Doze transitions and guarding registration/unregistration against
- * OEM/framework exceptions.
+ * Manages the dynamic [PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED] and (on
+ * API 33+) [PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED]
+ * [BroadcastReceiver] lifecycle for [SnirectVpnService] and
+ * [SnirectProxyService], deduplicating Light/Deep Doze transitions and
+ * guarding registration/unregistration against OEM/framework exceptions.
  */
 internal class DeviceIdleMonitor(
     private val registerReceiver: (BroadcastReceiver) -> Unit,
     private val unregisterReceiver: (BroadcastReceiver) -> Unit,
     private val isDeviceIdleMode: () -> Boolean,
+    private val isDeviceLightIdleMode: () -> Boolean = { false },
+    private val onLightSleep: () -> Unit = {},
     private val onSleep: () -> Unit,
     private val onWake: () -> Unit,
     private val logWarning: (String) -> Unit = {}
 ) {
+    private enum class IdleState {
+        ACTIVE,
+        LIGHT_IDLE,
+        DEEP_IDLE
+    }
+
     private val lock = Any()
     private var receiver: BroadcastReceiver? = null
-    private var lastIdle: Boolean = false
+    private var lastState: IdleState = IdleState.ACTIVE
 
     val isRegistered: Boolean
         get() = synchronized(lock) { receiver != null }
@@ -977,10 +1061,15 @@ internal class DeviceIdleMonitor(
             val r = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     val action = intent?.action
-                    if (action != null && action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) {
+                    val isLightAction = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        action == PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED
+                    if (action != null &&
+                        action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED &&
+                        !isLightAction
+                    ) {
                         return
                     }
-                    handleIdleModeChanged(this)
+                    handleIdleModeChanged(this, isLightAction)
                 }
             }
             return try {
@@ -998,7 +1087,7 @@ internal class DeviceIdleMonitor(
         val r = synchronized(lock) {
             val current = receiver ?: return
             receiver = null
-            lastIdle = false
+            lastState = IdleState.ACTIVE
             current
         }
         try {
@@ -1008,23 +1097,45 @@ internal class DeviceIdleMonitor(
         }
     }
 
-    private fun handleIdleModeChanged(source: BroadcastReceiver) {
-        val idle = try {
+    private fun handleIdleModeChanged(source: BroadcastReceiver, isLightAction: Boolean) {
+        val ignored = synchronized(lock) {
+            receiver !== source || (isLightAction && lastState == IdleState.DEEP_IDLE)
+        }
+        if (ignored) return
+
+        val deepIdle = try {
             isDeviceIdleMode()
         } catch (t: Throwable) {
             logWarning("VPN: Failed to read device idle mode: ${t.message}")
             return
         }
-        val enteredIdle = synchronized(lock) {
-            if (receiver !== source) return
-            if (idle == lastIdle) return
-            lastIdle = idle
-            idle
-        }
-        if (enteredIdle) {
-            onSleep()
+        val lightIdle = if (deepIdle) {
+            false
         } else {
-            onWake()
+            try {
+                isDeviceLightIdleMode()
+            } catch (t: Throwable) {
+                logWarning("VPN: Failed to read device light idle mode: ${t.message}")
+                return
+            }
+        }
+        val newState = when {
+            deepIdle -> IdleState.DEEP_IDLE
+            lightIdle -> IdleState.LIGHT_IDLE
+            else -> IdleState.ACTIVE
+        }
+        val previousState = synchronized(lock) {
+            if (receiver !== source) return
+            if (isLightAction && lastState == IdleState.DEEP_IDLE) return
+            if (newState == lastState) return
+            val prev = lastState
+            lastState = newState
+            prev
+        }
+        when {
+            newState == IdleState.DEEP_IDLE -> onSleep()
+            previousState == IdleState.DEEP_IDLE -> onWake()
+            previousState == IdleState.ACTIVE && newState == IdleState.LIGHT_IDLE -> onLightSleep()
         }
     }
 }

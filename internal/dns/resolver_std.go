@@ -19,21 +19,100 @@ import (
 	"github.com/xihale/snirect/internal/logger"
 )
 
-const defaultHedgeDelay = 200 * time.Millisecond
+const (
+	defaultHedgeDelay   = 200 * time.Millisecond
+	minHedgeDelay       = 200 * time.Millisecond
+	maxHedgeDelay       = 1500 * time.Millisecond
+	coldHedgeGraceDelay = 600 * time.Millisecond
+	hedgeRTTMultiplier  = 2
+	promotionThreshold  = 2
+)
 
 type stdBackend struct {
 	upstreams  []stdUpstream
 	bootstrap  *bootstrapResolver
 	timeout    time.Duration
-	hedgeDelay time.Duration // Optional override for testing; defaults to defaultHedgeDelay
+	hedgeDelay time.Duration // Optional override for testing; bypasses adaptive RTT & cold grace when > 0
 	primary    atomic.Uint32 // Preferred primary upstream index
+
+	hedgeMu          sync.Mutex
+	ewmaRTT          time.Duration // EWMA of successful primary response times; 0 until primary succeeds
+	warm             bool          // False initially and after CloseIdleConnections; true after a successful exchange
+	pendingPrimary   int           // Candidate secondary index accumulating consecutive wins
+	pendingWinStreak int           // Consecutive wins by pendingPrimary while current primary has not errored
 }
 
 func (b *stdBackend) effectiveHedgeDelay() time.Duration {
 	if b.hedgeDelay > 0 {
 		return b.hedgeDelay
 	}
-	return defaultHedgeDelay
+	b.hedgeMu.Lock()
+	ewma := b.ewmaRTT
+	warm := b.warm
+	b.hedgeMu.Unlock()
+
+	delay := defaultHedgeDelay
+	if ewma > 0 {
+		delay = ewma * hedgeRTTMultiplier
+		if delay < minHedgeDelay {
+			delay = minHedgeDelay
+		} else if delay > maxHedgeDelay {
+			delay = maxHedgeDelay
+		}
+	}
+	if !warm && delay < coldHedgeGraceDelay {
+		delay = coldHedgeGraceDelay
+	}
+	return delay
+}
+
+func (b *stdBackend) recordExchangeSuccess(primaryIdx, winnerIdx int, rtt time.Duration, primaryFailed bool) {
+	if rtt <= 0 {
+		rtt = time.Nanosecond
+	}
+
+	b.hedgeMu.Lock()
+	defer b.hedgeMu.Unlock()
+
+	b.warm = true
+	n := len(b.upstreams)
+	if n == 0 {
+		return
+	}
+	currentPrimary := int(b.primary.Load()) % n
+	if currentPrimary != primaryIdx {
+		return
+	}
+
+	if winnerIdx == primaryIdx {
+		if b.ewmaRTT == 0 {
+			b.ewmaRTT = rtt
+		} else {
+			b.ewmaRTT = (b.ewmaRTT*3 + rtt) / 4
+		}
+		b.pendingPrimary = -1
+		b.pendingWinStreak = 0
+		return
+	}
+
+	promote := primaryFailed || b.ewmaRTT == 0
+	if !promote {
+		if b.pendingWinStreak > 0 && b.pendingPrimary == winnerIdx {
+			b.pendingWinStreak++
+		} else {
+			b.pendingPrimary = winnerIdx
+			b.pendingWinStreak = 1
+		}
+		if b.pendingWinStreak >= promotionThreshold {
+			promote = true
+		}
+	}
+	if promote {
+		b.primary.Store(uint32(winnerIdx))
+		b.ewmaRTT = rtt
+		b.pendingPrimary = -1
+		b.pendingWinStreak = 0
+	}
 }
 
 type stdUpstream interface {
@@ -71,73 +150,96 @@ func (b *stdBackend) exchangeHedged(ctx context.Context, m *dns.Msg) (*dns.Msg, 
 	defer cancel()
 
 	type hedgeResult struct {
-		idx   int
-		reply *dns.Msg
-		addr  string
-		err   error
+		idx      int
+		reply    *dns.Msg
+		addr     string
+		err      error
+		duration time.Duration
 	}
 
 	resCh := make(chan hedgeResult, n)
 	launched := 0
-	hedged := false
+	nextSecondaryOffset := 1
+	primaryFailed := false
 
 	launch := func(idx int) {
 		u := b.upstreams[idx]
 		launched++
 		go func() {
+			start := time.Now()
 			reply, err := exchangeUpstream(raceCtx, u, m)
-			resCh <- hedgeResult{idx: idx, reply: reply, addr: u.Address(), err: err}
+			resCh <- hedgeResult{
+				idx:      idx,
+				reply:    reply,
+				addr:     u.Address(),
+				err:      err,
+				duration: time.Since(start),
+			}
 		}()
 	}
 
-	launchSecondaries := func() {
-		if hedged {
-			return
+	launchNextSecondary := func() bool {
+		if nextSecondaryOffset >= n {
+			return false
 		}
-		hedged = true
-		for i := range n {
-			if i == primaryIdx {
-				continue
-			}
-			launch(i)
-		}
+		idx := (primaryIdx + nextSecondaryOffset) % n
+		nextSecondaryOffset++
+		launch(idx)
+		return true
 	}
 
 	launch(primaryIdx)
 
-	timer := time.NewTimer(b.effectiveHedgeDelay())
+	hedgeDelay := b.effectiveHedgeDelay()
+	timer := time.NewTimer(hedgeDelay)
 	defer timer.Stop()
 	timerCh := timer.C
 
+	armTimer := func() {
+		if nextSecondaryOffset < n {
+			timer.Reset(hedgeDelay)
+			timerCh = timer.C
+		} else {
+			timer.Stop()
+			timerCh = nil
+		}
+	}
+
 	var lastErr error
 	received := 0
-	for received < launched || !hedged {
+	for received < launched || nextSecondaryOffset < n {
 		select {
 		case res := <-resCh:
 			received++
 			if res.err == nil && res.reply != nil {
-				if res.idx != primaryIdx {
-					b.primary.Store(uint32(res.idx))
-				}
+				b.recordExchangeSuccess(primaryIdx, res.idx, res.duration, primaryFailed)
 				return res.reply, res.addr, nil
 			}
 			if res.err != nil {
 				lastErr = res.err
 			}
-			if !hedged {
-				timer.Stop()
-				timerCh = nil
-				if ctx.Err() != nil {
-					if lastErr != nil {
-						return nil, "", lastErr
-					}
-					return nil, "", ctx.Err()
+			if res.idx == primaryIdx {
+				primaryFailed = true
+			}
+			if ctx.Err() != nil {
+				if lastErr != nil {
+					return nil, "", lastErr
 				}
-				launchSecondaries()
+				return nil, "", ctx.Err()
+			}
+			if nextSecondaryOffset < n && (received == launched || res.idx != primaryIdx) {
+				launchNextSecondary()
+				armTimer()
 			}
 		case <-timerCh:
-			timerCh = nil
-			launchSecondaries()
+			if ctx.Err() != nil {
+				if lastErr != nil {
+					return nil, "", lastErr
+				}
+				return nil, "", ctx.Err()
+			}
+			launchNextSecondary()
+			armTimer()
 		case <-ctx.Done():
 			if lastErr != nil {
 				return nil, "", lastErr
@@ -187,6 +289,9 @@ func (b *stdBackend) CloseIdleConnections() {
 	if b == nil {
 		return
 	}
+	b.hedgeMu.Lock()
+	b.warm = false
+	b.hedgeMu.Unlock()
 	for _, u := range b.upstreams {
 		if c, ok := u.(idleConnCloser); ok {
 			c.CloseIdleConnections()

@@ -696,76 +696,456 @@ func TestTrackedSingleflight_ForgetAllAndRefcountCleanup(t *testing.T) {
 	// Zero-value forgetAll must be a safe no-op.
 	sf.forgetAll()
 
+	type sfRes struct {
+		val any
+		err error
+	}
+
 	started1 := make(chan struct{})
 	release1 := make(chan struct{})
-	ch1 := sf.doChan("example.com", func() (any, error) {
-		close(started1)
-		<-release1
-		return "v1", nil
-	})
+	res1Ch := make(chan sfRes, 1)
+	go func() {
+		v, err := sf.do(context.Background(), "example.com", nil, func(flightCtx context.Context) (any, error) {
+			close(started1)
+			<-release1
+			return "v1", nil
+		})
+		res1Ch <- sfRes{val: v, err: err}
+	}()
 	<-started1
 
 	sf.mu.Lock()
-	if got := sf.active["example.com"]; got != 1 {
+	f1 := sf.flights["example.com"]
+	if f1 == nil || f1.waiters != 1 {
 		sf.mu.Unlock()
-		t.Fatalf("expected active refcount 1, got %d", got)
+		close(release1)
+		t.Fatalf("expected flight 1 with waiters=1, got %+v", f1)
 	}
 	sf.mu.Unlock()
 
-	// forgetAll must snapshot and release mu before calling Forget so a second
-	// flight for the same key starts immediately without blocking on flight 1.
+	// forgetAll must detach flight 1 so a second flight for the same key starts
+	// immediately without blocking on flight 1.
 	sf.forgetAll()
 
 	started2 := make(chan struct{})
-	release2 := make(chan struct{})
-	ch2 := sf.doChan("example.com", func() (any, error) {
-		close(started2)
-		<-release2
-		return "v2", nil
-	})
+	canceled2 := make(chan struct{})
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	res2Ch := make(chan sfRes, 1)
+	go func() {
+		v, err := sf.do(ctx2, "example.com", nil, func(flightCtx context.Context) (any, error) {
+			close(started2)
+			<-flightCtx.Done()
+			close(canceled2)
+			return nil, flightCtx.Err()
+		})
+		res2Ch <- sfRes{val: v, err: err}
+	}()
 
 	select {
 	case <-started2:
 	case <-time.After(2 * time.Second):
 		close(release1)
-		close(release2)
+		cancel2()
 		t.Fatal("second flight did not start after forgetAll")
 	}
 
 	sf.mu.Lock()
-	if got := sf.active["example.com"]; got != 2 {
+	f2 := sf.flights["example.com"]
+	if f2 == nil || f2 == f1 || f2.waiters != 1 {
 		sf.mu.Unlock()
 		close(release1)
-		close(release2)
-		t.Fatalf("expected overlapping active refcount 2, got %d", got)
+		cancel2()
+		t.Fatalf("expected distinct flight 2 with waiters=1, got %+v", f2)
 	}
 	sf.mu.Unlock()
 
+	// Finishing detached flight 1 must not delete flight 2 from sf.flights.
 	close(release1)
-	res1 := <-ch1
-	if res1.Err != nil || res1.Val != "v1" {
-		close(release2)
-		t.Fatalf("unexpected flight 1 result: val=%v err=%v", res1.Val, res1.Err)
+	res1 := <-res1Ch
+	if res1.err != nil || res1.val != "v1" {
+		cancel2()
+		t.Fatalf("unexpected flight 1 result: val=%v err=%v", res1.val, res1.err)
 	}
 
 	sf.mu.Lock()
-	if got := sf.active["example.com"]; got != 1 {
-		sf.mu.Unlock()
-		close(release2)
-		t.Fatalf("expected active refcount 1 after flight 1 completed, got %d", got)
-	}
+	cur := sf.flights["example.com"]
 	sf.mu.Unlock()
+	if cur != f2 {
+		cancel2()
+		t.Fatalf("expected flight 2 to remain active after flight 1 completed, got %+v", cur)
+	}
 
-	close(release2)
-	res2 := <-ch2
-	if res2.Err != nil || res2.Val != "v2" {
-		t.Fatalf("unexpected flight 2 result: val=%v err=%v", res2.Val, res2.Err)
+	// Cancelling the sole waiter on flight 2 must remove the key and cancel flight 2's context.
+	cancel2()
+	select {
+	case <-canceled2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flight 2 context was not cancelled when sole waiter exited")
+	}
+	res2 := <-res2Ch
+	if !errors.Is(res2.err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from flight 2, got val=%v err=%v", res2.val, res2.err)
 	}
 
 	sf.mu.Lock()
-	remaining := len(sf.active)
+	remaining := len(sf.flights)
 	sf.mu.Unlock()
 	if remaining != 0 {
-		t.Fatalf("expected active map to be empty after all flights finished, got %d entries", remaining)
+		t.Fatalf("expected flights map to be empty after all flights finished, got %d entries", remaining)
 	}
+}
+
+func TestResolver_Standard_DualStackCancelsLosingFlightBeforeHedge(t *testing.T) {
+	t.Run("AWinsAfter50ms_CancelsStalledAAAAAndSkipsHedge", func(t *testing.T) {
+		aaaaStarted := make(chan struct{})
+		aaaaCanceled := make(chan struct{})
+		var aaaaStartOnce, aaaaCancelOnce sync.Once
+
+		primary := &scriptableUpstream{
+			addr: "primary",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				if m.Question[0].Qtype == miekgdns.TypeA {
+					time.Sleep(5 * time.Millisecond)
+					return makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.10"}, 300), nil
+				}
+				aaaaStartOnce.Do(func() { close(aaaaStarted) })
+				<-ctx.Done()
+				aaaaCancelOnce.Do(func() { close(aaaaCanceled) })
+				return nil, ctx.Err()
+			},
+		}
+		secondary := &scriptableUpstream{
+			addr: "secondary",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				if m.Question[0].Qtype == miekgdns.TypeAAAA {
+					return makeDNSResponse(miekgdns.TypeAAAA, []string{"2001:db8::99"}, 300), nil
+				}
+				return makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.99"}, 300), nil
+			},
+		}
+
+		r := &Resolver{
+			Config: &config.Config{
+				IPv6:       true,
+				Preference: config.PreferenceConfig{Mode: config.IPPreferenceStandard},
+				Timeout:    config.TimeoutConfig{DNS: 5},
+			},
+			backend: &stdBackend{
+				upstreams:  []stdUpstream{primary, secondary},
+				timeout:    5 * time.Second,
+				hedgeDelay: defaultHedgeDelay,
+			},
+		}
+		defer r.Close()
+
+		start := time.Now()
+		ip, err := r.Resolve(context.Background(), "slow-v6.example.com", nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Resolve failed: %v", err)
+		}
+		if ip != "192.0.2.10" {
+			t.Fatalf("Resolve = %q, want 192.0.2.10", ip)
+		}
+		if elapsed >= 150*time.Millisecond {
+			t.Fatalf("expected IPv4 win around 50ms resolution delay, took %v", elapsed)
+		}
+
+		select {
+		case <-aaaaStarted:
+		case <-time.After(time.Second):
+			t.Fatal("expected AAAA lookup to have started")
+		}
+
+		select {
+		case <-aaaaCanceled:
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("stalled AAAA flight was not cancelled promptly after A won")
+		}
+
+		// Wait past defaultHedgeDelay (200ms) to confirm secondary hedge fanout never fires.
+		time.Sleep(defaultHedgeDelay + 50*time.Millisecond)
+		if got := secondary.calls.Load(); got != 0 {
+			t.Fatalf("expected 0 secondary hedge calls for abandoned AAAA flight, got %d", got)
+		}
+		if cachedIP, neg, ok := r.getCacheEntry("slow-v6.example.com", miekgdns.TypeAAAA); ok {
+			t.Fatalf("expected cancelled AAAA flight not to be cached, got ip=%q neg=%v", cachedIP, neg)
+		}
+	})
+
+	t.Run("AAAAWinsImmediately_CancelsStalledAAndSkipsHedge", func(t *testing.T) {
+		aStarted := make(chan struct{})
+		aCanceled := make(chan struct{})
+		var aStartOnce, aCancelOnce sync.Once
+
+		primary := &scriptableUpstream{
+			addr: "primary",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				if m.Question[0].Qtype == miekgdns.TypeA {
+					aStartOnce.Do(func() { close(aStarted) })
+					<-ctx.Done()
+					aCancelOnce.Do(func() { close(aCanceled) })
+					return nil, ctx.Err()
+				}
+				// Ensure A is actively in-flight before AAAA wins so cancellation is exercised.
+				select {
+				case <-aStarted:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return makeDNSResponse(miekgdns.TypeAAAA, []string{"2001:db8::10"}, 300), nil
+			},
+		}
+		secondary := &scriptableUpstream{
+			addr: "secondary",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				return makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.99"}, 300), nil
+			},
+		}
+
+		r := &Resolver{
+			Config: &config.Config{
+				IPv6:       true,
+				Preference: config.PreferenceConfig{Mode: config.IPPreferenceStandard},
+				Timeout:    config.TimeoutConfig{DNS: 5},
+			},
+			backend: &stdBackend{
+				upstreams:  []stdUpstream{primary, secondary},
+				timeout:    5 * time.Second,
+				hedgeDelay: defaultHedgeDelay,
+			},
+		}
+		defer r.Close()
+
+		ip, err := r.Resolve(context.Background(), "fast-v6.example.com", nil)
+		if err != nil {
+			t.Fatalf("Resolve failed: %v", err)
+		}
+		if ip != "2001:db8::10" {
+			t.Fatalf("Resolve = %q, want 2001:db8::10", ip)
+		}
+
+		select {
+		case <-aCanceled:
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("stalled A flight was not cancelled promptly after AAAA won")
+		}
+
+		// Wait past defaultHedgeDelay (200ms) to confirm secondary hedge fanout never fires.
+		time.Sleep(defaultHedgeDelay + 50*time.Millisecond)
+		if got := secondary.calls.Load(); got != 0 {
+			t.Fatalf("expected 0 secondary hedge calls for abandoned A flight, got %d", got)
+		}
+		if cachedIP, neg, ok := r.getCacheEntry("fast-v6.example.com", miekgdns.TypeA); ok {
+			t.Fatalf("expected cancelled A flight not to be cached, got ip=%q neg=%v", cachedIP, neg)
+		}
+	})
+}
+
+func TestResolver_Standard_DualStackCancelKeepsPeerWaiterAlive(t *testing.T) {
+	aaaaStarted := make(chan struct{})
+	aaaaRelease := make(chan struct{})
+	var aaaaCalls atomic.Int32
+	var aaaaCanceled atomic.Bool
+
+	backend := &funcContextBackend{
+		fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+			if m.Question[0].Qtype == miekgdns.TypeA {
+				return makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.42"}, 300), "mock:53", nil
+			}
+			if aaaaCalls.Add(1) == 1 {
+				close(aaaaStarted)
+			}
+			select {
+			case <-aaaaRelease:
+				return makeDNSResponse(miekgdns.TypeAAAA, []string{"2001:db8::42"}, 300), "mock:53", nil
+			case <-ctx.Done():
+				aaaaCanceled.Store(true)
+				return nil, "", ctx.Err()
+			}
+		},
+	}
+
+	r := &Resolver{
+		Config: &config.Config{
+			IPv6:       true,
+			Preference: config.PreferenceConfig{Mode: config.IPPreferenceStandard},
+			Timeout:    config.TimeoutConfig{DNS: 5},
+		},
+		backend: backend,
+	}
+	defer r.Close()
+
+	type peerRes struct {
+		ip  string
+		err error
+	}
+	peerCh := make(chan peerRes, 1)
+	go func() {
+		ip, _, _, err := r.LookupRecord(context.Background(), "shared-v6.example.com", miekgdns.TypeAAAA)
+		peerCh <- peerRes{ip: ip, err: err}
+	}()
+
+	<-aaaaStarted
+
+	// Dual-stack Resolve joins the in-flight AAAA key, wins with A after 50ms,
+	// and cancels its AAAA child context. The peer LookupRecord must still receive
+	// the shared AAAA result without cancelling or duplicating the upstream query.
+	ip, err := r.Resolve(context.Background(), "shared-v6.example.com", nil)
+	if err != nil || ip != "192.0.2.42" {
+		close(aaaaRelease)
+		t.Fatalf("Resolve = (%q, %v), want (192.0.2.42, nil)", ip, err)
+	}
+
+	if aaaaCanceled.Load() {
+		close(aaaaRelease)
+		t.Fatal("shared AAAA flight was cancelled while peer waiter remained active")
+	}
+
+	close(aaaaRelease)
+	select {
+	case res := <-peerCh:
+		if res.err != nil || res.ip != "2001:db8::42" {
+			t.Fatalf("peer LookupRecord = (%q, %v), want (2001:db8::42, nil)", res.ip, res.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("peer LookupRecord did not receive shared AAAA result")
+	}
+
+	if got := aaaaCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 shared AAAA backend call, got %d", got)
+	}
+}
+
+func TestResolver_Singleflight_AllWaitersCancelAbortsAcrossPaths(t *testing.T) {
+	t.Run("LookupRecord", func(t *testing.T) {
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		backend := &funcContextBackend{
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				return nil, "", ctx.Err()
+			},
+		}
+		r := &Resolver{
+			Config:  &config.Config{Timeout: config.TimeoutConfig{DNS: 5}},
+			backend: backend,
+		}
+		defer r.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, _, err := r.LookupRecord(ctx, "cancel-lookup.example.com", miekgdns.TypeA)
+			errCh <- err
+		}()
+		<-started
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("LookupRecord did not return promptly after cancel")
+		}
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("LookupRecord flight context was not cancelled when sole waiter exited")
+		}
+		if ip, neg, ok := r.getCacheEntry("cancel-lookup.example.com", miekgdns.TypeA); ok {
+			t.Fatalf("expected cancelled lookup not to be cached, got ip=%q neg=%v", ip, neg)
+		}
+	})
+
+	t.Run("ExchangeCached", func(t *testing.T) {
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		backend := &funcContextBackend{
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, string, error) {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				return nil, "", ctx.Err()
+			},
+		}
+		r := &Resolver{
+			Config:  &config.Config{Timeout: config.TimeoutConfig{DNS: 5}},
+			backend: backend,
+		}
+		defer r.Close()
+
+		req := new(miekgdns.Msg)
+		req.SetQuestion("cancel-msg.example.com.", miekgdns.TypeTXT)
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := r.ExchangeCached(ctx, req)
+			errCh <- err
+		}()
+		<-started
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ExchangeCached did not return promptly after cancel")
+		}
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("ExchangeCached flight context was not cancelled when sole waiter exited")
+		}
+		if r.hasMsgCacheEntry(dnsCacheKey{host: "cancel-msg.example.com", qType: miekgdns.TypeTXT}) {
+			t.Fatal("expected cancelled ExchangeCached flight not to be cached")
+		}
+	})
+
+	t.Run("resolveSystem", func(t *testing.T) {
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		r := &Resolver{
+			Config: &config.Config{Timeout: config.TimeoutConfig{DNS: 5}},
+			systemLookup: func(ctx context.Context, host string) ([]string, error) {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				return nil, ctx.Err()
+			},
+		}
+		defer r.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := r.resolveSystem(ctx, "cancel-sys.example.com", "cancel-sys.example.com")
+			errCh <- err
+		}()
+		<-started
+		cancel()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("resolveSystem did not return promptly after cancel")
+		}
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("resolveSystem flight context was not cancelled when sole waiter exited")
+		}
+		if ip, neg, ok := r.getCacheEntry("cancel-sys.example.com", 0); ok {
+			t.Fatalf("expected cancelled resolveSystem flight not to be cached, got ip=%q neg=%v", ip, neg)
+		}
+	})
 }

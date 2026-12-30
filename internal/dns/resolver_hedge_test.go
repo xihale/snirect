@@ -307,6 +307,320 @@ func TestStdBackend_ContextCancelDuringHedgeDelaySkipsSecondary(t *testing.T) {
 	}
 }
 
+func TestStdBackend_AdaptiveHedgeDelay_250msPrimary300msSecondary(t *testing.T) {
+	primary := startTCPDNSProbeServer(t, 250*time.Millisecond, "192.0.2.11", 300)
+	secondary := startTCPDNSProbeServer(t, 300*time.Millisecond, "192.0.2.22", 300)
+
+	cfg := &config.Config{
+		DNS: config.DNSConfig{
+			Nameserver: []string{
+				"tcp://" + primary.Addr(),
+				"tcp://" + secondary.Addr(),
+			},
+		},
+		Timeout: config.TimeoutConfig{DNS: 5},
+	}
+	r := NewResolver(cfg, nil)
+	defer r.Close()
+
+	// Warm-up query (cold socket grace allows 250ms primary to complete and seed EWMA).
+	if ip, err := r.Resolve(context.Background(), "warmup.mobile.example.com", nil); err != nil || ip != "192.0.2.11" {
+		t.Fatalf("warmup Resolve = (%q, %v), want (192.0.2.11, nil)", ip, err)
+	}
+
+	primaryBefore := primary.queries.Load()
+	secondaryBefore := secondary.queries.Load()
+	secondaryDialsBefore := secondary.dials.Load()
+
+	const steadyMisses = 5
+	for i := range steadyMisses {
+		host := fmt.Sprintf("mobile-%d.example.com", i)
+		ip, err := r.Resolve(context.Background(), host, nil)
+		if err != nil {
+			t.Fatalf("Resolve(%s) failed: %v", host, err)
+		}
+		if ip != "192.0.2.11" {
+			t.Fatalf("Resolve(%s) = %q, want 192.0.2.11", host, ip)
+		}
+	}
+
+	primaryDelta := primary.queries.Load() - primaryBefore
+	secondaryDelta := secondary.queries.Load() - secondaryBefore
+	secondaryDialsDelta := secondary.dials.Load() - secondaryDialsBefore
+	exchangesPerMiss := float64(primaryDelta+secondaryDelta) / float64(steadyMisses)
+
+	if primaryDelta != steadyMisses {
+		t.Fatalf("steady-state primary queries = %d, want %d", primaryDelta, steadyMisses)
+	}
+	if secondaryDelta != 0 || secondaryDialsDelta != 0 {
+		t.Fatalf("steady-state secondary queries=%d dials=%d, want 0 (exchanges/miss=%.2f)", secondaryDelta, secondaryDialsDelta, exchangesPerMiss)
+	}
+	if exchangesPerMiss > 1.05 {
+		t.Fatalf("steady-state exchanges/miss = %.2f, want ~1.00", exchangesPerMiss)
+	}
+}
+
+func TestStdBackend_ColdSocketGraceAfterCloseIdleConnections(t *testing.T) {
+	primaryResp := makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.31"}, 300)
+	secondaryResp := makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.32"}, 300)
+
+	var primaryDelay atomic.Int64
+	primaryDelay.Store(int64(5 * time.Millisecond))
+
+	primary := &scriptableUpstream{
+		addr: "primary",
+		fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+			timer := time.NewTimer(time.Duration(primaryDelay.Load()))
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-timer.C:
+				return primaryResp, nil
+			}
+		},
+	}
+	secondary := &scriptableUpstream{
+		addr: "secondary",
+		fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+			time.Sleep(10 * time.Millisecond)
+			return secondaryResp, nil
+		},
+	}
+
+	b := &stdBackend{
+		upstreams: []stdUpstream{primary, secondary},
+		timeout:   3 * time.Second,
+	}
+
+	q := new(miekgdns.Msg)
+	q.SetQuestion("cold-grace.example.com.", miekgdns.TypeA)
+
+	// 1. Warm up with a fast 5ms primary so EWMA is well below 200ms floor.
+	if _, addr, err := b.Exchange(q); err != nil || addr != "primary" {
+		t.Fatalf("warmup Exchange = (%q, %v), want (primary, nil)", addr, err)
+	}
+	if got := b.effectiveHedgeDelay(); got != minHedgeDelay {
+		t.Fatalf("warm effectiveHedgeDelay = %v, want %v", got, minHedgeDelay)
+	}
+
+	// 2. Drain idle connections -> cold-socket grace window must activate.
+	b.CloseIdleConnections()
+	if got := b.effectiveHedgeDelay(); got != coldHedgeGraceDelay {
+		t.Fatalf("cold effectiveHedgeDelay = %v, want %v", got, coldHedgeGraceDelay)
+	}
+
+	// 3. A 350ms cold primary dial must complete without launching secondary.
+	primaryDelay.Store(int64(350 * time.Millisecond))
+	if reply, addr, err := b.Exchange(q); err != nil || addr != "primary" || reply != primaryResp {
+		t.Fatalf("cold Exchange = (%q, %v), want (primary, nil)", addr, err)
+	}
+	if got := secondary.calls.Load(); got != 0 {
+		t.Fatalf("expected 0 secondary calls during cold-socket grace window, got %d", got)
+	}
+
+	// 4. Grace window must be one-shot: after successful exchange, effective delay drops back below coldHedgeGraceDelay.
+	if got := b.effectiveHedgeDelay(); got >= coldHedgeGraceDelay {
+		t.Fatalf("post-warmup effectiveHedgeDelay = %v, want < %v", got, coldHedgeGraceDelay)
+	}
+}
+
+func TestStdBackend_StaggeredSecondaryEscalation_ThreeUpstreams(t *testing.T) {
+	const hedgeDelay = 80 * time.Millisecond
+
+	t.Run("first_secondary_succeeds_without_launching_second", func(t *testing.T) {
+		sec1Resp := makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.41"}, 300)
+		sec2Resp := makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.42"}, 300)
+
+		u0 := &scriptableUpstream{
+			addr: "u0",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		u1 := &scriptableUpstream{
+			addr: "u1",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				time.Sleep(15 * time.Millisecond)
+				return sec1Resp, nil
+			},
+		}
+		u2 := &scriptableUpstream{
+			addr: "u2",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				return sec2Resp, nil
+			},
+		}
+
+		b := &stdBackend{
+			upstreams:  []stdUpstream{u0, u1, u2},
+			timeout:    2 * time.Second,
+			hedgeDelay: hedgeDelay,
+		}
+
+		q := new(miekgdns.Msg)
+		q.SetQuestion("stagger1.example.com.", miekgdns.TypeA)
+		reply, addr, err := b.Exchange(q)
+		if err != nil || addr != "u1" || reply != sec1Resp {
+			t.Fatalf("Exchange = (%q, %v), want (u1, nil)", addr, err)
+		}
+		if got := u1.calls.Load(); got != 1 {
+			t.Fatalf("u1 calls = %d, want 1", got)
+		}
+		if got := u2.calls.Load(); got != 0 {
+			t.Fatalf("u2 calls = %d, want 0 (must not fan out simultaneously)", got)
+		}
+	})
+
+	t.Run("staggered_escalation_across_two_intervals", func(t *testing.T) {
+		sec2Resp := makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.43"}, 300)
+		var t0, t1, t2 atomic.Int64
+
+		u0 := &scriptableUpstream{
+			addr: "u0",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				t0.Store(time.Now().UnixNano())
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		u1 := &scriptableUpstream{
+			addr: "u1",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				t1.Store(time.Now().UnixNano())
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		u2 := &scriptableUpstream{
+			addr: "u2",
+			fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+				t2.Store(time.Now().UnixNano())
+				return sec2Resp, nil
+			},
+		}
+
+		b := &stdBackend{
+			upstreams:  []stdUpstream{u0, u1, u2},
+			timeout:    2 * time.Second,
+			hedgeDelay: hedgeDelay,
+		}
+
+		q := new(miekgdns.Msg)
+		q.SetQuestion("stagger2.example.com.", miekgdns.TypeA)
+		reply, addr, err := b.Exchange(q)
+		if err != nil || addr != "u2" || reply != sec2Resp {
+			t.Fatalf("Exchange = (%q, %v), want (u2, nil)", addr, err)
+		}
+
+		gap01 := time.Duration(t1.Load() - t0.Load())
+		gap12 := time.Duration(t2.Load() - t1.Load())
+		minGap := hedgeDelay - 20*time.Millisecond
+		if gap01 < minGap {
+			t.Fatalf("u0->u1 launch gap = %v, want >= %v", gap01, minGap)
+		}
+		if gap12 < minGap {
+			t.Fatalf("u1->u2 launch gap = %v, want >= %v (must stagger one secondary per hedge interval)", gap12, minGap)
+		}
+	})
+}
+
+func TestStdBackend_PromotionHysteresis(t *testing.T) {
+	const hedgeDelay = 40 * time.Millisecond
+
+	u0Resp := makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.51"}, 300)
+	u1Resp := makeDNSResponse(miekgdns.TypeA, []string{"192.0.2.52"}, 300)
+
+	var u0Delay atomic.Int64
+	var u1Err atomic.Bool
+	u0Delay.Store(int64(5 * time.Millisecond))
+
+	u0 := &scriptableUpstream{
+		addr: "u0",
+		fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+			timer := time.NewTimer(time.Duration(u0Delay.Load()))
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-timer.C:
+				return u0Resp, nil
+			}
+		},
+	}
+	u1 := &scriptableUpstream{
+		addr: "u1",
+		fn: func(ctx context.Context, m *miekgdns.Msg) (*miekgdns.Msg, error) {
+			if u1Err.Load() {
+				return nil, errors.New("connection reset")
+			}
+			time.Sleep(5 * time.Millisecond)
+			return u1Resp, nil
+		},
+	}
+
+	b := &stdBackend{
+		upstreams:  []stdUpstream{u0, u1},
+		timeout:    2 * time.Second,
+		hedgeDelay: hedgeDelay,
+	}
+
+	q := new(miekgdns.Msg)
+	q.SetQuestion("hysteresis.example.com.", miekgdns.TypeA)
+
+	// 1. Establish u0 as healthy primary.
+	if _, addr, err := b.Exchange(q); err != nil || addr != "u0" {
+		t.Fatalf("establish Exchange = (%q, %v), want (u0, nil)", addr, err)
+	}
+	if got := b.primary.Load(); got != 0 {
+		t.Fatalf("primary = %d, want 0", got)
+	}
+
+	// 2. Single-query latency jitter on u0 lets u1 win, but must NOT flap primary.
+	u0Delay.Store(int64(200 * time.Millisecond))
+	if _, addr, err := b.Exchange(q); err != nil || addr != "u1" {
+		t.Fatalf("jitter Exchange = (%q, %v), want (u1, nil)", addr, err)
+	}
+	if got := b.primary.Load(); got != 0 {
+		t.Fatalf("primary flapped to %d on single-query jitter, want 0", got)
+	}
+
+	// 3. u0 recovers and wins, resetting the secondary win streak.
+	u0Delay.Store(int64(5 * time.Millisecond))
+	if _, addr, err := b.Exchange(q); err != nil || addr != "u0" {
+		t.Fatalf("recovery Exchange = (%q, %v), want (u0, nil)", addr, err)
+	}
+	if got := b.primary.Load(); got != 0 {
+		t.Fatalf("primary = %d after recovery, want 0", got)
+	}
+
+	// 4. Two consecutive secondary wins promote u1.
+	u0Delay.Store(int64(200 * time.Millisecond))
+	if _, addr, err := b.Exchange(q); err != nil || addr != "u1" {
+		t.Fatalf("first slow Exchange = (%q, %v), want (u1, nil)", addr, err)
+	}
+	if got := b.primary.Load(); got != 0 {
+		t.Fatalf("primary promoted too early to %d after 1 win (streak should have reset), want 0", got)
+	}
+	if _, addr, err := b.Exchange(q); err != nil || addr != "u1" {
+		t.Fatalf("second slow Exchange = (%q, %v), want (u1, nil)", addr, err)
+	}
+	if got := b.primary.Load(); got != 1 {
+		t.Fatalf("primary = %d after 2 consecutive secondary wins, want 1", got)
+	}
+
+	// 5. Primary transport error promotes the healthy secondary immediately.
+	u0Delay.Store(int64(5 * time.Millisecond))
+	u1Err.Store(true)
+	if _, addr, err := b.Exchange(q); err != nil || addr != "u0" {
+		t.Fatalf("error failover Exchange = (%q, %v), want (u0, nil)", addr, err)
+	}
+	if got := b.primary.Load(); got != 0 {
+		t.Fatalf("primary = %d after primary transport error, want immediate promotion to 0", got)
+	}
+}
+
 func TestResolver_LookupRecord_CacheRemainingTTLAndRcodes(t *testing.T) {
 	var aCalls atomic.Int32
 	var aaaaCalls atomic.Int32
