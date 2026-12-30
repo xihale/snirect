@@ -329,6 +329,191 @@ class SnirectVpnServiceTest {
     }
 
     @Test
+    fun defaultNetworkMonitor_recordSleepCancelsTimerAndSuppressesCallbacks() {
+        var registeredCb: ConnectivityManager.NetworkCallback? = null
+        val underlyingUpdates = mutableListOf<List<Network>?>()
+        var networkChangeCount = 0
+        var now = 1_000L
+        val scheduler = FakeDebounceScheduler()
+
+        val monitor = DefaultNetworkMonitor(
+            registerCallback = { cb -> registeredCb = cb },
+            unregisterCallback = {},
+            updateUnderlyingNetworks = { networks -> underlyingUpdates.add(networks?.toList()) },
+            notifyNetworkChange = { networkChangeCount++ },
+            nowMs = { now },
+            scheduleDebounce = scheduler::schedule
+        )
+
+        assertTrue(monitor.register())
+        val cb = checkNotNull(registeredCb)
+        val wifi = mock(Network::class.java)
+        val cellular = mock(Network::class.java)
+
+        // Establish initial active network and arm a debounced handover.
+        cb.onAvailable(wifi)
+        cb.onAvailable(cellular)
+        assertEquals(1, scheduler.activeTasks.size)
+        val armedTask = scheduler.activeTasks.single()
+
+        // Entering Doze cancels the armed debounce timer and blocks stale callback execution.
+        monitor.recordSleep()
+        assertTrue(armedTask.cancelled)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        armedTask.block()
+        assertEquals(0, networkChangeCount)
+
+        // Network changes during Doze still update underlying networks and baseline without notifying.
+        cb.onAvailable(wifi)
+        assertEquals(listOf(wifi), underlyingUpdates.last())
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(0, networkChangeCount)
+
+        cb.onLost(wifi)
+        assertNull(underlyingUpdates.last())
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(0, networkChangeCount)
+
+        cb.onAvailable(cellular)
+        assertEquals(listOf(cellular), underlyingUpdates.last())
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(0, networkChangeCount)
+
+        // After wake and cooldown expiry, baseline is cellular so duplicate cellular is ignored
+        // while a real handover to wifi notifies once.
+        monitor.recordWake()
+        now += DefaultNetworkMonitor.DEFAULT_WAKE_COOLDOWN_MS
+        cb.onAvailable(cellular)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(0, networkChangeCount)
+
+        cb.onAvailable(wifi)
+        assertEquals(listOf(wifi), underlyingUpdates.last())
+        assertEquals(1, scheduler.activeTasks.size)
+        scheduler.runActive()
+        assertEquals(1, networkChangeCount)
+    }
+
+    @Test
+    fun defaultNetworkMonitor_recordWakeEnforcesCooldownWithMonotonicClock() {
+        var registeredCb: ConnectivityManager.NetworkCallback? = null
+        val underlyingUpdates = mutableListOf<List<Network>?>()
+        var networkChangeCount = 0
+        var now = 10_000L
+        val scheduler = FakeDebounceScheduler()
+
+        val monitor = DefaultNetworkMonitor(
+            registerCallback = { cb -> registeredCb = cb },
+            unregisterCallback = {},
+            updateUnderlyingNetworks = { networks -> underlyingUpdates.add(networks?.toList()) },
+            notifyNetworkChange = { networkChangeCount++ },
+            nowMs = { now },
+            scheduleDebounce = scheduler::schedule
+        )
+
+        assertTrue(monitor.register())
+        val cb = checkNotNull(registeredCb)
+        val wifi = mock(Network::class.java)
+        val cellular = mock(Network::class.java)
+
+        cb.onAvailable(wifi)
+        cb.onAvailable(cellular)
+        val pendingBeforeWake = scheduler.activeTasks.single()
+
+        // Wake cancels any pending timer and starts the 2500ms cooldown window.
+        monitor.recordWake()
+        assertTrue(pendingBeforeWake.cancelled)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        pendingBeforeWake.block()
+        assertEquals(0, networkChangeCount)
+
+        // Callbacks during the cooldown window update underlying networks and activeNetwork without notifying.
+        cb.onAvailable(wifi)
+        assertEquals(listOf(wifi), underlyingUpdates.last())
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(0, networkChangeCount)
+
+        now += DefaultNetworkMonitor.DEFAULT_WAKE_COOLDOWN_MS - 1L
+        cb.onLost(wifi)
+        assertNull(underlyingUpdates.last())
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(0, networkChangeCount)
+
+        cb.onAvailable(cellular)
+        assertEquals(listOf(cellular), underlyingUpdates.last())
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(0, networkChangeCount)
+
+        // Once elapsed time reaches 2500ms, cooldown ends; activeNetwork is already cellular.
+        now += 1L
+        cb.onAvailable(cellular)
+        assertTrue(scheduler.activeTasks.isEmpty())
+        assertEquals(0, networkChangeCount)
+
+        cb.onAvailable(wifi)
+        assertEquals(listOf(wifi), underlyingUpdates.last())
+        assertEquals(1, scheduler.activeTasks.size)
+        scheduler.runActive()
+        assertEquals(1, networkChangeCount)
+
+        // A timer scheduled before a subsequent wake cannot fire if it races with recordWake().
+        now += 500L
+        cb.onLost(wifi)
+        val racingTask = scheduler.activeTasks.single()
+        now += 100L
+        monitor.recordWake()
+        assertTrue(racingTask.cancelled)
+        racingTask.block()
+        assertEquals(1, networkChangeCount)
+    }
+
+    @Test
+    fun defaultNetworkMonitor_unregisterClearsIdleAndWakeCooldownState() {
+        var registeredCb: ConnectivityManager.NetworkCallback? = null
+        var networkChangeCount = 0
+        var now = 5_000L
+        val scheduler = FakeDebounceScheduler()
+
+        val monitor = DefaultNetworkMonitor(
+            registerCallback = { cb -> registeredCb = cb },
+            unregisterCallback = {},
+            updateUnderlyingNetworks = {},
+            notifyNetworkChange = { networkChangeCount++ },
+            nowMs = { now },
+            scheduleDebounce = scheduler::schedule
+        )
+
+        val wifi = mock(Network::class.java)
+        val cellular = mock(Network::class.java)
+
+        // Enter Doze, then unregister; re-registration must not inherit isDeviceIdle.
+        assertTrue(monitor.register())
+        checkNotNull(registeredCb).onAvailable(wifi)
+        monitor.recordSleep()
+        monitor.unregister()
+
+        assertTrue(monitor.register())
+        val afterSleepUnregisterCb = checkNotNull(registeredCb)
+        afterSleepUnregisterCb.onAvailable(wifi)
+        afterSleepUnregisterCb.onAvailable(cellular)
+        assertEquals(1, scheduler.activeTasks.size)
+        scheduler.runActive()
+        assertEquals(1, networkChangeCount)
+
+        // Start wake cooldown, then unregister without advancing clock; re-registration must not inherit cooldown.
+        monitor.recordWake()
+        monitor.unregister()
+
+        assertTrue(monitor.register())
+        val afterWakeUnregisterCb = checkNotNull(registeredCb)
+        afterWakeUnregisterCb.onAvailable(wifi)
+        afterWakeUnregisterCb.onAvailable(cellular)
+        assertEquals(1, scheduler.activeTasks.size)
+        scheduler.runActive()
+        assertEquals(2, networkChangeCount)
+    }
+
+    @Test
     fun defaultNetworkMonitor_guardsFrameworkExceptions() {
         val warnings = mutableListOf<String>()
         var registeredCb: ConnectivityManager.NetworkCallback? = null
