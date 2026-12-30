@@ -10,6 +10,7 @@ import (
 	"net"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -250,5 +251,143 @@ func TestLinuxLifecycleWatcher_StartAndClose(t *testing.T) {
 	// Second Close must be a safe no-op.
 	if err := w.Close(); err != nil {
 		t.Fatalf("second Close failed: %v", err)
+	}
+}
+
+func TestLinuxStartNetlink_ExitsCleanlyOnPollHupAndNonEnobufsPollErr(t *testing.T) {
+	origPoll := netlinkPollFn
+	origRecv := netlinkRecvfromFn
+	t.Cleanup(func() {
+		netlinkPollFn = origPoll
+		netlinkRecvfromFn = origRecv
+	})
+
+	cases := []struct {
+		name    string
+		revents int16
+		recvErr error
+	}{
+		{name: "POLLHUP without POLLIN", revents: unix.POLLHUP},
+		{name: "POLLNVAL without POLLIN", revents: unix.POLLNVAL},
+		{name: "non-ENOBUFS POLLERR without POLLIN (EIO)", revents: unix.POLLERR, recvErr: unix.EIO},
+		{name: "non-ENOBUFS POLLERR without POLLIN (nil)", revents: unix.POLLERR, recvErr: nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pollCalls atomic.Int32
+			netlinkPollFn = func(fds []unix.PollFd, _ int) (int, error) {
+				if pollCalls.Add(1) > 1 {
+					// Fail fast if a busy-spin ever occurs.
+					fds[1].Revents = unix.POLLIN
+					return 1, nil
+				}
+				fds[0].Revents = tc.revents
+				return 1, nil
+			}
+			netlinkRecvfromFn = func(_ int, _ []byte, _ int) (int, unix.Sockaddr, error) {
+				return 0, nil, tc.recvErr
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			w := &linuxLifecycleWatcher{
+				events: make(chan LifecycleEvent, 8),
+				cancel: cancel,
+			}
+			stopNL, err := w.startNetlink(ctx)
+			if err != nil {
+				t.Fatalf("startNetlink() error = %v", err)
+			}
+			w.closers = append(w.closers, stopNL)
+
+			exited := make(chan struct{})
+			go func() {
+				w.wg.Wait()
+				close(exited)
+			}()
+
+			select {
+			case <-exited:
+			case <-time.After(time.Second):
+				_ = w.Close()
+				t.Fatalf("startNetlink did not exit cleanly on %s", tc.name)
+			}
+
+			if got := pollCalls.Load(); got != 1 {
+				t.Fatalf("expected exactly 1 poll call before exit, got %d (possible busy-spin)", got)
+			}
+			select {
+			case ev := <-w.events:
+				t.Fatalf("expected no lifecycle events on %s, got %s", tc.name, ev)
+			default:
+			}
+
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close() error = %v", err)
+			}
+		})
+	}
+}
+
+func TestLinuxStartNetlink_EmitsForceResetOnEnobufs(t *testing.T) {
+	origPoll := netlinkPollFn
+	origRecv := netlinkRecvfromFn
+	t.Cleanup(func() {
+		netlinkPollFn = origPoll
+		netlinkRecvfromFn = origRecv
+	})
+
+	cases := []struct {
+		name    string
+		revents int16
+	}{
+		{name: "POLLERR with ENOBUFS", revents: unix.POLLERR},
+		{name: "POLLIN with ENOBUFS", revents: unix.POLLIN},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pollCalls atomic.Int32
+			netlinkPollFn = func(fds []unix.PollFd, _ int) (int, error) {
+				if pollCalls.Add(1) == 1 {
+					fds[0].Revents = tc.revents
+					return 1, nil
+				}
+				// Stop cleanly on second poll after ENOBUFS is handled.
+				fds[1].Revents = unix.POLLIN
+				return 1, nil
+			}
+			netlinkRecvfromFn = func(_ int, _ []byte, _ int) (int, unix.Sockaddr, error) {
+				return 0, nil, unix.ENOBUFS
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			w := &linuxLifecycleWatcher{
+				events: make(chan LifecycleEvent, 8),
+				cancel: cancel,
+			}
+			stopNL, err := w.startNetlink(ctx)
+			if err != nil {
+				t.Fatalf("startNetlink() error = %v", err)
+			}
+			w.closers = append(w.closers, stopNL)
+
+			select {
+			case ev := <-w.Events():
+				if ev != EventNetworkForceReset {
+					t.Fatalf("expected %s on ENOBUFS, got %s", EventNetworkForceReset, ev)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for EventNetworkForceReset on ENOBUFS")
+			}
+
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close() error = %v", err)
+			}
+		})
 	}
 }

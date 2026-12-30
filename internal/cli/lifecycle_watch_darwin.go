@@ -7,11 +7,33 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/xihale/snirect/internal/logger"
 	"golang.org/x/sys/unix"
 )
+
+func isNoRouteError(err error) bool {
+	return errors.Is(err, unix.ENETUNREACH) ||
+		errors.Is(err, unix.EHOSTUNREACH) ||
+		errors.Is(err, unix.EAFNOSUPPORT) ||
+		errors.Is(err, unix.EADDRNOTAVAIL) ||
+		errors.Is(err, unix.ENETDOWN) ||
+		errors.Is(err, unix.EHOSTDOWN) ||
+		errors.Is(err, unix.EPROTONOSUPPORT)
+}
+
+func readSystemDNSConfig(_ ...string) ([]string, error) {
+	data, err := os.ReadFile("/etc/resolv.conf")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return parseResolvConf(data), nil
+}
 
 type darwinLifecycleWatcher struct {
 	events    chan LifecycleEvent
@@ -170,7 +192,7 @@ func hasRelevantDarwinRouteEvent(raw []byte) bool {
 			switch msgType {
 			case unix.RTM_ADD, unix.RTM_DELETE, unix.RTM_CHANGE,
 				unix.RTM_NEWADDR, unix.RTM_DELADDR,
-				unix.RTM_IFINFO, unix.RTM_IFINFO2:
+				unix.RTM_IFINFO:
 				return true
 			}
 		}

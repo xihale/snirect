@@ -413,6 +413,7 @@ func runProxyLoopWithSync(
 ) error {
 	var netDebounceTimer *time.Timer
 	var netDebounceC <-chan time.Time
+	var forceNetReset bool
 	stopNetDebounce := func() {
 		if netDebounceTimer != nil {
 			netDebounceTimer.Stop()
@@ -421,6 +422,63 @@ func runProxyLoopWithSync(
 		}
 	}
 	defer stopNetDebounce()
+
+	var lastFingerprint networkFingerprint
+	var hasBaseline bool
+	if baseline, err := networkFingerprintFn(); err == nil {
+		lastFingerprint = baseline
+		hasBaseline = true
+		logger.Control().Debug("recorded initial network fingerprint", "fingerprint", baseline.String())
+	} else {
+		logger.Control().Warn("failed to record initial network fingerprint; network events will fail open", "error", err)
+	}
+
+	handleNetworkChange := func(force bool) {
+		current, err := networkFingerprintFn()
+		if force {
+			if err == nil {
+				lastFingerprint = current
+				hasBaseline = true
+			} else {
+				hasBaseline = false
+			}
+			logger.Control().Info("forcing OS network reset after watcher overflow, resetting DNS pools and in-flight dials")
+			srv.OnNetworkChange()
+			return
+		}
+		if err != nil {
+			hasBaseline = false
+			logger.Control().Warn("failed to compute network fingerprint; failing open and resetting network state", "error", err)
+			srv.OnNetworkChange()
+			return
+		}
+		if hasBaseline && current.Equal(lastFingerprint) {
+			logger.Control().Debug("ignoring OS network event; active route and DNS fingerprint unchanged", "fingerprint", current.String())
+			return
+		}
+		lastFingerprint = current
+		hasBaseline = true
+		logger.Control().Info("detected OS network change, resetting DNS pools and in-flight dials", "fingerprint", current.String())
+		srv.OnNetworkChange()
+	}
+
+	scheduleNetworkChange := func(force bool) {
+		if force {
+			forceNetReset = true
+		}
+		if networkDebounce <= 0 {
+			shouldForce := forceNetReset
+			forceNetReset = false
+			handleNetworkChange(shouldForce)
+			return
+		}
+		if netDebounceTimer == nil {
+			netDebounceTimer = time.NewTimer(networkDebounce)
+			netDebounceC = netDebounceTimer.C
+		} else {
+			netDebounceTimer.Reset(networkDebounce)
+		}
+	}
 
 	for {
 		select {
@@ -469,23 +527,16 @@ func runProxyLoopWithSync(
 				logger.Control().Info("system resumed from sleep, resetting DNS pools and in-flight dials")
 				srv.OnWake()
 			case EventNetworkChange:
-				if networkDebounce <= 0 {
-					logger.Control().Info("detected OS network change, resetting DNS pools and in-flight dials")
-					srv.OnNetworkChange()
-					continue
-				}
-				if netDebounceTimer == nil {
-					netDebounceTimer = time.NewTimer(networkDebounce)
-					netDebounceC = netDebounceTimer.C
-				} else {
-					netDebounceTimer.Reset(networkDebounce)
-				}
+				scheduleNetworkChange(false)
+			case EventNetworkForceReset:
+				scheduleNetworkChange(true)
 			}
 		case <-netDebounceC:
 			netDebounceTimer = nil
 			netDebounceC = nil
-			logger.Control().Info("detected OS network change, resetting DNS pools and in-flight dials")
-			srv.OnNetworkChange()
+			shouldForce := forceNetReset
+			forceNetReset = false
+			handleNetworkChange(shouldForce)
 		}
 	}
 }
