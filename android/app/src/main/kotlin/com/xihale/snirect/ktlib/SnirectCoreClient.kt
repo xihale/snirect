@@ -32,8 +32,9 @@ import kotlinx.serialization.json.putJsonArray
 /**
  * Thread-safe, coroutine-aware entry point to the Snirect engine.
  *
- * - Every gomobile (JNI) call runs on [Dispatchers.IO]; the public API is
- *   `suspend` so none of it can pin the main thread.
+ * - Every gomobile (JNI) call — including first-touch native initialization via
+ *   `Core.setDataDir` — runs on [Dispatchers.IO]; the public API is `suspend`
+ *   so neither client construction nor bridge calls can pin the main thread.
  * - Engine lifecycle callbacks arrive on arbitrary Go runtime threads; they are
  *   marshalled onto [callbackDispatcher] (default `Main.immediate`) before
  *   touching [engineState], so state updates are applied in arrival order on a
@@ -43,7 +44,7 @@ import kotlinx.serialization.json.putJsonArray
 class SnirectClient private constructor(
     private val dataDir: String,
     private val callbackDispatcher: CoroutineDispatcher,
-    initializeBridge: Boolean = true,
+    private val initializeBridge: Boolean = true,
     private val caCertInstalledProvider: () -> Boolean = SnirectCoreBridge::isCaCertificateInstalled
 ) {
     private val stateLock = Any()
@@ -59,10 +60,15 @@ class SnirectClient private constructor(
     /** Marshals Go-thread callback arrivals onto [callbackDispatcher]. */
     private val callbackScope = CoroutineScope(SupervisorJob() + callbackDispatcher)
 
-    init {
+    /**
+     * Ensures [SnirectCoreBridge] is initialized for [dataDir] on [Dispatchers.IO]
+     * before executing a native bridge call.
+     */
+    internal suspend fun <T> withBridgeIo(block: () -> T): T = withContext(Dispatchers.IO) {
         if (initializeBridge) {
             SnirectCoreBridge.initialize(dataDir)
         }
+        block()
     }
 
     /**
@@ -82,15 +88,15 @@ class SnirectClient private constructor(
             synchronized(stateLock) {
                 _engineState.value = EngineState.Starting
             }
-            withContext(Dispatchers.IO) {
-                try {
+            try {
+                withBridgeIo {
                     SnirectCoreBridge.startEngine(tunFd, config, callbacks, ::handleEngineEvent)
-                } catch (t: Throwable) {
-                    synchronized(stateLock) {
-                        _engineState.value = EngineState.Failed(t.message ?: "startEngine failed")
-                    }
-                    throw t
                 }
+            } catch (t: Throwable) {
+                synchronized(stateLock) {
+                    _engineState.value = EngineState.Failed(t.message ?: "startEngine failed")
+                }
+                throw t
             }
         }
     }
@@ -104,15 +110,15 @@ class SnirectClient private constructor(
             synchronized(stateLock) {
                 _engineState.value = EngineState.Starting
             }
-            withContext(Dispatchers.IO) {
-                try {
+            try {
+                withBridgeIo {
                     SnirectCoreBridge.startProxyEngine(config, callbacks, ::handleEngineEvent)
-                } catch (t: Throwable) {
-                    synchronized(stateLock) {
-                        _engineState.value = EngineState.Failed(t.message ?: "startProxyEngine failed")
-                    }
-                    throw t
                 }
+            } catch (t: Throwable) {
+                synchronized(stateLock) {
+                    _engineState.value = EngineState.Failed(t.message ?: "startProxyEngine failed")
+                }
+                throw t
             }
         }
     }
@@ -124,24 +130,24 @@ class SnirectClient private constructor(
      */
     suspend fun stopEngine() {
         engineMutex.withLock {
-            withContext(Dispatchers.IO) {
+            withBridgeIo {
                 SnirectCoreBridge.stopEngine()
             }
         }
     }
 
     /** Quiesces idle DNS pools and cancels stalled dials when entering sleep. */
-    suspend fun onSleep() = withContext(Dispatchers.IO) {
+    suspend fun onSleep() = withBridgeIo {
         SnirectCoreBridge.onSleep()
     }
 
     /** Resets DNS pools and stalled dials after waking from sleep. */
-    suspend fun onWake() = withContext(Dispatchers.IO) {
+    suspend fun onWake() = withBridgeIo {
         SnirectCoreBridge.onWake()
     }
 
     /** Flushes stale DNS state and cancels stalled dials on network handover. */
-    suspend fun onNetworkChange() = withContext(Dispatchers.IO) {
+    suspend fun onNetworkChange() = withBridgeIo {
         SnirectCoreBridge.onNetworkChange()
     }
 
@@ -179,7 +185,7 @@ class SnirectClient private constructor(
      * the core performs RSA key generation — the suspend form makes sure that
      * can never run on the main thread.
      */
-    suspend fun caCertificate(): ByteArray? = withContext(Dispatchers.IO) {
+    suspend fun caCertificate(): ByteArray? = withBridgeIo {
         SnirectCoreBridge.getCaCertificate()
     }
 
@@ -193,7 +199,7 @@ class SnirectClient private constructor(
         if (!forceRefresh && cachedInstalledDataDir == dataDir) {
             return true
         }
-        val installed = withContext(Dispatchers.IO) {
+        val installed = withBridgeIo {
             caCertInstalledProvider()
         }
         if (installed) {
@@ -205,17 +211,17 @@ class SnirectClient private constructor(
     }
 
     /** Looks up the latest GitHub release. Does not download or install. */
-    suspend fun checkUpdate(current: String): AppUpdate = withContext(Dispatchers.IO) {
+    suspend fun checkUpdate(current: String): AppUpdate = withBridgeIo {
         SnirectCoreBridge.checkUpdate(current)
     }
 
     /** Probes all configured DNS upstreams through the shared Go diagnostic engine. */
-    suspend fun probeDns(config: SnirectEngineConfig): DnsProbeSummary = withContext(Dispatchers.IO) {
+    suspend fun probeDns(config: SnirectEngineConfig): DnsProbeSummary = withBridgeIo {
         SnirectCoreBridge.probeDns(config)
     }
 
     /** Runs the 4-stage per-host connectivity test (rules, DNS, SNI/TLS, cert). */
-    suspend fun testHost(host: String, config: SnirectEngineConfig): HostTestResult = withContext(Dispatchers.IO) {
+    suspend fun testHost(host: String, config: SnirectEngineConfig): HostTestResult = withBridgeIo {
         SnirectCoreBridge.testHost(host, config)
     }
 
@@ -225,7 +231,7 @@ class SnirectClient private constructor(
         caInstalled: Boolean,
         appVersion: String,
         recentLogs: String
-    ): DiagnosticExportResult = withContext(Dispatchers.IO) {
+    ): DiagnosticExportResult = withBridgeIo {
         SnirectCoreBridge.exportDiagnostics(config, caInstalled, appVersion, recentLogs)
     }
 
@@ -237,7 +243,7 @@ class SnirectClient private constructor(
         customRulesJson: String? = null,
         excludeDomains: List<String>? = null,
         customRulesPath: String? = null
-    ) = withContext(Dispatchers.IO) {
+    ) = withBridgeIo {
         SnirectCoreBridge.reloadRules(
             customRulesJson = customRulesJson,
             excludeDomains = excludeDomains,
@@ -249,7 +255,7 @@ class SnirectClient private constructor(
      * Fetches the latest upstream Cealing-Host rules, writes the local cache
      * atomically, and hot-reloads the running engine in-place. Runs on Dispatchers.IO.
      */
-    suspend fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncInfo = withContext(Dispatchers.IO) {
+    suspend fun syncUpstreamRules(urls: List<String> = emptyList()): RuleSyncInfo = withBridgeIo {
         SnirectCoreBridge.syncUpstreamRules(urls)
     }
 
@@ -257,7 +263,7 @@ class SnirectClient private constructor(
      * Deletes the cached upstream rules snapshot and reloads back to bundled
      * defaults plus any local custom overlay. Runs on Dispatchers.IO.
      */
-    suspend fun resetUpstreamRules() = withContext(Dispatchers.IO) {
+    suspend fun resetUpstreamRules() = withBridgeIo {
         SnirectCoreBridge.resetUpstreamRules()
     }
 
@@ -330,6 +336,14 @@ class SnirectClient private constructor(
         internal fun resetCaCertInstalledCacheForTest() {
             cachedInstalledDataDir = null
         }
+
+        internal fun resetForTest() {
+            synchronized(this) {
+                sharedClient = null
+                sharedDataDir = null
+                cachedInstalledDataDir = null
+            }
+        }
     }
 }
 
@@ -360,6 +374,10 @@ internal object SnirectCoreBridge {
     @Volatile
     private var initializedDataDir: String? = null
 
+    private val defaultSetDataDirInvoker: (String) -> Unit = { Core.setDataDir(it) }
+
+    internal var setDataDirInvoker: (String) -> Unit = defaultSetDataDirInvoker
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -372,9 +390,16 @@ internal object SnirectCoreBridge {
 
         synchronized(this) {
             if (initializedDataDir != dataDir) {
-                Core.setDataDir(dataDir)
+                setDataDirInvoker(dataDir)
                 initializedDataDir = dataDir
             }
+        }
+    }
+
+    internal fun resetForTest() {
+        synchronized(this) {
+            initializedDataDir = null
+            setDataDirInvoker = defaultSetDataDirInvoker
         }
     }
 
@@ -555,7 +580,7 @@ internal object SnirectCoreBridge {
         Core.resetUpstreamRules()
     }
 
-    private fun requireInitialized() {
+    internal fun requireInitialized() {
         check(initializedDataDir != null) {
             "SnirectClient has not been initialized. Create it via SnirectClient.from(context) or SnirectClient.fromDataDir(dataDir)."
         }
