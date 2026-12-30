@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -542,5 +543,234 @@ func TestDoHUpstream_TLSSessionResumption(t *testing.T) {
 	}
 	if !reqs[1].didResume {
 		t.Errorf("req[1].TLS.DidResume = false, want true after CloseIdleConnections()")
+	}
+}
+
+type countingReadCloser struct {
+	r      io.Reader
+	readN  atomic.Int64
+	closed atomic.Bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.readN.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func buildExactSizeDoHReply(t *testing.T, q *miekgdns.Msg, targetLen int) []byte {
+	t.Helper()
+	makeMsg := func(txt []string) *miekgdns.Msg {
+		m := new(miekgdns.Msg)
+		m.SetReply(q)
+		m.Compress = true
+		m.Answer = append(m.Answer, &miekgdns.TXT{
+			Hdr: miekgdns.RR_Header{
+				Name:   q.Question[0].Name,
+				Rrtype: miekgdns.TypeTXT,
+				Class:  miekgdns.ClassINET,
+				Ttl:    60,
+			},
+			Txt: txt,
+		})
+		return m
+	}
+
+	probe, err := makeMsg([]string{""}).Pack()
+	if err != nil {
+		t.Fatalf("pack probe DNS reply: %v", err)
+	}
+	baseOverhead := len(probe) - 1 // exclude the single 0-length TXT string byte
+	rdataTarget := targetLen - baseOverhead
+	if rdataTarget < 1 {
+		t.Fatalf("targetLen %d too small for base overhead %d", targetLen, baseOverhead)
+	}
+
+	var chunks []string
+	rem := rdataTarget
+	for rem > 256 {
+		chunks = append(chunks, strings.Repeat("a", 255))
+		rem -= 256
+	}
+	chunks = append(chunks, strings.Repeat("b", rem-1))
+
+	packed, err := makeMsg(chunks).Pack()
+	if err != nil {
+		t.Fatalf("pack %d-byte DNS reply: %v", targetLen, err)
+	}
+	if len(packed) != targetLen {
+		t.Fatalf("packed DNS reply length = %d, want %d", len(packed), targetLen)
+	}
+	return packed
+}
+
+func TestDoHUpstream_ResponseSizeLimit(t *testing.T) {
+	t.Run("accepts valid response at exact 65535-byte limit", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqBody, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "read failed", http.StatusBadRequest)
+				return
+			}
+			q := new(miekgdns.Msg)
+			if err := q.Unpack(reqBody); err != nil {
+				http.Error(w, "unpack failed", http.StatusBadRequest)
+				return
+			}
+			packed := buildExactSizeDoHReply(t, q, dohMaxResponseBytes)
+			w.Header().Set("Content-Type", "application/dns-message")
+			w.Header().Set("Content-Length", strconv.Itoa(len(packed)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(packed)
+		}))
+		defer srv.Close()
+
+		u := &dohUpstream{
+			addr:   srv.URL + "/dns-query",
+			client: srv.Client(),
+		}
+
+		reply, err := u.ExchangeContext(context.Background(), makeDoHQuery("max-size.example.com"))
+		if err != nil {
+			t.Fatalf("ExchangeContext(65535B) failed: %v", err)
+		}
+		if reply == nil || len(reply.Answer) != 1 {
+			t.Fatalf("expected 1 TXT answer, got %v", reply)
+		}
+	})
+
+	t.Run("rejects Content-Length exceeding 65535 bytes without reading body", func(t *testing.T) {
+		body := &countingReadCloser{
+			r: bytes.NewReader(bytes.Repeat([]byte("A"), dohMaxResponseBytes+1024)),
+		}
+		u := &dohUpstream{
+			addr: "https://doh.example.test/dns-query",
+			client: &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{"Content-Type": []string{"application/dns-message"}},
+						ContentLength: dohMaxResponseBytes + 1,
+						Body:          body,
+					}, nil
+				}),
+			},
+		}
+
+		_, err := u.ExchangeContext(context.Background(), makeDoHQuery("cl-oversized.example.com"))
+		if err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Fatalf("ExchangeContext error = %v, want size-limit error", err)
+		}
+		if got := body.readN.Load(); got != 0 {
+			t.Errorf("bytes read from body = %d, want 0 when Content-Length exceeds limit", got)
+		}
+		if !body.closed.Load() {
+			t.Errorf("expected response body to be closed")
+		}
+	})
+
+	t.Run("rejects unknown-length body after reading at most 65536 bytes", func(t *testing.T) {
+		const totalPayload = 16 * 1024 * 1024
+		body := &countingReadCloser{
+			r: bytes.NewReader(make([]byte, totalPayload)),
+		}
+		u := &dohUpstream{
+			addr: "https://doh.example.test/dns-query",
+			client: &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{"Content-Type": []string{"application/dns-message"}},
+						ContentLength: -1,
+						Body:          body,
+					}, nil
+				}),
+			},
+		}
+
+		_, err := u.ExchangeContext(context.Background(), makeDoHQuery("stream-oversized.example.com"))
+		if err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Fatalf("ExchangeContext error = %v, want size-limit error", err)
+		}
+		if got := body.readN.Load(); got != dohMaxResponseBytes+1 {
+			t.Errorf("bytes read from body = %d, want %d", got, dohMaxResponseBytes+1)
+		}
+		if !body.closed.Load() {
+			t.Errorf("expected response body to be closed")
+		}
+	})
+
+	for _, enableH2 := range []bool{false, true} {
+		name := "http1 chunked stream"
+		if enableH2 {
+			name = "http2 stream"
+		}
+		t.Run("aborts oversized "+name+" without reading full 16 MiB", func(t *testing.T) {
+			const totalStreamBytes = 16 * 1024 * 1024
+			const chunkSize = 64 * 1024
+
+			var serverWritten atomic.Int64
+			handlerDone := make(chan struct{})
+
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(handlerDone)
+				w.Header().Set("Content-Type", "application/dns-message")
+				w.WriteHeader(http.StatusOK)
+
+				flusher, _ := w.(http.Flusher)
+				chunk := make([]byte, chunkSize)
+				for written := 0; written < totalStreamBytes; {
+					select {
+					case <-r.Context().Done():
+						return
+					default:
+					}
+					n, err := w.Write(chunk)
+					serverWritten.Add(int64(n))
+					written += n
+					if flusher != nil {
+						flusher.Flush()
+					}
+					if err != nil {
+						return
+					}
+				}
+			}))
+			srv.EnableHTTP2 = enableH2
+			srv.StartTLS()
+			defer srv.Close()
+
+			up, err := parseUpstream(srv.URL+"/dns-query", 5*time.Second, nil, nil)
+			if err != nil {
+				t.Fatalf("parseUpstream: %v", err)
+			}
+			doh := up.(*dohUpstream)
+			defer doh.Close()
+
+			tr := doh.client.Transport.(*http.Transport)
+			pool := x509.NewCertPool()
+			pool.AddCert(srv.Certificate())
+			tr.TLSClientConfig.RootCAs = pool
+
+			_, err = doh.ExchangeContext(context.Background(), makeDoHQuery("overflow.example.com"))
+			if err == nil || !strings.Contains(err.Error(), "too large") {
+				t.Fatalf("ExchangeContext error = %v, want size-limit error", err)
+			}
+
+			select {
+			case <-handlerDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for server streaming handler to abort")
+			}
+
+			if got := serverWritten.Load(); got >= totalStreamBytes {
+				t.Errorf("server wrote %d bytes (all %d bytes); expected client to abort early", got, totalStreamBytes)
+			}
+		})
 	}
 }
