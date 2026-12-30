@@ -634,7 +634,7 @@ func TestDoHUpstreamExchange_Success(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("expected POST, got %s", r.Method)
 		}
@@ -647,9 +647,11 @@ func TestDoHUpstreamExchange_Success(t *testing.T) {
 	}))
 	defer ts.Close()
 
+	client := ts.Client()
+	client.Timeout = 5 * time.Second
 	u := &dohUpstream{
 		addr:   ts.URL,
-		client: &http.Client{Timeout: 5 * time.Second},
+		client: client,
 	}
 	query := new(miekgdns.Msg)
 	query.SetQuestion(miekgdns.Fqdn("example.com"), miekgdns.TypeA)
@@ -668,14 +670,16 @@ func TestDoHUpstreamExchange_Success(t *testing.T) {
 
 // TestDoHUpstreamExchange_HTTPError tests that doHUpstream.Exchange returns error for non-200 status.
 func TestDoHUpstreamExchange_HTTPError(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 	}))
 	defer ts.Close()
 
+	client := ts.Client()
+	client.Timeout = 5 * time.Second
 	u := &dohUpstream{
 		addr:   ts.URL,
-		client: &http.Client{Timeout: 5 * time.Second},
+		client: client,
 	}
 	query := new(miekgdns.Msg)
 	query.SetQuestion(miekgdns.Fqdn("example.com"), miekgdns.TypeA)
@@ -687,15 +691,17 @@ func TestDoHUpstreamExchange_HTTPError(t *testing.T) {
 
 // TestDoHUpstreamExchange_UnpackError tests doHUpstream.Exchange when response body is malformed.
 func TestDoHUpstreamExchange_UnpackError(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/dns-message")
 		_, _ = w.Write([]byte("invalid dns data"))
 	}))
 	defer ts.Close()
 
+	client := ts.Client()
+	client.Timeout = 5 * time.Second
 	u := &dohUpstream{
 		addr:   ts.URL,
-		client: &http.Client{Timeout: 5 * time.Second},
+		client: client,
 	}
 	query := new(miekgdns.Msg)
 	query.SetQuestion(miekgdns.Fqdn("example.com"), miekgdns.TypeA)

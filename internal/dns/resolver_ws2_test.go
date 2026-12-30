@@ -417,16 +417,18 @@ func TestResolver_Lookup_Singleflight_CancelIsolation(t *testing.T) {
 
 func TestDoHUpstream_ExchangeContext_Cancellation(t *testing.T) {
 	reqStarted := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
 		close(reqStarted)
 		<-r.Context().Done()
 	}))
 	defer srv.Close()
 
+	client := srv.Client()
+	client.Timeout = 5 * time.Second
 	u := &dohUpstream{
 		addr:   srv.URL,
-		client: &http.Client{Timeout: 5 * time.Second},
+		client: client,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)

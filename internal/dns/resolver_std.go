@@ -476,7 +476,15 @@ func parseUpstream(addr string, timeout time.Duration, dialer *net.Dialer, resol
 		transport := newDoHTransport(func(ctx context.Context, network, address string) (net.Conn, error) {
 			return dialResolved(ctx, network, address, dialer, resolve, timeout)
 		}, timeout)
-		return &dohUpstream{addr: addr, client: &http.Client{Timeout: timeout, Transport: transport}, dialer: dialer}, nil
+		return &dohUpstream{
+			addr: addr,
+			client: &http.Client{
+				Timeout:       timeout,
+				Transport:     transport,
+				CheckRedirect: rejectDoHRedirect,
+			},
+			dialer: dialer,
+		}, nil
 	}
 	if after, ok := strings.CutPrefix(addr, "tls://"); ok {
 		return &dnsUpstream{
@@ -905,13 +913,25 @@ const (
 	dohTLSSessionCacheSize = 64
 )
 
+func rejectDoHRedirect(_ *http.Request, _ []*http.Request) error {
+	return fmt.Errorf("doh redirects are not allowed")
+}
+
+func rejectDoHPlaintextDial(_ context.Context, _, addr string) (net.Conn, error) {
+	return nil, fmt.Errorf("cleartext HTTP connections are disabled for DoH transport (target %s)", addr)
+}
+
 func newDoHTransport(dialContext func(ctx context.Context, network, address string) (net.Conn, error), timeout time.Duration) *http.Transport {
 	tlsTimeout := timeout
 	if tlsTimeout <= 0 {
 		tlsTimeout = dohDefaultTLSTimeout
 	}
-	return &http.Transport{
-		DialContext:         dialContext,
+	rawDial := dialContext
+	if rawDial == nil {
+		rawDial = keepalive.NewNoKeepAliveDialer(tlsTimeout).DialContext
+	}
+	tr := &http.Transport{
+		DialContext:         rejectDoHPlaintextDial,
 		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        dohMaxIdleConns,
 		MaxIdleConnsPerHost: dohMaxIdleConnsPerHost,
@@ -921,6 +941,45 @@ func newDoHTransport(dialContext func(ctx context.Context, network, address stri
 			ClientSessionCache: tls.NewLRUClientSessionCache(dohTLSSessionCacheSize),
 		},
 	}
+	tr.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		rawConn, err := rawDial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		var tlsCfg *tls.Config
+		if tr.TLSClientConfig != nil {
+			tlsCfg = tr.TLSClientConfig.Clone()
+		} else {
+			tlsCfg = &tls.Config{}
+		}
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = host
+		}
+		if len(tlsCfg.NextProtos) == 0 {
+			if tr.ForceAttemptHTTP2 {
+				tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+			} else {
+				tlsCfg.NextProtos = []string{"http/1.1"}
+			}
+		}
+		hsCtx := ctx
+		var cancel context.CancelFunc
+		if tr.TLSHandshakeTimeout > 0 {
+			hsCtx, cancel = context.WithTimeout(ctx, tr.TLSHandshakeTimeout)
+			defer cancel()
+		}
+		tlsConn := tls.Client(rawConn, tlsCfg)
+		if err := tlsConn.HandshakeContext(hsCtx); err != nil {
+			_ = rawConn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
+	return tr
 }
 
 type dohUpstream struct {
@@ -954,12 +1013,23 @@ func (u *dohUpstream) Exchange(m *dns.Msg) (*dns.Msg, error) {
 }
 
 func (u *dohUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
-	if u.dialer != nil {
-		u.transportOnce.Do(func() {
-			if u.client != nil && u.client.Transport == nil {
-				u.client.Transport = newDoHTransport(u.dialer.DialContext, u.client.Timeout)
+	u.transportOnce.Do(func() {
+		if u.client == nil {
+			return
+		}
+		if u.client.CheckRedirect == nil {
+			u.client.CheckRedirect = rejectDoHRedirect
+		}
+		if u.client.Transport == nil {
+			var dialFn func(ctx context.Context, network, address string) (net.Conn, error)
+			if u.dialer != nil {
+				dialFn = u.dialer.DialContext
 			}
-		})
+			u.client.Transport = newDoHTransport(dialFn, u.client.Timeout)
+		}
+	})
+	if u.client == nil {
+		return nil, fmt.Errorf("doh client is nil")
 	}
 	data, err := m.Pack()
 	if err != nil {
@@ -970,14 +1040,25 @@ func (u *dohUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 	if err != nil {
 		return nil, err
 	}
+	if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+		return nil, fmt.Errorf("doh upstream must use https scheme")
+	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 
 	resp, err := u.client.Do(req)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
+
+	if resp.TLS == nil || resp.Request == nil || resp.Request.URL == nil || !strings.EqualFold(resp.Request.URL.Scheme, "https") {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, dohMaxErrorBodyDrain))
+		return nil, fmt.Errorf("doh response must use HTTPS/TLS")
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, dohMaxErrorBodyDrain))
