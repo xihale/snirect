@@ -124,3 +124,307 @@ func TestAndroidLayeredRules_ReloadSyncAndPreserveOnError(t *testing.T) {
 		t.Fatal("synced.android.test should be gone after ResetUpstreamRules")
 	}
 }
+
+func setupRuleSyncTestState(tb testing.TB) string {
+	tb.Helper()
+	dir := tb.TempDir()
+
+	appState.mu.Lock()
+	origDir := appState.dataDir
+	origEngine := appState.engine
+	origCustomPath := appState.customRulesPath
+	origCustomJSON := appState.customRulesJSON
+	origExcludes := appState.excludeDomains
+	origURLs := appState.ruleUpdateURLs
+	appState.dataDir = dir
+	appState.engine = engineParts{}
+	appState.customRulesPath = ""
+	appState.customRulesJSON = ""
+	appState.excludeDomains = nil
+	appState.ruleUpdateURLs = nil
+	appState.mu.Unlock()
+
+	origSyncFactory := newAndroidRuleSyncClient
+	origReloadFn := reloadAndroidRules
+
+	tb.Cleanup(func() {
+		appState.mu.Lock()
+		appState.dataDir = origDir
+		appState.engine = origEngine
+		appState.customRulesPath = origCustomPath
+		appState.customRulesJSON = origCustomJSON
+		appState.excludeDomains = origExcludes
+		appState.ruleUpdateURLs = origURLs
+		appState.mu.Unlock()
+		newAndroidRuleSyncClient = origSyncFactory
+		reloadAndroidRules = origReloadFn
+	})
+
+	return dir
+}
+
+func setMockSyncPayload(payload string) {
+	newAndroidRuleSyncClient = func(rl *ruleslib.Rules, dialer *net.Dialer) *update.RuleSyncClient {
+		c := update.NewRuleSyncClient(rl, dialer)
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(payload)),
+			}, nil
+		}
+		return c
+	}
+}
+
+func TestSyncUpstreamRules_SkipsReloadWhenUnchanged(t *testing.T) {
+	dir := setupRuleSyncTestState(t)
+
+	const payload = `[[["unchanged.android.test"], "front.unchanged", "10.20.30.40"]]`
+	if err := os.WriteFile(filepath.Join(dir, mobilebridge.UpstreamCacheFilename), []byte(payload), 0o600); err != nil {
+		t.Fatalf("write cache file: %v", err)
+	}
+
+	r, err := loadAndroidRules(nil)
+	if err != nil {
+		t.Fatalf("loadAndroidRules() error = %v", err)
+	}
+	appState.mu.Lock()
+	appState.engine.rules = r
+	appState.mu.Unlock()
+
+	setMockSyncPayload(payload)
+
+	reloadCalls := 0
+	reloadAndroidRules = func(configJSON string) error {
+		reloadCalls++
+		return ReloadRules(configJSON)
+	}
+
+	info, err := SyncUpstreamRules(`["https://mirror.android.test/rules.json"]`)
+	if err != nil {
+		t.Fatalf("SyncUpstreamRules() error = %v", err)
+	}
+	if info.Changed {
+		t.Fatalf("info.Changed = true, want false (%+v)", info)
+	}
+	if info.SourceURL != "https://mirror.android.test/rules.json" || info.HostsCount != 1 || info.AlterCount != 1 {
+		t.Fatalf("unexpected RuleSyncInfo: %+v", info)
+	}
+	if reloadCalls != 0 {
+		t.Fatalf("reloadCalls = %d, want 0 when upstream payload is unchanged", reloadCalls)
+	}
+}
+
+func TestSyncUpstreamRules_SkipsReloadWhenEngineStopped(t *testing.T) {
+	dir := setupRuleSyncTestState(t)
+
+	const payload = `[[["stopped.android.test"], "front.stopped", "10.20.30.41"]]`
+	setMockSyncPayload(payload)
+
+	reloadCalls := 0
+	reloadAndroidRules = func(configJSON string) error {
+		reloadCalls++
+		return ReloadRules(configJSON)
+	}
+
+	info, err := SyncUpstreamRules(`["https://mirror.android.test/rules.json"]`)
+	if err != nil {
+		t.Fatalf("SyncUpstreamRules() error = %v", err)
+	}
+	if !info.Changed {
+		t.Fatalf("info.Changed = false, want true (%+v)", info)
+	}
+	if reloadCalls != 0 {
+		t.Fatalf("reloadCalls = %d, want 0 when engine is stopped", reloadCalls)
+	}
+	if _, err := os.Stat(filepath.Join(dir, mobilebridge.UpstreamCacheFilename)); err != nil {
+		t.Fatalf("expected upstream cache file to be written: %v", err)
+	}
+}
+
+func TestSyncUpstreamRules_ReloadsWhenChangedAndEngineRunning(t *testing.T) {
+	_ = setupRuleSyncTestState(t)
+
+	r, err := loadAndroidRules(nil)
+	if err != nil {
+		t.Fatalf("loadAndroidRules() error = %v", err)
+	}
+	appState.mu.Lock()
+	appState.engine.rules = r
+	appState.mu.Unlock()
+
+	const payload = `[[["running.android.test"], "front.running", "10.20.30.42"]]`
+	setMockSyncPayload(payload)
+
+	reloadCalls := 0
+	reloadAndroidRules = func(configJSON string) error {
+		reloadCalls++
+		return ReloadRules(configJSON)
+	}
+
+	info, err := SyncUpstreamRules(`["https://mirror.android.test/rules.json"]`)
+	if err != nil {
+		t.Fatalf("SyncUpstreamRules() error = %v", err)
+	}
+	if !info.Changed {
+		t.Fatalf("info.Changed = false, want true (%+v)", info)
+	}
+	if reloadCalls != 1 {
+		t.Fatalf("reloadCalls = %d, want 1 when payload changed and engine is running", reloadCalls)
+	}
+	if ip, ok := r.GetHost("running.android.test"); !ok || ip != "10.20.30.42" {
+		t.Fatalf("active host = (%q, %v), want (10.20.30.42, true)", ip, ok)
+	}
+}
+
+func TestSyncUpstreamRules_ReloadsIfEngineStartsDuringFetch(t *testing.T) {
+	_ = setupRuleSyncTestState(t)
+
+	r, err := loadAndroidRules(nil)
+	if err != nil {
+		t.Fatalf("loadAndroidRules() error = %v", err)
+	}
+
+	const payload = `[[["midfetch.android.test"], "front.midfetch", "10.20.30.43"]]`
+	newAndroidRuleSyncClient = func(rl *ruleslib.Rules, dialer *net.Dialer) *update.RuleSyncClient {
+		c := update.NewRuleSyncClient(rl, dialer)
+		c.Do = func(req *http.Request) (*http.Response, error) {
+			// Simulate the engine starting while the upstream fetch is in flight.
+			appState.mu.Lock()
+			appState.engine.rules = r
+			appState.mu.Unlock()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(payload)),
+			}, nil
+		}
+		return c
+	}
+
+	reloadCalls := 0
+	reloadAndroidRules = func(configJSON string) error {
+		reloadCalls++
+		return ReloadRules(configJSON)
+	}
+
+	info, err := SyncUpstreamRules(`["https://mirror.android.test/rules.json"]`)
+	if err != nil {
+		t.Fatalf("SyncUpstreamRules() error = %v", err)
+	}
+	if !info.Changed {
+		t.Fatalf("info.Changed = false, want true (%+v)", info)
+	}
+	if reloadCalls != 1 {
+		t.Fatalf("reloadCalls = %d, want 1 when engine starts during fetch", reloadCalls)
+	}
+	if ip, ok := r.GetHost("midfetch.android.test"); !ok || ip != "10.20.30.43" {
+		t.Fatalf("active host = (%q, %v), want (10.20.30.43, true)", ip, ok)
+	}
+}
+
+func BenchmarkSyncUpstreamRules(b *testing.B) {
+	const (
+		payloadA = `[[["bench-a.android.test"], "front.bench", "10.30.40.1"]]`
+		payloadB = `[[["bench-b.android.test"], "front.bench", "10.30.40.2"]]`
+		urlsJSON = `["https://mirror.android.test/rules.json"]`
+	)
+
+	b.Run("UnchangedRunningEngine", func(b *testing.B) {
+		dir := setupRuleSyncTestState(b)
+		if err := os.WriteFile(filepath.Join(dir, mobilebridge.UpstreamCacheFilename), []byte(payloadA), 0o600); err != nil {
+			b.Fatalf("write cache file: %v", err)
+		}
+		r, err := loadAndroidRules(nil)
+		if err != nil {
+			b.Fatalf("loadAndroidRules() error = %v", err)
+		}
+		appState.mu.Lock()
+		appState.engine.rules = r
+		appState.mu.Unlock()
+		setMockSyncPayload(payloadA)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			info, err := SyncUpstreamRules(urlsJSON)
+			if err != nil {
+				b.Fatalf("SyncUpstreamRules() error = %v", err)
+			}
+			if info.Changed {
+				b.Fatal("expected unchanged sync")
+			}
+		}
+	})
+
+	b.Run("ChangedStoppedEngine", func(b *testing.B) {
+		_ = setupRuleSyncTestState(b)
+		var iter int
+		newAndroidRuleSyncClient = func(rl *ruleslib.Rules, dialer *net.Dialer) *update.RuleSyncClient {
+			c := update.NewRuleSyncClient(rl, dialer)
+			c.Do = func(req *http.Request) (*http.Response, error) {
+				payload := payloadA
+				if iter%2 == 1 {
+					payload = payloadB
+				}
+				iter++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(payload)),
+				}, nil
+			}
+			return c
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			info, err := SyncUpstreamRules(urlsJSON)
+			if err != nil {
+				b.Fatalf("SyncUpstreamRules() error = %v", err)
+			}
+			if !info.Changed {
+				b.Fatal("expected changed sync")
+			}
+		}
+	})
+
+	b.Run("ChangedRunningEngine", func(b *testing.B) {
+		_ = setupRuleSyncTestState(b)
+		r, err := loadAndroidRules(nil)
+		if err != nil {
+			b.Fatalf("loadAndroidRules() error = %v", err)
+		}
+		appState.mu.Lock()
+		appState.engine.rules = r
+		appState.mu.Unlock()
+
+		var iter int
+		newAndroidRuleSyncClient = func(rl *ruleslib.Rules, dialer *net.Dialer) *update.RuleSyncClient {
+			c := update.NewRuleSyncClient(rl, dialer)
+			c.Do = func(req *http.Request) (*http.Response, error) {
+				payload := payloadA
+				if iter%2 == 1 {
+					payload = payloadB
+				}
+				iter++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(payload)),
+				}, nil
+			}
+			return c
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			info, err := SyncUpstreamRules(urlsJSON)
+			if err != nil {
+				b.Fatalf("SyncUpstreamRules() error = %v", err)
+			}
+			if !info.Changed {
+				b.Fatal("expected changed sync")
+			}
+		}
+	})
+}

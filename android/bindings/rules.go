@@ -24,6 +24,9 @@ var newAndroidRuleSyncClient = func(r *ruleslib.Rules, dialer *net.Dialer) *upda
 	return update.NewRuleSyncClient(r, dialer)
 }
 
+// reloadAndroidRules is overridden in unit tests to observe reload invocations.
+var reloadAndroidRules = ReloadRules
+
 func loadAndroidRules(cfg *Config) (*ruleslib.Rules, error) {
 	appState.mu.Lock()
 	dir := appState.dataDir
@@ -80,7 +83,7 @@ func ReloadRules(configJSON string) error {
 
 // SyncUpstreamRules fetches the latest Cealing-Host rules (trying primary and
 // mirror URLs), validates the payload, writes the local cache atomically, and
-// hot-reloads the running engine's ruleset in-place.
+// hot-reloads the running engine's ruleset in-place when the cache changed.
 //
 // urlsJSON is an optional JSON array of URLs; pass "" to use the configured
 // rule_update_urls or the default GitHub + mirror list.
@@ -110,11 +113,23 @@ func SyncUpstreamRules(urlsJSON string) (*RuleSyncInfo, error) {
 		return nil, err
 	}
 
-	if err := ReloadRules(""); err != nil {
-		return nil, fmt.Errorf("cached upstream rules saved but reload failed: %w", err)
+	if !res.Changed {
+		LogInfo("CORE: Upstream rules synced from %s (%d hosts, %d SNI; unchanged, reload skipped)", res.SourceURL, res.HostsCount, res.AlterCount)
+	} else {
+		appState.mu.Lock()
+		hasActiveRules := appState.engine.rules != nil
+		appState.mu.Unlock()
+
+		if hasActiveRules {
+			if err := reloadAndroidRules(""); err != nil {
+				return nil, fmt.Errorf("cached upstream rules saved but reload failed: %w", err)
+			}
+			LogInfo("CORE: Upstream rules synced from %s (%d hosts, %d SNI)", res.SourceURL, res.HostsCount, res.AlterCount)
+		} else {
+			LogInfo("CORE: Upstream rules synced from %s (%d hosts, %d SNI; engine stopped, reload skipped)", res.SourceURL, res.HostsCount, res.AlterCount)
+		}
 	}
 
-	LogInfo("CORE: Upstream rules synced from %s (%d hosts, %d SNI)", res.SourceURL, res.HostsCount, res.AlterCount)
 	return &RuleSyncInfo{
 		SourceURL:  res.SourceURL,
 		HostsCount: res.HostsCount,
