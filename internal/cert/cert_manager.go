@@ -169,7 +169,7 @@ func verifyKey(cert *x509.Certificate, key any) error {
 }
 
 func (cm *CertificateManager) generateCA() error {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err
 	}

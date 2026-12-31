@@ -2556,3 +2556,278 @@ func BenchmarkHandlePAC(b *testing.B) {
 		})
 	}
 }
+
+type funcCertificateManager struct {
+	getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	rootPEM []byte
+}
+
+func (f *funcCertificateManager) GetCertificate(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return f.getCert(hi)
+}
+
+func (f *funcCertificateManager) GetRootCACertPEM() []byte {
+	return f.rootPEM
+}
+
+func (f *funcCertificateManager) Close() error {
+	return nil
+}
+
+// TestHandleConn_ConcurrentCertMintingDuringUpstreamConnect verifies that leaf
+// certificate minting starts concurrently with connectToRemote rather than
+// waiting for the upstream dial/handshake to complete.
+func TestHandleConn_ConcurrentCertMintingDuringUpstreamConnect(t *testing.T) {
+	tmpDir := t.TempDir()
+	realCA, err := cert.NewCertificateManager(filepath.Join(tmpDir, "root.crt"), filepath.Join(tmpDir, "root.key"))
+	if err != nil {
+		t.Fatalf("NewCertificateManager: %v", err)
+	}
+	defer realCA.Close()
+
+	upSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer upSrv.Close()
+	// Replace the HTTP handler listener with a raw TLS listener so we can write a simple marker.
+	upRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("upstream listen: %v", err)
+	}
+	defer upRawLn.Close()
+	upTLS := tls.NewListener(upRawLn, &tls.Config{
+		Certificates: upSrv.TLS.Certificates,
+		NextProtos:   []string{"http/1.1"},
+	})
+	go func() {
+		for {
+			c, err := upTLS.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				tc := conn.(*tls.Conn)
+				if err := tc.Handshake(); err == nil {
+					_, _ = tc.Write([]byte("CONCURRENT-OK"))
+				}
+			}(c)
+		}
+	}()
+
+	certStarted := make(chan string, 1)
+	dialStarted := make(chan struct{})
+
+	ca := &funcCertificateManager{
+		rootPEM: realCA.GetRootCACertPEM(),
+		getCert: func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			certStarted <- hi.ServerName
+			select {
+			case <-dialStarted:
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("timed out waiting for upstream dial to start concurrently")
+			}
+			return realCA.GetCertificate(hi)
+		},
+	}
+
+	rls := rules.NewRules()
+	rls.AlterHostname["target.example"] = "rewritten.example"
+	cfg := &config.Config{
+		CheckHostname: "off",
+		Timeout:       config.TimeoutConfig{Dial: 5},
+		Server:        config.ServerConfig{BufferSize: 16384},
+	}
+	srv := NewProxyServer(cfg, rls, ca, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return host, nil
+		},
+	})
+	srv.dialOutboundOverride = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		close(dialStarted)
+		select {
+		case gotSNI := <-certStarted:
+			if gotSNI != "target.example" {
+				return nil, fmt.Errorf("GetCertificate ServerName = %q, want %q", gotSNI, "target.example")
+			}
+		case <-time.After(2 * time.Second):
+			return nil, errors.New("GetCertificate did not start concurrently with connectToRemote")
+		}
+		return net.DialTimeout("tcp", upRawLn.Addr().String(), timeout)
+	}
+
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(realCA.GetRootCACertPEM())
+
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.HandleTransparentConn(serverConn, "20.205.243.168", "443", "10.0.0.1:42001", 0)
+	}()
+
+	tc := tls.Client(clientConn, &tls.Config{
+		ServerName: "target.example",
+		RootCAs:    roots,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("client TLS handshake failed: %v", err)
+	}
+	body, err := io.ReadAll(tc)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	_ = tc.Close()
+	<-done
+
+	if string(body) != "CONCURRENT-OK" {
+		t.Fatalf("body = %q, want %q", string(body), "CONCURRENT-OK")
+	}
+}
+
+// TestHandleConn_CertMintFailureCleansUpWithoutRejectEvent verifies that when
+// GetCertificate fails, the already-established upstream connection is closed
+// and OnClientCertReject does not fire.
+func TestHandleConn_CertMintFailureCleansUpWithoutRejectEvent(t *testing.T) {
+	upSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer upSrv.Close()
+
+	upRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("upstream listen: %v", err)
+	}
+	defer upRawLn.Close()
+	upTLS := tls.NewListener(upRawLn, &tls.Config{
+		Certificates: upSrv.TLS.Certificates,
+		NextProtos:   []string{"http/1.1"},
+	})
+
+	upClosed := make(chan struct{}, 1)
+	go func() {
+		c, err := upTLS.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		tc := c.(*tls.Conn)
+		if err := tc.Handshake(); err != nil {
+			return
+		}
+		buf := make([]byte, 1)
+		_, _ = tc.Read(buf)
+		upClosed <- struct{}{}
+	}()
+
+	ca := &funcCertificateManager{
+		getCert: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return nil, errors.New("leaf cert minting failed")
+		},
+	}
+
+	rls := rules.NewRules()
+	rls.AlterHostname["target.example"] = "rewritten.example"
+	cfg := &config.Config{
+		CheckHostname: "off",
+		Timeout:       config.TimeoutConfig{Dial: 5},
+		Server:        config.ServerConfig{BufferSize: 16384},
+	}
+	srv := NewProxyServer(cfg, rls, ca, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return host, nil
+		},
+	})
+	srv.dialOutboundOverride = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		return net.DialTimeout("tcp", upRawLn.Addr().String(), timeout)
+	}
+
+	rejectFired := make(chan struct{}, 1)
+	srv.OnClientCertReject = func(uid int, src, host, reason string) {
+		rejectFired <- struct{}{}
+	}
+
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.HandleTransparentConn(serverConn, "20.205.243.168", "443", "10.0.0.1:42002", 10789)
+	}()
+
+	tc := tls.Client(clientConn, &tls.Config{
+		ServerName:         "target.example",
+		InsecureSkipVerify: true,
+	})
+	if err := tc.Handshake(); err == nil {
+		t.Fatal("expected client handshake to fail when GetCertificate returns an error")
+	}
+	_ = tc.Close()
+	<-done
+
+	select {
+	case <-upClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream connection was not closed after GetCertificate failure")
+	}
+
+	select {
+	case <-rejectFired:
+		t.Fatal("OnClientCertReject must not fire when GetCertificate fails before cert is served")
+	default:
+	}
+}
+
+// TestHandleConn_UpstreamDialFailureDoesNotLeakCertGoroutine verifies that if
+// connectToRemote fails before GetCertificate finishes, the background minting
+// goroutine completes without blocking on the result channel.
+func TestHandleConn_UpstreamDialFailureDoesNotLeakCertGoroutine(t *testing.T) {
+	releaseCert := make(chan struct{})
+	certDone := make(chan struct{})
+
+	ca := &funcCertificateManager{
+		getCert: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			defer close(certDone)
+			<-releaseCert
+			return nil, nil
+		},
+	}
+
+	rls := rules.NewRules()
+	rls.AlterHostname["target.example"] = "rewritten.example"
+	cfg := &config.Config{
+		CheckHostname: "off",
+		Timeout:       config.TimeoutConfig{Dial: 5},
+		Server:        config.ServerConfig{BufferSize: 16384},
+	}
+	srv := NewProxyServer(cfg, rls, ca, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return host, nil
+		},
+	})
+	srv.dialOutboundOverride = func(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
+		return nil, errors.New("upstream dial failed")
+	}
+
+	clientConn, serverConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.HandleTransparentConn(serverConn, "20.205.243.168", "443", "10.0.0.1:42003", 0)
+	}()
+
+	tc := tls.Client(clientConn, &tls.Config{
+		ServerName:         "target.example",
+		InsecureSkipVerify: true,
+	})
+	if err := tc.Handshake(); err == nil {
+		t.Fatal("expected client handshake to fail on upstream dial error")
+	}
+	_ = tc.Close()
+	<-done
+
+	// Release the in-flight GetCertificate call only after HandleTransparentConn
+	// has returned; with a buffered result channel the goroutine must exit cleanly.
+	close(releaseCert)
+	select {
+	case <-certDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("GetCertificate goroutine blocked after upstream dial failure")
+	}
+}
