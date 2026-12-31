@@ -911,7 +911,7 @@ func (c *pipelinedDNSConn) exchange(ctx context.Context, m *dns.Msg, writeTimeou
 		return nil, ctxErr
 	}
 	if writeTimeout > 0 {
-		_ = c.conn.Conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	}
 	writeErr := writeFull(c.conn.Conn, frame)
 	c.writeMu.Unlock()
