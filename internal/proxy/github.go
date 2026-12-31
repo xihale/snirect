@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -339,7 +340,13 @@ func internableRequest(host, reqURI string) (internHost, path string, ok bool) {
 	return "", "", false
 }
 
-const maxInternRedirects = 4
+const (
+	maxInternRedirects        = 4
+	internMaxIdleConns        = 16
+	internMaxIdleConnsPerHost = 4
+)
+
+type internClientAddrKey struct{}
 
 // dialInternUpstream dials an interned redirect target over TLS and verifies
 // its certificate. Overridden in tests to route hostnames to in-memory servers
@@ -361,6 +368,47 @@ var dialInternUpstream = func(s *ProxyServer, ctx context.Context, host, clientA
 	return rc, nil
 }
 
+func (s *ProxyServer) getInternTransport() *http.Transport {
+	s.internTransportOnce.Do(func() {
+		idle := s.effectiveIdleTimeout()
+		tr := &http.Transport{
+			Proxy:               nil, // upstream proxy routing is handled by dialInternUpstream
+			DisableCompression:  true,
+			ForceAttemptHTTP2:   false,
+			TLSNextProto:        make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+			MaxIdleConns:        internMaxIdleConns,
+			MaxIdleConnsPerHost: internMaxIdleConnsPerHost,
+			IdleConnTimeout:     idle,
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, errInternPlaintextDisabled
+			},
+			DialTLSContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				host, _, err := net.SplitHostPort(addr)
+				if err != nil {
+					host = addr
+				}
+				clientAddr, _ := ctx.Value(internClientAddrKey{}).(string)
+				rc, err := dialInternUpstream(s, ctx, host, clientAddr)
+				if err != nil {
+					return nil, err
+				}
+				return newIdleDeadlineConn(rc, s.effectiveIdleTimeout()), nil
+			},
+		}
+		s.internTransport.Store(tr)
+	})
+	return s.internTransport.Load()
+}
+
+func (s *ProxyServer) closeIdleInternConnections() {
+	if s == nil {
+		return
+	}
+	if tr := s.internTransport.Load(); tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
 func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, originHost, host, path string, hdr http.Header, allowAuth bool, depth int) (*http.Response, error) {
 	if depth > maxInternRedirects {
 		return nil, errTooManyInternRedirects
@@ -371,83 +419,49 @@ func (s *ProxyServer) fetchIntern(ctx context.Context, clientAddr, method, origi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	rc, err := dialInternUpstream(s, ctx, host, clientAddr)
-	if err != nil {
-		return nil, err
-	}
-	var stopCancel func() bool
-	if ctx.Done() != nil {
-		stopCancel = context.AfterFunc(ctx, func() {
-			_ = rc.Close()
-		})
-	}
-	stop := func() {
-		if stopCancel != nil {
-			stopCancel()
-		}
-	}
 
 	allowAuth = allowAuth && isSameOriginOrSubdomain(originHost, host)
 	reqHdr := internRequestHeader(hdr, allowAuth)
-
-	idleRC := newIdleDeadlineConn(rc, s.effectiveIdleTimeout())
 
 	u, err := url.ParseRequestURI(path)
 	if err != nil {
 		u = &url.URL{Path: path}
 	}
-	out := &http.Request{
-		Method:     method,
-		URL:        &url.URL{Scheme: "https", Host: host, Path: u.Path, RawQuery: u.RawQuery},
+	reqCtx := context.WithValue(ctx, internClientAddrKey{}, clientAddr)
+	out := (&http.Request{
+		Method: method,
+		URL: &url.URL{
+			Scheme:   "https",
+			Host:     host,
+			Path:     u.Path,
+			RawPath:  u.RawPath,
+			RawQuery: u.RawQuery,
+		},
 		Host:       host,
 		Header:     reqHdr,
-		Close:      true,
 		Proto:      "HTTP/1.1",
 		ProtoMajor: 1,
 		ProtoMinor: 1,
-	}
+	}).WithContext(reqCtx)
 
-	if err := out.Write(idleRC); err != nil {
-		stop()
-		_ = idleRC.Close()
-		return nil, err
-	}
-	br := s.getGitHubReader(idleRC)
-	resp, err := http.ReadResponse(br, out)
+	resp, err := s.getInternTransport().RoundTrip(out)
 	if err != nil {
-		stop()
-		_ = idleRC.Close()
-		s.putGitHubReader(br)
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		_ = resp.Body.Close()
-		stop()
-		_ = idleRC.Close()
-		s.putGitHubReader(br)
 		return nil, err
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		if internHost, next, ok := internableRedirect(resp.Header.Get("Location")); ok {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			stop()
-			_ = idleRC.Close()
-			s.putGitHubReader(br)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			nextAllowAuth := allowAuth && isSameOriginOrSubdomain(originHost, internHost)
 			return s.fetchIntern(ctx, clientAddr, method, originHost, internHost, next, reqHdr, nextAllowAuth, depth+1)
 		}
-	}
-	// Body is tied to rc; the caller Close()s the body which closes the conn
-	// via the response's underlying reader once drained. Pin rc and the pooled
-	// reader to the body so a short-read still releases both the socket and
-	// the reader without returning the reader while reads are still active.
-	resp.Body = &connBody{
-		ReadCloser: resp.Body,
-		c:          idleRC,
-		br:         br,
-		putReader:  s.putGitHubReader,
-		stopCancel: stopCancel,
 	}
 	logger.Upstream().Debug("github intern fetch", "host", host, "path", path, "status", resp.StatusCode)
 	return resp, nil
@@ -471,32 +485,8 @@ func internRequestHeader(src http.Header, allowAuth bool) http.Header {
 	return h
 }
 
-type connBody struct {
-	io.ReadCloser
-	c          net.Conn
-	br         *bufio.Reader
-	putReader  func(*bufio.Reader)
-	stopCancel func() bool
-	closeOnce  sync.Once
-	closeErr   error
-}
-
-func (b *connBody) Close() error {
-	b.closeOnce.Do(func() {
-		if b.stopCancel != nil {
-			b.stopCancel()
-		}
-		b.closeErr = b.ReadCloser.Close()
-		_ = b.c.Close()
-		if b.br != nil && b.putReader != nil {
-			b.putReader(b.br)
-			b.br = nil
-		}
-	})
-	return b.closeErr
-}
-
 var (
-	errUpstreamCert           = errors.New("upstream certificate rejected")
-	errTooManyInternRedirects = errors.New("too many intern redirects")
+	errUpstreamCert            = errors.New("upstream certificate rejected")
+	errTooManyInternRedirects  = errors.New("too many intern redirects")
+	errInternPlaintextDisabled = errors.New("plaintext HTTP is disabled for intern transport")
 )

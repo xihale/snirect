@@ -97,6 +97,8 @@ type ProxyServer struct {
 	githubReaderPoolOnce sync.Once
 	githubReaderPoolSize int
 	githubReaderPool     sync.Pool
+	internTransportOnce  sync.Once
+	internTransport      atomic.Pointer[http.Transport]
 	internPort           string // optional override for tests; empty defaults to "443"
 
 	shutdownOnce   sync.Once
@@ -326,13 +328,14 @@ func (s *ProxyServer) withQuiesceEpoch(ctx context.Context) (context.Context, co
 	}
 }
 
-// OnLightSleep drains idle DNS connection pools without cancelling active dials,
-// cancelling quiesce-scoped tunnels, closing active hijacked connections, or
-// flushing the DNS cache.
+// OnLightSleep drains idle DNS and interned upstream connection pools without
+// cancelling active dials, cancelling quiesce-scoped tunnels, closing active
+// hijacked connections, or flushing the DNS cache.
 func (s *ProxyServer) OnLightSleep() {
 	if s == nil {
 		return
 	}
+	s.closeIdleInternConnections()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -342,7 +345,7 @@ func (s *ProxyServer) OnLightSleep() {
 
 // OnSleep cancels in-flight outbound dials, cancels active quiesce-scoped
 // tunnel contexts, closes active hijacked connections, and quiesces idle DNS
-// pools without closing the local proxy listener.
+// and interned upstream pools without closing the local proxy listener.
 func (s *ProxyServer) OnSleep() {
 	if s == nil {
 		return
@@ -350,6 +353,7 @@ func (s *ProxyServer) OnSleep() {
 	s.resetDialEpoch()
 	s.resetQuiesceEpoch()
 	s.closeHijackedConns()
+	s.closeIdleInternConnections()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -358,8 +362,9 @@ func (s *ProxyServer) OnSleep() {
 }
 
 // OnWake resets in-flight outbound dials, cancels active quiesce-scoped tunnel
-// contexts, closes active hijacked connections, drains idle DNS pools, and
-// flushes stale DNS cache entries without closing the local proxy listener.
+// contexts, closes active hijacked connections, drains idle DNS and interned
+// upstream pools, and flushes stale DNS cache entries without closing the
+// local proxy listener.
 func (s *ProxyServer) OnWake() {
 	if s == nil {
 		return
@@ -367,6 +372,7 @@ func (s *ProxyServer) OnWake() {
 	s.resetDialEpoch()
 	s.resetQuiesceEpoch()
 	s.closeHijackedConns()
+	s.closeIdleInternConnections()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -379,8 +385,8 @@ func (s *ProxyServer) OnWake() {
 
 // OnNetworkChange resets in-flight outbound dials, cancels active
 // quiesce-scoped tunnel contexts, closes active hijacked connections, drains
-// idle DNS pools, and flushes stale DNS cache entries without closing the
-// local proxy listener.
+// idle DNS and interned upstream pools, and flushes stale DNS cache entries
+// without closing the local proxy listener.
 func (s *ProxyServer) OnNetworkChange() {
 	if s == nil {
 		return
@@ -388,6 +394,7 @@ func (s *ProxyServer) OnNetworkChange() {
 	s.resetDialEpoch()
 	s.resetQuiesceEpoch()
 	s.closeHijackedConns()
+	s.closeIdleInternConnections()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -398,14 +405,15 @@ func (s *ProxyServer) OnNetworkChange() {
 	}
 }
 
-// OnReload resets in-flight outbound dials, invalidates the PAC response cache,
-// and flushes resolver caches after a rules hot-reload without closing active
-// hijacked connections.
+// OnReload resets in-flight outbound dials, drains idle interned upstream
+// connections, invalidates the PAC response cache, and flushes resolver caches
+// after a rules hot-reload without closing active hijacked connections.
 func (s *ProxyServer) OnReload() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.closeIdleInternConnections()
 	s.invalidatePACCache()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
@@ -638,6 +646,7 @@ func (s *ProxyServer) Shutdown(ctx context.Context) error {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	s.closeIdleInternConnections()
 
 	var serverErr error
 	if s.server != nil {
