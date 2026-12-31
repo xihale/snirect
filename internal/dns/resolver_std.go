@@ -1,9 +1,12 @@
 package dns
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -676,13 +679,278 @@ func dialResolved(ctx context.Context, network, address string, dialer *net.Dial
 
 const (
 	maxDNSConnPoolSize    = 8
+	maxDNSInFlightPerConn = 64
 	defaultDNSConnIdleTTL = 15 * time.Second
+	dnsMinWireMsgSize     = 12
+	dnsMaxWireMsgSize     = 65535
 )
 
-type pooledDNSConn struct {
+var (
+	errDNSConnIdleExpired = errors.New("dns pooled connection idle expired")
+	errDNSConnPoolEvicted = errors.New("dns pooled connection evicted")
+	errDNSInvalidWireMsg  = errors.New("dns wire message length out of bounds")
+	errDNSWireIDExhausted = errors.New("dns pipelined wire IDs exhausted")
+)
+
+var dnsWireBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 2+512)
+		return &buf
+	},
+}
+
+type dnsWireReply struct {
+	payload   []byte
+	pooledBuf *[]byte
+	err       error
+}
+
+type dnsWaiter struct {
+	ch chan dnsWireReply
+}
+
+var dnsWaiterPool = sync.Pool{
+	New: func() any {
+		return &dnsWaiter{ch: make(chan dnsWireReply, 1)}
+	},
+}
+
+type dnsDialFlight struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	conn   *pipelinedDNSConn
+	err    error
+}
+
+type pipelinedDNSConn struct {
+	upstream *dnsUpstream
 	conn     *dns.Conn
 	addr     string
+
+	// Protected by upstream.poolMu:
 	lastUsed time.Time
+	inFlight int
+	dead     bool
+
+	// Serializes length-prefixed writes to conn.Conn.
+	// Never acquired while holding upstream.poolMu or mu.
+	writeMu sync.Mutex
+
+	// Protected by mu (leaf lock; never acquires upstream.poolMu or writeMu):
+	mu       sync.Mutex
+	closed   bool
+	closeErr error
+	nextID   uint16
+	pending  map[uint16]*dnsWaiter
+}
+
+func newPipelinedDNSConn(u *dnsUpstream, addr string, conn *dns.Conn, now time.Time) *pipelinedDNSConn {
+	return &pipelinedDNSConn{
+		upstream: u,
+		conn:     conn,
+		addr:     addr,
+		lastUsed: now,
+		nextID:   1,
+		pending:  make(map[uint16]*dnsWaiter, 8),
+	}
+}
+
+func (c *pipelinedDNSConn) readLoop() {
+	br := bufio.NewReaderSize(c.conn.Conn, 4096)
+	var lenBuf [2]byte
+	for {
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
+			c.fail(err)
+			return
+		}
+		n := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if n < dnsMinWireMsgSize {
+			c.fail(errDNSInvalidWireMsg)
+			return
+		}
+		var (
+			payload   []byte
+			pooledBuf *[]byte
+		)
+		if n <= 512 {
+			pooledBuf = dnsWireBufPool.Get().(*[]byte)
+			payload = (*pooledBuf)[:n]
+		} else {
+			payload = make([]byte, n)
+		}
+		if _, err := io.ReadFull(br, payload); err != nil {
+			if pooledBuf != nil {
+				dnsWireBufPool.Put(pooledBuf)
+			}
+			c.fail(err)
+			return
+		}
+		wireID := binary.BigEndian.Uint16(payload[0:2])
+		c.mu.Lock()
+		w, ok := c.pending[wireID]
+		if ok {
+			delete(c.pending, wireID)
+		}
+		c.mu.Unlock()
+		if ok {
+			w.ch <- dnsWireReply{payload: payload, pooledBuf: pooledBuf}
+		} else if pooledBuf != nil {
+			dnsWireBufPool.Put(pooledBuf)
+		}
+	}
+}
+
+func (c *pipelinedDNSConn) registerPending() (uint16, *dnsWaiter, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		if c.closeErr != nil {
+			return 0, nil, c.closeErr
+		}
+		return 0, nil, net.ErrClosed
+	}
+	for range maxDNSInFlightPerConn + 1 {
+		id := c.nextID
+		c.nextID++
+		if _, exists := c.pending[id]; !exists {
+			w := dnsWaiterPool.Get().(*dnsWaiter)
+			c.pending[id] = w
+			return id, w, nil
+		}
+	}
+	return 0, nil, errDNSWireIDExhausted
+}
+
+func (c *pipelinedDNSConn) cancelPending(wireID uint16) {
+	c.mu.Lock()
+	delete(c.pending, wireID)
+	c.mu.Unlock()
+}
+
+func (c *pipelinedDNSConn) closeWithErr(err error) {
+	if err == nil {
+		err = net.ErrClosed
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	c.closeErr = err
+	for id, w := range c.pending {
+		w.ch <- dnsWireReply{err: err}
+		delete(c.pending, id)
+	}
+	c.mu.Unlock()
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+}
+
+func (c *pipelinedDNSConn) fail(err error) {
+	if c.upstream != nil {
+		c.upstream.removeConn(c)
+	}
+	c.closeWithErr(err)
+}
+
+func writeFull(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func (c *pipelinedDNSConn) exchange(ctx context.Context, m *dns.Msg, writeTimeout time.Duration) (*dns.Msg, error) {
+	if m == nil {
+		return nil, errors.New("dns message is nil")
+	}
+	origID := m.Id
+
+	bufPtr := dnsWireBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	packed, err := m.PackBuffer(buf[2:])
+	if err != nil {
+		dnsWireBufPool.Put(bufPtr)
+		return nil, err
+	}
+	if len(packed) < dnsMinWireMsgSize || len(packed) > dnsMaxWireMsgSize {
+		dnsWireBufPool.Put(bufPtr)
+		return nil, errDNSInvalidWireMsg
+	}
+
+	var frame []byte
+	if len(buf) >= 2+len(packed) && &packed[0] == &buf[2] {
+		frame = buf[:2+len(packed)]
+	} else {
+		frame = make([]byte, 2+len(packed))
+		copy(frame[2:], packed)
+	}
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(packed)))
+
+	wireID, waiter, err := c.registerPending()
+	if err != nil {
+		dnsWireBufPool.Put(bufPtr)
+		return nil, err
+	}
+	binary.BigEndian.PutUint16(frame[2:4], wireID)
+
+	c.writeMu.Lock()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		c.writeMu.Unlock()
+		dnsWireBufPool.Put(bufPtr)
+		c.cancelPending(wireID)
+		return nil, ctxErr
+	}
+	if writeTimeout > 0 {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	}
+	writeErr := writeFull(c.conn.Conn, frame)
+	c.writeMu.Unlock()
+	dnsWireBufPool.Put(bufPtr)
+
+	if writeErr != nil {
+		c.fail(writeErr)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, writeErr
+	}
+
+	select {
+	case res := <-waiter.ch:
+		dnsWaiterPool.Put(waiter)
+		if res.err != nil {
+			if res.pooledBuf != nil {
+				dnsWireBufPool.Put(res.pooledBuf)
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, res.err
+		}
+		resp := new(dns.Msg)
+		unpackErr := resp.Unpack(res.payload)
+		if res.pooledBuf != nil {
+			dnsWireBufPool.Put(res.pooledBuf)
+		}
+		if unpackErr != nil {
+			return nil, unpackErr
+		}
+		resp.Id = origID
+		return resp, nil
+	case <-ctx.Done():
+		c.cancelPending(wireID)
+		return nil, ctx.Err()
+	}
 }
 
 type dnsUpstream struct {
@@ -695,23 +963,58 @@ type dnsUpstream struct {
 	tlsConfig   *tls.Config   // Optional base TLS config (used by tests for custom RootCAs)
 	poolIdleTTL time.Duration // Optional override for testing; defaults to defaultDNSConnIdleTTL
 
+	dialerOnce    sync.Once
+	defaultDialer *net.Dialer
+
+	udpClientOnce sync.Once
+	udpClient     *dns.Client
+
 	tlsInitOnce sync.Once
 	baseTLS     *tls.Config
 
 	poolMu       sync.Mutex
 	closed       bool
-	pool         []pooledDNSConn
+	pool         []*pipelinedDNSConn
+	dialing      map[string]*dnsDialFlight
 	idleTimer    *time.Timer
 	idleTimerGen uint64
 }
 
 func (u *dnsUpstream) Address() string { return u.addr }
 
+func (u *dnsUpstream) effectiveTimeout() time.Duration {
+	if u.timeout > 0 {
+		return u.timeout
+	}
+	return 5 * time.Second
+}
+
 func (u *dnsUpstream) idleTTL() time.Duration {
 	if u.poolIdleTTL > 0 {
 		return u.poolIdleTTL
 	}
 	return defaultDNSConnIdleTTL
+}
+
+func (u *dnsUpstream) getDialer() *net.Dialer {
+	if u.dialer != nil {
+		return u.dialer
+	}
+	u.dialerOnce.Do(func() {
+		u.defaultDialer = keepalive.NewNoKeepAliveDialer(u.effectiveTimeout())
+	})
+	return u.defaultDialer
+}
+
+func (u *dnsUpstream) getUDPClient() *dns.Client {
+	u.udpClientOnce.Do(func() {
+		u.udpClient = &dns.Client{
+			Net:     u.network,
+			Timeout: u.timeout,
+			Dialer:  u.getDialer(),
+		}
+	})
+	return u.udpClient
 }
 
 func (u *dnsUpstream) ensureTLSConfig(serverName string) *tls.Config {
@@ -737,54 +1040,69 @@ func (u *dnsUpstream) ensureTLSConfig(serverName string) *tls.Config {
 	return u.baseTLS
 }
 
-func (u *dnsUpstream) getPooledConn(addr string) (*dns.Conn, bool) {
-	now := time.Now()
-	ttl := u.idleTTL()
-	var stale []*dns.Conn
-	var found *dns.Conn
-
-	u.poolMu.Lock()
-	for len(u.pool) > 0 {
-		idx := len(u.pool) - 1
-		pc := u.pool[idx]
-		u.pool[idx] = pooledDNSConn{}
-		u.pool = u.pool[:idx]
-
-		if pc.addr == addr && now.Sub(pc.lastUsed) <= ttl {
-			found = pc.conn
-			break
-		}
-		stale = append(stale, pc.conn)
+func (u *dnsUpstream) dialConn(ctx context.Context, addr, serverName string) (*dns.Conn, error) {
+	d := u.getDialer()
+	raw, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
 	}
-	if len(u.pool) == 0 && u.idleTimer != nil {
+	if u.network == "tcp" {
+		return &dns.Conn{Conn: raw}, nil
+	}
+	if serverName == "" {
+		if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			serverName = host
+		}
+	}
+	tlsCfg := u.ensureTLSConfig(serverName)
+	tc := tls.Client(raw, tlsCfg)
+	if err := tc.HandshakeContext(ctx); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	return &dns.Conn{Conn: tc}, nil
+}
+
+func (u *dnsUpstream) hasIdleConnLocked() bool {
+	for _, c := range u.pool {
+		if c.inFlight == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *dnsUpstream) stopIdleTimerLocked() {
+	if u.idleTimer != nil {
 		u.idleTimer.Stop()
 		u.idleTimer = nil
-		u.idleTimerGen++
 	}
-	u.poolMu.Unlock()
-
-	for _, c := range stale {
-		_ = c.Close()
-	}
-	return found, found != nil
+	u.idleTimerGen++
 }
 
 func (u *dnsUpstream) armIdleTimerLocked(now time.Time) {
-	if u.closed || len(u.pool) == 0 {
-		if u.idleTimer != nil {
-			u.idleTimer.Stop()
-			u.idleTimer = nil
+	if u.closed {
+		u.stopIdleTimerLocked()
+		return
+	}
+	var (
+		hasIdle bool
+		oldest  time.Time
+	)
+	for _, c := range u.pool {
+		if c.inFlight != 0 {
+			continue
 		}
-		u.idleTimerGen++
+		if !hasIdle || c.lastUsed.Before(oldest) {
+			oldest = c.lastUsed
+			hasIdle = true
+		}
+	}
+	if !hasIdle {
+		u.stopIdleTimerLocked()
 		return
 	}
 	ttl := u.idleTTL()
-	oldest := u.pool[0].lastUsed
-	for _, pc := range u.pool[1:] {
-		if pc.lastUsed.Before(oldest) {
-			oldest = pc.lastUsed
-		}
-	}
 	delay := oldest.Add(ttl).Sub(now)
 	if delay <= 0 {
 		delay = time.Millisecond
@@ -802,7 +1120,7 @@ func (u *dnsUpstream) armIdleTimerLocked(now time.Time) {
 func (u *dnsUpstream) evictExpiredPooledConns(gen uint64) {
 	now := time.Now()
 	ttl := u.idleTTL()
-	var expired []*dns.Conn
+	var expired []*pipelinedDNSConn
 
 	u.poolMu.Lock()
 	if u.closed || u.idleTimerGen != gen {
@@ -812,26 +1130,218 @@ func (u *dnsUpstream) evictExpiredPooledConns(gen uint64) {
 	u.idleTimer = nil
 
 	kept := u.pool[:0]
-	for _, pc := range u.pool {
-		if now.Sub(pc.lastUsed) >= ttl {
-			expired = append(expired, pc.conn)
+	for _, c := range u.pool {
+		if c.inFlight == 0 && now.Sub(c.lastUsed) >= ttl {
+			c.dead = true
+			expired = append(expired, c)
 		} else {
-			kept = append(kept, pc)
+			kept = append(kept, c)
 		}
 	}
 	for i := len(kept); i < len(u.pool); i++ {
-		u.pool[i] = pooledDNSConn{}
+		u.pool[i] = nil
 	}
 	u.pool = kept
-	if len(u.pool) > 0 {
-		u.armIdleTimerLocked(now)
-	}
+	u.armIdleTimerLocked(now)
 	u.poolMu.Unlock()
 
 	for _, c := range expired {
-		if c != nil {
-			_ = c.Close()
+		c.closeWithErr(errDNSConnIdleExpired)
+	}
+}
+
+func (u *dnsUpstream) removeConn(target *pipelinedDNSConn) {
+	u.poolMu.Lock()
+	if target.dead {
+		u.poolMu.Unlock()
+		return
+	}
+	target.dead = true
+	for i, c := range u.pool {
+		if c == target {
+			copy(u.pool[i:], u.pool[i+1:])
+			u.pool[len(u.pool)-1] = nil
+			u.pool = u.pool[:len(u.pool)-1]
+			break
 		}
+	}
+	if !u.hasIdleConnLocked() {
+		u.stopIdleTimerLocked()
+	}
+	u.poolMu.Unlock()
+}
+
+func (u *dnsUpstream) releaseConnSlot(c *pipelinedDNSConn) {
+	now := time.Now()
+	var evict bool
+
+	u.poolMu.Lock()
+	c.inFlight--
+	if c.inFlight == 0 && !c.dead {
+		c.lastUsed = now
+		if u.closed {
+			c.dead = true
+			evict = true
+		} else {
+			idleCount := 0
+			for _, pc := range u.pool {
+				if pc.inFlight == 0 {
+					idleCount++
+				}
+			}
+			if idleCount > maxDNSConnPoolSize {
+				c.dead = true
+				for i, pc := range u.pool {
+					if pc == c {
+						copy(u.pool[i:], u.pool[i+1:])
+						u.pool[len(u.pool)-1] = nil
+						u.pool = u.pool[:len(u.pool)-1]
+						break
+					}
+				}
+				evict = true
+			} else if u.idleTimer == nil {
+				u.armIdleTimerLocked(now)
+			}
+		}
+	}
+	u.poolMu.Unlock()
+
+	if evict {
+		c.closeWithErr(errDNSConnPoolEvicted)
+	}
+}
+
+func (u *dnsUpstream) runDialFlight(dialCtx context.Context, cancel context.CancelFunc, addr, serverName string, flight *dnsDialFlight) {
+	defer cancel()
+	rawConn, err := u.dialConn(dialCtx, addr, serverName)
+
+	u.poolMu.Lock()
+	if u.dialing != nil && u.dialing[addr] == flight {
+		delete(u.dialing, addr)
+	}
+	if err != nil {
+		flight.err = err
+		close(flight.done)
+		u.poolMu.Unlock()
+		return
+	}
+	if u.closed {
+		flight.err = net.ErrClosed
+		close(flight.done)
+		u.poolMu.Unlock()
+		_ = rawConn.Close()
+		return
+	}
+	now := time.Now()
+	c := newPipelinedDNSConn(u, addr, rawConn, now)
+	u.pool = append(u.pool, c)
+	if u.idleTimer == nil {
+		u.armIdleTimerLocked(now)
+	}
+	flight.conn = c
+	go c.readLoop()
+	close(flight.done)
+	u.poolMu.Unlock()
+}
+
+func (u *dnsUpstream) acquireConn(ctx context.Context, addr, serverName string) (*pipelinedDNSConn, bool, error) {
+	ttl := u.idleTTL()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+
+		now := time.Now()
+		var (
+			selected *pipelinedDNSConn
+			expired  []*pipelinedDNSConn
+			flight   *dnsDialFlight
+		)
+
+		u.poolMu.Lock()
+		if u.closed {
+			u.poolMu.Unlock()
+			return nil, false, net.ErrClosed
+		}
+
+		// Evict any expired idle connections and find a matching healthy connection with capacity.
+		kept := u.pool[:0]
+		for _, c := range u.pool {
+			if c.inFlight == 0 && now.Sub(c.lastUsed) >= ttl {
+				c.dead = true
+				expired = append(expired, c)
+				continue
+			}
+			kept = append(kept, c)
+			if selected == nil && c.addr == addr && !c.dead && c.inFlight < maxDNSInFlightPerConn {
+				selected = c
+			}
+		}
+		for i := len(kept); i < len(u.pool); i++ {
+			u.pool[i] = nil
+		}
+		u.pool = kept
+
+		if selected != nil {
+			selected.inFlight++
+			if !u.hasIdleConnLocked() {
+				u.stopIdleTimerLocked()
+			}
+			u.poolMu.Unlock()
+			for _, c := range expired {
+				c.closeWithErr(errDNSConnIdleExpired)
+			}
+			return selected, true, nil
+		}
+
+		if len(expired) > 0 && !u.hasIdleConnLocked() {
+			u.stopIdleTimerLocked()
+		}
+
+		if u.dialing == nil {
+			u.dialing = make(map[string]*dnsDialFlight)
+		}
+		flight = u.dialing[addr]
+		if flight == nil {
+			dialCtx, cancel := context.WithTimeout(context.Background(), u.effectiveTimeout())
+			flight = &dnsDialFlight{
+				done:   make(chan struct{}),
+				cancel: cancel,
+			}
+			u.dialing[addr] = flight
+			go u.runDialFlight(dialCtx, cancel, addr, serverName, flight)
+		}
+		u.poolMu.Unlock()
+
+		for _, c := range expired {
+			c.closeWithErr(errDNSConnIdleExpired)
+		}
+
+		select {
+		case <-flight.done:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+
+		if flight.err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, false, ctxErr
+			}
+			return nil, false, flight.err
+		}
+
+		c := flight.conn
+		u.poolMu.Lock()
+		if !u.closed && c != nil && !c.dead && c.inFlight < maxDNSInFlightPerConn {
+			c.inFlight++
+			if !u.hasIdleConnLocked() {
+				u.stopIdleTimerLocked()
+			}
+			u.poolMu.Unlock()
+			return c, false, nil
+		}
+		u.poolMu.Unlock()
 	}
 }
 
@@ -842,15 +1352,13 @@ func (u *dnsUpstream) putPooledConn(addr string, conn *dns.Conn) {
 	now := time.Now()
 	u.poolMu.Lock()
 	if !u.closed && len(u.pool) < maxDNSConnPoolSize {
-		u.pool = append(u.pool, pooledDNSConn{
-			conn:     conn,
-			addr:     addr,
-			lastUsed: now,
-		})
+		c := newPipelinedDNSConn(u, addr, conn, now)
+		u.pool = append(u.pool, c)
 		if u.idleTimer == nil {
 			u.armIdleTimerLocked(now)
 		}
 		u.poolMu.Unlock()
+		go c.readLoop()
 		return
 	}
 	u.poolMu.Unlock()
@@ -858,49 +1366,59 @@ func (u *dnsUpstream) putPooledConn(addr string, conn *dns.Conn) {
 }
 
 func (u *dnsUpstream) CloseIdleConnections() {
+	var idle []*pipelinedDNSConn
+
 	u.poolMu.Lock()
-	if u.idleTimer != nil {
-		u.idleTimer.Stop()
-		u.idleTimer = nil
+	u.stopIdleTimerLocked()
+	kept := u.pool[:0]
+	for _, c := range u.pool {
+		if c.inFlight == 0 {
+			c.dead = true
+			idle = append(idle, c)
+		} else {
+			kept = append(kept, c)
+		}
 	}
-	u.idleTimerGen++
-	conns := u.pool
-	u.pool = nil
+	for i := len(kept); i < len(u.pool); i++ {
+		u.pool[i] = nil
+	}
+	u.pool = kept
 	u.poolMu.Unlock()
 
-	for _, pc := range conns {
-		if pc.conn != nil {
-			_ = pc.conn.Close()
-		}
+	for _, c := range idle {
+		c.closeWithErr(net.ErrClosed)
 	}
 }
 
 func (u *dnsUpstream) Close() error {
 	u.poolMu.Lock()
 	u.closed = true
-	if u.idleTimer != nil {
-		u.idleTimer.Stop()
-		u.idleTimer = nil
-	}
-	u.idleTimerGen++
+	u.stopIdleTimerLocked()
 	conns := u.pool
 	u.pool = nil
+	for _, c := range conns {
+		c.dead = true
+	}
+	var dialCancels []context.CancelFunc
+	for addr, flight := range u.dialing {
+		if flight != nil && flight.cancel != nil {
+			dialCancels = append(dialCancels, flight.cancel)
+		}
+		delete(u.dialing, addr)
+	}
 	u.poolMu.Unlock()
 
-	for _, pc := range conns {
-		if pc.conn != nil {
-			_ = pc.conn.Close()
-		}
+	for _, cancel := range dialCancels {
+		cancel()
+	}
+	for _, c := range conns {
+		c.closeWithErr(net.ErrClosed)
 	}
 	return nil
 }
 
 func (u *dnsUpstream) Exchange(m *dns.Msg) (*dns.Msg, error) {
-	timeout := u.timeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), u.effectiveTimeout())
 	defer cancel()
 	return u.ExchangeContext(ctx, m)
 }
@@ -926,87 +1444,42 @@ func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg
 		}
 	}
 
-	client := &dns.Client{
-		Net:     u.network,
-		Timeout: u.timeout,
-	}
-	if u.dialer != nil {
-		client.Dialer = u.dialer
-	} else {
-		dialTimeout := u.timeout
-		if dialTimeout <= 0 {
-			dialTimeout = 5 * time.Second
-		}
-		client.Dialer = keepalive.NewNoKeepAliveDialer(dialTimeout)
-	}
-	if u.network == "tcp-tls" {
-		client.TLSConfig = u.ensureTLSConfig(serverName)
-	}
-
-	exchangeConn := func(c *dns.Conn) (*dns.Msg, bool, error) {
-		stop := context.AfterFunc(ctx, func() {
-			_ = c.SetDeadline(time.Now())
-		})
-		reply, _, err := client.ExchangeWithConnContext(ctx, m, c)
-		stopped := stop()
-		if err != nil && ctx.Err() != nil {
-			return nil, stopped, ctx.Err()
-		}
-		return reply, stopped, err
-	}
-
 	if u.network != "tcp" && u.network != "tcp-tls" {
+		client := u.getUDPClient()
 		conn, err := client.DialContext(ctx, addr)
 		if err != nil {
 			return nil, err
 		}
 		defer conn.Close()
-		reply, _, err := exchangeConn(conn)
+		stop := context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+		})
+		reply, _, err := client.ExchangeWithConnContext(ctx, m, conn)
+		stop()
+		if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return reply, err
 	}
 
-	conn, reused := u.getPooledConn(addr)
-	if conn == nil {
-		var err error
-		conn, err = client.DialContext(ctx, addr)
+	writeTimeout := u.effectiveTimeout()
+	for attempt := range 2 {
+		c, reused, err := u.acquireConn(ctx, addr, serverName)
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	reply, stopped, err := exchangeConn(conn)
-	if err == nil {
-		if stopped {
-			u.putPooledConn(addr, conn)
-		} else {
-			_ = conn.Close()
-		}
-		return reply, nil
-	}
-
-	// Never return an errored connection to the pool (wire framing may be desynchronized).
-	_ = conn.Close()
-
-	// Retry once only when a reused pooled connection failed and caller context is still valid.
-	if reused && ctx.Err() == nil {
-		freshConn, dialErr := client.DialContext(ctx, addr)
-		if dialErr != nil {
-			return nil, dialErr
-		}
-		reply, stopped, err = exchangeConn(freshConn)
+		reply, err := c.exchange(ctx, m, writeTimeout)
+		u.releaseConnSlot(c)
 		if err == nil {
-			if stopped {
-				u.putPooledConn(addr, freshConn)
-			} else {
-				_ = freshConn.Close()
-			}
 			return reply, nil
 		}
-		_ = freshConn.Close()
+		// Retry once only when a reused pooled connection failed and caller context is still valid.
+		if attempt == 0 && reused && ctx.Err() == nil {
+			continue
+		}
 		return nil, err
 	}
-
-	return nil, err
+	return nil, ctx.Err()
 }
 
 const (

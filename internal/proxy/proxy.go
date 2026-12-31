@@ -101,7 +101,10 @@ type ProxyServer struct {
 	githubWriterPoolOnce sync.Once
 	githubWriterPoolSize int
 	githubWriterPool     sync.Pool
-	internPort           string // optional override for tests; empty defaults to "443"
+
+	internTransportOnce sync.Once
+	internTransport     atomic.Pointer[http.Transport]
+	internPort          string // optional override for tests; empty defaults to "443"
 
 	shutdownOnce   sync.Once
 	shutdownCtx    context.Context
@@ -330,13 +333,14 @@ func (s *ProxyServer) withQuiesceEpoch(ctx context.Context) (context.Context, co
 	}
 }
 
-// OnLightSleep drains idle DNS connection pools without cancelling active dials,
-// cancelling quiesce-scoped tunnels, closing active hijacked connections, or
-// flushing the DNS cache.
+// OnLightSleep drains idle DNS and interned upstream connection pools without
+// cancelling active dials, cancelling quiesce-scoped tunnels, closing active
+// hijacked connections, or flushing the DNS cache.
 func (s *ProxyServer) OnLightSleep() {
 	if s == nil {
 		return
 	}
+	s.closeIdleInternConnections()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -346,7 +350,7 @@ func (s *ProxyServer) OnLightSleep() {
 
 // OnSleep cancels in-flight outbound dials, cancels active quiesce-scoped
 // tunnel contexts, closes active hijacked connections, and quiesces idle DNS
-// pools without closing the local proxy listener.
+// and interned upstream pools without closing the local proxy listener.
 func (s *ProxyServer) OnSleep() {
 	if s == nil {
 		return
@@ -354,6 +358,7 @@ func (s *ProxyServer) OnSleep() {
 	s.resetDialEpoch()
 	s.resetQuiesceEpoch()
 	s.closeHijackedConns()
+	s.closeIdleInternConnections()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -362,8 +367,9 @@ func (s *ProxyServer) OnSleep() {
 }
 
 // OnWake resets in-flight outbound dials, cancels active quiesce-scoped tunnel
-// contexts, closes active hijacked connections, drains idle DNS pools, and
-// flushes stale DNS cache entries without closing the local proxy listener.
+// contexts, closes active hijacked connections, drains idle DNS and interned
+// upstream pools, and flushes stale DNS cache entries without closing the
+// local proxy listener.
 func (s *ProxyServer) OnWake() {
 	if s == nil {
 		return
@@ -371,6 +377,7 @@ func (s *ProxyServer) OnWake() {
 	s.resetDialEpoch()
 	s.resetQuiesceEpoch()
 	s.closeHijackedConns()
+	s.closeIdleInternConnections()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -383,8 +390,8 @@ func (s *ProxyServer) OnWake() {
 
 // OnNetworkChange resets in-flight outbound dials, cancels active
 // quiesce-scoped tunnel contexts, closes active hijacked connections, drains
-// idle DNS pools, and flushes stale DNS cache entries without closing the
-// local proxy listener.
+// idle DNS and interned upstream pools, and flushes stale DNS cache entries
+// without closing the local proxy listener.
 func (s *ProxyServer) OnNetworkChange() {
 	if s == nil {
 		return
@@ -392,6 +399,7 @@ func (s *ProxyServer) OnNetworkChange() {
 	s.resetDialEpoch()
 	s.resetQuiesceEpoch()
 	s.closeHijackedConns()
+	s.closeIdleInternConnections()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -402,14 +410,15 @@ func (s *ProxyServer) OnNetworkChange() {
 	}
 }
 
-// OnReload resets in-flight outbound dials, invalidates the PAC response cache,
-// and flushes resolver caches after a rules hot-reload without closing active
-// hijacked connections.
+// OnReload resets in-flight outbound dials, drains idle interned upstream
+// connections, invalidates the PAC response cache, and flushes resolver caches
+// after a rules hot-reload without closing active hijacked connections.
 func (s *ProxyServer) OnReload() {
 	if s == nil {
 		return
 	}
 	s.resetDialEpoch()
+	s.closeIdleInternConnections()
 	s.invalidatePACCache()
 	if s.Resolver != nil {
 		if c, ok := s.Resolver.(interface{ CloseIdleConnections() }); ok {
@@ -642,6 +651,7 @@ func (s *ProxyServer) Shutdown(ctx context.Context) error {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	s.closeIdleInternConnections()
 
 	var serverErr error
 	if s.server != nil {
@@ -993,6 +1003,21 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 			}
 			targetSNI := s.determineSNI(host, clientSNI)
 
+			// Start leaf certificate lookup/minting concurrently with the
+			// upstream dial and TLS handshake so cold cert signing is hidden
+			// behind network RTT. Pass a fresh ClientHelloInfo so this
+			// goroutine never shares hello with the upstream setup path, and
+			// buffer the channel so early upstream returns never block it.
+			type certResult struct {
+				cert *tls.Certificate
+				err  error
+			}
+			certCh := make(chan certResult, 1)
+			go func(serverName string) {
+				c, err := s.CA.GetCertificate(&tls.ClientHelloInfo{ServerName: serverName})
+				certCh <- certResult{cert: c, err: err}
+			}(clientSNI)
+
 			// Offer the upstream exactly the protocols the client offered, so
 			// the upstream's choice is necessarily something the client can
 			// also speak. Site hooks may pin their own offer.
@@ -1024,20 +1049,22 @@ func (s *ProxyServer) handleConn(ctx context.Context, clientConn net.Conn, host,
 			remoteConn = rc
 			chosen := pickALPN(remoteConn.ConnectionState().NegotiatedProtocol)
 
+			res := <-certCh
+			if res.err != nil {
+				return nil, res.err
+			}
+
 			// The upstream is verified and our leaf cert is about to go out
 			// with the ServerHello: from here, a handshake abort is the
 			// client's doing.
 			servedCert = true
 
-			// Per-connection config: selects the leaf cert (with SNI fallback
-			// to the CONNECT host) and pins the advertised ALPN to the
-			// upstream's negotiated protocol, guaranteeing both sides match.
+			// Per-connection config: returns the pre-fetched leaf cert and
+			// pins the advertised ALPN to the upstream's negotiated protocol,
+			// guaranteeing both sides match.
 			perConnCfg := &tls.Config{
-				GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
-					if h.ServerName == "" {
-						h.ServerName = host
-					}
-					return s.CA.GetCertificate(h)
+				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+					return res.cert, nil
 				},
 				NextProtos: []string{chosen},
 			}

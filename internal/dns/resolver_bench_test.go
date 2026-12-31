@@ -345,6 +345,41 @@ func BenchmarkDNSUpstream_DoT_Pooled(b *testing.B) {
 	b.ReportMetric(float64(cl.accepts.Load())/float64(b.N), "conns/op")
 }
 
+func BenchmarkDNSUpstream_DoT_ColdBurst(b *testing.B) {
+	addr, cl, stop := startBenchDoTServer(b)
+	defer stop()
+
+	const burstSize = 16
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		u := &dnsUpstream{
+			addr:    addr,
+			network: "tcp-tls",
+			timeout: 5 * time.Second,
+		}
+		var wg sync.WaitGroup
+		wg.Add(burstSize)
+		for j := range burstSize {
+			go func(idx int) {
+				defer wg.Done()
+				q := new(miekgdns.Msg)
+				q.SetQuestion("example.com.", miekgdns.TypeA)
+				q.RecursionDesired = true
+				q.Id = uint16(idx + 1)
+				reply, err := u.Exchange(q)
+				if err != nil || reply == nil || len(reply.Answer) == 0 {
+					b.Errorf("DoT ColdBurst Exchange failed: reply=%v err=%v", reply, err)
+				}
+			}(j)
+		}
+		wg.Wait()
+		_ = u.Close()
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(cl.accepts.Load())/float64(b.N), "conns/op")
+}
+
 func startBenchDoHServer(b *testing.B) (url string, cl *countingListener, h2Reqs *atomic.Int64, rootCAs *x509.CertPool, stop func()) {
 	b.Helper()
 	rawLn, err := net.Listen("tcp", "127.0.0.1:0")

@@ -33,18 +33,104 @@ func TestNewCertificateManager_GeneratesNew(t *testing.T) {
 	defer cm.Close()
 
 	if cm.RootCert == nil {
-		t.Error("RootCert is nil")
+		t.Fatal("RootCert is nil")
 	}
 	if cm.RootKey == nil {
-		t.Error("RootKey is nil")
+		t.Fatal("RootKey is nil")
 	}
 
-	// Check files exist
+	ecKey, ok := cm.RootKey.(*ecdsa.PrivateKey)
+	if !ok {
+		t.Fatalf("RootKey type = %T, want *ecdsa.PrivateKey", cm.RootKey)
+	}
+	if ecKey.Curve != elliptic.P256() {
+		t.Fatalf("RootKey curve = %v, want P-256", ecKey.Curve)
+	}
+	if cm.RootCert.PublicKeyAlgorithm != x509.ECDSA {
+		t.Fatalf("RootCert.PublicKeyAlgorithm = %v, want ECDSA", cm.RootCert.PublicKeyAlgorithm)
+	}
+
+	// Check files exist and saved key is EC PRIVATE KEY
 	if _, err := os.Stat(caCertPath); errors.Is(err, os.ErrNotExist) {
 		t.Error("CA cert file not created")
 	}
-	if _, err := os.Stat(caKeyPath); errors.Is(err, os.ErrNotExist) {
-		t.Error("CA key file not created")
+	keyPEM, err := os.ReadFile(caKeyPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", caKeyPath, err)
+	}
+	block, _ := pem.Decode(keyPEM)
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		t.Fatalf("saved CA key PEM block = %v, want EC PRIVATE KEY", block)
+	}
+}
+
+func TestLoadCA_LegacyRSARootSignsLeafCert(t *testing.T) {
+	tmpDir := t.TempDir()
+	caCertPath := tmpDir + "/root.crt"
+	caKeyPath := tmpDir + "/root.key"
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	wantSerial := big.NewInt(424242)
+	template := x509.Certificate{
+		SerialNumber: wantSerial,
+		Subject: pkix.Name{
+			CommonName:   "Legacy Snirect RSA Root CA",
+			Organization: []string{"Snirect"},
+		},
+		NotBefore:             time.Now().Add(-1 * time.Hour),
+		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
+
+	if err := os.WriteFile(caCertPath, certPEM, 0o644); err != nil {
+		t.Fatalf("WriteFile(%s): %v", caCertPath, err)
+	}
+	if err := os.WriteFile(caKeyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("WriteFile(%s): %v", caKeyPath, err)
+	}
+
+	cm, err := NewCertificateManager(caCertPath, caKeyPath)
+	if err != nil {
+		t.Fatalf("NewCertificateManager (legacy RSA): %v", err)
+	}
+	defer cm.Close()
+
+	if _, ok := cm.RootKey.(*rsa.PrivateKey); !ok {
+		t.Fatalf("RootKey type = %T, want *rsa.PrivateKey", cm.RootKey)
+	}
+	if cm.RootCert.PublicKeyAlgorithm != x509.RSA {
+		t.Fatalf("RootCert.PublicKeyAlgorithm = %v, want RSA", cm.RootCert.PublicKeyAlgorithm)
+	}
+	if cm.RootCert.SerialNumber.Cmp(wantSerial) != 0 {
+		t.Fatalf("RootCert serial = %v, want %v (CA was unexpectedly regenerated)", cm.RootCert.SerialNumber, wantSerial)
+	}
+
+	tlsCert, err := cm.GetCertificate(&tls.ClientHelloInfo{ServerName: "legacy-rsa.example"})
+	if err != nil {
+		t.Fatalf("GetCertificate with legacy RSA CA: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(tlsCert.Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cm.RootCert)
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		DNSName: "legacy-rsa.example",
+		Roots:   roots,
+	}); err != nil {
+		t.Fatalf("leaf cert signed by legacy RSA CA failed verification: %v", err)
 	}
 }
 
