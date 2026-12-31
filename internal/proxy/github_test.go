@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1025,4 +1026,481 @@ func TestServeGitHubH1_StreamingBodyLongerThanIdle(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("serveGitHubH1 did not exit after Connection: close response")
 	}
+}
+
+func TestInternTransportConfig(t *testing.T) {
+	ps := &ProxyServer{}
+	ps.SetIdleTimeout(45 * time.Second)
+
+	// Lifecycle hooks must not eagerly initialize the transport when unused.
+	ps.OnLightSleep()
+	if ps.internTransport.Load() != nil {
+		t.Fatal("expected internTransport to remain nil before first fetchIntern")
+	}
+
+	tr := ps.getInternTransport()
+	if tr == nil {
+		t.Fatal("getInternTransport() returned nil")
+	}
+	if !tr.DisableCompression {
+		t.Error("DisableCompression = false, want true")
+	}
+	if tr.ForceAttemptHTTP2 {
+		t.Error("ForceAttemptHTTP2 = true, want false")
+	}
+	if tr.MaxIdleConns != internMaxIdleConns {
+		t.Errorf("MaxIdleConns = %d, want %d", tr.MaxIdleConns, internMaxIdleConns)
+	}
+	if tr.MaxIdleConnsPerHost != internMaxIdleConnsPerHost {
+		t.Errorf("MaxIdleConnsPerHost = %d, want %d", tr.MaxIdleConnsPerHost, internMaxIdleConnsPerHost)
+	}
+	if tr.IdleConnTimeout != 45*time.Second {
+		t.Errorf("IdleConnTimeout = %v, want 45s", tr.IdleConnTimeout)
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "codeload.github.com:80"); err == nil {
+		t.Error("expected plaintext DialContext to fail closed")
+	}
+}
+
+func TestFetchIntern_ReusesConnectionForSameHost(t *testing.T) {
+	const rawCompressed = "\x1f\x8b\x08\x00raw-gzip-payload"
+	var gotClientAddrs []string
+	var addrMu sync.Mutex
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
+			http.Error(w, "expected HTTP/1.1", http.StatusHTTPVersionNotSupported)
+			return
+		}
+		if r.Header.Get("Accept-Encoding") != "" {
+			http.Error(w, "unexpected Accept-Encoding", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(rawCompressed)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, rawCompressed)
+	}))
+	defer ts.Close()
+
+	tsURL, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("parse ts URL: %v", err)
+	}
+
+	ps := NewProxyServer(&config.Config{
+		CheckHostname: "off",
+		Timeout:       config.TimeoutConfig{Dial: 5},
+		Server:        config.ServerConfig{BufferSize: 16384},
+	}, rules.NewRules(), nil, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return "127.0.0.1", nil
+		},
+	})
+	ps.SetIdleTimeout(30 * time.Second)
+	ps.internPort = tsURL.Port()
+	t.Cleanup(func() { _ = ps.Shutdown(context.Background()) })
+
+	origDial := dialInternUpstream
+	t.Cleanup(func() { dialInternUpstream = origDial })
+
+	var dials atomic.Int32
+	dialInternUpstream = func(s *ProxyServer, ctx context.Context, host, clientAddr string) (net.Conn, error) {
+		dials.Add(1)
+		addrMu.Lock()
+		gotClientAddrs = append(gotClientAddrs, clientAddr)
+		addrMu.Unlock()
+		return origDial(s, ctx, host, clientAddr)
+	}
+
+	for i := 0; i < 3; i++ {
+		resp, err := ps.fetchIntern(context.Background(), "192.0.2.10:54321", http.MethodGet, "codeload.github.com", "codeload.github.com", fmt.Sprintf("/owner/repo/tar.gz/v%d", i), http.Header{"User-Agent": {"snirect-test"}}, true, 0)
+		if err != nil {
+			t.Fatalf("fetchIntern[%d]: %v", i, err)
+		}
+		if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+			_ = resp.Body.Close()
+			t.Fatalf("fetchIntern[%d] Content-Encoding = %q, want gzip", i, got)
+		}
+		if resp.ContentLength != int64(len(rawCompressed)) {
+			_ = resp.Body.Close()
+			t.Fatalf("fetchIntern[%d] ContentLength = %d, want %d", i, resp.ContentLength, len(rawCompressed))
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body[%d]: %v", i, err)
+		}
+		if string(body) != rawCompressed {
+			t.Fatalf("body[%d] = %q, want %q", i, string(body), rawCompressed)
+		}
+	}
+
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("dialInternUpstream called %d times across 3 same-host fetches, want 1", got)
+	}
+	addrMu.Lock()
+	defer addrMu.Unlock()
+	if len(gotClientAddrs) != 1 || gotClientAddrs[0] != "192.0.2.10:54321" {
+		t.Fatalf("recorded clientAddrs = %v, want [192.0.2.10:54321]", gotClientAddrs)
+	}
+}
+
+func TestFetchIntern_SameHostRedirectReusesConnection(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Host == "codeload.github.com" && r.URL.Path == "/hop1":
+			w.Header().Set("Location", "https://codeload.github.com/hop2")
+			w.WriteHeader(http.StatusFound)
+			_, _ = io.WriteString(w, "redirecting to hop2")
+		case r.Host == "codeload.github.com" && r.URL.Path == "/hop2":
+			w.Header().Set("Location", "https://objects.githubusercontent.com/hop3")
+			w.WriteHeader(http.StatusFound)
+			_, _ = io.WriteString(w, "redirecting to hop3")
+		case r.Host == "objects.githubusercontent.com" && r.URL.Path == "/hop3":
+			w.Header().Set("Location", "https://codeload.github.com/final")
+			w.WriteHeader(http.StatusFound)
+		case r.Host == "codeload.github.com" && r.URL.Path == "/final":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "final-payload")
+		default:
+			http.Error(w, fmt.Sprintf("unexpected %s %s", r.Host, r.URL.Path), http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	tsURL, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("parse ts URL: %v", err)
+	}
+
+	ps := NewProxyServer(&config.Config{
+		CheckHostname: "off",
+		Timeout:       config.TimeoutConfig{Dial: 5},
+		Server:        config.ServerConfig{BufferSize: 16384},
+	}, rules.NewRules(), nil, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return "127.0.0.1", nil
+		},
+	})
+	ps.SetIdleTimeout(30 * time.Second)
+	ps.internPort = tsURL.Port()
+	t.Cleanup(func() { _ = ps.Shutdown(context.Background()) })
+
+	origDial := dialInternUpstream
+	t.Cleanup(func() { dialInternUpstream = origDial })
+
+	var mu sync.Mutex
+	hostDials := make(map[string]int)
+	dialInternUpstream = func(s *ProxyServer, ctx context.Context, host, clientAddr string) (net.Conn, error) {
+		mu.Lock()
+		hostDials[host]++
+		mu.Unlock()
+		return origDial(s, ctx, host, clientAddr)
+	}
+
+	resp, err := ps.fetchIntern(context.Background(), "127.0.0.1:1234", http.MethodGet, "github.com", "codeload.github.com", "/hop1", nil, true, 0)
+	if err != nil {
+		t.Fatalf("fetchIntern redirect chain: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read final body: %v", err)
+	}
+	if string(body) != "final-payload" {
+		t.Fatalf("body = %q, want final-payload", string(body))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if hostDials["codeload.github.com"] != 1 {
+		t.Errorf("codeload.github.com dials = %d, want 1", hostDials["codeload.github.com"])
+	}
+	if hostDials["objects.githubusercontent.com"] != 1 {
+		t.Errorf("objects.githubusercontent.com dials = %d, want 1", hostDials["objects.githubusercontent.com"])
+	}
+}
+
+func TestFetchIntern_ConnectionCloseAndPartialRead(t *testing.T) {
+	t.Run("ConnectionClose", func(t *testing.T) {
+		origDial := dialInternUpstream
+		t.Cleanup(func() { dialInternUpstream = origDial })
+
+		var dials atomic.Int32
+		firstClosed := make(chan struct{})
+		dialInternUpstream = func(_ *ProxyServer, _ context.Context, _, _ string) (net.Conn, error) {
+			n := dials.Add(1)
+			clientSide, serverSide := net.Pipe()
+			go func() {
+				defer serverSide.Close()
+				br := bufio.NewReader(serverSide)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				_ = req.Body.Close()
+				if n == 1 {
+					_, _ = io.WriteString(serverSide, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfirst")
+					return
+				}
+				_, _ = io.WriteString(serverSide, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond")
+				_, _ = io.Copy(io.Discard, br)
+			}()
+			if n == 1 {
+				return &closeNotifyConn{Conn: clientSide, closed: firstClosed}, nil
+			}
+			return clientSide, nil
+		}
+
+		ps := &ProxyServer{}
+		t.Cleanup(func() { _ = ps.Shutdown(context.Background()) })
+
+		resp1, err := ps.fetchIntern(context.Background(), "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "codeload.github.com", "/one", nil, true, 0)
+		if err != nil {
+			t.Fatalf("first fetchIntern: %v", err)
+		}
+		b1, err := io.ReadAll(resp1.Body)
+		_ = resp1.Body.Close()
+		if err != nil || string(b1) != "first" {
+			t.Fatalf("first body = (%q, %v), want (first, nil)", string(b1), err)
+		}
+		select {
+		case <-firstClosed:
+		case <-time.After(time.Second):
+			t.Fatal("first connection was not closed after Connection: close response")
+		}
+
+		resp2, err := ps.fetchIntern(context.Background(), "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "codeload.github.com", "/two", nil, true, 0)
+		if err != nil {
+			t.Fatalf("second fetchIntern: %v", err)
+		}
+		b2, err := io.ReadAll(resp2.Body)
+		_ = resp2.Body.Close()
+		if err != nil || string(b2) != "second" {
+			t.Fatalf("second body = (%q, %v), want (second, nil)", string(b2), err)
+		}
+		if got := dials.Load(); got != 2 {
+			t.Fatalf("dials = %d, want 2", got)
+		}
+	})
+
+	t.Run("AbortedPartialBodyRead", func(t *testing.T) {
+		origDial := dialInternUpstream
+		t.Cleanup(func() { dialInternUpstream = origDial })
+
+		var dials atomic.Int32
+		firstClosed := make(chan struct{})
+		dialInternUpstream = func(_ *ProxyServer, _ context.Context, _, _ string) (net.Conn, error) {
+			n := dials.Add(1)
+			clientSide, serverSide := net.Pipe()
+			go func() {
+				defer serverSide.Close()
+				br := bufio.NewReader(serverSide)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				_ = req.Body.Close()
+				if n == 1 {
+					_, _ = io.WriteString(serverSide, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\npartial")
+					_, _ = io.Copy(io.Discard, br)
+					return
+				}
+				_, _ = io.WriteString(serverSide, "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nclean-second")
+				_, _ = io.Copy(io.Discard, br)
+			}()
+			if n == 1 {
+				return &closeNotifyConn{Conn: clientSide, closed: firstClosed}, nil
+			}
+			return clientSide, nil
+		}
+
+		ps := &ProxyServer{}
+		t.Cleanup(func() { _ = ps.Shutdown(context.Background()) })
+
+		resp1, err := ps.fetchIntern(context.Background(), "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "codeload.github.com", "/partial", nil, true, 0)
+		if err != nil {
+			t.Fatalf("first fetchIntern: %v", err)
+		}
+		part := make([]byte, 7)
+		if _, err := io.ReadFull(resp1.Body, part); err != nil || string(part) != "partial" {
+			_ = resp1.Body.Close()
+			t.Fatalf("partial read = (%q, %v), want (partial, nil)", string(part), err)
+		}
+		_ = resp1.Body.Close()
+
+		select {
+		case <-firstClosed:
+		case <-time.After(time.Second):
+			t.Fatal("first connection was not closed after aborted partial body read")
+		}
+
+		resp2, err := ps.fetchIntern(context.Background(), "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "codeload.github.com", "/clean", nil, true, 0)
+		if err != nil {
+			t.Fatalf("second fetchIntern: %v", err)
+		}
+		b2, err := io.ReadAll(resp2.Body)
+		_ = resp2.Body.Close()
+		if err != nil || string(b2) != "clean-second" {
+			t.Fatalf("second body = (%q, %v), want (clean-second, nil)", string(b2), err)
+		}
+		if got := dials.Load(); got != 2 {
+			t.Fatalf("dials = %d, want 2", got)
+		}
+	})
+}
+
+func TestFetchIntern_LifecycleHooksCloseIdleConnections(t *testing.T) {
+	hooks := []struct {
+		name           string
+		invoke         func(*ProxyServer)
+		verifyRedialed bool
+	}{
+		{"OnLightSleep", func(ps *ProxyServer) { ps.OnLightSleep() }, true},
+		{"OnSleep", func(ps *ProxyServer) { ps.OnSleep() }, true},
+		{"OnWake", func(ps *ProxyServer) { ps.OnWake() }, true},
+		{"OnNetworkChange", func(ps *ProxyServer) { ps.OnNetworkChange() }, true},
+		{"OnReload", func(ps *ProxyServer) { ps.OnReload() }, true},
+		{"Shutdown", func(ps *ProxyServer) { _ = ps.Shutdown(context.Background()) }, false},
+	}
+
+	origDial := dialInternUpstream
+	t.Cleanup(func() { dialInternUpstream = origDial })
+
+	for _, h := range hooks {
+		t.Run(h.name, func(t *testing.T) {
+			var dials atomic.Int32
+			firstClosed := make(chan struct{})
+			dialInternUpstream = func(_ *ProxyServer, _ context.Context, _, _ string) (net.Conn, error) {
+				n := dials.Add(1)
+				clientSide, serverSide := net.Pipe()
+				go func() {
+					defer serverSide.Close()
+					br := bufio.NewReader(serverSide)
+					for {
+						req, err := http.ReadRequest(br)
+						if err != nil {
+							return
+						}
+						_ = req.Body.Close()
+						_, err = io.WriteString(serverSide, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+						if err != nil {
+							return
+						}
+					}
+				}()
+				if n == 1 {
+					return &closeNotifyConn{Conn: clientSide, closed: firstClosed}, nil
+				}
+				return clientSide, nil
+			}
+
+			ps := &ProxyServer{}
+			t.Cleanup(func() { _ = ps.Shutdown(context.Background()) })
+
+			resp, err := ps.fetchIntern(context.Background(), "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "codeload.github.com", "/idle", nil, true, 0)
+			if err != nil {
+				t.Fatalf("first fetchIntern: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || string(body) != "ok" {
+				t.Fatalf("first body = (%q, %v), want (ok, nil)", string(body), err)
+			}
+
+			// Verify connection stays open while idle before the hook runs.
+			select {
+			case <-firstClosed:
+				t.Fatal("pooled connection closed prematurely before lifecycle hook")
+			default:
+			}
+
+			h.invoke(ps)
+
+			select {
+			case <-firstClosed:
+			case <-time.After(time.Second):
+				t.Fatalf("idle pooled connection was not closed promptly by %s", h.name)
+			}
+
+			if h.verifyRedialed {
+				resp2, err := ps.fetchIntern(context.Background(), "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "codeload.github.com", "/after", nil, true, 0)
+				if err != nil {
+					t.Fatalf("post-%s fetchIntern: %v", h.name, err)
+				}
+				body2, err := io.ReadAll(resp2.Body)
+				_ = resp2.Body.Close()
+				if err != nil || string(body2) != "ok" {
+					t.Fatalf("post-%s body = (%q, %v), want (ok, nil)", h.name, string(body2), err)
+				}
+				if got := dials.Load(); got != 2 {
+					t.Fatalf("dials after %s = %d, want 2", h.name, got)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkFetchIntern_RepeatedHost(b *testing.B) {
+	payload := bytes.Repeat([]byte("a"), 1024)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer ts.Close()
+
+	tsURL, err := url.Parse(ts.URL)
+	if err != nil {
+		b.Fatalf("parse ts URL: %v", err)
+	}
+
+	ps := NewProxyServer(&config.Config{
+		CheckHostname: "off",
+		Timeout:       config.TimeoutConfig{Dial: 5},
+		Server:        config.ServerConfig{BufferSize: 16384},
+	}, rules.NewRules(), nil, &mockResolver{
+		resolveFunc: func(ctx context.Context, host string, clientIP net.IP) (string, error) {
+			return "127.0.0.1", nil
+		},
+	})
+	ps.SetIdleTimeout(30 * time.Second)
+	ps.internPort = tsURL.Port()
+
+	origDial := dialInternUpstream
+	var dials atomic.Int64
+	dialInternUpstream = func(s *ProxyServer, ctx context.Context, host, clientAddr string) (net.Conn, error) {
+		dials.Add(1)
+		return origDial(s, ctx, host, clientAddr)
+	}
+	defer func() { dialInternUpstream = origDial }()
+
+	hdr := http.Header{"User-Agent": {"snirect-bench"}}
+	ctx := context.Background()
+
+	// Warm up once before timing.
+	resp, err := ps.fetchIntern(ctx, "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "codeload.github.com", "/owner/repo/tar.gz/refs/tags/v1.0", hdr, true, 0)
+	if err != nil {
+		b.Fatalf("warmup fetchIntern: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	dials.Store(0)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		resp, err := ps.fetchIntern(ctx, "127.0.0.1:1234", http.MethodGet, "codeload.github.com", "codeload.github.com", "/owner/repo/tar.gz/refs/tags/v1.0", hdr, true, 0)
+		if err != nil {
+			b.Fatalf("fetchIntern: %v", err)
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			b.Fatalf("read body: %v", err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(dials.Load())/float64(b.N), "dials/op")
+	_ = ps.Shutdown(context.Background())
 }
