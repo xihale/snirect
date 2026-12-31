@@ -681,21 +681,33 @@ func (b *netstackBridge) readLoop() {
 }
 
 func packetBytes(pkt *stack.PacketBuffer, scratch []byte) ([]byte, []byte) {
-	slices := pkt.AsSlices()
-	if len(slices) == 0 {
+	vl, offset := pkt.AsViewList()
+	v := vl.Front()
+	for v != nil && offset >= v.Size() {
+		offset -= v.Size()
+		v = v.Next()
+	}
+	if v == nil {
 		return nil, scratch
 	}
-	if len(slices) == 1 {
-		return slices[0], scratch
+	first := v.AsSlice()[offset:]
+	next := v.Next()
+	for next != nil && next.Size() == 0 {
+		next = next.Next()
 	}
-	n := 0
-	for _, s := range slices {
-		if n+len(s) > len(scratch) {
-			grown := make([]byte, n+len(s))
-			copy(grown, scratch[:n])
-			scratch = grown
+	if next == nil {
+		return first, scratch
+	}
+	total := pkt.Size()
+	if len(scratch) < total {
+		scratch = make([]byte, total)
+	}
+	n := copy(scratch, first)
+	for ; next != nil; next = next.Next() {
+		if next.Size() == 0 {
+			continue
 		}
-		n += copy(scratch[n:], s)
+		n += copy(scratch[n:], next.AsSlice())
 	}
 	return scratch[:n], scratch
 }
