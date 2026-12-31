@@ -98,7 +98,10 @@ func (githubHook) serveH1(s *ProxyServer, client, remote net.Conn, host, clientA
 	s.serveGitHubH1(client, remote, host, clientAddr, ctx)
 }
 
-const githubReaderBufSize = 32 * 1024
+const (
+	githubReaderBufSize = 32 * 1024
+	githubWriterBufSize = 16 * 1024
+)
 
 // idleDeadlineConn wraps a net.Conn with activity-based read and write
 // deadlines refreshed at most once per refreshInterval (matching
@@ -229,6 +232,53 @@ func (s *ProxyServer) putGitHubReader(br *bufio.Reader) {
 	}
 }
 
+func (s *ProxyServer) githubWriterSize() int {
+	return min(s.tunnelBufferSize(), githubWriterBufSize)
+}
+
+func (s *ProxyServer) getGitHubWriter(w io.Writer) *bufio.Writer {
+	s.githubWriterPoolOnce.Do(func() {
+		sz := s.githubWriterSize()
+		s.githubWriterPoolSize = sz
+		s.githubWriterPool = sync.Pool{
+			New: func() any {
+				return bufio.NewWriterSize(nil, sz)
+			},
+		}
+	})
+	bw := s.githubWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	return bw
+}
+
+func (s *ProxyServer) putGitHubWriter(bw *bufio.Writer) {
+	if bw == nil {
+		return
+	}
+	bw.Reset(nil)
+	if bw.Size() == s.githubWriterPoolSize {
+		s.githubWriterPool.Put(bw)
+	}
+}
+
+// flushBeforeBlockReader wraps a streaming response body so any buffered
+// response bytes in bw are flushed right before a Read would block on the
+// upstream network connection (i.e. when br has no buffered bytes left).
+type flushBeforeBlockReader struct {
+	io.ReadCloser
+	br *bufio.Reader
+	bw *bufio.Writer
+}
+
+func (r *flushBeforeBlockReader) Read(p []byte) (int, error) {
+	if r.bw.Buffered() > 0 && (r.br == nil || r.br.Buffered() == 0) {
+		if err := r.bw.Flush(); err != nil {
+			return 0, err
+		}
+	}
+	return r.ReadCloser.Read(p)
+}
+
 func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr string, ctx context.Context) {
 	defer client.Close()
 	defer remote.Close()
@@ -253,8 +303,12 @@ func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr st
 
 	cbr := s.getGitHubReader(idleClient)
 	defer s.putGitHubReader(cbr)
+	cbw := s.getGitHubWriter(idleClient)
+	defer s.putGitHubWriter(cbw)
 	rbr := s.getGitHubReader(idleRemote)
 	defer s.putGitHubReader(rbr)
+	rbw := s.getGitHubWriter(idleRemote)
+	defer s.putGitHubWriter(rbw)
 
 	for {
 		_ = client.SetReadDeadline(time.Now().Add(idle))
@@ -262,15 +316,25 @@ func (s *ProxyServer) serveGitHubH1(client, remote net.Conn, host, clientAddr st
 		if err != nil {
 			return
 		}
-		resp, err := s.githubRoundTrip(ctx, req, idleRemote, rbr, host, clientAddr)
+		resp, err := s.githubRoundTrip(ctx, req, rbw, rbr, host, clientAddr)
 		_ = req.Body.Close()
 		if err != nil {
 			logger.Upstream().Debug("github intern round-trip failed", "host", host, "path", req.URL.Path, "error", err)
 			return
 		}
-		err = resp.Write(idleClient)
+		if resp.ContentLength < 0 && resp.Body != http.NoBody {
+			resp.Body = &flushBeforeBlockReader{
+				ReadCloser: resp.Body,
+				br:         rbr,
+				bw:         cbw,
+			}
+		}
+		err = resp.Write(cbw)
 		_ = resp.Body.Close()
 		if err != nil {
+			return
+		}
+		if err := cbw.Flush(); err != nil {
 			return
 		}
 		if req.Close || resp.Close {
@@ -309,6 +373,11 @@ func (s *ProxyServer) githubRoundTrip(ctx context.Context, req *http.Request, re
 
 	if err := req.Write(remote); err != nil {
 		return nil, err
+	}
+	if flusher, ok := remote.(interface{ Flush() error }); ok {
+		if err := flusher.Flush(); err != nil {
+			return nil, err
+		}
 	}
 	resp, err := http.ReadResponse(rbr, req)
 	if err != nil {

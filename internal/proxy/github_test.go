@@ -149,6 +149,47 @@ func TestGitHubReaderPoolSizing(t *testing.T) {
 	})
 }
 
+func TestGitHubWriterPoolSizing(t *testing.T) {
+	t.Run("SmallBufferSize8KiB", func(t *testing.T) {
+		ps := &ProxyServer{
+			Config: &config.Config{
+				Server: config.ServerConfig{BufferSize: 8192},
+			},
+		}
+		bw := ps.getGitHubWriter(io.Discard)
+		if bw.Size() != 8192 {
+			t.Fatalf("writer size = %d, want 8192", bw.Size())
+		}
+		ps.putGitHubWriter(bw)
+	})
+
+	t.Run("iOSBufferSize16KiB", func(t *testing.T) {
+		ps := &ProxyServer{
+			Config: &config.Config{
+				Server: config.ServerConfig{BufferSize: 16384},
+			},
+		}
+		bw := ps.getGitHubWriter(io.Discard)
+		if bw.Size() != 16384 {
+			t.Fatalf("writer size = %d, want 16384", bw.Size())
+		}
+		ps.putGitHubWriter(bw)
+	})
+
+	t.Run("DesktopCappedAt16KiB", func(t *testing.T) {
+		ps := &ProxyServer{
+			Config: &config.Config{
+				Server: config.ServerConfig{BufferSize: 65536},
+			},
+		}
+		bw := ps.getGitHubWriter(io.Discard)
+		if bw.Size() != githubWriterBufSize {
+			t.Fatalf("writer size = %d, want %d", bw.Size(), githubWriterBufSize)
+		}
+		ps.putGitHubWriter(bw)
+	})
+}
+
 func TestServeGitHubH1_IdleTimeoutClosesBothConns(t *testing.T) {
 	ps := &ProxyServer{
 		Config: &config.Config{
@@ -1026,6 +1067,186 @@ func TestServeGitHubH1_StreamingBodyLongerThanIdle(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("serveGitHubH1 did not exit after Connection: close response")
 	}
+}
+
+type writeCountingConn struct {
+	net.Conn
+	writes atomic.Int32
+}
+
+func (c *writeCountingConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(p)
+}
+
+func TestServeGitHubH1_CoalescedWrites(t *testing.T) {
+	var reqBuilder strings.Builder
+	reqBuilder.WriteString("GET /owner/repo HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n")
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&reqBuilder, "X-Req-Header-%02d: req-value-%02d\r\n", i, i)
+	}
+	reqBuilder.WriteString("\r\n")
+	rawReq := reqBuilder.String()
+
+	buildRawResp := func(chunked bool) string {
+		var b strings.Builder
+		b.WriteString("HTTP/1.1 200 OK\r\nConnection: close\r\n")
+		if chunked {
+			b.WriteString("Transfer-Encoding: chunked\r\n")
+		} else {
+			b.WriteString("Content-Length: 11\r\n")
+		}
+		for i := 0; i < 30; i++ {
+			fmt.Fprintf(&b, "X-Resp-Header-%02d: resp-value-%02d\r\n", i, i)
+		}
+		b.WriteString("\r\n")
+		if chunked {
+			b.WriteString("b\r\nhello world\r\n0\r\n\r\n")
+		} else {
+			b.WriteString("hello world")
+		}
+		return b.String()
+	}
+
+	cases := []struct {
+		name    string
+		chunked bool
+	}{
+		{name: "FixedLength30Headers", chunked: false},
+		{name: "ChunkedOneChunk30Headers", chunked: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := &ProxyServer{
+				Config: &config.Config{
+					Server: config.ServerConfig{BufferSize: 16384},
+				},
+			}
+			ps.SwapRules(rules.NewRules())
+
+			clientPeer, rawClient := net.Pipe()
+			rawRemote, remotePeer := net.Pipe()
+			defer clientPeer.Close()
+			defer remotePeer.Close()
+
+			countedClient := &writeCountingConn{Conn: rawClient}
+			countedRemote := &writeCountingConn{Conn: rawRemote}
+
+			done := make(chan struct{})
+			go func() {
+				ps.serveGitHubH1(countedClient, countedRemote, "github.com", "127.0.0.1:12345", context.Background())
+				close(done)
+			}()
+
+			rawResp := buildRawResp(tc.chunked)
+			upstreamErr := make(chan error, 1)
+			go func() {
+				defer remotePeer.Close()
+				req, err := http.ReadRequest(bufio.NewReader(remotePeer))
+				if err != nil {
+					upstreamErr <- err
+					return
+				}
+				_ = req.Body.Close()
+				for i := 0; i < 30; i++ {
+					key := fmt.Sprintf("X-Req-Header-%02d", i)
+					want := fmt.Sprintf("req-value-%02d", i)
+					if got := req.Header.Get(key); got != want {
+						upstreamErr <- fmt.Errorf("upstream header %s = %q, want %q", key, got, want)
+						return
+					}
+				}
+				_, err = io.WriteString(remotePeer, rawResp)
+				upstreamErr <- err
+			}()
+
+			if _, err := io.WriteString(clientPeer, rawReq); err != nil {
+				t.Fatalf("client write failed: %v", err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(clientPeer), nil)
+			if err != nil {
+				t.Fatalf("client ReadResponse failed: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("client ReadAll failed: %v", err)
+			}
+			if string(body) != "hello world" {
+				t.Fatalf("body = %q, want %q", string(body), "hello world")
+			}
+			for i := 0; i < 30; i++ {
+				key := fmt.Sprintf("X-Resp-Header-%02d", i)
+				want := fmt.Sprintf("resp-value-%02d", i)
+				if got := resp.Header.Get(key); got != want {
+					t.Fatalf("client header %s = %q, want %q", key, got, want)
+				}
+			}
+
+			if err := <-upstreamErr; err != nil {
+				t.Fatalf("upstream error: %v", err)
+			}
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("serveGitHubH1 did not exit")
+			}
+
+			if got := countedRemote.writes.Load(); got < 1 || got > 2 {
+				t.Fatalf("remote underlying Write count = %d, want 1..2", got)
+			}
+			if got := countedClient.writes.Load(); got < 1 || got > 2 {
+				t.Fatalf("client underlying Write count = %d, want 1..2", got)
+			}
+		})
+	}
+
+	t.Run("FetchInternCoalescedRequest", func(t *testing.T) {
+		origDial := dialInternUpstream
+		t.Cleanup(func() { dialInternUpstream = origDial })
+
+		var countedIntern *writeCountingConn
+		dialInternUpstream = func(_ *ProxyServer, _ context.Context, _, _ string) (net.Conn, error) {
+			clientSide, serverSide := net.Pipe()
+			countedIntern = &writeCountingConn{Conn: clientSide}
+			go serveOneH1(serverSide, func(r *http.Request) (int, http.Header, string) {
+				return http.StatusOK, nil, "archive-data"
+			})
+			return countedIntern, nil
+		}
+
+		ps := &ProxyServer{
+			Config: &config.Config{
+				Server: config.ServerConfig{BufferSize: 16384},
+			},
+		}
+		t.Cleanup(func() { _ = ps.Shutdown(context.Background()) })
+		hdr := http.Header{
+			"User-Agent":        {"snirect-test"},
+			"Range":             {"bytes=0-11"},
+			"If-None-Match":     {`"etag-1"`},
+			"If-Modified-Since": {"Wed, 21 Oct 2015 07:28:00 GMT"},
+			"Accept":            {"application/octet-stream"},
+			"Authorization":     {"Bearer token"},
+		}
+		resp, err := ps.fetchIntern(context.Background(), "127.0.0.1:12345", http.MethodGet, "github.com", "codeload.github.com", "/owner/repo/tar.gz/refs/tags/v1.0", hdr, true, 0)
+		if err != nil {
+			t.Fatalf("fetchIntern failed: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read intern body: %v", err)
+		}
+		if string(body) != "archive-data" {
+			t.Fatalf("body = %q, want %q", string(body), "archive-data")
+		}
+		if got := countedIntern.writes.Load(); got < 1 || got > 2 {
+			t.Fatalf("fetchIntern underlying Write count = %d, want 1..2", got)
+		}
+	})
 }
 
 func TestInternTransportConfig(t *testing.T) {

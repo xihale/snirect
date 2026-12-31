@@ -97,9 +97,14 @@ type ProxyServer struct {
 	githubReaderPoolOnce sync.Once
 	githubReaderPoolSize int
 	githubReaderPool     sync.Pool
-	internTransportOnce  sync.Once
-	internTransport      atomic.Pointer[http.Transport]
-	internPort           string // optional override for tests; empty defaults to "443"
+
+	githubWriterPoolOnce sync.Once
+	githubWriterPoolSize int
+	githubWriterPool     sync.Pool
+
+	internTransportOnce sync.Once
+	internTransport     atomic.Pointer[http.Transport]
+	internPort          string // optional override for tests; empty defaults to "443"
 
 	shutdownOnce   sync.Once
 	shutdownCtx    context.Context
