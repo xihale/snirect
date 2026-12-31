@@ -547,10 +547,164 @@ func TestPacketBytes_MultiSliceMatchesToView(t *testing.T) {
 		Payload: buffer.MakeWithData([]byte("single-slice-packet")),
 	})
 	defer single.DecRef()
+	for i := range scratch[:32] {
+		scratch[i] = 0xAA
+	}
 	gotSingle, _ := packetBytes(single, scratch)
 	if string(gotSingle) != "single-slice-packet" {
 		t.Fatalf("single-slice got %q", string(gotSingle))
 	}
+	if scratch[0] != 0xAA {
+		t.Fatalf("single-slice unexpectedly wrote into scratch")
+	}
+
+	// Empty packet (no views at all).
+	empty := stack.NewPacketBuffer(stack.PacketBufferOptions{})
+	defer empty.DecRef()
+	if gotEmpty, _ := packetBytes(empty, scratch); len(gotEmpty) != 0 {
+		t.Fatalf("empty packet got %d bytes, want 0", len(gotEmpty))
+	}
+
+	// Reserved header bytes with nothing pushed and no payload (offset == view size).
+	emptyReserved := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: 64,
+	})
+	defer emptyReserved.DecRef()
+	if gotEmptyRes, _ := packetBytes(emptyReserved, scratch); len(gotEmptyRes) != 0 {
+		t.Fatalf("empty reserved packet got %d bytes, want 0", len(gotEmptyRes))
+	}
+
+	// Reserved header bytes spanning the first view completely (offset >= first view size),
+	// followed by a single payload view (zero-copy single-view return).
+	resOnlyPayload := []byte("payload-after-unpushed-header")
+	resSingle := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: 64,
+		Payload:            buffer.MakeWithData(append([]byte(nil), resOnlyPayload...)),
+	})
+	defer resSingle.DecRef()
+	scratch[0] = 0xBB
+	gotResSingle, _ := packetBytes(resSingle, scratch)
+	if !bytes.Equal(gotResSingle, resOnlyPayload) {
+		t.Fatalf("reserved-offset single payload mismatch: got %q, want %q", gotResSingle, resOnlyPayload)
+	}
+	if scratch[0] != 0xBB {
+		t.Fatalf("reserved-offset single payload unexpectedly wrote into scratch")
+	}
+
+	// Reserved header bytes spanning the first view completely, followed by multiple payload views.
+	resMultiPayload := buffer.MakeWithData(append([]byte(nil), part3...))
+	resMultiPayload.Append(buffer.NewViewWithData(part4))
+	resMulti := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: 64,
+		Payload:            resMultiPayload,
+	})
+	defer resMulti.DecRef()
+	resMultiTV := resMulti.ToView()
+	defer resMultiTV.Release()
+	gotResMulti, _ := packetBytes(resMulti, scratch)
+	if !bytes.Equal(gotResMulti, resMultiTV.AsSlice()) {
+		t.Fatalf("reserved-offset multi payload mismatch: got %x, want %x", gotResMulti, resMultiTV.AsSlice())
+	}
+
+	// Trailing empty view after a single non-empty view stays zero-copy and matches payload.
+	trailingEmptyPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData([]byte("single-with-trailing-empty")),
+	})
+	defer trailingEmptyPkt.DecRef()
+	vl, _ := trailingEmptyPkt.AsViewList()
+	emptyTail := buffer.NewView(0)
+	vl.PushBack(emptyTail)
+	scratch[0] = 0xCC
+	gotTrailingEmpty, _ := packetBytes(trailingEmptyPkt, scratch)
+	vl.Remove(emptyTail)
+	emptyTail.Release()
+	if string(gotTrailingEmpty) != "single-with-trailing-empty" {
+		t.Fatalf("trailing empty view got %q", string(gotTrailingEmpty))
+	}
+	if scratch[0] != 0xCC {
+		t.Fatalf("trailing empty view unexpectedly wrote into scratch")
+	}
+}
+
+func TestPacketBytes_ZeroAllocs(t *testing.T) {
+	scratch := make([]byte, 65536+14)
+
+	single := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData([]byte("single-view-zero-alloc-packet")),
+	})
+	defer single.DecRef()
+
+	var sink []byte
+	singleAllocs := testing.AllocsPerRun(100, func() {
+		sink, scratch = packetBytes(single, scratch)
+	})
+	if len(sink) != single.Size() {
+		t.Fatalf("single-view len=%d, want %d", len(sink), single.Size())
+	}
+	if singleAllocs != 0 {
+		t.Fatalf("single-view packetBytes allocated %.2f allocs/op, want 0", singleAllocs)
+	}
+
+	payloadBuf := buffer.MakeWithData(bytes.Repeat([]byte{'a'}, 512))
+	payloadBuf.Append(buffer.NewViewWithData(bytes.Repeat([]byte{'b'}, 512)))
+	multi := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: 40,
+		Payload:            payloadBuf,
+	})
+	defer multi.DecRef()
+	copy(multi.TransportHeader().Push(20), bytes.Repeat([]byte{'t'}, 20))
+	copy(multi.NetworkHeader().Push(20), bytes.Repeat([]byte{'n'}, 20))
+
+	multiAllocs := testing.AllocsPerRun(100, func() {
+		sink, scratch = packetBytes(multi, scratch)
+	})
+	if len(sink) != multi.Size() {
+		t.Fatalf("multi-view len=%d, want %d", len(sink), multi.Size())
+	}
+	if multiAllocs != 0 {
+		t.Fatalf("multi-view packetBytes allocated %.2f allocs/op, want 0", multiAllocs)
+	}
+}
+
+func BenchmarkPacketBytes(b *testing.B) {
+	scratch := make([]byte, 65536+14)
+
+	b.Run("SingleView", func(b *testing.B) {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithData(bytes.Repeat([]byte{'s'}, 1400)),
+		})
+		defer pkt.DecRef()
+		var data []byte
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			data, scratch = packetBytes(pkt, scratch)
+		}
+		if len(data) != pkt.Size() {
+			b.Fatalf("len=%d, want %d", len(data), pkt.Size())
+		}
+	})
+
+	b.Run("MultiView", func(b *testing.B) {
+		payloadBuf := buffer.MakeWithData(bytes.Repeat([]byte{'a'}, 700))
+		payloadBuf.Append(buffer.NewViewWithData(bytes.Repeat([]byte{'b'}, 700)))
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			ReserveHeaderBytes: 40,
+			Payload:            payloadBuf,
+		})
+		defer pkt.DecRef()
+		copy(pkt.TransportHeader().Push(20), bytes.Repeat([]byte{'t'}, 20))
+		copy(pkt.NetworkHeader().Push(20), bytes.Repeat([]byte{'n'}, 20))
+		var data []byte
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			data, scratch = packetBytes(pkt, scratch)
+		}
+		if len(data) != pkt.Size() {
+			b.Fatalf("len=%d, want %d", len(data), pkt.Size())
+		}
+	})
 }
 
 type captureDNSConn struct {
