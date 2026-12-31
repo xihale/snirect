@@ -914,20 +914,29 @@ func startTestTCPDNSServer(t *testing.T, handler func(req *dns.Msg) *dns.Msg) (s
 			}
 			go func(raw net.Conn) {
 				dc := &dns.Conn{Conn: raw}
-				defer dc.Close()
+				var writeMu sync.Mutex
+				var wg sync.WaitGroup
+				defer func() {
+					wg.Wait()
+					_ = dc.Close()
+				}()
 				for {
 					req, err := dc.ReadMsg()
 					if err != nil {
 						return
 					}
 					count.Add(1)
-					resp := handler(req)
-					if resp == nil {
-						return
-					}
-					if err := dc.WriteMsg(resp); err != nil {
-						return
-					}
+					wg.Add(1)
+					go func(r *dns.Msg) {
+						defer wg.Done()
+						resp := handler(r)
+						if resp == nil {
+							return
+						}
+						writeMu.Lock()
+						_ = dc.WriteMsg(resp)
+						writeMu.Unlock()
+					}(req)
 				}
 			}(c)
 		}
